@@ -491,11 +491,10 @@ fn scan_trailing_gdpc_footer(
     let mut buf = vec![0u8; window_len];
     file.read_exact(&mut buf)?;
 
-    // Search backwards for `GDPC` footer magic.
-    let mut pos = buf.len();
-    while pos >= 12 {
-        pos -= 1;
-        if pos + 4 <= buf.len() && &buf[pos..pos + 4] == PCK_MAGIC {
+    // Search backwards for `GDPC` footer magic across the entire 64 KiB tail window
+    // (including `pos == 0`, where the preceding 8-byte `<Q` size sits before `window_start`).
+    for pos in (0..=buf.len() - 4).rev() {
+        if &buf[pos..pos + 4] == PCK_MAGIC {
             let candidate_end = window_start + (pos as u64) + 4;
             if let Ok(Some(pck_start)) = try_read_footer_before(file, candidate_end, file_len) {
                 return Ok(Some(pck_start));

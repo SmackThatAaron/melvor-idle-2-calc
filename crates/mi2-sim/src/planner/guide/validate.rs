@@ -28,7 +28,7 @@ use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
 
-use super::beam::{CampaignState, order_active_allocations};
+use super::beam::{CampaignState, order_active_allocations_with_catalog};
 use super::matrix::{ActivityKind, ColumnAction};
 use super::passive_lane::PassiveLaneEngine;
 use super::unlocks::UnlockEffect;
@@ -362,6 +362,29 @@ fn combat_target_unlocked(
     }
 }
 
+/// Returns `true` iff a column's `requires_unlock_id` (if any) is both enabled in
+/// `overlay.enabled_unlocks` and — for `gear|...|item_id` unlocks — actually owned on `profile`.
+pub(crate) fn column_synergy_unlocked(
+    catalog: &GameCatalog,
+    col: &super::matrix::ActivityColumn,
+    overlay: &super::lp::LpOverlay,
+    profile: &PlayerProfile,
+) -> bool {
+    let Some(uid) = col.requires_unlock_id.as_deref() else {
+        return true;
+    };
+    if !overlay.enabled_unlocks.contains(uid) {
+        return false;
+    }
+    if let Some(rest) = uid.strip_prefix("gear|")
+        && let Some(item_id) = rest.rsplit('|').next()
+        && catalog.items.contains_key(item_id)
+    {
+        return upgrades::profile_owns(profile, item_id);
+    }
+    true
+}
+
 /// Build a legally verified `SkillLoadout` against the current `ledger.profile` (F2):
 /// starts from the profile's own loadout, enforces finite `DepletionMode::Deplete` with
 /// `quantity_override = None` on all consumables, clears prayers if Prayer is excluded,
@@ -377,9 +400,10 @@ fn sanitize_loadout_for_ledger(
 ) -> SkillLoadout {
     let mut lo = profile.loadout_for_skill(skill_id);
     // Strip any unrelated save-equipped combat potions/consumable toolbelt items (e.g.
-    // MagicPotionP1A in `lo.toolbelt`) unless the candidate explicitly requests them!
+    // MagicPotionP1A in `lo.toolbelt`) while protecting required Combat `ToolbeltItemEquipped`
+    // access consumables!
     if skill_id == COMBAT {
-        super::matrix::strip_consumable_toolbelt_items(catalog, &mut lo);
+        super::matrix::strip_consumable_toolbelt_items_for_skill(catalog, Some(COMBAT), &mut lo);
     }
     let prayer_excluded = upgrades::excludes_training(catalog, excluded_skills, PRAYER);
     if prayer_excluded {
@@ -407,14 +431,19 @@ fn sanitize_loadout_for_ledger(
                 mi2_data::profile::DepletionMode::Deplete,
             ));
         }
+        let combat_access_items = (skill_id == COMBAT)
+            .then(|| super::matrix::required_toolbelt_access_items(catalog, Some(COMBAT)));
         for (slot, item_id) in &cand.toolbelt {
-            let is_consumable_potion = skill_id == COMBAT
+            let is_optional_consumable_potion = skill_id == COMBAT
+                && !combat_access_items
+                    .as_ref()
+                    .is_some_and(|req| req.contains(item_id))
                 && catalog
                     .items
                     .get(item_id)
                     .and_then(|it| it.capabilities.toolbelt.as_ref())
                     .is_some_and(|tb| !tb.consumes_on.is_empty());
-            if is_consumable_potion {
+            if is_optional_consumable_potion {
                 continue;
             }
             if upgrades::profile_owns(profile, item_id)
@@ -503,10 +532,12 @@ fn sanitize_loadout_for_ledger(
         }
         if let Some(spell_id) = &cand.magic_spell
             && let Some(spell) = catalog.magic_spells.get(spell_id)
-            && evaluate_requirements(&spell.unlock_requirements, profile, catalog).is_unlocked()
-            && catalog.spell_books.get(&spell.book).is_none_or(|b| {
-                evaluate_requirements(&b.requirements, profile, catalog).is_unlocked()
-            })
+            && evaluate_requirements(
+                &catalog.effective_magic_spell_requirements(spell),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
         {
             lo.magic_spell = Some(spell_id.clone());
             lo.rune_depletion_mode = mi2_data::profile::DepletionMode::Deplete;
@@ -1543,6 +1574,7 @@ fn ensure_combat_style_supplies(
                 .then_with(|| a.0.cmp(&b.0))
         });
         if let Some((aid, qty, _)) = ammo_cands.first().cloned() {
+            let mut refilled = false;
             if qty < min_consumables && !token.is_cancelled() {
                 for (i, (cand_id, cur_q, _)) in ammo_cands.iter().take(8).enumerate() {
                     if !catalog
@@ -1582,15 +1614,33 @@ fn ensure_combat_style_supplies(
                             mi2_data::profile::DepletionMode::Deplete,
                         ));
                         lo.equipment.insert(AMMO_SLOT.into(), cand_id.clone());
+                        refilled = true;
                         break;
                     }
                 }
-            } else if qty > 0 {
-                lo.ammo = Some(mi2_data::profile::ConsumableSlotConfig::new(
-                    &aid,
-                    mi2_data::profile::DepletionMode::Deplete,
-                ));
-                lo.equipment.insert(AMMO_SLOT.into(), aid);
+            }
+            if !refilled {
+                let keep_existing = lo.ammo.as_ref().and_then(|existing| {
+                    ammo_cands
+                        .iter()
+                        .find(|(id, q, _)| id == &existing.item_id && *q > 0)
+                        .map(|(id, _, _)| id.clone())
+                });
+                if qty < min_consumables
+                    && let Some(existing_id) = keep_existing
+                {
+                    lo.ammo = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                        &existing_id,
+                        mi2_data::profile::DepletionMode::Deplete,
+                    ));
+                    lo.equipment.insert(AMMO_SLOT.into(), existing_id);
+                } else if qty > 0 {
+                    lo.ammo = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                        &aid,
+                        mi2_data::profile::DepletionMode::Deplete,
+                    ));
+                    lo.equipment.insert(AMMO_SLOT.into(), aid);
+                }
             }
         }
     }
@@ -1612,13 +1662,13 @@ fn ensure_combat_style_supplies(
             .filter(|sp| {
                 let el_ok = weapon_elements.is_empty()
                     || weapon_elements.iter().any(|el| el == &sp.element);
-                let book_ok = catalog.spell_books.get(&sp.book).is_none_or(|b| {
-                    evaluate_requirements(&b.requirements, &ledger.profile, catalog).is_unlocked()
-                });
                 el_ok
-                    && book_ok
-                    && evaluate_requirements(&sp.unlock_requirements, &ledger.profile, catalog)
-                        .is_unlocked()
+                    && evaluate_requirements(
+                        &catalog.effective_magic_spell_requirements(sp),
+                        &ledger.profile,
+                        catalog,
+                    )
+                    .is_unlocked()
             })
             .collect();
         spells.sort_by(|a, b| {
@@ -3031,7 +3081,8 @@ fn run_campaign_trial(
     );
 
     // 2. Execute causally ordered active steps interleaved with instant conversions & passive support!
-    let ordered_allocs = order_active_allocations(&campaign.matrix, &campaign.lp);
+    let ordered_allocs =
+        order_active_allocations_with_catalog(catalog, &campaign.matrix, &campaign.lp);
     // For each active step, compute the level its primary skill must reach before the next
     // step of that skill (so intermediate epoch transitions and final targets never stall
     // slightly short due to discrete intervals, RNG variance, or unpurchased future boosts).
@@ -4230,7 +4281,7 @@ fn complete_unfinished_targets(
     let loadout_keys: Vec<String> = ledger.profile.skill_loadouts.keys().cloned().collect();
     for k in loadout_keys {
         if let Some(lo) = ledger.profile.skill_loadouts.get_mut(&k) {
-            super::matrix::strip_consumable_toolbelt_items(catalog, lo);
+            super::matrix::strip_consumable_toolbelt_items_for_skill(catalog, Some(&k), lo);
         }
     }
 
@@ -4305,6 +4356,12 @@ fn complete_unfinished_targets(
                         c.primary_skill_id.as_deref() == Some(sid.as_str())
                             && c.min_level_required > cur_lvl
                             && c.min_level_required <= target_lvl
+                            && column_synergy_unlocked(
+                                catalog,
+                                c,
+                                &campaign.overlay,
+                                &ledger.profile,
+                            )
                     })
                     .map(|c| c.min_level_required)
                     .min()
@@ -4351,6 +4408,12 @@ fn complete_unfinished_targets(
                         if !matches!(c.kind, ActivityKind::Active)
                             || c.primary_skill_id.as_deref() != Some(sid.as_str())
                             || c.min_level_required > cur_lvl
+                            || !column_synergy_unlocked(
+                                catalog,
+                                c,
+                                &campaign.overlay,
+                                &ledger.profile,
+                            )
                         {
                             return None;
                         }
@@ -4382,11 +4445,9 @@ fn complete_unfinished_targets(
                         .iter()
                         .filter(|(iid, rate)| {
                             **rate > 0.0
-                                && !catalog
-                                    .items
-                                    .get(*iid)
-                                    .and_then(|it| it.capabilities.toolbelt.as_ref())
-                                    .is_some_and(|tb| !tb.consumes_on.is_empty())
+                                && !super::matrix::is_stripped_optional_toolbelt_input(
+                                    catalog, target, iid,
+                                )
                         })
                         .map(|(iid, _)| iid.clone())
                         .collect();
@@ -4427,8 +4488,8 @@ fn complete_unfinished_targets(
                     };
                     let chunk_h = (rem_xp / xp_h * 1.15).clamp(0.5, max_chunk);
 
-                    // Ensure food for Thieving / Agility, and strip any save-equipped consumable
-                    // potions (e.g., HerblorePotionP2B) to prevent circular potion-on-potion chains!
+                    // Ensure food for Thieving / Agility, and strip optional save-equipped
+                    // consumable potions while preserving required `ToolbeltItemEquipped` access items!
                     let mut effective_lo = sanitize_loadout_for_ledger(
                         catalog,
                         &ledger.profile,
@@ -4436,7 +4497,11 @@ fn complete_unfinished_targets(
                         excluded_skills,
                         Some(loadout),
                     );
-                    super::matrix::strip_consumable_toolbelt_items(catalog, &mut effective_lo);
+                    super::matrix::strip_consumable_toolbelt_items_for_target(
+                        catalog,
+                        target,
+                        &mut effective_lo,
+                    );
                     if matches!(sid.as_str(), THIEVING | AGILITY) {
                         ensure_stocked_food(
                             runner,
@@ -4461,12 +4526,9 @@ fn complete_unfinished_targets(
                             if rate <= 0.0 {
                                 return false;
                             }
-                            let is_stripped_potion = catalog
-                                .items
-                                .get(iid)
-                                .and_then(|it| it.capabilities.toolbelt.as_ref())
-                                .is_some_and(|tb| !tb.consumes_on.is_empty());
-                            if is_stripped_potion {
+                            if super::matrix::is_stripped_optional_toolbelt_input(
+                                catalog, target, iid,
+                            ) {
                                 return false;
                             }
                             failed_items_at_lvl.contains(iid)
@@ -4481,19 +4543,17 @@ fn complete_unfinished_targets(
                         continue;
                     }
 
-                    // Legally source any required inputs (logs, herbs, hides, traps, essence, bait) via chain,
-                    // skipping consumable toolbelt potions we just stripped from `effective_lo`!
+                    // Legally source any required inputs (logs, herbs, hides, traps, essence, bait,
+                    // recipe ingredients that happen to have `toolbelt.consumes_on`, and required
+                    // `ToolbeltItemEquipped` access consumables), skipping only optional stripped
+                    // consumable toolbelt potions!
                     let mut inputs_ready = true;
                     for (iid, &rate) in &col.inputs_per_unit {
                         if rate <= 0.0 || token.is_cancelled() {
                             continue;
                         }
-                        let is_stripped_potion = catalog
-                            .items
-                            .get(iid)
-                            .and_then(|it| it.capabilities.toolbelt.as_ref())
-                            .is_some_and(|tb| !tb.consumes_on.is_empty());
-                        if is_stripped_potion {
+                        if super::matrix::is_stripped_optional_toolbelt_input(catalog, target, iid)
+                        {
                             continue;
                         }
                         let want = (rate * chunk_h).ceil().max(1.0) as u64;
@@ -4762,7 +4822,14 @@ fn complete_unfinished_targets(
                                             .iter()
                                             .enumerate()
                                             .filter_map(|(pi, pc)| {
-                                                if !matches!(pc.kind, ActivityKind::Active) {
+                                                if !matches!(pc.kind, ActivityKind::Active)
+                                                    || !column_synergy_unlocked(
+                                                        catalog,
+                                                        pc,
+                                                        &campaign.overlay,
+                                                        &ledger.profile,
+                                                    )
+                                                {
                                                     return None;
                                                 }
                                                 let ColumnAction::Skill { ref target, .. } =
@@ -4796,21 +4863,13 @@ fn complete_unfinished_targets(
                                                 if out_rate <= 0.0 {
                                                     return None;
                                                 }
-                                                // Require all inputs (if any) to already be stocked!
+                                                // Require all non-stripped inputs (if any) to already be stocked!
                                                 let stocked = pc.inputs_per_unit.iter().all(
                                                     |(req_id, &r)| {
                                                         r <= 0.0
-                                                            || catalog
-                                                                .items
-                                                                .get(req_id)
-                                                                .and_then(|it| {
-                                                                    it.capabilities
-                                                                        .toolbelt
-                                                                        .as_ref()
-                                                                })
-                                                                .is_some_and(|tb| {
-                                                                    !tb.consumes_on.is_empty()
-                                                                })
+                                                            || super::matrix::is_stripped_optional_toolbelt_input(
+                                                                catalog, target, req_id,
+                                                            )
                                                             || ledger
                                                                 .profile
                                                                 .owned_pool
@@ -4859,8 +4918,8 @@ fn complete_unfinished_targets(
                                                 excluded_skills,
                                                 Some(ploadout),
                                             );
-                                            super::matrix::strip_consumable_toolbelt_items(
-                                                catalog, &mut plo,
+                                            super::matrix::strip_consumable_toolbelt_items_for_target(
+                                                catalog, ptarget, &mut plo,
                                             );
                                             if matches!(psid, THIEVING | AGILITY)
                                                 && plo.food.is_none()
@@ -4998,7 +5057,8 @@ fn complete_unfinished_targets(
                         continue;
                     }
 
-                    // Re-sanitize loadout AFTER sourcing traps/bait/food, keeping potions stripped!
+                    // Re-sanitize loadout AFTER sourcing traps/bait/food, keeping optional potions stripped
+                    // while preserving required `ToolbeltItemEquipped` access consumables!
                     effective_lo = sanitize_loadout_for_ledger(
                         catalog,
                         &ledger.profile,
@@ -5006,7 +5066,11 @@ fn complete_unfinished_targets(
                         excluded_skills,
                         Some(loadout),
                     );
-                    super::matrix::strip_consumable_toolbelt_items(catalog, &mut effective_lo);
+                    super::matrix::strip_consumable_toolbelt_items_for_target(
+                        catalog,
+                        target,
+                        &mut effective_lo,
+                    );
                     if matches!(sid.as_str(), THIEVING | AGILITY) && effective_lo.food.is_none() {
                         continue;
                     }
@@ -5227,12 +5291,20 @@ fn complete_unfinished_targets(
                 excluded_skills,
                 None,
             );
+            // For Hitpoints, Slayer, and Prayer, pick the first NON-EXCLUDED combat style
+            // (Attack/Strength/Defence/Ranged/Magic), strictly honoring `excluded_skills`!
+            let supply_style = if matches!(sid.as_str(), SLAYER | PRAYER | "MelvorBase:Hitpoints") {
+                general_styles.first().copied().unwrap_or("")
+            } else {
+                sid.as_str()
+            };
             // Reset cross-style fields so Slayer/Melee/Prayer never stall from leftover Magic
-            // spells or Ranged ammo from an earlier combat skill phase!
-            if sid != MAGIC {
+            // spells or Ranged ammo from an earlier combat skill phase, while keeping ammo/spell
+            // intact when `supply_style` is Ranged/Magic!
+            if supply_style != MAGIC {
                 base_lo.magic_spell = None;
             }
-            if sid != RANGED {
+            if supply_style != RANGED {
                 base_lo.ammo = None;
             }
             ensure_stocked_food(
@@ -5248,13 +5320,6 @@ fn complete_unfinished_targets(
                 seed.wrapping_add((skill_idx * 151 + iter * 19 + 3) as u64),
                 token,
             );
-            // For Hitpoints, Slayer, and Prayer, pick the first NON-EXCLUDED combat style
-            // (Attack/Strength/Defence/Ranged/Magic), strictly honoring `excluded_skills`!
-            let supply_style = if matches!(sid.as_str(), SLAYER | PRAYER | "MelvorBase:Hitpoints") {
-                general_styles.first().copied().unwrap_or("")
-            } else {
-                sid.as_str()
-            };
             if !supply_style.is_empty() {
                 ensure_combat_style_supplies(
                     runner,
@@ -6627,4 +6692,329 @@ where
     };
 
     Ok((strategy, combat_setups))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mi2_data::acquisition::AcquisitionIndex;
+    use mi2_data::profile::{AfkSchedule, ConsumableSlotConfig, DepletionMode};
+    use mi2_data::requirements::{Requirement, RequirementKind};
+    use mi2_data::{
+        AttackStance, CombatStatsBlock, CurrencyQty, DamageExperienceGain, EquipmentCapability,
+        EquipmentSlot, Item, ItemCapabilities, MagicSpell, SpellBook, WeaponCapability, WeaponType,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn guide_16_column_synergy_unlocked_rejects_locked_and_unowned_synergy_columns() {
+        let mut catalog = GameCatalog::default();
+        catalog.items.insert(
+            "MelvorBase:LostRing".into(),
+            Item {
+                id: "MelvorBase:LostRing".into(),
+                display_name: "Lost Ring".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: GOLD.into(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities::default(),
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        let unlock_id = "gear|MelvorBase:Woodcutting|MelvorBase:Ring|MelvorBase:LostRing";
+        let locked_col = super::super::matrix::ActivityColumn {
+            id: "wc_synergy".into(),
+            requires_unlock_id: Some(unlock_id.into()),
+            ..Default::default()
+        };
+        let base_col = super::super::matrix::ActivityColumn {
+            id: "wc_base".into(),
+            requires_unlock_id: None,
+            ..Default::default()
+        };
+        let mut overlay = super::super::lp::LpOverlay::default();
+        let mut profile = PlayerProfile::default();
+
+        assert!(column_synergy_unlocked(
+            &catalog, &base_col, &overlay, &profile
+        ));
+        assert!(
+            !column_synergy_unlocked(&catalog, &locked_col, &overlay, &profile),
+            "Synergy column not in overlay.enabled_unlocks must be rejected"
+        );
+
+        // Even if enabled in overlay, reject if the gear item isn't owned on ledger.profile yet!
+        overlay.enabled_unlocks.insert(unlock_id.into());
+        assert!(
+            !column_synergy_unlocked(&catalog, &locked_col, &overlay, &profile),
+            "Enabled gear synergy column must still be rejected until owned on profile"
+        );
+
+        // Once owned on profile, allow!
+        profile.owned_pool.mark_owned("MelvorBase:LostRing");
+        assert!(column_synergy_unlocked(
+            &catalog,
+            &locked_col,
+            &overlay,
+            &profile
+        ));
+    }
+
+    #[test]
+    fn guide_17_ensure_combat_style_supplies_preserves_existing_ammo_when_refill_fails() {
+        let mut catalog = GameCatalog::default();
+        catalog.equipment_slots.insert(
+            WEAPON_SLOT.into(),
+            EquipmentSlot {
+                id: WEAPON_SLOT.into(),
+                display_name: "Weapon".into(),
+                fits_type: "MelvorBase:Weapon".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        catalog.equipment_slots.insert(
+            AMMO_SLOT.into(),
+            EquipmentSlot {
+                id: AMMO_SLOT.into(),
+                display_name: "Ammo".into(),
+                fits_type: "MelvorBase:Ammo".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        catalog.attack_stances.insert(
+            "MelvorBase:Rapid".into(),
+            AttackStance {
+                id: "MelvorBase:Rapid".into(),
+                display_name: "Rapid".into(),
+                icon: String::new(),
+                combat_style: RANGED.into(),
+                evasion_stat: String::new(),
+                accuracy_stat: String::new(),
+                experience_gain: vec![DamageExperienceGain {
+                    skill_id: RANGED.into(),
+                    experience_per_damage: 1.0,
+                }],
+                bonuses: None,
+            },
+        );
+        catalog.weapon_types.insert(
+            "MelvorBase:Bow".into(),
+            WeaponType {
+                id: "MelvorBase:Bow".into(),
+                display_name: "Bow".into(),
+                stances: vec!["MelvorBase:Rapid".into()],
+            },
+        );
+        catalog.items.insert(
+            "MelvorBase:Shortbow".into(),
+            Item {
+                id: "MelvorBase:Shortbow".into(),
+                display_name: "Shortbow".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: GOLD.into(),
+                    quantity: 10,
+                },
+                capabilities: ItemCapabilities {
+                    equipment: Some(EquipmentCapability {
+                        equipment_type: "MelvorBase:Weapon".into(),
+                        occupies_slots: vec![WEAPON_SLOT.into()],
+                        requirements: vec![],
+                        stats: CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: false,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![],
+                    }),
+                    weapon: Some(WeaponCapability {
+                        weapon_type: "MelvorBase:Bow".into(),
+                        damage_type: String::new(),
+                        elements: vec![],
+                        required_ammo_type: Some("MelvorBase:Arrow".into()),
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.items.insert(
+            "MelvorBase:IronArrow".into(),
+            Item {
+                id: "MelvorBase:IronArrow".into(),
+                display_name: "Iron Arrow".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: GOLD.into(),
+                    quantity: 2,
+                },
+                capabilities: ItemCapabilities {
+                    equipment: Some(EquipmentCapability {
+                        equipment_type: "MelvorBase:Ammo".into(),
+                        occupies_slots: vec![AMMO_SLOT.into()],
+                        requirements: vec![],
+                        stats: CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        attacks: vec![],
+                        ammo_type: Some("MelvorBase:Arrow".into()),
+                        consumes_on: vec![],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        // Intentionally NO non-bank source for IronArrow so refill fails!
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile
+            .owned_pool
+            .set_bank_quantity("MelvorBase:Shortbow", 1);
+        profile
+            .owned_pool
+            .set_bank_quantity("MelvorBase:IronArrow", 80);
+
+        let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+        let token = SimJobToken::new();
+        let goal = crate::planner::Goal::Guide {
+            targets: BTreeMap::from([(RANGED.into(), 10)]),
+            mastery_targets: BTreeMap::new(),
+            max_all_masteries: false,
+            allow_sell_surplus: false,
+            use_bank_stock: true,
+        };
+        let plans = Plans::for_job(&goal, &token);
+        let excluded = BTreeSet::new();
+        let mut ledger = Ledger::new(profile, AfkSchedule::Continuous);
+        let mut newly_produced = BTreeMap::new();
+
+        // Case 1: lo.ammo starts as None with 80 IronArrows (< min_consumables = 500), refill fails
+        let mut lo_empty = SkillLoadout::default();
+        lo_empty
+            .equipment
+            .insert(WEAPON_SLOT.into(), "MelvorBase:Shortbow".into());
+        ensure_combat_style_supplies(
+            &runner,
+            &plans,
+            &excluded,
+            true,
+            &mut ledger,
+            &mut newly_produced,
+            RANGED,
+            &mut lo_empty,
+            500,
+            1,
+            &token,
+        );
+        assert_eq!(
+            lo_empty.ammo.as_ref().map(|a| a.item_id.as_str()),
+            Some("MelvorBase:IronArrow"),
+            "Existing stocked ammo (< min_consumables) must be equipped when refill fails"
+        );
+        assert_eq!(
+            lo_empty.equipment.get(AMMO_SLOT).map(String::as_str),
+            Some("MelvorBase:IronArrow")
+        );
+
+        // Case 2: lo.ammo already had IronArrow (< min_consumables = 500), refill fails -> preserved
+        let mut lo_existing = SkillLoadout {
+            ammo: Some(ConsumableSlotConfig::new(
+                "MelvorBase:IronArrow",
+                DepletionMode::Deplete,
+            )),
+            ..Default::default()
+        };
+        lo_existing
+            .equipment
+            .insert(WEAPON_SLOT.into(), "MelvorBase:Shortbow".into());
+        ensure_combat_style_supplies(
+            &runner,
+            &plans,
+            &excluded,
+            true,
+            &mut ledger,
+            &mut newly_produced,
+            RANGED,
+            &mut lo_existing,
+            500,
+            2,
+            &token,
+        );
+        assert_eq!(
+            lo_existing.ammo.as_ref().map(|a| a.item_id.as_str()),
+            Some("MelvorBase:IronArrow"),
+            "Existing lo.ammo must be preserved when refill fails"
+        );
+    }
+
+    #[test]
+    fn raw_requirements_sanitize_loadout_uses_effective_magic_spell_requirements() {
+        let mut catalog = GameCatalog::default();
+        catalog.spell_books.insert(
+            "MelvorBase:LockedBook".into(),
+            SpellBook {
+                id: "MelvorBase:LockedBook".into(),
+                display_name: "Locked".into(),
+                icon: String::new(),
+                requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::QuestComplete {
+                        quest_id: "MelvorBase:BookQuest".into(),
+                    },
+                }],
+            },
+        );
+        catalog.magic_spells.insert(
+            "MelvorBase:BookSpell".into(),
+            MagicSpell {
+                id: "MelvorBase:BookSpell".into(),
+                display_name: "Book Spell".into(),
+                icon: String::new(),
+                book: "MelvorBase:LockedBook".into(),
+                element: "MelvorBase:Air".into(),
+                stats: CombatStatsBlock::default(),
+                rune_costs: vec![],
+                unlock_requirements: vec![],
+                attack_override: None,
+            },
+        );
+
+        let mut profile = PlayerProfile::default();
+        let cand = SkillLoadout {
+            magic_spell: Some("MelvorBase:BookSpell".into()),
+            ..Default::default()
+        };
+        let excluded = BTreeSet::new();
+
+        let lo_locked =
+            sanitize_loadout_for_ledger(&catalog, &profile, COMBAT, &excluded, Some(&cand));
+        assert!(
+            lo_locked.magic_spell.is_none(),
+            "Spell whose book requirement is unmet must not be equipped"
+        );
+
+        profile
+            .completed_quests
+            .insert("MelvorBase:BookQuest".into());
+        let lo_unlocked =
+            sanitize_loadout_for_ledger(&catalog, &profile, COMBAT, &excluded, Some(&cand));
+        assert_eq!(
+            lo_unlocked.magic_spell.as_deref(),
+            Some("MelvorBase:BookSpell"),
+            "Spell must be equipped once effective_magic_spell_requirements are satisfied"
+        );
+    }
 }

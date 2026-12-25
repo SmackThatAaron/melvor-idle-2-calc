@@ -368,29 +368,54 @@ export function PlannerView({
     (profile.skills[goal.Level.skill_id]?.level ?? 1) >= MAX_LIVE_SKILL_LEVEL;
   const invalidLevel = "Level" in goal &&
     (!Number.isInteger(goal.Level.level) || goal.Level.level < 1 || goal.Level.level > MAX_LIVE_SKILL_LEVEL);
+  const invalidItemQty = "Item" in goal &&
+    (!Number.isInteger(goal.Item.quantity) || goal.Item.quantity < 1 || goal.Item.quantity > 10_000_000);
+  const invalidCombatDuration =
+    "Combat" in goal &&
+    goal.Combat.duration_hours != null &&
+    (!Number.isFinite(goal.Combat.duration_hours) ||
+      goal.Combat.duration_hours < 0.01 ||
+      goal.Combat.duration_hours > 720);
   const canSubmit =
     kind === "Level"
       ? Boolean(sid) && !levelAtCap && !invalidLevel
       : kind === "Combat"
-        ? fights.length > 0
+        ? fights.length > 0 && !invalidCombatDuration
         : kind === "Mastery"
           ? rankSkills.length > 0
-          : catalog.items.length > 0;
+          : catalog.items.length > 0 && !invalidItemQty;
   const start = (settings: PlannerSettings) => {
-    const guideMode = "Guide" in settings.goal || "Next" in settings.goal;
+    const normalizedSettings: PlannerSettings =
+      "Combat" in settings.goal && settings.goal.Combat.duration_hours != null
+        ? {
+            ...settings,
+            goal: {
+              Combat: {
+                ...settings.goal.Combat,
+                duration_hours: Math.max(
+                  0.01,
+                  Math.min(720, settings.goal.Combat.duration_hours),
+                ),
+              },
+            },
+          }
+        : settings;
+    const guideMode = "Guide" in normalizedSettings.goal || "Next" in normalizedSettings.goal;
     setShowGuide(guideMode);
     if (guideMode) {
-      if ("Guide" in settings.goal) {
-        setGuideSettings(settings);
+      if ("Guide" in normalizedSettings.goal) {
+        setGuideSettings(normalizedSettings);
       }
     } else {
-      setDraft(settings);
+      setDraft(normalizedSettings);
       setFilter("");
     }
-    rememberRoute(profile.id, settings);
+    rememberRoute(profile.id, normalizedSettings);
     setRecent(rememberedRoutes(profile.id));
     setSubmission(
-      guideMode ? { settings, inputs: { profile, catalog } } : { settings },
+      guideMode
+        ? { settings: normalizedSettings, inputs: { profile, catalog } }
+        : { settings: normalizedSettings },
     );
     setResult(null);
     setProgressEvent(null);
@@ -712,10 +737,10 @@ export function PlannerView({
                       max={MAX_LIVE_SKILL_LEVEL}
                       value={bulkLevel}
                       onChange={(e) => {
-                        const lvl = Math.max(
-                          1,
-                          Math.min(MAX_LIVE_SKILL_LEVEL, Number(e.target.value) || 99),
-                        );
+                        const parsed = Number.parseInt(e.target.value, 10);
+                        const lvl = Number.isFinite(parsed)
+                          ? Math.max(1, Math.min(MAX_LIVE_SKILL_LEVEL, parsed))
+                          : 99;
                         setBulkLevel(lvl);
                         if (Object.keys(guideGoal.targets).length > 0) {
                           const updated: Record<string, number> = {};
@@ -790,13 +815,10 @@ export function PlannerView({
                             value={targetLvl}
                             onChange={(e) => {
                               setGuidePreset("custom");
-                              const lvl = Math.max(
-                                1,
-                                Math.min(
-                                  MAX_LIVE_SKILL_LEVEL,
-                                  Number(e.target.value) || MAX_LIVE_SKILL_LEVEL,
-                                ),
-                              );
+                              const parsed = Number.parseInt(e.target.value, 10);
+                              const lvl = Number.isFinite(parsed)
+                                ? Math.max(1, Math.min(MAX_LIVE_SKILL_LEVEL, parsed))
+                                : MAX_LIVE_SKILL_LEVEL;
                               const nextTargets = isAll
                                 ? Object.fromEntries(
                                     catalog.skills.map((sk) => [
@@ -949,11 +971,18 @@ export function PlannerView({
                         aria-describedby={invalidLevel ? "route-level-error" : undefined}
                         max={MAX_LIVE_SKILL_LEVEL}
                         value={goal.Level.level || ""}
-                        onChange={(e) =>
-                          select({
-                            Level: { ...goal.Level, level: Number(e.target.value) },
-                          })
-                        }
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          if (raw === "") {
+                            select({ Level: { ...goal.Level, level: 0 } });
+                            return;
+                          }
+                          const parsed = Number(raw);
+                          if (Number.isFinite(parsed)) {
+                            const clamped = Math.max(0, Math.min(1_000_000, parsed));
+                            select({ Level: { ...goal.Level, level: clamped } });
+                          }
+                        }}
                       />
                     </label>
                   </div>
@@ -1052,15 +1081,19 @@ export function PlannerView({
                         value={Math.round(
                           (goal.Mastery.min_thieving_success_chance ?? 0) * 100,
                         )}
-                        onChange={(e) =>
-                          select({
-                            Mastery: {
-                              ...goal.Mastery,
-                              min_thieving_success_chance:
-                                Number(e.target.value) / 100,
-                            },
-                          })
-                        }
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          const parsed = raw === "" ? 0 : Number.parseInt(raw, 10);
+                          if (Number.isFinite(parsed)) {
+                            select({
+                              Mastery: {
+                                ...goal.Mastery,
+                                min_thieving_success_chance:
+                                  Math.max(0, Math.min(100, parsed)) / 100,
+                              },
+                            });
+                          }
+                        }}
                       />
                     </label>
                   )}
@@ -1105,11 +1138,22 @@ export function PlannerView({
                       min={1}
                       max={10000000}
                       value={goal.Item.quantity || ""}
-                      onChange={(e) =>
-                        select({
-                          Item: { ...goal.Item, quantity: Number(e.target.value) },
-                        })
-                      }
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        if (raw === "") {
+                          select({ Item: { ...goal.Item, quantity: 0 } });
+                          return;
+                        }
+                        const parsed = Number.parseInt(raw, 10);
+                        if (Number.isFinite(parsed)) {
+                          select({
+                            Item: {
+                              ...goal.Item,
+                              quantity: Math.max(1, Math.min(10_000_000, parsed)),
+                            },
+                          });
+                        }
+                      }}
                     />
                   </label>
                   <label className="route-check">
@@ -1181,16 +1225,30 @@ export function PlannerView({
                       max="720"
                       placeholder="Use next AFK block"
                       value={goal.Combat.duration_hours ?? ""}
-                      onChange={(e) =>
-                        select({
-                          Combat: {
-                            ...goal.Combat,
-                            duration_hours: e.target.value
-                              ? Number(e.target.value)
-                              : null,
-                          },
-                        })
-                      }
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        if (!raw) {
+                          select({ Combat: { ...goal.Combat, duration_hours: null } });
+                          return;
+                        }
+                        const parsed = Number(raw);
+                        if (Number.isFinite(parsed) && parsed >= 0) {
+                          select({
+                            Combat: {
+                              ...goal.Combat,
+                              duration_hours: Math.min(720, parsed),
+                            },
+                          });
+                        }
+                      }}
+                      onBlur={() => {
+                        if (
+                          goal.Combat.duration_hours != null &&
+                          goal.Combat.duration_hours < 0.01
+                        ) {
+                          select({ Combat: { ...goal.Combat, duration_hours: 0.01 } });
+                        }
+                      }}
                     />
                   </label>
                   <p>
@@ -1239,11 +1297,16 @@ export function PlannerView({
               <input
                 type="number"
                 min={0}
+                max={100}
                 required
                 value={limits.max_upgrades}
-                onChange={(e) =>
-                  update({ max_upgrades: Number(e.target.value) })
-                }
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  const parsed = raw === "" ? 0 : Number.parseInt(raw, 10);
+                  if (Number.isFinite(parsed)) {
+                    update({ max_upgrades: Math.max(0, Math.min(100, parsed)) });
+                  }
+                }}
               />
             </label>
             <label>
@@ -1251,12 +1314,17 @@ export function PlannerView({
               <input
                 type="number"
                 min={0}
+                max={10000}
                 step="any"
                 required
                 value={limits.setup_hours}
-                onChange={(e) =>
-                  update({ setup_hours: Number(e.target.value) })
-                }
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  const parsed = raw === "" ? 0 : Number(raw);
+                  if (Number.isFinite(parsed)) {
+                    update({ setup_hours: Math.max(0, Math.min(10_000, parsed)) });
+                  }
+                }}
               />
             </label>
           </div>

@@ -904,7 +904,8 @@ impl<'a> Estimator<'a> {
                 if qty <= available {
                     continue;
                 }
-                let currency = self.catalog.currencies.get(id);
+                let resolved_currency = crate::chain::resolve_catalog_currency_id(self.catalog, id);
+                let currency = resolved_currency.and_then(|cid| self.catalog.currencies.get(cid));
                 let name = currency
                     .map_or_else(|| item_name(self.catalog, id), |c| c.display_name.clone());
                 let mut text = format!("{name} ×{}", qty - available);
@@ -913,7 +914,7 @@ impl<'a> Estimator<'a> {
                 }
                 let index = &self.catalog.acquisition_index;
                 let sources = if currency.is_some() || is_gp_currency(id) {
-                    index.sources_for_currency(id, self.profile, true)
+                    index.sources_for_currency(resolved_currency.unwrap_or(id), self.profile, true)
                 } else {
                     index.sources_for_item(id, self.profile, true)
                 };
@@ -1250,7 +1251,10 @@ impl<'a> Estimator<'a> {
         qty: u64,
         reserved: &Stock,
     ) -> Option<Bill> {
-        let currency = self.catalog.currencies.contains_key(id);
+        let is_gp = is_gp_currency(id);
+        let resolved_id = crate::chain::resolve_catalog_currency_id(self.catalog, id);
+        let id = resolved_id.unwrap_or(if is_gp { "MelvorBase:GoldPieces" } else { id });
+        let currency = is_gp || resolved_id.is_some();
         req.target = if currency {
             ChainTarget::Currency {
                 currency_id: id.to_owned(),

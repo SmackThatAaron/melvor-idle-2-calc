@@ -2207,3 +2207,121 @@ fn route_planner_next_returns_progress_for_last_skill_below_99() {
     let xp = &result["next"]["useful_xp"]["MelvorBase:Woodcutting"];
     assert!(xp.as_f64().unwrap() > 0.);
 }
+
+#[test]
+fn list_farming_seeds_clears_unresolved_and_missing_artwork_icons() {
+    let temp = tempfile::tempdir().unwrap();
+    let icons_dir = temp.path().join("icons");
+    fs::create_dir_all(&icons_dir).unwrap();
+    let ok_icon = icons_dir.join("seed_ok.png");
+    fs::write(&ok_icon, b"\x89PNG\r\n\x1a\n").unwrap();
+
+    let mut catalog = make_synthetic_catalog(None);
+    catalog
+        .icon_manifest
+        .insert("res://Assets/Icons/good_seed.png".to_string(), ok_icon);
+    catalog.farming_categories.insert(
+        "MelvorBase:Allotment".to_string(),
+        FarmingCategory {
+            id: "MelvorBase:Allotment".to_string(),
+            display_name: "Allotment".to_string(),
+            icon: "res://Assets/Icons/good_seed.png".to_string(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            can_water: true,
+            can_compost: true,
+            attracts_disease: false,
+            attracts_pests: false,
+            watering_modifier_template: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.items.insert(
+        "MelvorBase:GoodSeed".to_string(),
+        make_item(
+            "MelvorBase:GoodSeed",
+            "Good Seed",
+            "res://Assets/Icons/good_seed.png",
+            1,
+        ),
+    );
+    catalog.items.insert(
+        "MelvorBase:UnresolvedSeed".to_string(),
+        make_item(
+            "MelvorBase:UnresolvedSeed",
+            "Unresolved Seed",
+            "res://Assets/Icons/not_in_manifest.png",
+            1,
+        ),
+    );
+    catalog.items.insert(
+        "MelvorBase:MissingArtSeed".to_string(),
+        make_item(
+            "MelvorBase:MissingArtSeed",
+            "Missing Art Seed",
+            "res://Assets/Icons/missing_artwork.png",
+            1,
+        ),
+    );
+    for (rid, seed_id) in [
+        ("MelvorBase:GrowGood", "MelvorBase:GoodSeed"),
+        ("MelvorBase:GrowUnresolved", "MelvorBase:UnresolvedSeed"),
+        ("MelvorBase:GrowMissing", "MelvorBase:MissingArtSeed"),
+    ] {
+        catalog.farming_recipes.insert(
+            rid.to_string(),
+            FarmingRecipe {
+                id: rid.to_string(),
+                display_name: rid.to_string(),
+                icon: String::new(),
+                category: "MelvorBase:Allotment".to_string(),
+                base_experience: 10.0,
+                base_interval: 60.0,
+                product: ItemQty {
+                    item_id: "MelvorBase:NormalLog".to_string(),
+                    quantity: 1,
+                },
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: seed_id.to_string(),
+                        quantity: 1,
+                    }],
+                    currencies: Vec::new(),
+                },
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: CostBundle::default(),
+                automation_requirements: Vec::new(),
+                free_auto_watering_requirements: Vec::new(),
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: None,
+                can_water: Some(true),
+                can_compost: Some(true),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+    }
+
+    let state = AppState::with_catalog(temp_app_paths(&temp), Arc::new(catalog));
+    let seeds = state.list_farming_seeds_core(make_test_profile()).unwrap();
+
+    let by_id: BTreeMap<_, _> = seeds.into_iter().map(|s| (s.item_id.clone(), s)).collect();
+    assert_eq!(
+        by_id["MelvorBase:GoodSeed"].icon,
+        "mi2icon://localhost/seed_ok.png"
+    );
+    assert!(
+        by_id["MelvorBase:UnresolvedSeed"].icon.is_empty(),
+        "unresolved res:// icon must be cleared to empty string"
+    );
+    assert!(
+        by_id["MelvorBase:MissingArtSeed"].icon.is_empty(),
+        "missing_artwork icon must be cleared to empty string"
+    );
+}

@@ -10,7 +10,8 @@ import {
   formatSignedDelta,
   shortEntityId,
 } from "../../lib/format";
-import { runAutoEquip } from "../../lib/ipc";
+import { cancelSim, runAutoEquip } from "../../lib/ipc";
+import { acquireForegroundSim, type ForegroundReleaseFn } from "../../lib/simScheduler";
 import {
   createEmptySkillLoadout,
   evaluateRequirementsLocal,
@@ -34,6 +35,8 @@ export interface LoadoutBuilderProps {
   previewLocked: boolean;
   onChangeProfile: (next: PlayerProfile) => void;
 }
+
+const MAX_CONSUMABLE_QTY_OVERRIDE = 1_000_000;
 
 const DEPLETION_MODES: Array<{ value: DepletionMode; label: string }> = [
   { value: "Deplete", label: "Deplete (Stock)" },
@@ -138,14 +141,30 @@ export function LoadoutBuilder({
 
   const isMountedRef = useRef(true);
   const requestSeqRef = useRef(0);
+  const autoEquippingRef = useRef(false);
+  const autoEquipReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const profileRef = useRef(profile);
   profileRef.current = profile;
+
+  const releaseAutoEquipSlot = () => {
+    const rel = autoEquipReleaseRef.current;
+    if (rel) {
+      autoEquipReleaseRef.current = null;
+      rel();
+    }
+  };
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
+      const wasAutoEquipping = autoEquippingRef.current;
       isMountedRef.current = false;
+      autoEquippingRef.current = false;
       requestSeqRef.current += 1;
+      releaseAutoEquipSlot();
+      if (wasAutoEquipping) {
+        void cancelSim("auto_equip").catch(() => {});
+      }
     };
   }, []);
 
@@ -163,14 +182,20 @@ export function LoadoutBuilder({
     Boolean(catalog.skills.find((s) => s.id === selectedSkillId)?.is_combat);
   const loadoutSkillKey = isCombatContext ? "MelvorBase:Combat" : selectedSkillId;
 
-  // Cancel any in-flight Auto-Equip response whenever the active profile, skill, or enemy changes.
+  // Cancel any in-flight Auto-Equip response whenever the active profile, skill, enemy, or target changes.
   useEffect(() => {
+    const wasAutoEquipping = autoEquippingRef.current;
     requestSeqRef.current += 1;
+    autoEquippingRef.current = false;
     setAutoEquipping(false);
+    releaseAutoEquipSlot();
     setAutoEquipResult(null);
     setAutoEquipError(null);
     setPreviousLoadout(null);
-  }, [profile.id, loadoutSkillKey, enemyOverrideId]);
+    if (wasAutoEquipping) {
+      void cancelSim("auto_equip").catch(() => {});
+    }
+  }, [profile.id, loadoutSkillKey, enemyOverrideId, selectedTargetKey]);
 
   const activeLoadout: SkillLoadout = useMemo(() => {
     if (isCombatContext && enemyOverrideId) {
@@ -188,8 +213,14 @@ export function LoadoutBuilder({
     options: { cancelPendingAutoEquip?: boolean } = {},
   ) => {
     if (options.cancelPendingAutoEquip !== false) {
+      const wasAutoEquipping = autoEquippingRef.current;
       requestSeqRef.current += 1;
+      autoEquippingRef.current = false;
       setAutoEquipping(false);
+      releaseAutoEquipSlot();
+      if (wasAutoEquipping) {
+        void cancelSim("auto_equip").catch(() => {});
+      }
     }
     const latestProfile = profileRef.current;
     if (isCombatContext && enemyOverrideId) {
@@ -665,6 +696,11 @@ export function LoadoutBuilder({
       return;
     }
     const seq = ++requestSeqRef.current;
+    const release = acquireForegroundSim();
+    const prevRelease = autoEquipReleaseRef.current;
+    autoEquipReleaseRef.current = release;
+    prevRelease?.();
+    autoEquippingRef.current = true;
     setAutoEquipping(true);
     setAutoEquipError(null);
     const snapshotBefore = activeLoadout;
@@ -699,18 +735,28 @@ export function LoadoutBuilder({
       });
       if (!isMountedRef.current || seq !== requestSeqRef.current) return;
       if (profileRef.current !== startedProfile) {
+        autoEquippingRef.current = false;
         setAutoEquipping(false);
         return;
       }
+      autoEquippingRef.current = false;
       setAutoEquipping(false);
       setPreviousLoadout(snapshotBefore);
       setAutoEquipResult(res);
       commitLoadout(res.recommended_loadout, { cancelPendingAutoEquip: false });
     } catch (err) {
       if (!isMountedRef.current || seq !== requestSeqRef.current) return;
+      autoEquippingRef.current = false;
       setAutoEquipping(false);
       if (profileRef.current !== startedProfile) return;
-      setAutoEquipError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/cancelled/i.test(msg)) return;
+      setAutoEquipError(msg);
+    } finally {
+      if (autoEquipReleaseRef.current === release) {
+        autoEquipReleaseRef.current = null;
+      }
+      release();
     }
   };
 
@@ -1727,6 +1773,7 @@ export function LoadoutBuilder({
                         id={`consumable-override-${field}`}
                         type="number"
                         min={0}
+                        max={MAX_CONSUMABLE_QTY_OVERRIDE}
                         placeholder="Pool"
                         value={cfg.quantity_override ?? ""}
                         onChange={(e) => {
@@ -1736,7 +1783,9 @@ export function LoadoutBuilder({
                           } else {
                             const parsed = Number.parseInt(raw, 10);
                             if (Number.isFinite(parsed) && parsed >= 0) {
-                              updateConsumableSlot(field, { quantity_override: parsed });
+                              updateConsumableSlot(field, {
+                                quantity_override: Math.min(MAX_CONSUMABLE_QTY_OVERRIDE, parsed),
+                              });
                             }
                           }
                         }}
@@ -1880,6 +1929,7 @@ export function LoadoutBuilder({
                           aria-label={`${label} quantity override`}
                           type="number"
                           min={0}
+                          max={MAX_CONSUMABLE_QTY_OVERRIDE}
                           placeholder="Pool"
                           value={cfg.quantity_override ?? ""}
                           onChange={(e) => {
@@ -1889,7 +1939,9 @@ export function LoadoutBuilder({
                             } else {
                               const parsed = Number.parseInt(raw, 10);
                               if (Number.isFinite(parsed) && parsed >= 0) {
-                                updateExtra({ quantity_override: parsed });
+                                updateExtra({
+                                  quantity_override: Math.min(MAX_CONSUMABLE_QTY_OVERRIDE, parsed),
+                                });
                               }
                             }
                           }}

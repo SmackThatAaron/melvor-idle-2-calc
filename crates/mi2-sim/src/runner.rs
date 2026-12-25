@@ -22,8 +22,9 @@ use crate::chain::{
     ActiveBuffSummary, ActivityDropSummary, CalcMode, ChainRequest, ChainSimulationReport,
     ChainTarget, ChainTrialSample, DistributionSummary, MetricDelta, NodeReport, ObjectiveMetric,
     RateDenominator, aggregate_chain_trials, compute_distribution_summary,
-    estimate_bank_craft_limit, find_plan_node_by_path, is_gp_currency, item_opportunity_value_gp,
-    probes::ProbeBook, resolve_dag_plan_with_probes, simulate_chain_trial, source_can_produce_item,
+    estimate_bank_craft_limit, find_plan_node_by_path, is_gp_currency, item_drop_value_gp,
+    item_opportunity_value_gp, probes::ProbeBook, resolve_dag_plan_with_probes,
+    simulate_chain_trial, source_can_produce_item,
 };
 use crate::combat::tick::{
     ActiveConsumableMask, build_fight_snapshot, find_enemy_area, summarize_snapshot,
@@ -3362,7 +3363,7 @@ impl SimRunner {
 
                     let mut gross_gp = 0.0;
                     for (iid, &q) in &r.items_looted {
-                        gross_gp += q as f64 * item_opportunity_value_gp(&self.catalog, iid);
+                        gross_gp += q as f64 * item_drop_value_gp(&self.catalog, iid).0;
                     }
                     for (cid, &q) in &r.currency_looted {
                         if is_gp_currency(cid) {
@@ -3626,7 +3627,7 @@ impl SimRunner {
 
                     let mut gross_gp = 0.0;
                     for (iid, &q) in &r.items_looted {
-                        gross_gp += q as f64 * item_opportunity_value_gp(&self.catalog, iid);
+                        gross_gp += q as f64 * item_drop_value_gp(&self.catalog, iid).0;
                     }
                     for (cid, &q) in &r.currency_looted {
                         if is_gp_currency(cid) {
@@ -6273,6 +6274,7 @@ impl SimRunner {
                     kept_items,
                     loadout.food.as_ref().map(|f| f.item_id.as_str()),
                     resolved_ammo.as_deref(),
+                    |id| item_drop_value_gp(&self.catalog, id).0,
                     |id| item_opportunity_value_gp(&self.catalog, id),
                 );
                 loot_gp_hr_sum += gross / h;
@@ -7481,13 +7483,15 @@ fn detect_combat_style_label(catalog: &GameCatalog, loadout: &SkillLoadout) -> &
             _ => None,
         }
     };
-    let weapon_cap = loadout
+    let Some(wp) = loadout
         .equipment
         .get("MelvorBase:Weapon")
         .and_then(|wid| catalog.items.get(wid))
-        .and_then(|it| it.capabilities.weapon.as_ref());
-    if let Some(wp) = weapon_cap
-        && let Some(wt) = catalog.weapon_types.get(&wp.weapon_type)
+        .and_then(|it| it.capabilities.weapon.as_ref())
+    else {
+        return "Melee";
+    };
+    if let Some(wt) = catalog.weapon_types.get(&wp.weapon_type)
         && !wt.stances.is_empty()
     {
         let effective_stance = loadout
@@ -7504,24 +7508,18 @@ fn detect_combat_style_label(catalog: &GameCatalog, loadout: &SkillLoadout) -> &
     {
         return label;
     }
-    if let Some(wp) = weapon_cap {
-        let wt = wp.weapon_type.to_ascii_lowercase();
-        if wt.contains("staff")
-            || wt.contains("wand")
-            || wt.contains("magic")
-            || wt.contains("tome")
-        {
-            return "Magic";
-        }
-        if wt.contains("bow")
-            || wt.contains("ranged")
-            || wt.contains("throw")
-            || wt.contains("javelin")
-            || wt.contains("dart")
-            || wt.contains("knife")
-        {
-            return "Ranged";
-        }
+    let wt = wp.weapon_type.to_ascii_lowercase();
+    if wt.contains("staff") || wt.contains("wand") || wt.contains("magic") || wt.contains("tome") {
+        return "Magic";
+    }
+    if wt.contains("bow")
+        || wt.contains("ranged")
+        || wt.contains("throw")
+        || wt.contains("javelin")
+        || wt.contains("dart")
+        || wt.contains("knife")
+    {
+        return "Ranged";
     }
     "Melee"
 }
@@ -7632,7 +7630,7 @@ fn exact_drop_pool_ev_gp(
             item_mult
         };
         let avg_qty = 0.5 * (fi.min_quantity.max(0) + fi.max_quantity.max(0)) as f64;
-        ev += avg_qty * mult * item_opportunity_value_gp(catalog, &fi.item_id);
+        ev += avg_qty * mult * item_drop_value_gp(catalog, &fi.item_id).0;
     }
     for dt in &pool.item_tables {
         let chance = dt.chance.clamp(0.0, 1.0);
@@ -7661,7 +7659,7 @@ fn exact_drop_pool_ev_gp(
                 * (row.weight / total_w)
                 * avg_qty
                 * mult
-                * item_opportunity_value_gp(catalog, &row.item_id);
+                * item_drop_value_gp(catalog, &row.item_id).0;
         }
     }
     ev
@@ -7743,13 +7741,14 @@ fn screened_slayer_gp(
     kept: &BTreeSet<String>,
     food: Option<&str>,
     ammo: Option<&str>,
-    value: impl Fn(&str) -> f64,
+    drop_value: impl Fn(&str) -> f64,
+    cost_value: impl Fn(&str) -> f64,
 ) -> (f64, f64) {
     let r = trial.into_inventory();
     let mut gross = 0.0;
     for (id, &qty) in &r.items_looted {
         if !kept.contains(id) {
-            gross += qty as f64 * value(id);
+            gross += qty as f64 * drop_value(id);
         }
     }
     for (id, &qty) in &r.currency_looted {
@@ -7760,7 +7759,7 @@ fn screened_slayer_gp(
     let costs = r
         .charges(food, ammo)
         .into_iter()
-        .map(|(id, qty)| qty as f64 * value(&id))
+        .map(|(id, qty)| qty as f64 * cost_value(&id))
         .sum();
     (gross, costs)
 }
@@ -7784,9 +7783,8 @@ mod slayer_screen_tests {
             ..Default::default()
         };
         let kept = ["food".into()].into();
-        let gp = screened_slayer_gp(trial, &kept, Some("other"), Some("other"), |id| {
-            if id == "other" { 100.0 } else { 1.0 }
-        });
+        let price = |id: &str| if id == "other" { 100.0 } else { 1.0 };
+        let gp = screened_slayer_gp(trial, &kept, Some("other"), Some("other"), price, price);
         assert_eq!(gp, (4.0, 16.0));
     }
 
@@ -7797,10 +7795,43 @@ mod slayer_screen_tests {
             ammo_consumed: 3,
             ..Default::default()
         };
-        let gp = screened_slayer_gp(trial, &Default::default(), Some("f"), Some("a"), |id| {
-            if id == "f" { 5.0 } else { 2.0 }
-        });
+        let price = |id: &str| if id == "f" { 5.0 } else { 2.0 };
+        let gp = screened_slayer_gp(
+            trial,
+            &Default::default(),
+            Some("f"),
+            Some("a"),
+            price,
+            price,
+        );
         assert_eq!(gp, (0.0, 16.0));
+    }
+
+    #[test]
+    fn detect_combat_style_label_treats_unarmed_as_melee_despite_stale_stance() {
+        use super::detect_combat_style_label;
+        use mi2_data::profile::SkillLoadout;
+        use mi2_data::{AttackStance, GameCatalog};
+
+        let mut catalog = GameCatalog::default();
+        catalog.attack_stances.insert(
+            "MelvorBase:Rapid".into(),
+            AttackStance {
+                id: "MelvorBase:Rapid".into(),
+                display_name: "Rapid".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Ranged".into(),
+                accuracy_stat: "MelvorBase:RangedAccuracy".into(),
+                evasion_stat: "MelvorBase:RangedEvasion".into(),
+                experience_gain: vec![],
+                bonuses: None,
+            },
+        );
+        let loadout = SkillLoadout {
+            attack_stance: Some("MelvorBase:Rapid".into()),
+            ..Default::default()
+        };
+        assert_eq!(detect_combat_style_label(&catalog, &loadout), "Melee");
     }
 
     #[test]

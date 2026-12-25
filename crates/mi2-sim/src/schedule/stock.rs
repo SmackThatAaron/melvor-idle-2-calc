@@ -215,6 +215,7 @@ pub(super) struct DemandRows {
     pub rows: Vec<ScheduleStock>,
     ingredients: BTreeSet<String>,
     currencies: BTreeSet<String>,
+    fee_currencies: BTreeSet<String>,
     runes: BTreeSet<String>,
     // Required at action start but still in stock after the last action.
     remaining: BTreeMap<String, u128>,
@@ -259,6 +260,7 @@ impl DemandRows {
         &mut self,
         mut paid: ScheduleStock,
         held: ScheduleStock,
+        fee_deficits: ScheduleStock,
         runes: BTreeSet<String>,
     ) {
         self.runes.extend(runes);
@@ -266,6 +268,14 @@ impl DemandRows {
             *self.remaining.entry(id.clone()).or_default() += u128::from(n);
             let cost = paid.entry(id).or_default();
             *cost = cost.saturating_add(n);
+        }
+        for (id, n) in fee_deficits {
+            if n > 0 {
+                self.currencies.insert(id.clone());
+                self.fee_currencies.insert(id.clone());
+                let cost = paid.entry(id).or_default();
+                *cost = cost.saturating_add(n);
+            }
         }
         self.rows.push(paid);
     }
@@ -322,7 +332,7 @@ impl DemandRows {
             let kit = fight::enemy_kits(catalog, prof, &step.target, preview_locked)
                 .find(|kit| is_finite_on(kit))
                 .unwrap_or(setup);
-            let finite = ingredient || is_finite_on(kit);
+            let finite = ingredient || self.fee_currencies.contains(id) || is_finite_on(kit);
             let kind_kit = if is_finite_on(kit) {
                 kit
             } else {

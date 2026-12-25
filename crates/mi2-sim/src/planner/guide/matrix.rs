@@ -617,7 +617,7 @@ fn build_skill_loadout_variants(
         .filter(|(_, iid)| preview_pot_ids.contains(*iid))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    strip_consumable_toolbelt_items(catalog, &mut base_lo);
+    strip_consumable_toolbelt_items_for_skill(catalog, Some(skill_id), &mut base_lo);
     if let Some(p) = preview_potion {
         base_lo.potion = Some(p);
     }
@@ -799,7 +799,14 @@ pub fn build_activity_matrix_for_skills(
 
     let mut starting_currencies = BTreeMap::new();
     for (id, &qty) in &profile.owned_pool.currencies {
-        starting_currencies.insert(id.clone(), qty.max(0) as f64);
+        let canonical = if id == "MelvorBase:GP" {
+            GOLD
+        } else {
+            id.as_str()
+        };
+        *starting_currencies
+            .entry(canonical.to_string())
+            .or_default() += qty.max(0) as f64;
     }
 
     let mut item_sell_prices_gp = BTreeMap::new();
@@ -863,17 +870,33 @@ pub fn build_activity_matrix_for_skills(
 
         for ep in epochs {
             let mut projected = profile.clone();
-            // Satisfy cross-skill level unlock gates for other skills that are ALSO targeted
-            // in this guide (e.g., Cooking 15 unlocks Agility, Woodcutting 8 unlocks Astrology,
-            // Cooking 10 unlocks Thieving) so those skills are probed cleanly in Stage 1 and
-            // ordered after their prerequisite skills in Stage 2/3!
-            for (other_sid, &other_target) in targets {
-                if other_sid != skill_id && projected.skill_level(other_sid) < other_target {
-                    projected.set_skill_progress(
-                        other_sid,
-                        other_target,
-                        standard_xp_for_level(other_target),
-                    );
+            // Satisfy only actual cross-skill level unlock gates for other skills that are ALSO
+            // targeted in this guide (e.g., Cooking 15 unlocks Agility, Woodcutting 8 unlocks
+            // Astrology, Cooking 10 unlocks Thieving) — capped at the gate level, never inflating
+            // Hitpoints/Defence to 99 during Epoch-0 Thieving/Agility safety probes!
+            let gates = cross_skill_level_gates(catalog, skill_id, ep.start_level);
+            for (other_sid, gate_lvl) in gates {
+                if ep.idx == 0
+                    && matches!(
+                        skill_id.as_str(),
+                        "MelvorBase:Thieving" | "MelvorBase:Agility"
+                    )
+                    && matches!(
+                        other_sid.as_str(),
+                        "MelvorBase:Hitpoints" | "MelvorBase:Defence"
+                    )
+                {
+                    continue;
+                }
+                if let Some(&other_target) = targets.get(&other_sid) {
+                    let bump_lvl = gate_lvl.min(other_target);
+                    if projected.skill_level(&other_sid) < bump_lvl {
+                        projected.set_skill_progress(
+                            &other_sid,
+                            bump_lvl,
+                            standard_xp_for_level(bump_lvl),
+                        );
+                    }
                 }
             }
             projected.set_skill_progress(skill_id, ep.start_level, ep.start_xp);
@@ -1355,18 +1378,502 @@ pub(crate) fn equip_best_unlocked_prayers(
     equipped_any
 }
 
-/// Strip consumable toolbelt & consumable-charge equipment items (e.g., save-equipped Combat
-/// Potions like `MagicPotionP1A`, `HerblorePotionP2B`, `CookingPotionP1A`, `RabbitOvenMitts`,
-/// charges, fireflies) from `loadout` so baseline probes and completion runs never inherit
-/// circular potion chains or finite-charge glove dependencies!
-pub(crate) fn strip_consumable_toolbelt_items(catalog: &GameCatalog, lo: &mut SkillLoadout) {
-    lo.potion = None;
+fn collect_cross_skill_level_gates(
+    reqs: &[mi2_data::requirements::Requirement],
+    own_skill_id: &str,
+    max_own_level: u32,
+    check_own_level: bool,
+    out: &mut BTreeMap<String, u32>,
+) {
+    if check_own_level {
+        let own_req = reqs
+            .iter()
+            .filter_map(|r| match &r.kind {
+                RequirementKind::Level { skill_id, level }
+                    if skill_id == own_skill_id && !r.is_or =>
+                {
+                    Some(*level)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        if own_req > max_own_level {
+            return;
+        }
+    }
+    for r in reqs {
+        if let RequirementKind::Level { skill_id, level } = &r.kind
+            && skill_id != own_skill_id
+        {
+            let e = out.entry(skill_id.clone()).or_default();
+            *e = (*e).max(*level);
+        }
+    }
+}
+
+/// Collect cross-skill `RequirementKind::Level` unlock gates required by `skill_id` or any
+/// recipe/course/constellation/animal of `skill_id` accessible at `<= max_own_level`.
+pub(crate) fn cross_skill_level_gates(
+    catalog: &GameCatalog,
+    skill_id: &str,
+    max_own_level: u32,
+) -> BTreeMap<String, u32> {
+    let mut gates = BTreeMap::new();
+    if let Some(sk) = catalog.skills.get(skill_id) {
+        collect_cross_skill_level_gates(
+            &sk.requirements,
+            skill_id,
+            max_own_level,
+            false,
+            &mut gates,
+        );
+    }
+    match skill_id {
+        "MelvorBase:Woodcutting" => {
+            for r in catalog.woodcutting_recipes.values() {
+                let reqs = catalog.effective_woodcutting_recipe_requirements(r);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+        }
+        "MelvorBase:Mining" => {
+            for r in catalog.mining_recipes.values() {
+                let reqs = catalog.effective_mining_recipe_requirements(r);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+        }
+        "MelvorBase:Fishing" => {
+            for r in catalog.fishing_recipes.values() {
+                let reqs = catalog.effective_fishing_recipe_requirements(r);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+        }
+        "MelvorBase:Cooking" => {
+            for r in catalog.cooking_recipes.values() {
+                let reqs = catalog.effective_cooking_recipe_requirements(r);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+        }
+        "MelvorBase:Herblore" => {
+            for r in catalog.herblore_recipes.values() {
+                let reqs = catalog.effective_herblore_recipe_requirements(r);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+        }
+        "MelvorBase:Firemaking" => {
+            for r in catalog.firemaking_recipes.values() {
+                let reqs = catalog.effective_firemaking_recipe_requirements(r);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+        }
+        "MelvorBase:Hunting" => {
+            for a in catalog.hunting_animals.values() {
+                let reqs = catalog.effective_hunting_animal_requirements(a);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+        }
+        "MelvorBase:Agility" => {
+            for c in catalog.agility_courses.values() {
+                let reqs = catalog.effective_agility_course_requirements(c);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+        }
+        "MelvorBase:Thieving" => {
+            for r in catalog.thieving_recipes.values() {
+                let reqs = catalog.effective_thieving_recipe_requirements(r);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+        }
+        "MelvorBase:Astrology" => {
+            for c in catalog.astrology_constellations.values() {
+                let reqs = catalog.effective_astrology_constellation_requirements(c);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+        }
+        "MelvorBase:Farming" => {
+            for r in catalog.farming_recipes.values() {
+                let reqs = catalog.effective_farming_recipe_requirements(r);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+            for r in catalog.grain_mill_recipes.values() {
+                let reqs = catalog.effective_grain_mill_recipe_requirements(r);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+            for p in catalog.farming_plots.values() {
+                collect_cross_skill_level_gates(
+                    &p.requirements,
+                    skill_id,
+                    max_own_level,
+                    true,
+                    &mut gates,
+                );
+            }
+        }
+        "MelvorBase:Ranching" => {
+            for a in catalog.ranching_animals.values() {
+                let reqs = catalog.effective_ranching_animal_requirements(a);
+                collect_cross_skill_level_gates(&reqs, skill_id, max_own_level, true, &mut gates);
+            }
+        }
+        _ => {
+            for r in catalog.artisan_recipes.values() {
+                if r.skill_id == skill_id {
+                    let reqs = catalog.effective_artisan_recipe_requirements(r);
+                    collect_cross_skill_level_gates(
+                        &reqs,
+                        skill_id,
+                        max_own_level,
+                        true,
+                        &mut gates,
+                    );
+                }
+            }
+        }
+    }
+    gates
+}
+
+fn collect_toolbelt_access_item_ids(
+    reqs: &[mi2_data::requirements::Requirement],
+    skill_filter: Option<&str>,
+    out: &mut BTreeSet<String>,
+) {
+    for r in reqs {
+        if let RequirementKind::ToolbeltItemEquipped {
+            skill_id, item_id, ..
+        } = &r.kind
+            && skill_filter.is_none_or(|sid| sid == skill_id)
+        {
+            out.insert(item_id.clone());
+        }
+    }
+}
+
+/// Collect all item IDs required by any `RequirementKind::ToolbeltItemEquipped` gate in `catalog`
+/// (optionally scoped to `skill_id`), so `strip_consumable_toolbelt_items` never strips required
+/// access consumables (e.g. Lockpicks, Keys, Torches, Slayer/Combat access items).
+pub(crate) fn required_toolbelt_access_items(
+    catalog: &GameCatalog,
+    skill_id: Option<&str>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for sk in catalog.skills.values() {
+        collect_toolbelt_access_item_ids(&sk.requirements, skill_id, &mut out);
+    }
+    for r in catalog.woodcutting_recipes.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_woodcutting_recipe_requirements(r),
+            skill_id,
+            &mut out,
+        );
+    }
+    for r in catalog.mining_recipes.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_mining_recipe_requirements(r),
+            skill_id,
+            &mut out,
+        );
+    }
+    for r in catalog.fishing_recipes.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_fishing_recipe_requirements(r),
+            skill_id,
+            &mut out,
+        );
+    }
+    for r in catalog.artisan_recipes.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_artisan_recipe_requirements(r),
+            skill_id,
+            &mut out,
+        );
+    }
+    for r in catalog.cooking_recipes.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_cooking_recipe_requirements(r),
+            skill_id,
+            &mut out,
+        );
+    }
+    for r in catalog.herblore_recipes.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_herblore_recipe_requirements(r),
+            skill_id,
+            &mut out,
+        );
+    }
+    for r in catalog.firemaking_recipes.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_firemaking_recipe_requirements(r),
+            skill_id,
+            &mut out,
+        );
+    }
+    for a in catalog.hunting_animals.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_hunting_animal_requirements(a),
+            skill_id,
+            &mut out,
+        );
+        collect_toolbelt_access_item_ids(&a.trapless_requirements, skill_id, &mut out);
+    }
+    for c in catalog.agility_courses.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_agility_course_requirements(c),
+            skill_id,
+            &mut out,
+        );
+    }
+    for r in catalog.thieving_recipes.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_thieving_recipe_requirements(r),
+            skill_id,
+            &mut out,
+        );
+    }
+    for d in catalog.thieving_distractions.values() {
+        collect_toolbelt_access_item_ids(&d.requirements, skill_id, &mut out);
+    }
+    for c in catalog.astrology_constellations.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_astrology_constellation_requirements(c),
+            skill_id,
+            &mut out,
+        );
+    }
+    for r in catalog.farming_recipes.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_farming_recipe_requirements(r),
+            skill_id,
+            &mut out,
+        );
+    }
+    for r in catalog.grain_mill_recipes.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_grain_mill_recipe_requirements(r),
+            skill_id,
+            &mut out,
+        );
+    }
+    for a in catalog.ranching_animals.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_ranching_animal_requirements(a),
+            skill_id,
+            &mut out,
+        );
+    }
+    for a in catalog.combat_areas.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_combat_area_requirements(a),
+            skill_id,
+            &mut out,
+        );
+    }
+    for d in catalog.dungeons.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_dungeon_requirements(d),
+            skill_id,
+            &mut out,
+        );
+    }
+    for e in catalog.enemies.values() {
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_enemy_requirements(e),
+            skill_id,
+            &mut out,
+        );
+    }
+    for m in catalog.slayer_masters.values() {
+        collect_toolbelt_access_item_ids(&m.unlock_requirements, skill_id, &mut out);
+    }
+    out
+}
+
+/// Collect `ToolbeltItemEquipped` access item IDs required specifically by `target` (including
+/// its parent skill requirements).
+pub(crate) fn target_required_toolbelt_access_items(
+    catalog: &GameCatalog,
+    target: &SkillActionTarget,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let sid = target.skill_id();
+    if let Some(sk) = catalog.skills.get(sid) {
+        collect_toolbelt_access_item_ids(&sk.requirements, Some(sid), &mut out);
+    }
+    match target {
+        SkillActionTarget::Woodcutting { recipe_id } => {
+            if let Some(r) = catalog.woodcutting_recipes.get(recipe_id) {
+                collect_toolbelt_access_item_ids(
+                    &catalog.effective_woodcutting_recipe_requirements(r),
+                    Some(sid),
+                    &mut out,
+                );
+            }
+        }
+        SkillActionTarget::Mining { recipe_id } => {
+            if let Some(r) = catalog.mining_recipes.get(recipe_id) {
+                collect_toolbelt_access_item_ids(
+                    &catalog.effective_mining_recipe_requirements(r),
+                    Some(sid),
+                    &mut out,
+                );
+            }
+        }
+        SkillActionTarget::Fishing { recipe_id, .. } => {
+            if let Some(r) = catalog.fishing_recipes.get(recipe_id) {
+                collect_toolbelt_access_item_ids(
+                    &catalog.effective_fishing_recipe_requirements(r),
+                    Some(sid),
+                    &mut out,
+                );
+            }
+        }
+        SkillActionTarget::Artisan { recipe_id, .. } => {
+            if let Some(r) = catalog.artisan_recipes.get(recipe_id) {
+                collect_toolbelt_access_item_ids(
+                    &catalog.effective_artisan_recipe_requirements(r),
+                    Some(sid),
+                    &mut out,
+                );
+            }
+        }
+        SkillActionTarget::Cooking { recipe_id } => {
+            if let Some(r) = catalog.cooking_recipes.get(recipe_id) {
+                collect_toolbelt_access_item_ids(
+                    &catalog.effective_cooking_recipe_requirements(r),
+                    Some(sid),
+                    &mut out,
+                );
+            }
+        }
+        SkillActionTarget::Herblore { recipe_id } => {
+            if let Some(r) = catalog.herblore_recipes.get(recipe_id) {
+                collect_toolbelt_access_item_ids(
+                    &catalog.effective_herblore_recipe_requirements(r),
+                    Some(sid),
+                    &mut out,
+                );
+            }
+        }
+        SkillActionTarget::Firemaking { recipe_id } => {
+            if let Some(r) = catalog.firemaking_recipes.get(recipe_id) {
+                collect_toolbelt_access_item_ids(
+                    &catalog.effective_firemaking_recipe_requirements(r),
+                    Some(sid),
+                    &mut out,
+                );
+            }
+        }
+        SkillActionTarget::Hunting { animal_id } => {
+            if let Some(a) = catalog.hunting_animals.get(animal_id) {
+                collect_toolbelt_access_item_ids(
+                    &catalog.effective_hunting_animal_requirements(a),
+                    Some(sid),
+                    &mut out,
+                );
+                collect_toolbelt_access_item_ids(&a.trapless_requirements, Some(sid), &mut out);
+            }
+        }
+        SkillActionTarget::Agility { course_id, .. } => {
+            if let Some(c) = catalog.agility_courses.get(course_id) {
+                collect_toolbelt_access_item_ids(
+                    &catalog.effective_agility_course_requirements(c),
+                    Some(sid),
+                    &mut out,
+                );
+            }
+        }
+        SkillActionTarget::Thieving { recipe_id } => {
+            if let Some(r) = catalog.thieving_recipes.get(recipe_id) {
+                collect_toolbelt_access_item_ids(
+                    &catalog.effective_thieving_recipe_requirements(r),
+                    Some(sid),
+                    &mut out,
+                );
+            }
+        }
+        SkillActionTarget::Astrology { constellation_id } => {
+            if let Some(c) = catalog.astrology_constellations.get(constellation_id) {
+                collect_toolbelt_access_item_ids(
+                    &catalog.effective_astrology_constellation_requirements(c),
+                    Some(sid),
+                    &mut out,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` if `item_id` is an explicit recipe ingredient of `target`.
+pub(crate) fn target_has_recipe_ingredient(
+    catalog: &GameCatalog,
+    target: &SkillActionTarget,
+    item_id: &str,
+) -> bool {
+    let items: &[mi2_data::ItemQty] = match target {
+        SkillActionTarget::Artisan { recipe_id, .. } => catalog
+            .artisan_recipes
+            .get(recipe_id)
+            .map_or(&[], |r| r.ingredients.items.as_slice()),
+        SkillActionTarget::Cooking { recipe_id } => catalog
+            .cooking_recipes
+            .get(recipe_id)
+            .map_or(&[], |r| r.ingredients.items.as_slice()),
+        SkillActionTarget::Herblore { recipe_id } => catalog
+            .herblore_recipes
+            .get(recipe_id)
+            .map_or(&[], |r| r.ingredients.items.as_slice()),
+        SkillActionTarget::Firemaking { recipe_id } => catalog
+            .firemaking_recipes
+            .get(recipe_id)
+            .map_or(&[], |r| r.ingredients.items.as_slice()),
+        _ => &[],
+    };
+    items
+        .iter()
+        .any(|iq| iq.item_id == item_id && iq.quantity > 0)
+}
+
+/// Returns `true` iff `item_id` is an optional consumable toolbelt item stripped from the
+/// loadout (and NOT an explicit recipe ingredient or required `ToolbeltItemEquipped` access
+/// consumable of `target`).
+pub(crate) fn is_stripped_optional_toolbelt_input(
+    catalog: &GameCatalog,
+    target: &SkillActionTarget,
+    item_id: &str,
+) -> bool {
+    let is_consumable_toolbelt = catalog
+        .items
+        .get(item_id)
+        .and_then(|it| it.capabilities.toolbelt.as_ref())
+        .is_some_and(|tb| !tb.consumes_on.is_empty());
+    if !is_consumable_toolbelt {
+        return false;
+    }
+    !target_has_recipe_ingredient(catalog, target, item_id)
+        && !target_required_toolbelt_access_items(catalog, target).contains(item_id)
+}
+
+fn strip_consumable_toolbelt_items_preserving(
+    catalog: &GameCatalog,
+    protected: &BTreeSet<String>,
+    lo: &mut SkillLoadout,
+) {
+    if lo
+        .potion
+        .as_ref()
+        .is_some_and(|p| !protected.contains(&p.item_id))
+    {
+        lo.potion = None;
+    }
     lo.toolbelt.retain(|_, item_id| {
-        catalog
-            .items
-            .get(item_id)
-            .and_then(|it| it.capabilities.toolbelt.as_ref())
-            .is_none_or(|tb| tb.consumes_on.is_empty())
+        protected.contains(item_id)
+            || catalog
+                .items
+                .get(item_id)
+                .and_then(|it| it.capabilities.toolbelt.as_ref())
+                .is_none_or(|tb| tb.consumes_on.is_empty())
     });
     lo.equipment.retain(|_, item_id| {
         catalog
@@ -1376,12 +1883,44 @@ pub(crate) fn strip_consumable_toolbelt_items(catalog: &GameCatalog, lo: &mut Sk
             .is_none_or(|eq| !(eq.can_equip_quantity && !eq.consumes_on.is_empty()))
     });
     lo.extra_consumables.retain(|_, cfg| {
-        catalog
-            .items
-            .get(&cfg.item_id)
-            .and_then(|it| it.capabilities.toolbelt.as_ref())
-            .is_none_or(|tb| tb.consumes_on.is_empty())
+        protected.contains(&cfg.item_id)
+            || catalog
+                .items
+                .get(&cfg.item_id)
+                .and_then(|it| it.capabilities.toolbelt.as_ref())
+                .is_none_or(|tb| tb.consumes_on.is_empty())
     });
+}
+
+/// Strip optional consumable toolbelt & consumable-charge equipment items (e.g., save-equipped
+/// Combat Potions like `MagicPotionP1A`, `HerblorePotionP2B`, `CookingPotionP1A`,
+/// `RabbitOvenMitts`, charges) while protecting required `ToolbeltItemEquipped` access
+/// consumables for `skill_id` (or catalog-wide when `skill_id` is `None`).
+pub(crate) fn strip_consumable_toolbelt_items_for_skill(
+    catalog: &GameCatalog,
+    skill_id: Option<&str>,
+    lo: &mut SkillLoadout,
+) {
+    let protected = required_toolbelt_access_items(catalog, skill_id);
+    strip_consumable_toolbelt_items_preserving(catalog, &protected, lo);
+}
+
+/// Strip optional consumable toolbelt & consumable-charge equipment items while protecting
+/// `ToolbeltItemEquipped` access consumables required by `target`.
+pub(crate) fn strip_consumable_toolbelt_items_for_target(
+    catalog: &GameCatalog,
+    target: &SkillActionTarget,
+    lo: &mut SkillLoadout,
+) {
+    let protected = target_required_toolbelt_access_items(catalog, target);
+    strip_consumable_toolbelt_items_preserving(catalog, &protected, lo);
+}
+
+/// Strip optional consumable toolbelt & consumable-charge equipment items while protecting
+/// any catalog-wide `ToolbeltItemEquipped` access consumables.
+#[cfg(test)]
+pub(crate) fn strip_consumable_toolbelt_items(catalog: &GameCatalog, lo: &mut SkillLoadout) {
+    strip_consumable_toolbelt_items_for_skill(catalog, None, lo);
 }
 
 /// Return `Some(hp_per_raw_action)` if `item_id` is a fast-to-produce 1-ingredient cooked food
@@ -1518,12 +2057,13 @@ pub(crate) fn pick_best_unlocked_spell(
         .filter(|sp| {
             let el_ok =
                 weapon_elements.is_empty() || weapon_elements.iter().any(|el| el == &sp.element);
-            let book_ok = catalog.spell_books.get(&sp.book).is_none_or(|b| {
-                evaluate_requirements(&b.requirements, profile, catalog).is_unlocked()
-            });
             el_ok
-                && book_ok
-                && evaluate_requirements(&sp.unlock_requirements, profile, catalog).is_unlocked()
+                && evaluate_requirements(
+                    &catalog.effective_magic_spell_requirements(sp),
+                    profile,
+                    catalog,
+                )
+                .is_unlocked()
         })
         .max_by(|a, b| {
             spell_strength_key(a)
@@ -1755,8 +2295,8 @@ fn prepare_combat_probe_profile(
 ) {
     let mut lo = projected.loadout_for_skill(COMBAT);
     // Strip any inherited consumable toolbelt potions/charges (e.g., MagicPotionP1A in toolbelt!)
-    // so baseline Melee/Ranged/Slayer/Prayer columns never force 100k+ Herblore potion crafts!
-    strip_consumable_toolbelt_items(catalog, &mut lo);
+    // while preserving required Combat `ToolbeltItemEquipped` access consumables.
+    strip_consumable_toolbelt_items_for_skill(catalog, Some(COMBAT), &mut lo);
     if upgrades::excludes_training(catalog, excluded_skills, PRAYER) {
         lo.prayers.clear();
     }
@@ -2048,7 +2588,7 @@ fn prepare_combat_probe_profile(
         .slayer_preferences
         .enemy_loadouts
         .retain(|_, ov_lo| {
-            strip_consumable_toolbelt_items(catalog, ov_lo);
+            strip_consumable_toolbelt_items_for_skill(catalog, Some(COMBAT), ov_lo);
             if prayer_excluded {
                 ov_lo.prayers.clear();
             }
@@ -3235,5 +3775,275 @@ mod tests {
             "",
             &mut lo_blocked
         ));
+    }
+
+    #[test]
+    fn plan_14_strip_preserves_required_access_consumables_and_keeps_recipe_ingredients() {
+        use mi2_data::requirements::Requirement;
+        use mi2_data::{ChanceItemQty, CostBundle, HerbloreRecipe, ItemQty, ThievingRecipe};
+
+        let mut catalog = GameCatalog::default();
+
+        // Required ToolbeltItemEquipped access consumable (e.g., Lockpick)
+        let mut lockpick = test_item("MelvorBase:Lockpick");
+        lockpick.capabilities.toolbelt = Some(ToolbeltCapability {
+            fits_in_slot: "MelvorBase:ThievingUtility".into(),
+            requirements: vec![],
+            bonuses: None,
+            can_equip_quantity: true,
+            consumes_on: vec![consume_trigger("ThievingAction")],
+        });
+        catalog.items.insert(lockpick.id.clone(), lockpick);
+
+        // Optional save-equipped potion (should be stripped)
+        let mut opt_pot = test_item("MelvorBase:OptionalPotion");
+        opt_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+            fits_in_slot: "MelvorBase:ThievingPotion".into(),
+            requirements: vec![],
+            bonuses: None,
+            can_equip_quantity: true,
+            consumes_on: vec![consume_trigger("Action")],
+        });
+        catalog.items.insert(opt_pot.id.clone(), opt_pot);
+
+        // Tier-1 potion used as an explicit recipe ingredient for Tier-2 potion
+        let mut tier1_pot = test_item("MelvorBase:Tier1Potion");
+        tier1_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+            fits_in_slot: "MelvorBase:CombatPotion".into(),
+            requirements: vec![],
+            bonuses: None,
+            can_equip_quantity: true,
+            consumes_on: vec![consume_trigger("Action")],
+        });
+        catalog.items.insert(tier1_pot.id.clone(), tier1_pot);
+
+        catalog.thieving_recipes.insert(
+            "MelvorBase:Vault".into(),
+            ThievingRecipe {
+                id: "MelvorBase:Vault".into(),
+                display_name: "Vault".into(),
+                icon: String::new(),
+                category: "MelvorBase:City".into(),
+                recipe_type: None,
+                base_experience: 50.0,
+                base_interval: 3000.0,
+                stages: 1,
+                damage: 5,
+                perception: 10.0,
+                base_currency_loot_chance: 0.0,
+                currency_reward: None,
+                base_common_loot_chance: 0.0,
+                common_drop_table: vec![],
+                base_rare_loot_chance: 0.0,
+                rare_drop_table: vec![],
+                completion_drop_table: vec![],
+                heist_bonuses: vec![],
+                requirements: vec![],
+                access_requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::ToolbeltItemEquipped {
+                        skill_id: "MelvorBase:Thieving".into(),
+                        item_id: "MelvorBase:Lockpick".into(),
+                        quantity: 1,
+                    },
+                }],
+                display_requirements: vec![],
+            },
+        );
+
+        catalog.herblore_recipes.insert(
+            "MelvorBase:Tier2PotionRecipe".into(),
+            HerbloreRecipe {
+                id: "MelvorBase:Tier2PotionRecipe".into(),
+                display_name: "Tier 2 Potion".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                potion_group: None,
+                potency: None,
+                potion_class: None,
+                base_experience: 40.0,
+                base_preparing_interval: 1000.0,
+                base_heating_interval: 1000.0,
+                base_stirring_interval: 1000.0,
+                base_bottling_interval: 1000.0,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "MelvorBase:Tier1Potion".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "MelvorBase:OptionalPotion".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+
+        let mut lo = SkillLoadout {
+            potion: Some(ConsumableSlotConfig::new(
+                "MelvorBase:OptionalPotion",
+                DepletionMode::Deplete,
+            )),
+            ..Default::default()
+        };
+        lo.toolbelt.insert(
+            "MelvorBase:ThievingUtility".into(),
+            "MelvorBase:Lockpick".into(),
+        );
+        lo.toolbelt.insert(
+            "MelvorBase:ThievingPotion".into(),
+            "MelvorBase:OptionalPotion".into(),
+        );
+        lo.extra_consumables.insert(
+            "MelvorBase:ThievingUtility".into(),
+            ConsumableSlotConfig::new("MelvorBase:Lockpick", DepletionMode::Deplete),
+        );
+        lo.extra_consumables.insert(
+            "MelvorBase:ThievingPotion".into(),
+            ConsumableSlotConfig::new("MelvorBase:OptionalPotion", DepletionMode::Deplete),
+        );
+
+        strip_consumable_toolbelt_items(&catalog, &mut lo);
+
+        assert!(lo.potion.is_none(), "Optional potion must be stripped");
+        assert_eq!(
+            lo.toolbelt
+                .get("MelvorBase:ThievingUtility")
+                .map(String::as_str),
+            Some("MelvorBase:Lockpick"),
+            "Required ToolbeltItemEquipped access consumable must be preserved in toolbelt"
+        );
+        assert!(
+            lo.extra_consumables
+                .contains_key("MelvorBase:ThievingUtility"),
+            "Required ToolbeltItemEquipped access consumable must be preserved in extra_consumables"
+        );
+        assert!(
+            !lo.toolbelt.contains_key("MelvorBase:ThievingPotion"),
+            "Optional consumable toolbelt item must still be stripped"
+        );
+
+        let herb_target = SkillActionTarget::Herblore {
+            recipe_id: "MelvorBase:Tier2PotionRecipe".into(),
+        };
+        assert!(
+            !is_stripped_optional_toolbelt_input(&catalog, &herb_target, "MelvorBase:Tier1Potion"),
+            "Recipe ingredient with toolbelt.consumes_on must NOT be skipped"
+        );
+        assert!(
+            is_stripped_optional_toolbelt_input(
+                &catalog,
+                &herb_target,
+                "MelvorBase:OptionalPotion"
+            ),
+            "Optional non-ingredient potion must still be treated as stripped"
+        );
+        let thiev_target = SkillActionTarget::Thieving {
+            recipe_id: "MelvorBase:Vault".into(),
+        };
+        assert!(
+            !is_stripped_optional_toolbelt_input(&catalog, &thiev_target, "MelvorBase:Lockpick"),
+            "Required ToolbeltItemEquipped access consumable must NOT be skipped"
+        );
+    }
+
+    #[test]
+    fn raw_requirements_pick_best_unlocked_spell_uses_effective_magic_spell_requirements() {
+        use mi2_data::requirements::Requirement;
+        use mi2_data::{MagicSpell, SpellBook};
+
+        let mut catalog = GameCatalog::default();
+        catalog.spell_books.insert(
+            "MelvorBase:AncientBook".into(),
+            SpellBook {
+                id: "MelvorBase:AncientBook".into(),
+                display_name: "Ancient".into(),
+                icon: String::new(),
+                requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::QuestComplete {
+                        quest_id: "MelvorBase:AncientQuest".into(),
+                    },
+                }],
+            },
+        );
+        catalog.spell_books.insert(
+            "MelvorBase:StandardBook".into(),
+            SpellBook {
+                id: "MelvorBase:StandardBook".into(),
+                display_name: "Standard".into(),
+                icon: String::new(),
+                requirements: vec![],
+            },
+        );
+        // High-level spell in locked AncientBook
+        catalog.magic_spells.insert(
+            "MelvorBase:AncientBlast".into(),
+            MagicSpell {
+                id: "MelvorBase:AncientBlast".into(),
+                display_name: "Ancient Blast".into(),
+                icon: String::new(),
+                book: "MelvorBase:AncientBook".into(),
+                element: "MelvorBase:Air".into(),
+                stats: CombatStatsBlock::default(),
+                rune_costs: vec![],
+                unlock_requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::Level {
+                        skill_id: MAGIC.into(),
+                        level: 50,
+                    },
+                }],
+                attack_override: None,
+            },
+        );
+        // Low-level spell in unlocked StandardBook
+        catalog.magic_spells.insert(
+            "MelvorBase:AirStrike".into(),
+            MagicSpell {
+                id: "MelvorBase:AirStrike".into(),
+                display_name: "Air Strike".into(),
+                icon: String::new(),
+                book: "MelvorBase:StandardBook".into(),
+                element: "MelvorBase:Air".into(),
+                stats: CombatStatsBlock::default(),
+                rune_costs: vec![],
+                unlock_requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::Level {
+                        skill_id: MAGIC.into(),
+                        level: 1,
+                    },
+                }],
+                attack_override: None,
+            },
+        );
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_progress(MAGIC, 60, standard_xp_for_level(60));
+        let lo = SkillLoadout::default();
+
+        // Book quest incomplete -> must pick AirStrike, NOT AncientBlast
+        let picked = pick_best_unlocked_spell(&catalog, &profile, &lo);
+        assert_eq!(
+            picked.as_ref().map(|(id, _)| id.as_str()),
+            Some("MelvorBase:AirStrike")
+        );
+
+        // Complete book quest -> AncientBlast is now unlocked via effective_magic_spell_requirements
+        profile
+            .completed_quests
+            .insert("MelvorBase:AncientQuest".into());
+        let picked2 = pick_best_unlocked_spell(&catalog, &profile, &lo);
+        assert_eq!(
+            picked2.as_ref().map(|(id, _)| id.as_str()),
+            Some("MelvorBase:AncientBlast")
+        );
     }
 }

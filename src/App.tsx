@@ -153,7 +153,11 @@ export function App() {
   }, []);
   useEffect(() => {
     const handleSearch = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !document.querySelector("dialog[open]")) {
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        event.key.toLowerCase() === "k" &&
+        !document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')
+      ) {
         event.preventDefault();
         searchTargets();
       }
@@ -200,6 +204,7 @@ export function App() {
     editedMode?: CalcMode;
   }>();
   const [calculatorRevision, setCalculatorRevision] = useState(0);
+  const [profileResetGen, setProfileResetGen] = useState(0);
   const [calculatorMode, setCalculatorMode] = useState<CalcMode>("SteadyState");
   const [calculatorObjective, setCalculatorObjective] =
     useState<ObjectiveMetric>("TrueNetGpPerHr");
@@ -804,6 +809,7 @@ export function App() {
     (next: PlayerProfile) => {
       profileLoadSeqRef.current += 1;
       profileRevisionRef.current += 1;
+      activeProfileRef.current = next;
       setActiveProfile(next);
       setDirtyState(true);
     },
@@ -844,8 +850,13 @@ export function App() {
       try {
         const loaded = await loadProfile(profileId);
         if (!isMountedRef.current || seq !== profileLoadSeqRef.current) return;
+        const targetCatalog = catalogRef.current;
+        const merged = targetCatalog
+          ? mergeMissingCatalogSkills(loaded, targetCatalog)
+          : loaded;
         profileRevisionRef.current += 1;
-        setActiveProfile(loaded);
+        activeProfileRef.current = merged;
+        setActiveProfile(merged);
         setDirtyState(false);
       } catch (err) {
         if (!isMountedRef.current || seq !== profileLoadSeqRef.current) return;
@@ -903,9 +914,15 @@ export function App() {
       }
 
       profileRevisionRef.current += 1;
+      const targetCatalog = catalogRef.current;
       if (nextProfile) {
-        setActiveProfile(nextProfile);
+        const mergedNext = targetCatalog
+          ? mergeMissingCatalogSkills(nextProfile, targetCatalog)
+          : nextProfile;
+        activeProfileRef.current = mergedNext;
+        setActiveProfile(mergedNext);
         setDirtyState(false);
+        setRouteGoal((prev) => (prev?.profile === profileId ? null : prev));
         if (listError) {
           setStatusNotice({
             kind: "error",
@@ -914,14 +931,34 @@ export function App() {
         } else if (loadError) {
           setStatusNotice({
             kind: "info",
-            text: `Deleted profile "${profileId}" and switched to "${nextProfile.name}" (skipped an unreadable profile).`,
+            text: `Deleted profile "${profileId}" and switched to "${mergedNext.name}" (skipped an unreadable profile).`,
           });
         } else {
           setStatusNotice({ kind: "info", text: `Deleted profile "${profileId}".` });
         }
       } else {
-        setActiveProfile(createDefaultProfile("default", "Main Profile", catalog));
+        const starter = createDefaultProfile("default", "Main Profile", targetCatalog);
+        activeProfileRef.current = starter;
+        setActiveProfile(starter);
         setDirtyState(false);
+        // Reset workspace state cleanly when deleting the last profile (including `"default"`),
+        // because the starter fallback reuses `"default"` as its profile ID.
+        setRestoredProfile(null);
+        setSelectedCalculatorTarget(null);
+        setRankingSelection(undefined);
+        setRankingsPreset(null);
+        setRouteGoal(null);
+        setSelectedCombatTarget(null);
+        setActiveSkillId(
+          companion && targetCatalog ? defaultSkill(targetCatalog, starter.id) : null,
+        );
+        setCalculatorMode(companion ? { TargetQuantity: 100 } : "SteadyState");
+        setCalculatorObjective("TrueNetGpPerHr");
+        setDenominator("WallClockMax");
+        setPreviewLocked(false);
+        setTrialDepth(10000);
+        setCalculatorRevision((r) => r + 1);
+        setProfileResetGen((g) => g + 1);
         if (listError || loadError) {
           setStatusNotice({
             kind: "error",
@@ -932,7 +969,7 @@ export function App() {
         }
       }
     },
-    [catalog, setDirtyState],
+    [companion, setDirtyState],
   );
 
   const handleCreateOrCloneSubmit = async (e: React.FormEvent) => {
@@ -962,12 +999,15 @@ export function App() {
     try {
       let created: PlayerProfile;
       const current = activeProfileRef.current;
+      const targetCatalog = catalogRef.current;
       const isSourceSaved = profiles.some((p) => p.id === current.id);
       if (createMode === "clone" && isSourceSaved && !isProfileDirtyRef.current) {
-        created = await cloneProfile(current.id, trimmedId, trimmedName);
+        const cloned = await cloneProfile(current.id, trimmedId, trimmedName);
+        created = targetCatalog ? mergeMissingCatalogSkills(cloned, targetCatalog) : cloned;
       } else if (createMode === "clone") {
+        const base = targetCatalog ? mergeMissingCatalogSkills(current, targetCatalog) : current;
         created = {
-          ...current,
+          ...base,
           id: trimmedId,
           name: trimmedName,
           source_save_path: null,
@@ -976,12 +1016,13 @@ export function App() {
         };
         await saveProfile(created);
       } else {
-        created = createDefaultProfile(trimmedId, trimmedName, catalog);
+        created = createDefaultProfile(trimmedId, trimmedName, targetCatalog);
         await saveProfile(created);
       }
       if (!isMountedRef.current || seq !== createSeqRef.current) return;
       profileLoadSeqRef.current += 1;
       profileRevisionRef.current += 1;
+      activeProfileRef.current = created;
       setActiveProfile(created);
       setDirtyState(false);
       setCreateBusy(false);
@@ -1016,6 +1057,7 @@ export function App() {
           if (activeProfileRef.current.id === next.id) {
             profileLoadSeqRef.current += 1;
             profileRevisionRef.current += 1;
+            activeProfileRef.current = next;
             setActiveProfile(next);
             setDirtyState(false);
           }
@@ -1026,15 +1068,13 @@ export function App() {
           }
           profileLoadSeqRef.current += 1;
           profileRevisionRef.current += 1;
-          setActiveProfile((prev) =>
-            prev.id === next.id
-              ? {
-                  ...prev,
-                  afk_schedule: schedule,
-                  offline_cap_hours: offlineCapHours,
-                }
-              : prev,
-          );
+          const updated: PlayerProfile = {
+            ...activeProfileRef.current,
+            afk_schedule: schedule,
+            offline_cap_hours: offlineCapHours,
+          };
+          activeProfileRef.current = updated;
+          setActiveProfile(updated);
           setDirtyState(true);
         }
         await refreshProfileList();
@@ -1042,15 +1082,13 @@ export function App() {
         if (activeProfileRef.current.id !== next.id) return;
         profileLoadSeqRef.current += 1;
         profileRevisionRef.current += 1;
-        setActiveProfile((prev) =>
-          prev.id === next.id
-            ? {
-                ...prev,
-                afk_schedule: schedule,
-                offline_cap_hours: offlineCapHours,
-              }
-            : prev,
-        );
+        const updated: PlayerProfile = {
+          ...activeProfileRef.current,
+          afk_schedule: schedule,
+          offline_cap_hours: offlineCapHours,
+        };
+        activeProfileRef.current = updated;
+        setActiveProfile(updated);
         setDirtyState(true);
       }
     },
@@ -1059,12 +1097,14 @@ export function App() {
 
   const handleChangeTimeWeather = useCallback(
     (timeWeather: TimeWeatherConfig) => {
+      const next: PlayerProfile = {
+        ...activeProfileRef.current,
+        time_weather: timeWeather,
+      };
       profileLoadSeqRef.current += 1;
       profileRevisionRef.current += 1;
-      setActiveProfile((prev) => ({
-        ...prev,
-        time_weather: timeWeather,
-      }));
+      activeProfileRef.current = next;
+      setActiveProfile(next);
       setDirtyState(true);
     },
     [setDirtyState],
@@ -1325,7 +1365,9 @@ export function App() {
         keep_items: Array.from(cur).sort(),
       };
       handleChangeProfile(next);
-      void handleSaveProfile(next);
+      void handleSaveProfile(next).catch(() => {
+        // Error banner is already reported by handleSaveProfile.
+      });
     },
     [handleChangeProfile, handleSaveProfile],
   );
@@ -1715,7 +1757,7 @@ export function App() {
         {activeTab === "planner" && (
           <div role="tabpanel" id="workspace-panel-planner" aria-labelledby="workspace-tab-planner">
             {catalog && initialProfileReady && startupSaveCheckDone && cacheHydrated ?
-              <PlannerView onLeaveRunning={resumeRecentPlanner} key={activeProfile.id} profile={activeProfile} catalog={catalog}
+              <PlannerView onLeaveRunning={resumeRecentPlanner} key={`${activeProfile.id}:${profileResetGen}`} profile={activeProfile} catalog={catalog}
                 initialGoal={routeGoal?.profile===activeProfile.id ? routeGoal.goal : null}
                 activeSkill={activeSkillId} onSchedule={()=>setAfkModalOpen(true)} cancelGeneration={simCancelGeneration} />
               : <p className="mi2-card p-4">{catalog ? "Loading profile…" : "Sync the installed game to plan a route."}</p>}
@@ -1724,7 +1766,7 @@ export function App() {
         {activeTab === "profile" && (
           <div role="tabpanel" id="workspace-panel-profile" aria-labelledby="workspace-tab-profile">
             <ProfileView
-              key={activeProfile.id}
+              key={`${activeProfile.id}:${profileResetGen}`}
               catalog={catalog}
               profile={activeProfile}
               isDirty={isProfileDirty}
@@ -1755,7 +1797,7 @@ export function App() {
             aria-labelledby="workspace-tab-calculator"
           >
             <CalculatorView
-              key={JSON.stringify([activeProfile.id, calculatorRevision])}
+              key={JSON.stringify([activeProfile.id, calculatorRevision, profileResetGen])}
               rankingSelection={rankingSelection}
               searchRequest={searchRequest}
               onSearchHandled={() => setSearchRequest(0)}
@@ -1827,6 +1869,7 @@ export function App() {
             aria-labelledby="workspace-tab-rankings"
           >
             <RankingsView
+              key={profileResetGen}
               catalog={catalog}
               profile={activeProfile}
               previewLocked={previewLocked}
@@ -1869,6 +1912,7 @@ export function App() {
             aria-labelledby="workspace-tab-quests"
           >
             <QuestsView
+              key={profileResetGen}
               catalog={catalog}
               profile={activeProfile}
               onOpenTargetInCalculator={(target, quantity) => {
@@ -1890,6 +1934,7 @@ export function App() {
             aria-labelledby="workspace-tab-seeds"
           >
             <SeedFinderView
+              key={profileResetGen}
               catalog={catalog}
               profile={activeProfile}
               onOpenTargetInCalculator={(target) => handleNavigateCalculator(target)}
@@ -1908,6 +1953,7 @@ export function App() {
             aria-labelledby="workspace-tab-combat"
           >
             <CombatLabView
+              key={profileResetGen}
               catalog={catalog}
               profile={activeProfile}
               syncStatus={syncStatus}

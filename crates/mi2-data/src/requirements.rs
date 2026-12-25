@@ -879,21 +879,62 @@ fn eval_single(
                 })
             }
         }
-        RequirementKind::QuestStepActive { quest_id, step, .. } => {
-            let active_matches = profile
+        RequirementKind::QuestStepActive {
+            quest_id,
+            step,
+            task,
+            goal_id_incomplete,
+        } => {
+            let step_active = profile
                 .active_quest_steps
                 .get(quest_id)
                 .is_some_and(|s| s == step);
+            let active_matches = if !step_active {
+                false
+            } else if let Some(step_prog) = profile
+                .active_quest_step_progress
+                .get(quest_id)
+                .filter(|p| p.step == *step && !p.tasks.is_empty())
+            {
+                match task {
+                    Some(task_idx) => step_prog.tasks.get(task_idx).is_some_and(|t| {
+                        let task_active = t.is_active && !t.is_complete;
+                        let goal_ok = goal_id_incomplete
+                            .as_deref()
+                            .is_none_or(|gid| t.goals.get(gid).is_none_or(|g| !g.is_complete));
+                        task_active && goal_ok
+                    }),
+                    None => goal_id_incomplete.as_deref().is_none_or(|gid| {
+                        let mut found = false;
+                        let mut incomplete = false;
+                        for t in step_prog.tasks.values() {
+                            if let Some(g) = t.goals.get(gid) {
+                                found = true;
+                                if !g.is_complete {
+                                    incomplete = true;
+                                }
+                            }
+                        }
+                        !found || incomplete
+                    }),
+                }
+            } else {
+                true
+            };
             if active_matches {
                 None
             } else {
+                let mut description =
+                    format!("Active quest {} step {}", lookup.label(quest_id), step + 1);
+                if let Some(task_idx) = task {
+                    description.push_str(&format!(" task {}", task_idx + 1));
+                }
+                if let Some(gid) = goal_id_incomplete {
+                    description.push_str(&format!(" (goal `{gid}` incomplete)"));
+                }
                 Some(UnmetRequirement {
                     kind: "QuestStepActive".to_string(),
-                    description: format!(
-                        "Active quest {} step {}",
-                        lookup.label(quest_id),
-                        step + 1
-                    ),
+                    description,
                     target_id: Some(quest_id.clone()),
                     required: Some(f64::from(*step)),
                     current: profile
@@ -907,23 +948,54 @@ fn eval_single(
             quest_id,
             step,
             task,
-            ..
+            goal_id,
         } => {
-            let active_matches = profile
+            let step_active = profile
                 .active_quest_steps
                 .get(quest_id)
                 .is_some_and(|s| s == step);
+            let active_matches = if !step_active {
+                false
+            } else if let Some(step_prog) = profile
+                .active_quest_step_progress
+                .get(quest_id)
+                .filter(|p| p.step == *step && !p.tasks.is_empty())
+            {
+                step_prog.tasks.get(task).is_some_and(|t| {
+                    if !t.is_active || t.is_complete {
+                        return false;
+                    }
+                    if goal_id.is_empty() {
+                        return true;
+                    }
+                    t.goals
+                        .get(goal_id)
+                        .is_some_and(|g| g.is_active && !g.is_complete)
+                })
+            } else {
+                true
+            };
             if active_matches {
                 None
             } else {
-                Some(UnmetRequirement {
-                    kind: "QuestTaskGoalActive".to_string(),
-                    description: format!(
+                let description = if goal_id.is_empty() {
+                    format!(
                         "Active quest {} step {} task {}",
                         lookup.label(quest_id),
                         step + 1,
                         task + 1
-                    ),
+                    )
+                } else {
+                    format!(
+                        "Active quest {} step {} task {} goal `{goal_id}`",
+                        lookup.label(quest_id),
+                        step + 1,
+                        task + 1
+                    )
+                };
+                Some(UnmetRequirement {
+                    kind: "QuestTaskGoalActive".to_string(),
+                    description,
                     target_id: Some(quest_id.clone()),
                     required: Some(f64::from(*step)),
                     current: profile
@@ -1550,11 +1622,27 @@ fn resolve_active_combat_style<'a>(
     profile: &'a PlayerProfile,
     lookup: &'a RequirementLookup,
 ) -> &'a str {
+    let deterministic_equipped_style = || {
+        profile
+            .equipped_items
+            .iter()
+            .filter(|&(_, &qty)| qty > 0)
+            .filter_map(|(item_id, _)| {
+                lookup
+                    .weapon_item_styles
+                    .get(item_id)
+                    .map(|style| (item_id.as_str(), style.as_str()))
+            })
+            .min_by_key(|&(item_id, _)| item_id)
+            .map(|(_, style)| style)
+    };
+
     if let Some(loadout) = profile.skill_loadouts.get("MelvorBase:Combat") {
-        if let Some(weapon_id) = loadout.equipment.get("MelvorBase:Weapon")
-            && let Some(style) = lookup.weapon_item_styles.get(weapon_id)
-        {
-            return style.as_str();
+        if let Some(weapon_id) = loadout.equipment.get("MelvorBase:Weapon") {
+            return lookup
+                .weapon_item_styles
+                .get(weapon_id)
+                .map_or("MelvorBase:Melee", String::as_str);
         }
         if let Some(style) = loadout
             .equipment
@@ -1562,6 +1650,14 @@ fn resolve_active_combat_style<'a>(
             .find_map(|item_id| lookup.weapon_item_styles.get(item_id))
         {
             return style.as_str();
+        }
+        // When Combat equipment is explicitly populated with no weapon, the player is
+        // unarmed (Melee) — ignore any stale `attack_stance` left from a prior weapon.
+        if !loadout.equipment.is_empty() {
+            return "MelvorBase:Melee";
+        }
+        if let Some(style) = deterministic_equipped_style() {
+            return style;
         }
         if let Some(stance_id) = loadout.attack_stance.as_deref()
             && let Some(style) = lookup.attack_stance_styles.get(stance_id)
@@ -1571,16 +1667,7 @@ fn resolve_active_combat_style<'a>(
         return "MelvorBase:Melee";
     }
 
-    if let Some(style) = profile
-        .equipped_items
-        .iter()
-        .filter(|&(_, &qty)| qty > 0)
-        .find_map(|(item_id, _)| lookup.weapon_item_styles.get(item_id))
-    {
-        return style.as_str();
-    }
-
-    "MelvorBase:Melee"
+    deterministic_equipped_style().unwrap_or("MelvorBase:Melee")
 }
 
 fn is_mastery_rank_met(

@@ -9,16 +9,23 @@ pub(super) fn currency_sources(
     path: Option<&str>,
     probes: Option<&probes::Scope<'_>>,
 ) -> Vec<CandidateSource> {
+    let canonical_currency = resolve_catalog_currency_id(catalog, currency_id).unwrap_or(
+        if is_gp_currency(currency_id) {
+            "MelvorBase:GoldPieces"
+        } else {
+            currency_id
+        },
+    );
     let mut candidates =
-        access::currency_sources_for_chain(catalog, req, currency_id, path, probes);
-    if !req.funds_gold() || !is_gp_currency(currency_id) {
+        access::currency_sources_for_chain(catalog, req, canonical_currency, path, probes);
+    if !req.funds_gold() || !is_gp_currency(canonical_currency) {
         return candidates;
     }
     let mut offer = |item_id: &str, skill: &str, recipe: &str, requirements: Vec<Requirement>| {
         let Some(item) = catalog.items.get(item_id) else {
             return;
         };
-        if item.sells_for.currency_id != currency_id
+        if !is_gp_currency(&item.sells_for.currency_id)
             || item.sells_for.quantity <= 0
             || req.profile.locked_bank_items.contains(item_id)
             || should_keep_byproduct(req, None, item_id)

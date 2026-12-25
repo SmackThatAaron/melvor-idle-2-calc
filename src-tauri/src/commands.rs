@@ -153,6 +153,36 @@ impl AppPaths {
 
 type CatalogSnapshot = (Arc<GameCatalog>, Arc<MicroBracketCache>);
 
+struct SyncedCatalogState {
+    catalog: Option<CatalogSnapshot>,
+    sync_status: SyncStatusDto,
+}
+
+fn is_safe_resolved_icon_url(icon: &str) -> bool {
+    icon.starts_with("mi2icon://") && !icon.to_ascii_lowercase().contains("missing_artwork")
+}
+
+fn rewrite_icon_str(icon_manifest: &std::collections::HashMap<String, PathBuf>, icon: &mut String) {
+    if let Some(url) = crate::icon_protocol::resolve_icon_url(icon_manifest, icon) {
+        *icon = url;
+    } else if !is_safe_resolved_icon_url(icon) {
+        icon.clear();
+    }
+}
+
+fn rewrite_icon_opt(
+    icon_manifest: &std::collections::HashMap<String, PathBuf>,
+    icon: &mut Option<String>,
+) {
+    if let Some(raw) = icon.take() {
+        if let Some(url) = crate::icon_protocol::resolve_icon_url(icon_manifest, &raw) {
+            *icon = Some(url);
+        } else if is_safe_resolved_icon_url(&raw) {
+            *icon = Some(raw);
+        }
+    }
+}
+
 /// Lock-free progress event throttle ensuring high-throughput Rayon loops emit UI progress
 /// updates at most once per `min_interval_ms` (always forwarding `done == 0` and completion).
 #[derive(Debug)]
@@ -212,8 +242,7 @@ pub struct AppState {
     sync_mutex: Mutex<()>,
     profile_mutex: Mutex<()>,
     sim_cache_mutex: Mutex<()>,
-    catalog_state: RwLock<Option<CatalogSnapshot>>,
-    sync_status: RwLock<SyncStatusDto>,
+    synced_state: RwLock<SyncedCatalogState>,
     settings: RwLock<AppSettings>,
     jobs: Arc<JobCoordinator>,
     bg_pool: Arc<rayon::ThreadPool>,
@@ -235,8 +264,10 @@ impl AppState {
             sync_mutex: Mutex::new(()),
             profile_mutex: Mutex::new(()),
             sim_cache_mutex: Mutex::new(()),
-            catalog_state: RwLock::new(None),
-            sync_status: RwLock::new(initial_status),
+            synced_state: RwLock::new(SyncedCatalogState {
+                catalog: None,
+                sync_status: initial_status,
+            }),
             settings: RwLock::new(settings),
             jobs: Arc::new(JobCoordinator::new()),
             bg_pool: build_background_pool(),
@@ -261,12 +292,14 @@ impl AppState {
             synced_at_epoch_ms: Some(now_epoch_ms()),
             message: "Loaded in-memory catalog".to_string(),
         };
-        *state
-            .catalog_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) =
-            Some((catalog, Arc::new(MicroBracketCache::new())));
-        *state.sync_status.write().unwrap_or_else(|e| e.into_inner()) = status;
+        {
+            let mut guard = state
+                .synced_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.catalog = Some((catalog, Arc::new(MicroBracketCache::new())));
+            guard.sync_status = status;
+        }
         state
     }
 
@@ -283,8 +316,9 @@ impl AppState {
     }
 
     pub fn catalog_snapshot(&self) -> Option<CatalogSnapshot> {
-        let guard = self.catalog_state.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.synced_state.read().unwrap_or_else(|e| e.into_inner());
         guard
+            .catalog
             .as_ref()
             .map(|(cat, cache)| (Arc::clone(cat), Arc::clone(cache)))
     }
@@ -337,9 +371,10 @@ impl AppState {
     }
 
     pub fn get_sync_status_core(&self) -> SyncStatusDto {
-        self.sync_status
+        self.synced_state
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .sync_status
             .clone()
     }
 
@@ -427,14 +462,13 @@ impl AppState {
         // Cancel any in-flight simulations against the old catalog before swapping to the new patch.
         let _ = self.jobs.cancel(SimChannel::All);
 
-        // Atomically swap (catalog, fresh micro-bracket cache) under one lock so readers never see
-        // a mismatched catalog/cache pair.
-        *self
-            .catalog_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) =
-            Some((Arc::new(catalog), Arc::new(MicroBracketCache::new())));
-        *self.sync_status.write().unwrap_or_else(|e| e.into_inner()) = status.clone();
+        // Atomically swap (catalog, fresh micro-bracket cache, sync_status) under one lock so
+        // readers never observe a mismatched catalog/cache/fingerprint triple.
+        {
+            let mut guard = self.synced_state.write().unwrap_or_else(|e| e.into_inner());
+            guard.catalog = Some((Arc::new(catalog), Arc::new(MicroBracketCache::new())));
+            guard.sync_status = status.clone();
+        }
 
         // Cancel again after swap to invalidate any request that grabbed the previous snapshot
         // between the first cancel and the write lock acquisition.
@@ -464,52 +498,37 @@ impl AppState {
     /// startup failure never overwrites `self.sync_status` and returns the synced status.
     pub fn initialize_on_startup_with_path(&self, custom_path: Option<&str>) -> SyncStatusDto {
         let _sync_guard = self.sync_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        if custom_path.is_none()
-            && self
-                .catalog_state
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
-        {
-            return self
-                .sync_status
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+        if custom_path.is_none() {
+            let guard = self.synced_state.read().unwrap_or_else(|e| e.into_inner());
+            if guard.catalog.is_some() {
+                return guard.sync_status.clone();
+            }
         }
 
         match self.sync_steam_data_locked(custom_path) {
             Ok(status) => status,
             Err(err) => {
-                if self
-                    .catalog_state
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some()
-                {
-                    return self
-                        .sync_status
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
+                let mut guard = self.synced_state.write().unwrap_or_else(|e| e.into_inner());
+                if guard.catalog.is_some() {
+                    return guard.sync_status.clone();
                 }
-                let mut status = self.sync_status.write().unwrap_or_else(|e| e.into_inner());
-                status.synced = false;
-                status.patch_updated = false;
-                status.message = err;
-                status.clone()
+                guard.sync_status.synced = false;
+                guard.sync_status.patch_updated = false;
+                guard.sync_status.message = err;
+                guard.sync_status.clone()
             }
         }
     }
 
     pub fn get_catalog_index_core(&self) -> Result<CatalogIndexDto, String> {
-        let (catalog, _) = self.require_catalog()?;
-        let fingerprint = self
-            .sync_status
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .fingerprint
-            .clone();
+        let (catalog, fingerprint) = {
+            let guard = self.synced_state.read().unwrap_or_else(|e| e.into_inner());
+            let (cat, _) = guard.catalog.as_ref().ok_or_else(|| {
+                "Melvor Idle 2 game catalog is not loaded yet; run sync_steam_data first"
+                    .to_string()
+            })?;
+            (Arc::clone(cat), guard.sync_status.fingerprint.clone())
+        };
         Ok(build_catalog_index(&catalog, fingerprint))
     }
 
@@ -677,11 +696,7 @@ impl AppState {
             .evaluate_upgrade_roi(&req, &token)
             .map_err(|e| e.to_string())?;
         for entry in &mut rep.entries {
-            if let Some(url) =
-                crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, &entry.icon)
-            {
-                entry.icon = url;
-            }
+            rewrite_icon_str(&catalog.icon_manifest, &mut entry.icon);
         }
         Ok(rep)
     }
@@ -733,12 +748,7 @@ impl AppState {
                 .map_err(|e| e.to_string())?;
         let resolve_thiev_icons = |adv: &mut ThievingSafetyAdvisory| {
             for sug in &mut adv.suggestions {
-                if let Some(icon) = sug.icon.as_deref()
-                    && let Some(url) =
-                        crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, icon)
-                {
-                    sug.icon = Some(url);
-                }
+                rewrite_icon_opt(&catalog.icon_manifest, &mut sug.icon);
             }
         };
         for row in rep
@@ -746,25 +756,12 @@ impl AppState {
             .iter_mut()
             .chain(rep.all_tasks.iter_mut())
         {
-            if let Some(icon) = row.best_activity_icon.as_deref()
-                && let Some(url) =
-                    crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, icon)
-            {
-                row.best_activity_icon = Some(url);
-            }
+            rewrite_icon_opt(&catalog.icon_manifest, &mut row.best_activity_icon);
             for input in &mut row.bank_inputs {
-                if let Some(url) =
-                    crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, &input.icon)
-                {
-                    input.icon = url;
-                }
+                rewrite_icon_str(&catalog.icon_manifest, &mut input.icon);
             }
             for prep in &mut row.prep_steps {
-                if let Some(url) =
-                    crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, &prep.icon)
-                {
-                    prep.icon = url;
-                }
+                rewrite_icon_str(&catalog.icon_manifest, &mut prep.icon);
             }
             if let Some(adv) = row.thieving_advisory.as_mut() {
                 resolve_thiev_icons(adv);
@@ -782,17 +779,10 @@ impl AppState {
         let mut rep =
             sim_plan_quest_progression(&catalog, &req, &token).map_err(|e| e.to_string())?;
         let resolve_opt = |opt: &mut Option<String>| {
-            if let Some(icon) = opt.as_deref()
-                && let Some(url) =
-                    crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, icon)
-            {
-                *opt = Some(url);
-            }
+            rewrite_icon_opt(&catalog.icon_manifest, opt);
         };
         let resolve_str = |s: &mut String| {
-            if let Some(url) = crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, s) {
-                *s = url;
-            }
+            rewrite_icon_str(&catalog.icon_manifest, s);
         };
         for q in &mut rep.quests {
             for sr in &mut q.skill_requirements {
@@ -833,11 +823,7 @@ impl AppState {
         let (catalog, _) = self.require_catalog()?;
         let mut entries = sim_list_farming_seeds(&catalog, &profile);
         for entry in &mut entries {
-            if let Some(url) =
-                crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, &entry.icon)
-            {
-                entry.icon = url;
-            }
+            rewrite_icon_str(&catalog.icon_manifest, &mut entry.icon);
         }
         Ok(entries)
     }
@@ -851,17 +837,10 @@ impl AppState {
         let mut rep = sim_plan_seed_finder(&catalog, &req, Some(&cache), &token)
             .map_err(|e| e.to_string())?;
         let resolve_str = |s: &mut String| {
-            if let Some(url) = crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, s) {
-                *s = url;
-            }
+            rewrite_icon_str(&catalog.icon_manifest, s);
         };
         let resolve_opt = |opt: &mut Option<String>| {
-            if let Some(icon) = opt.as_deref()
-                && let Some(url) =
-                    crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, icon)
-            {
-                *opt = Some(url);
-            }
+            rewrite_icon_opt(&catalog.icon_manifest, opt);
         };
         let resolve_step = |step: &mut mi2_sim::seeds::SeedPlanStep| {
             resolve_str(&mut step.icon);
@@ -898,12 +877,7 @@ impl AppState {
             let mut adv =
                 evaluate_thieving_advisory(&catalog, &profile, &loadout, r, min_success_chance);
             for sug in &mut adv.suggestions {
-                if let Some(icon) = sug.icon.as_deref()
-                    && let Some(url) =
-                        crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, icon)
-                {
-                    sug.icon = Some(url);
-                }
+                rewrite_icon_opt(&catalog.icon_manifest, &mut sug.icon);
             }
             out.insert(r.id.clone(), adv);
         }
@@ -1657,5 +1631,80 @@ mod tests {
             })
             .unwrap_or(1);
         assert_eq!(state.bg_pool().current_num_threads(), expected_max);
+    }
+
+    #[test]
+    fn rewrite_icon_helpers_clear_unresolved_and_missing_artwork() {
+        let mut manifest = std::collections::HashMap::new();
+        manifest.insert(
+            "res://Assets/Icons/copper_ore.png".to_string(),
+            PathBuf::from("/tmp/icons/abc123.png"),
+        );
+
+        let mut resolved = "res://Assets/Icons/copper_ore.png".to_string();
+        rewrite_icon_str(&manifest, &mut resolved);
+        assert_eq!(resolved, "mi2icon://localhost/abc123.png");
+
+        let mut already_safe = "mi2icon://localhost/abc123.png".to_string();
+        rewrite_icon_str(&manifest, &mut already_safe);
+        assert_eq!(already_safe, "mi2icon://localhost/abc123.png");
+
+        let mut unresolved = "res://Assets/Icons/unknown.png".to_string();
+        rewrite_icon_str(&manifest, &mut unresolved);
+        assert!(unresolved.is_empty());
+
+        let mut missing_art = "res://Assets/Icons/missing_artwork.png".to_string();
+        rewrite_icon_str(&manifest, &mut missing_art);
+        assert!(missing_art.is_empty());
+
+        let mut fake_mi2_missing = "mi2icon://localhost/missing_artwork.png".to_string();
+        rewrite_icon_str(&manifest, &mut fake_mi2_missing);
+        assert!(fake_mi2_missing.is_empty());
+
+        let mut opt_unresolved = Some("res://Assets/Icons/unknown.png".to_string());
+        rewrite_icon_opt(&manifest, &mut opt_unresolved);
+        assert_eq!(opt_unresolved, None);
+
+        let mut opt_resolved = Some("res://Assets/Icons/copper_ore.png".to_string());
+        rewrite_icon_opt(&manifest, &mut opt_resolved);
+        assert_eq!(
+            opt_resolved.as_deref(),
+            Some("mi2icon://localhost/abc123.png")
+        );
+
+        let mut opt_already = Some("mi2icon://localhost/abc123.png".to_string());
+        rewrite_icon_opt(&manifest, &mut opt_already);
+        assert_eq!(
+            opt_already.as_deref(),
+            Some("mi2icon://localhost/abc123.png")
+        );
+    }
+
+    #[test]
+    fn synced_state_bundles_catalog_and_fingerprint_atomically() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths {
+            cache_dir: tmp.path().join("cache"),
+            profiles_dir: tmp.path().join("profiles"),
+            settings_path: tmp.path().join("settings.json"),
+        };
+        let catalog = Arc::new(GameCatalog::default());
+        let state = AppState::with_catalog(paths, catalog);
+        let fp = GameFingerprint {
+            binary_size: 1234,
+            binary_mtime_secs: 5678,
+            melvor_base_md5: "deadbeef".to_string(),
+            pck_entry_count: 42,
+        };
+        {
+            let mut guard = state
+                .synced_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.sync_status.fingerprint = Some(fp.clone());
+        }
+        let dto = state.get_catalog_index_core().expect("catalog dto");
+        assert_eq!(dto.fingerprint, Some(fp.clone()));
+        assert_eq!(state.get_sync_status_core().fingerprint, Some(fp));
     }
 }

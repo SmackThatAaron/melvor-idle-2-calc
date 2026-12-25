@@ -87,8 +87,9 @@ export function GuideResults({
       profile,
       pinnedRecord,
       guide.mastery_targets ?? {},
+      catalog,
     );
-  }, [strategy, guide.targets, guide.mastery_targets, profile, pinnedRecord]);
+  }, [strategy, guide.targets, guide.mastery_targets, profile, pinnedRecord, catalog]);
 
   if (!strategy) {
     const doneCount = Object.keys(guide.already_complete).length;

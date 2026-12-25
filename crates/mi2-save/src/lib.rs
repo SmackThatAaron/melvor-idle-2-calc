@@ -9,8 +9,8 @@ use mi2_data::GameCatalog;
 use mi2_data::profile::{
     ActiveAstrologyBonusEvent, ActiveRareBonusEvent, AgilityTechniqueProgress,
     AstrologyConstellationState, ConsumableSlotConfig, DepletionMode, FarmingPlotAssignment,
-    HuntingAnimalProgress, PlayerProfile, RanchingAnimalSlot, RanchingEnclosureAssignment,
-    RanchingLandSnapshot, SkillLoadout, SlayerMasterConfig,
+    HuntingAnimalConfig, HuntingAnimalProgress, PlayerProfile, RanchingAnimalSlot,
+    RanchingEnclosureAssignment, RanchingLandSnapshot, SkillLoadout, SlayerMasterConfig,
 };
 use mi2_data::raw::RawTypedData;
 use mi2_data::requirements::{evaluate_requirements, parse_requirements};
@@ -464,6 +464,7 @@ fn map_decoded_save_to_profile(
             continue;
         }
         profile.active_quest_steps.remove(quest_id);
+        profile.active_quest_step_progress.remove(quest_id);
         profile.claimable_quests.insert(quest_id.clone());
     }
     for quest_id in &decoded.completed_quests {
@@ -704,6 +705,31 @@ fn map_decoded_save_to_profile(
         ));
     }
     if let Some(sel_animal) = &decoded.hunting_selected_animal
+        && (!validate || catalog.hunting_animals.contains_key(sel_animal))
+    {
+        profile.hunting_selected_animal = Some(sel_animal.clone());
+    }
+    for (animal_id, cfg) in &decoded.hunting_animal_configs {
+        if validate && !catalog.hunting_animals.contains_key(animal_id) {
+            continue;
+        }
+        let selected_trap = cfg
+            .selected_trap
+            .as_ref()
+            .filter(|id| !validate || catalog.items.contains_key(*id))
+            .cloned();
+        if selected_trap.is_some() || cfg.use_bait || cfg.trapless_enabled {
+            profile.hunting_animal_configs.insert(
+                animal_id.clone(),
+                HuntingAnimalConfig {
+                    selected_trap,
+                    use_bait: cfg.use_bait,
+                    trapless_enabled: cfg.trapless_enabled,
+                },
+            );
+        }
+    }
+    if let Some(sel_animal) = &decoded.hunting_selected_animal
         && let Some(cfg) = decoded.hunting_animal_configs.get(sel_animal)
     {
         let loadout = profile
@@ -878,11 +904,16 @@ fn map_decoded_save_to_profile(
                 skipped_enemies: BTreeSet::new(),
                 extended_enemies: BTreeSet::new(),
                 auto_slayer: m.auto_slayer,
-                current_task_enemy,
+                current_task_enemy: current_task_enemy.clone(),
                 current_task_length: m.task_length,
                 current_task_progress: m.task_progress,
             },
         );
+        if m.is_extended && current_task_enemy.is_some() {
+            profile
+                .slayer_current_task_extended
+                .insert(master_id.clone());
+        }
     }
 
     // 14. Farming Plots

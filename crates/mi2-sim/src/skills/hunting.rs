@@ -610,7 +610,7 @@ pub(super) fn simulate_hunting(
     } else {
         1
     };
-    if matches!(cfg.stop_condition, crate::skills::StopCondition::HuntingJournalLevel(lvl) if lvl > max_journal_lvl)
+    if matches!(cfg.stop_condition, crate::skills::StopCondition::HuntingJournalLevel(lvl) if !(1..=max_journal_lvl).contains(&lvl))
     {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());

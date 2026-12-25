@@ -80,6 +80,13 @@ function formatRatePerHr(rate: number): string {
   return `${rate.toFixed(2)}/hr`;
 }
 
+const MAX_SEED_QTY = 1_000_000;
+
+function clampSeedQty(qty: number): number {
+  if (!Number.isFinite(qty)) return 1;
+  return Math.max(1, Math.min(MAX_SEED_QTY, Math.round(qty)));
+}
+
 export function SeedFinderView({
   catalog,
   profile,
@@ -410,7 +417,7 @@ export function SeedFinderView({
       if ((next[itemId] ?? 0) > 0) {
         delete next[itemId];
       } else {
-        next[itemId] = Math.max(1, Math.round(defaultQty || 1));
+        next[itemId] = clampSeedQty(defaultQty || 1);
       }
       return next;
     });
@@ -422,14 +429,14 @@ export function SeedFinderView({
       if (!Number.isFinite(qty) || qty <= 0) {
         delete next[itemId];
       } else {
-        next[itemId] = Math.round(qty);
+        next[itemId] = clampSeedQty(qty);
       }
       return next;
     });
   };
 
   const applyDefaultQtyToAllSelected = (qty: number) => {
-    const safeQty = Math.max(1, Math.round(qty || 1));
+    const safeQty = clampSeedQty(qty || 1);
     setDefaultQty(safeQty);
     setSelectedQtyById((prev) => {
       const next: Record<string, number> = {};
@@ -443,7 +450,7 @@ export function SeedFinderView({
   };
 
   const selectAllVisible = () => {
-    const safeQty = Math.max(1, Math.round(defaultQty || 1));
+    const safeQty = clampSeedQty(defaultQty || 1);
     setSelectedQtyById((prev) => {
       const next = { ...prev };
       for (const s of visibleSeeds) {
@@ -757,13 +764,13 @@ export function SeedFinderView({
                 <input
                   type="number"
                   min={1}
-                  max={1_000_000}
+                  max={MAX_SEED_QTY}
                   step={1}
                   value={defaultQty}
                   onChange={(e) => {
                     const parsed = Number.parseInt(e.target.value, 10);
-                    if (!Number.isNaN(parsed) && parsed > 0) {
-                      setDefaultQty(parsed);
+                    if (Number.isFinite(parsed) && parsed > 0) {
+                      setDefaultQty(clampSeedQty(parsed));
                     }
                   }}
                   aria-label="Target quantity X for selected seeds"
@@ -923,12 +930,12 @@ export function SeedFinderView({
                         <input
                           type="number"
                           min={1}
-                          max={1_000_000}
+                          max={MAX_SEED_QTY}
                           value={qty}
                           onChange={(e) => {
                             const val = Number.parseInt(e.target.value, 10);
-                            if (!Number.isNaN(val) && val > 0) {
-                              setSeedQty(seed.item_id, val);
+                            if (Number.isFinite(val) && val > 0) {
+                              setSeedQty(seed.item_id, clampSeedQty(val));
                             }
                           }}
                           aria-label={`Quantity for ${seed.display_name}`}
@@ -1161,7 +1168,13 @@ export function SeedFinderView({
                                     )}
                                   </span>
                                 ) : (
-                                  <span className="text-rose-300">0</span>
+                                  <span
+                                    className={
+                                      s.expected_obtained > 0 ? "text-amber-300" : "text-rose-300"
+                                    }
+                                  >
+                                    {formatQty(Math.max(0, s.expected_obtained))}
+                                  </span>
                                 )}
                               </td>
                               <td className="py-2 pl-3 text-slate-300">

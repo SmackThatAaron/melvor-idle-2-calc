@@ -1439,6 +1439,7 @@ impl AcquisitionIndex {
                 .filter(|u| u.kind != "AreaUnlock")
                 .cloned()
                 .collect::<Vec<_>>();
+            let mut seen_statuses: Vec<RequirementStatus> = Vec::new();
             for (i, (_, requirements)) in source.any_of_requirement_groups.iter().enumerate() {
                 let mut unmet = direct.clone();
                 let area = evaluate_requirements_with_lookup(requirements, profile, &self.lookup);
@@ -1449,8 +1450,10 @@ impl AcquisitionIndex {
                 }
                 let status = RequirementStatus::Locked(unmet);
                 if i == 0 {
-                    candidate.status = status;
-                } else if status != candidate.status {
+                    candidate.status = status.clone();
+                    seen_statuses.push(status);
+                } else if !seen_statuses.contains(&status) {
+                    seen_statuses.push(status.clone());
                     alternatives.push(CandidateSource {
                         status,
                         ..candidate.clone()

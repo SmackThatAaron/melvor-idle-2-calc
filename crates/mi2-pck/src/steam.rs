@@ -566,6 +566,7 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
 fn enclosing_macos_app_bundle(dir: &Path) -> Option<PathBuf> {
     let comps: Vec<_> = dir.components().collect();
     let mut built = PathBuf::new();
+    let mut matched = None;
     for (idx, comp) in comps.iter().enumerate() {
         built.push(comp.as_os_str());
         let is_app = Path::new(comp.as_os_str())
@@ -576,10 +577,10 @@ fn enclosing_macos_app_bundle(dir: &Path) -> Option<PathBuf> {
                 .get(idx + 1)
                 .is_some_and(|next| next.as_os_str().eq_ignore_ascii_case("Contents"))
         {
-            return Some(built);
+            matched = Some(built.clone());
         }
     }
-    None
+    matched
 }
 
 fn infer_platform_in_dir(dir: &Path) -> SteamPlatform {

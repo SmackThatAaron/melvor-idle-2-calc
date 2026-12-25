@@ -578,6 +578,12 @@ export function buildProfileCatalogFingerprintInternal(
 
   f = writeSortedStringsField(ph, f, '"pets":', profile.owned_pets);
   f = writeField(ph, f, '"prefSources":', profile.preferred_sources);
+  if (
+    profile.active_quest_step_progress &&
+    Object.keys(profile.active_quest_step_progress).length > 0
+  ) {
+    f = writeField(ph, f, '"questStepProgress":', profile.active_quest_step_progress);
+  }
   f = writeField(ph, f, '"questSteps":', profile.active_quest_steps);
   f = writeSortedStringsField(ph, f, '"quests":', profile.completed_quests);
   f = writeStatField(ph, f, '"ranchAnimalStats":', profile.ranching_animal_statistics, statProj);
@@ -790,6 +796,12 @@ export function createFingerprintPlan(
   const p10AfterPool: string[] = [];
   pushSortedStringsField(p10AfterPool, '"pets":', profile.owned_pets);
   pushField(p10AfterPool, '"prefSources":', profile.preferred_sources);
+  if (
+    profile.active_quest_step_progress &&
+    Object.keys(profile.active_quest_step_progress).length > 0
+  ) {
+    pushField(p10AfterPool, '"questStepProgress":', profile.active_quest_step_progress);
+  }
   pushField(p10AfterPool, '"questSteps":', profile.active_quest_steps);
   pushSortedStringsField(p10AfterPool, '"quests":', profile.completed_quests);
   const chunk10 = `,${p10.join(",")}},${p10AfterPool.join(",")},"ranchAnimalStats":`;

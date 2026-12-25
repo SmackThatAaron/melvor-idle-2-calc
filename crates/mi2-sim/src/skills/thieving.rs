@@ -69,6 +69,12 @@ fn build_same_area_caches(
                     )
                     .is_unlocked()
                         && evaluate_requirements(
+                            &other.access_requirements,
+                            &rt.working_profile,
+                            rt.catalog,
+                        )
+                        .is_unlocked()
+                        && evaluate_requirements(
                             &other.display_requirements,
                             &rt.working_profile,
                             rt.catalog,
@@ -422,6 +428,16 @@ pub fn evaluate_thieving_analytical(
     );
 
     if st.same_area_pickpocket_chance > 0.0 {
+        let synced_profile: std::borrow::Cow<'_, PlayerProfile> =
+            if profile.skill_loadouts.get("MelvorBase:Thieving") == Some(loadout) {
+                std::borrow::Cow::Borrowed(profile)
+            } else {
+                let mut p = profile.clone();
+                p.skill_loadouts
+                    .insert("MelvorBase:Thieving".into(), loadout.clone());
+                std::borrow::Cow::Owned(p)
+            };
+        let req_profile = synced_profile.as_ref();
         for other in catalog.thieving_recipes.values() {
             if other.id == recipe.id
                 || other.category != recipe.category
@@ -429,8 +445,10 @@ pub fn evaluate_thieving_analytical(
             {
                 continue;
             }
-            if !evaluate_requirements(&other.requirements, profile, catalog).is_unlocked()
-                || !evaluate_requirements(&other.display_requirements, profile, catalog)
+            if !evaluate_requirements(&other.requirements, req_profile, catalog).is_unlocked()
+                || !evaluate_requirements(&other.access_requirements, req_profile, catalog)
+                    .is_unlocked()
+                || !evaluate_requirements(&other.display_requirements, req_profile, catalog)
                     .is_unlocked()
             {
                 continue;
@@ -723,8 +741,9 @@ pub(crate) fn simulate_thieving(
         return rt.finish(stats);
     };
 
-    // CanThieveRecipe checks access on the selected target only. Same-area
-    // bonus rolls intentionally use the narrower checks in build_same_area_caches.
+    // CanThieveRecipe checks access on the selected target; build_same_area_caches
+    // checks requirements, access_requirements, and display_requirements against
+    // the synced working profile.
     let can_thieve = |rt: &mut SimRuntime<'_>| {
         if cfg.ignore_unlock_requirements {
             return true;

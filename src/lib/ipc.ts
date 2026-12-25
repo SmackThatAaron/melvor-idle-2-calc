@@ -356,22 +356,20 @@ export function planRoute(
   return invoke<import("./planner").PlannerReport>("plan_route", args);
 }
 
-export async function onPlannerProgress(
+export function onPlannerProgress(
   handler: (payload: import("./planner").PlannerProgressPayload) => void,
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) return () => {};
-  return listen<import("./planner").PlannerProgressPayload>(
+  return safeListen<import("./planner").PlannerProgressPayload>(
     "planner:progress",
-    (ev) => handler(ev.payload),
+    handler,
   );
 }
 
-export async function onPlannerPreview(
+export function onPlannerPreview(
   handler: (payload: import("./planner").PlannerPreviewPayload) => void,
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) return () => {};
-  return listen<import("./planner").PlannerPreviewPayload>(
+  return safeListen<import("./planner").PlannerPreviewPayload>(
     "planner:preview",
-    (ev) => handler(ev.payload),
+    handler,
   );
 }

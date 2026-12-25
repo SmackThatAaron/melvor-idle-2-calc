@@ -15,6 +15,17 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.17",
+    date: "2026-12-25",
+    title: "Wave 3 & Cycle 2 audit fixes across sim accuracy, Thieving advisory, planner, caching & UI reliability",
+    highlights: [
+      "Thieving advisory & same-area access accuracy: fixed live MelvorBase.json null LocalContext matching so all ThievingAction stealth/perception/avoidance suggestions display reliably, added condition/scaling/bonus-event handling and exact IEEE-754 threshold rounding, and enforced access_requirements and candidate-loadout syncing on same-area pickpocket rolls.",
+      "Combat, Magic, Quest & Mastery accuracy: enforced parent SpellBook requirements across Auto-Equip, Combat presets, Mastery gear, and unlock-level scanning; fixed CompleteDungeon wave.count scaling and invalid multi-enemy wave handling; prevented 2H Ranged/Magic effect kits from being discarded when no 1H weapon is owned; and added active_quest_step_progress schema, evaluation, cache/fingerprint hashing, and Quest Planner step-scoping.",
+      "Supply Chain, Schedule, Seed Finder & Leveling Guide: normalized MelvorBase:GP and MelvorBase:GoldPieces consistently across chain/sales/mastery/planner/ledger; fixed failed supplement rollback, distinct schedule candidate deduplication, and sub-3-minute continuous schedule blocks; enforced Kahn topological ordering, locked-synergy gating, and stocked ammo preservation in Leveling Guides; and added cancellation checks after unlock screening and final verify trials.",
+      "Desktop, caching & UI hardening: unified catalog_state and sync_status under an atomic lock, cleared unresolved/missing artwork icon paths, fixed simCache clear-vs-suspended-write races, guarded concurrent OTA update installs with proper handle cleanup, routed planner listeners through safeListen, synchronized profile refs and reset keys on last-profile deletion, improved Planner duration typing, and hardened PCK/save/data edge cases.",
+    ],
+  },
+  {
     version: "0.1.16",
     date: "2026-12-24",
     title: "Full macOS support, automatic UI & game-graphics updates on upgrade, and comprehensive codebase audit fixes",

@@ -620,13 +620,15 @@ export function UnlocksPanel({
                   a.location.toLowerCase().includes(normalizedQuery),
               )
               .map((animal) => {
-                const reqEval = evaluateRequirementsLocal(animal.requirements, profile, catalog);
-                if (!reqEval.unlocked && !previewLocked) return null;
                 const entry = profile.hunting_journal[animal.id] ?? {
                   discovered: false,
                   journal_level: 1,
                   journal_xp: 0,
                 };
+                const hasProgress =
+                  entry.discovered || entry.journal_level > 1 || entry.journal_xp > 0;
+                const reqEval = evaluateRequirementsLocal(animal.requirements, profile, catalog);
+                if (!reqEval.unlocked && !previewLocked && !hasProgress) return null;
                 return (
                   <div
                     key={animal.id}
@@ -733,9 +735,10 @@ export function UnlocksPanel({
         <div className="space-y-4">
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
             {catalog.agility_techniques.map((tech) => {
-              const reqEval = evaluateRequirementsLocal(tech.unlock_requirements, profile, catalog);
-              if (!reqEval.unlocked && !previewLocked) return null;
               const prog = profile.agility_techniques[tech.id] ?? { level: 1, xp: 0 };
+              const hasProgress = prog.level > 1 || prog.xp > 0;
+              const reqEval = evaluateRequirementsLocal(tech.unlock_requirements, profile, catalog);
+              if (!reqEval.unlocked && !previewLocked && !hasProgress) return null;
               return (
                 <div
                   key={tech.id}
@@ -1127,13 +1130,17 @@ export function UnlocksPanel({
 
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
           {catalog.astrology_constellations.map((c) => {
-            const reqEval = evaluateRequirementsLocal(c.requirements, profile, catalog);
-            if (!reqEval.unlocked && !previewLocked) return null;
             const state = profile.astrology_constellations[c.id] ?? {
               knowledge: 0,
               unlocked_minor_nodes: [],
               unlocked_major_nodes: [],
             };
+            const hasProgress =
+              state.knowledge > 0 ||
+              state.unlocked_minor_nodes.length > 0 ||
+              state.unlocked_major_nodes.length > 0;
+            const reqEval = evaluateRequirementsLocal(c.requirements, profile, catalog);
+            if (!reqEval.unlocked && !previewLocked && !hasProgress) return null;
             return (
               <div
                 key={c.id}
@@ -1552,9 +1559,10 @@ export function UnlocksPanel({
                   (q) => !normalizedQuery || q.display_name.toLowerCase().includes(normalizedQuery),
                 )
                 .map((quest) => {
-                  const reqEval = evaluateRequirementsLocal(quest.requirements, profile, catalog);
-                  if (!reqEval.unlocked && !previewLocked) return null;
                   const done = profile.completed_quests.includes(quest.id);
+                  const claimable = Boolean(profile.claimable_quests?.includes(quest.id));
+                  const reqEval = evaluateRequirementsLocal(quest.requirements, profile, catalog);
+                  if (!reqEval.unlocked && !previewLocked && !done && !claimable) return null;
                   return (
                     <label
                       key={quest.id}
@@ -1564,9 +1572,25 @@ export function UnlocksPanel({
                         <input
                           type="checkbox"
                           checked={done}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const nextActiveSteps = { ...profile.active_quest_steps };
+                            const nextActiveProg = profile.active_quest_step_progress
+                              ? { ...profile.active_quest_step_progress }
+                              : undefined;
+                            if (e.target.checked) {
+                              delete nextActiveSteps[quest.id];
+                              if (nextActiveProg) delete nextActiveProg[quest.id];
+                            }
                             onChangeProfile({
                               ...profile,
+                              ...(e.target.checked
+                                ? {
+                                    active_quest_steps: nextActiveSteps,
+                                    ...(nextActiveProg
+                                      ? { active_quest_step_progress: nextActiveProg }
+                                      : {}),
+                                  }
+                                : {}),
                               ...(e.target.checked && profile.claimable_quests?.includes(quest.id)
                                 ? { claimable_quests: profile.claimable_quests.filter((id) => id !== quest.id) }
                                 : {}),
@@ -1575,8 +1599,8 @@ export function UnlocksPanel({
                                 quest.id,
                                 e.target.checked,
                               ),
-                            })
-                          }
+                            });
+                          }}
                         />
                         <span className="font-medium">{quest.display_name}</span>
                         {profile.claimable_quests?.includes(quest.id) && (

@@ -648,6 +648,22 @@ pub(crate) fn simulate_agility(
     }
     let mut access = rt.track_required_access(&[&effective_reqs]);
 
+    if let crate::skills::StopCondition::AgilityTechnique {
+        technique_id,
+        level,
+    } = &cfg.stop_condition
+    {
+        let max_tech_lvl = catalog
+            .agility_techniques
+            .get(technique_id)
+            .map_or(50, |t| t.level_cap.max(1));
+        if !(1..=max_tech_lvl).contains(level) {
+            rt.stop_reason = Some(StopReason::InvalidTarget);
+            let stats = rt.aggregate(&rt.base_modifier_context());
+            return rt.finish(stats);
+        }
+    }
+
     let Some(obstacles) = path
         .obstacles
         .iter()
@@ -856,6 +872,7 @@ pub(crate) fn simulate_agility(
                 }
                 course_ticks += 1;
             }
+            access.snapshot_before(&rt);
             complete_agility_path(
                 &mut rt,
                 course,
@@ -867,6 +884,7 @@ pub(crate) fn simulate_agility(
                 &mut current_obstacle_reward,
                 rng,
             );
+            access.record_after(&mut rt);
             need_start_course = true;
             continue;
         }

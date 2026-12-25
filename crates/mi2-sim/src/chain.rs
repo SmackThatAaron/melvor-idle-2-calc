@@ -651,6 +651,23 @@ pub fn is_gp_currency(currency_id: &str) -> bool {
     matches!(currency_id, "MelvorBase:GoldPieces" | "MelvorBase:GP")
 }
 
+pub fn resolve_catalog_currency_id<'a>(
+    catalog: &GameCatalog,
+    currency_id: &'a str,
+) -> Option<&'a str> {
+    if catalog.currencies.contains_key(currency_id) {
+        Some(currency_id)
+    } else if is_gp_currency(currency_id)
+        && catalog.currencies.contains_key("MelvorBase:GoldPieces")
+    {
+        Some("MelvorBase:GoldPieces")
+    } else if is_gp_currency(currency_id) && catalog.currencies.contains_key("MelvorBase:GP") {
+        Some("MelvorBase:GP")
+    } else {
+        None
+    }
+}
+
 pub fn item_sell_price_gp(catalog: &GameCatalog, item_id: &str) -> f64 {
     catalog.items.get(item_id).map_or(0.0, |it| {
         if is_gp_currency(&it.sells_for.currency_id) && it.sells_for.quantity > 0 {
@@ -8042,11 +8059,14 @@ fn infer_root_source_and_item(
             ))
         }
         ChainTarget::Currency { currency_id } => {
-            if !catalog.currencies.contains_key(currency_id) {
+            let Some(resolved_currency_id) = resolve_catalog_currency_id(catalog, currency_id)
+            else {
                 return Err(format!(
                     "currency `{currency_id}` not found in live catalog"
                 ));
-            }
+            };
+            let currency_id = resolved_currency_id.to_string();
+            let currency_id = &currency_id;
             let candidates = sales::currency_sources(
                 catalog,
                 req,
@@ -8699,6 +8719,7 @@ fn select_source_for_node(
 }
 
 /// Resolves the recursive supply-chain DAG, breaking cycles and marking shared finite stocks.
+#[cfg(test)]
 pub(crate) fn resolve_dag_plan(
     catalog: &GameCatalog,
     req: &ChainRequest,
@@ -9705,12 +9726,14 @@ pub(crate) struct ChainTrialSample {
     pub(crate) xp_stock_stop: Option<usize>,
 }
 
+#[derive(Clone)]
 struct ByproductCredit {
     producer: usize,
     recipient: usize,
     quantity: u64,
 }
 
+#[derive(Clone)]
 struct DeferredPassiveSurplus {
     parent_idx: usize,
     child_idx: usize,
@@ -9720,6 +9743,7 @@ struct DeferredPassiveSurplus {
 }
 
 /// Shared mutable finite-stock ledger for one trial (upstream-first topological draw, zero double-spend).
+#[derive(Clone)]
 struct TrialStockLedger {
     /// All active jobs borrow one private trial profile. The bank stores the
     /// authoritative quantity for both ingredients and consumables.
@@ -14576,6 +14600,8 @@ fn run_stock_trial(
                     {
                         continue;
                     }
+                    let saved_ledger = ledger.clone();
+                    let saved_samples = samples.to_vec();
                     if !fund_batch(
                         catalog,
                         req,
@@ -14590,7 +14616,9 @@ fn run_stock_trial(
                         passive_starts,
                         None,
                     ) {
-                        return false;
+                        *ledger = saved_ledger;
+                        samples.clone_from_slice(&saved_samples);
+                        continue;
                     }
                     let made = samples[extra].qty_farmed as u64;
                     let used = made.min(missing);
@@ -15546,7 +15574,7 @@ pub(crate) fn aggregate_chain_trials(
         // Populate ConsumableUsageSummary entries
         let working_profile = &plan.active_working_profile;
         for (cid, total_consumed) in cons_totals {
-            let is_curr = catalog.currencies.contains_key(&cid);
+            let is_curr = catalog.currencies.contains_key(&cid) || is_gp_currency(&cid);
             let mode = if let SourceKind::SlayerMaster { master_id } = &node.source_kind {
                 let has_finite_debit = samples.iter().any(|s| {
                     s.node_samples[idx]

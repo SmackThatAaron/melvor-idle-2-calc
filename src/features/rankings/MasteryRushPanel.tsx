@@ -86,6 +86,8 @@ export function resolveMasterySkillId(
   return skillId;
 }
 
+const INITIAL_VISIBLE_TASKS = 120;
+
 type TaskSortKey = "eta" | "ptsPerHr" | "points" | "progressPct";
 
 function categoryBadgeClass(catName: string): string {
@@ -526,10 +528,14 @@ export function MasteryRushPanel({
     () => resolveMasterySkillId(catalog, lockedSkillId),
     [catalog, lockedSkillId],
   );
+  const resolvedInitialSkillId = useMemo(
+    () => resolveMasterySkillId(catalog, initialSkillId),
+    [catalog, initialSkillId],
+  );
 
   const [selectedSkillId, setSelectedSkillId] = useState<string>(() => {
     if (resolvedLockedSkillId) return resolvedLockedSkillId;
-    if (initialSkillId && initialSkillId !== "") return initialSkillId;
+    if (resolvedInitialSkillId) return resolvedInitialSkillId;
     return masterySkills[0]?.id ?? "MelvorBase:Woodcutting";
   });
   const effectiveSkillId = resolvedLockedSkillId ?? selectedSkillId;
@@ -538,6 +544,7 @@ export function MasteryRushPanel({
   const [minThievingSuccess, setMinThievingSuccess] = useState<number>(0);
   const [searchQuery, setSearchQuery] = useState("");
   const [sortBy, setSortBy] = useState<TaskSortKey>("eta");
+  const [showAllTasks, setShowAllTasks] = useState(false);
 
   const [plan, setPlan] = useState<(CacheLookupResult<MasteryRushReport> & {
     requestKey: string;
@@ -584,17 +591,20 @@ export function MasteryRushPanel({
     }
   }, [resolvedLockedSkillId]);
 
+  const lastSyncedInitialSkillRef = useRef<string | null>(resolvedInitialSkillId);
   useEffect(() => {
-    if (
-      !resolvedLockedSkillId &&
-      initialSkillId &&
-      initialSkillId !== "" &&
-      initialSkillId !== selectedSkillId
-    ) {
-      setSelectedSkillId(initialSkillId);
-      setTargetRankId("");
+    if (!resolvedLockedSkillId && resolvedInitialSkillId) {
+      if (lastSyncedInitialSkillRef.current !== resolvedInitialSkillId) {
+        lastSyncedInitialSkillRef.current = resolvedInitialSkillId;
+        setSelectedSkillId(resolvedInitialSkillId);
+        setTargetRankId("");
+      }
     }
-  }, [initialSkillId, resolvedLockedSkillId]);
+  }, [resolvedInitialSkillId, resolvedLockedSkillId]);
+
+  useEffect(() => {
+    setShowAllTasks(false);
+  }, [effectiveSkillId]);
 
   const currentRequest = useMemo<MasteryRushRequest | null>(() => {
     if (!effectiveSkillId) return null;
@@ -769,7 +779,7 @@ export function MasteryRushPanel({
     let active = true;
     let unlisten: (() => void) | null = null;
     void onMasteryProgress((payload) => {
-      if (!active || payload.skill_id !== effectiveSkillId) return;
+      if (!active || !loadingRef.current || payload.skill_id !== effectiveSkillId) return;
       setLiveProgress(payload);
     }).then((fn) => {
       if (active) unlisten = fn;
@@ -777,6 +787,7 @@ export function MasteryRushPanel({
     }).catch(() => {});
     return () => {
       active = false;
+      setLiveProgress(null);
       unlisten?.();
     };
   }, [effectiveSkillId]);
@@ -1405,7 +1416,7 @@ export function MasteryRushPanel({
                   const lastStep = bundle.steps[bundle.steps.length - 1];
                   return (
                     <div
-                      key={`bundle-${bundle.key}`}
+                      key={`bundle-${bundle.startIndex}-${bundle.key}`}
                       data-testid={`mastery-rush-bundle-${bundleIdx + 1}`}
                       className="border-l-2 border-l-[var(--mi2-gold)] bg-[var(--mi2-gold-soft)]/15 px-4 py-2.5"
                     >
@@ -1619,7 +1630,10 @@ export function MasteryRushPanel({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--mi2-border)]">
-                  {filteredTasks.slice(0, 120).map((row) => (
+                  {(showAllTasks
+                    ? filteredTasks
+                    : filteredTasks.slice(0, INITIAL_VISIBLE_TASKS)
+                  ).map((row) => (
                     <tr
                       key={row.task_id}
                       onClick={(e) => {
@@ -1699,6 +1713,29 @@ export function MasteryRushPanel({
                 </tbody>
               </table>
             </div>
+            {filteredTasks.length > INITIAL_VISIBLE_TASKS && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--mi2-border)] bg-[var(--mi2-bg)]/40 px-3 py-2 text-xs text-[var(--mi2-text-dim)]">
+                <span>
+                  Showing{" "}
+                  {showAllTasks
+                    ? filteredTasks.length
+                    : Math.min(INITIAL_VISIBLE_TASKS, filteredTasks.length)}{" "}
+                  of {filteredTasks.length} tasks
+                  {!showAllTasks
+                    ? ` (${filteredTasks.length - INITIAL_VISIBLE_TASKS} more hidden)`
+                    : ""}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowAllTasks((prev) => !prev)}
+                  className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] hover:text-[#f5d388]"
+                >
+                  {showAllTasks
+                    ? `Show first ${INITIAL_VISIBLE_TASKS}`
+                    : `Show all ${filteredTasks.length} tasks`}
+                </button>
+              </div>
+            )}
           </section>
         </>
       )}

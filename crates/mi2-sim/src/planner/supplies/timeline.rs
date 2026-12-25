@@ -124,6 +124,7 @@ pub(crate) fn check_block(
         prep.bank.claimable_quests = delivered.claimable_quests;
         prep.bank.completed_quests = delivered.completed_quests;
         prep.bank.active_quest_steps = delivered.active_quest_steps;
+        prep.bank.active_quest_step_progress = delivered.active_quest_step_progress;
     }
     prep.incomplete = prepared.is_err();
     reserve(&mut prep.bank);

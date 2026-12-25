@@ -131,8 +131,9 @@ function serializeBucketEntries(entries: Iterable<CachedEntry<unknown>>): string
 // Serialized per-bucket disk write queues so rapid cache updates never race or overlap.
 const DISK_WRITE_DEBOUNCE_MS = 150;
 const diskWriteChains = new Map<CacheBucketName, Promise<void>>();
+type DiskBucketPendingOp = "write" | "delete" | "delete_then_write";
 // Coalesced pending disk ops: serialize lazily on flush so burst updates skip redundant JSON.stringify work.
-const diskWritePending = new Map<CacheBucketName, "write" | "delete">();
+const diskWritePending = new Map<CacheBucketName, DiskBucketPendingOp>();
 const forceFlushBuckets = new Set<CacheBucketName>();
 const diskWriteTimers = new Map<CacheBucketName, ReturnType<typeof setTimeout>>();
 let diskWriteSuspendDepth = 0;
@@ -694,15 +695,27 @@ function startDiskBucketFlush(bucket: CacheBucketName, force = false) {
       const { saveSimCacheBucket, deleteSimCacheBucket } = await loadIpcModule();
       while (diskWritePending.has(bucket)) {
         const nextOp = diskWritePending.get(bucket);
+        if (nextOp === "delete" || nextOp === "delete_then_write") {
+          if (nextOp === "delete_then_write") {
+            diskWritePending.set(bucket, "write");
+          } else {
+            diskWritePending.delete(bucket);
+            forceFlushBuckets.delete(bucket);
+          }
+          try {
+            await deleteSimCacheBucket(`${DISK_BUCKET_PREFIX}${bucket}`);
+          } catch {
+            // Non-fatal disk persistence or serialization error; in-memory cache remains intact.
+          }
+          continue;
+        }
         if (nextOp === "write" && diskWriteSuspendDepth > 0 && !forceFlushBuckets.has(bucket)) {
           break;
         }
         diskWritePending.delete(bucket);
         forceFlushBuckets.delete(bucket);
         try {
-          if (nextOp === "delete") {
-            await deleteSimCacheBucket(`${DISK_BUCKET_PREFIX}${bucket}`);
-          } else if (nextOp === "write") {
+          if (nextOp === "write") {
             const payload = serializeBucketEntries(memoryBuckets[bucket].values());
             await saveSimCacheBucket(`${DISK_BUCKET_PREFIX}${bucket}`, payload);
           }
@@ -717,7 +730,7 @@ function startDiskBucketFlush(bucket: CacheBucketName, force = false) {
     } finally {
       diskWriteChains.delete(bucket);
       const next = diskWritePending.get(bucket);
-      if (next === "delete") {
+      if (next === "delete" || next === "delete_then_write") {
         startDiskBucketFlush(bucket);
       } else if (next === "write" && forceFlushBuckets.has(bucket)) {
         startDiskBucketFlush(bucket, true);
@@ -754,11 +767,20 @@ export function flushDiskCacheWrites(): void {
 
 function scheduleDiskBucketWrite(bucket: CacheBucketName, op: "write" | "delete") {
   ensureLifecycleFlushHooks();
-  diskWritePending.set(bucket, op);
   if (op === "delete") {
+    diskWritePending.set(bucket, "delete");
     startDiskBucketFlush(bucket);
     return;
   }
+  const prev = diskWritePending.get(bucket);
+  if (prev === "delete" || prev === "delete_then_write") {
+    diskWritePending.set(bucket, "delete_then_write");
+    if (!diskWriteChains.has(bucket)) {
+      startDiskBucketFlush(bucket);
+    }
+    return;
+  }
+  diskWritePending.set(bucket, "write");
   if (diskWriteChains.has(bucket) || diskWriteSuspendDepth > 0) {
     return;
   }

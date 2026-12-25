@@ -15,7 +15,9 @@ export function ThievingMinSuccessFilterBar({
   onChange: (next: number) => void;
   compact?: boolean;
 }) {
-  const pct = Math.round(value * 100);
+  const pct = Number.isFinite(value)
+    ? Math.max(0, Math.min(100, Math.round(value * 100)))
+    : 0;
   return (
     <div
       className={`flex flex-wrap items-center gap-1.5 ${compact ? "text-[11px]" : "text-xs"}`}
@@ -49,8 +51,13 @@ export function ThievingMinSuccessFilterBar({
           step={1}
           value={pct}
           onChange={(e) => {
-            const raw = Number.parseInt(e.target.value, 10);
-            if (!Number.isNaN(raw)) {
+            const trimmed = e.target.value.trim();
+            if (trimmed === "") {
+              onChange(0);
+              return;
+            }
+            const raw = Number.parseInt(trimmed, 10);
+            if (Number.isFinite(raw)) {
               onChange(Math.max(0, Math.min(100, raw)) / 100);
             }
           }}

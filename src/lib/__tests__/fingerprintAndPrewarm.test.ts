@@ -204,6 +204,10 @@ function referenceFingerprint(
       ...(profile.claimable_quests?.length
         ? { claimableQuests: sortedStrings(profile.claimable_quests) }
         : {}),
+      ...(profile.active_quest_step_progress &&
+      Object.keys(profile.active_quest_step_progress).length > 0
+        ? { questStepProgress: profile.active_quest_step_progress }
+        : {}),
       questSteps: profile.active_quest_steps,
       mgRanks: normalizedMasteryRanks,
       mgTasks:
@@ -743,5 +747,56 @@ describe("Streaming Fingerprint, Prewarm Key Plan & Cache Accuracy", () => {
     expect(partial.populated).toBe(2); // Crafting mastery rush + Quest progression (unprojected stats)
     const cmds = mockInvoke.mock.calls.map(([c]) => c).sort();
     expect(cmds).toEqual(["prewarm_mastery_rush", "prewarm_quest_progression"]);
+  });
+
+  it("hashes active_quest_step_progress with streaming-vs-reference parity and invalidates on intra-step task change", () => {
+    const catalog = buildRichCatalog();
+    const profile = buildRichProfile(catalog);
+    profile.active_quest_steps = { "MelvorBase:MQ5": 0 };
+    profile.active_quest_step_progress = {
+      "MelvorBase:MQ5": {
+        step: 0,
+        tasks: {
+          "0": {
+            task_index: 0,
+            task_id: "0",
+            is_active: true,
+            is_complete: false,
+            goals: { "0": { progress: 1, is_complete: false, is_active: true } },
+          },
+          "1": {
+            task_index: 1,
+            task_id: "1",
+            is_active: false,
+            is_complete: false,
+          },
+        },
+      },
+    };
+
+    const fp1 = buildProfileCatalogFingerprint(profile, catalog);
+    expect(fp1).toBe(referenceFingerprint(profile, catalog));
+
+    const plan1 = createPrewarmKeyPlan(profile, catalog);
+    expect(plan1.buildQuestProgressionCacheKey(true, 0.85)).toBe(
+      buildQuestProgressionCacheKey(profile, catalog, true, 0.85),
+    );
+
+    // Advance from Task 0 -> Task 1 within the exact same quest step 0.
+    profile.active_quest_step_progress["MelvorBase:MQ5"].tasks!["0"].is_active = false;
+    profile.active_quest_step_progress["MelvorBase:MQ5"].tasks!["0"].is_complete = true;
+    profile.active_quest_step_progress["MelvorBase:MQ5"].tasks!["1"].is_active = true;
+
+    const fp2 = buildProfileCatalogFingerprint(profile, catalog);
+    expect(fp2).toBe(referenceFingerprint(profile, catalog));
+    expect(fp2).not.toBe(fp1);
+
+    const plan2 = createPrewarmKeyPlan(profile, catalog);
+    expect(plan2.buildQuestProgressionCacheKey(true, 0.85)).toBe(
+      buildQuestProgressionCacheKey(profile, catalog, true, 0.85),
+    );
+    expect(plan2.buildQuestProgressionCacheKey(true, 0.85)).not.toBe(
+      plan1.buildQuestProgressionCacheKey(true, 0.85),
+    );
   });
 });

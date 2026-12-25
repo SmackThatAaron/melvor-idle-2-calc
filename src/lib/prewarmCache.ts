@@ -422,9 +422,17 @@ export async function prewarmProfileCache(opts: {
   let questStepDone = false;
   let masteryStepDone = false;
 
+  let statusCleared = false;
+  const clearStatusOnce = () => {
+    if (!statusCleared) {
+      statusCleared = true;
+      onStatus(null);
+    }
+  };
+
   const runRankingSpec = async (item: (typeof builtRankingSpecs)[number]): Promise<boolean> => {
     if (isAborted()) {
-      onStatus(null);
+      clearStatusOnce();
       return false;
     }
 
@@ -448,7 +456,7 @@ export async function prewarmProfileCache(opts: {
     try {
       const rows = await prewarmSkillRankings(item.req);
       if (!canPublish()) {
-        onStatus(null);
+        clearStatusOnce();
         return false;
       }
       if (!Array.isArray(rows)) {
@@ -466,7 +474,7 @@ export async function prewarmProfileCache(opts: {
       return true;
     } catch {
       if (isAborted() || !canPublish()) {
-        onStatus(null);
+        clearStatusOnce();
         return false;
       }
       completedSteps += 1;
@@ -654,8 +662,8 @@ export async function prewarmProfileCache(opts: {
     }
   } finally {
     unlisten?.();
+    clearStatusOnce();
   }
 
-  onStatus(null);
   return { populated, skippedCached };
 }

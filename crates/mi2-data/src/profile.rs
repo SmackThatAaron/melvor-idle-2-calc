@@ -759,6 +759,59 @@ pub enum TimeWeatherConfig {
     },
 }
 
+/// Saved state of a single goal inside an active quest task.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestGoalProgress {
+    #[serde(default)]
+    pub progress: f64,
+    #[serde(default)]
+    pub is_complete: bool,
+    #[serde(default)]
+    pub is_active: bool,
+}
+
+/// Saved state of a single task inside an active quest step (`ActiveQuestTask`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestTaskProgress {
+    /// 0-based task index within the quest step (`TasksInOrder`).
+    #[serde(default)]
+    pub task_index: u32,
+    /// Optional task ID string from save data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Whether this task is currently active (not yet completed and not inactive).
+    #[serde(default)]
+    pub is_active: bool,
+    /// Whether this task is already completed.
+    #[serde(default)]
+    pub is_complete: bool,
+    /// Goal ID -> saved goal progress/flags.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub goals: BTreeMap<String, QuestGoalProgress>,
+}
+
+/// Detailed active quest step task/goal progress imported from `.sav` (or set programmatically).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActiveQuestStepProgress {
+    /// 0-based active step index.
+    #[serde(default)]
+    pub step: u32,
+    /// Per-task progress keyed by 0-based task index.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<u32, QuestTaskProgress>,
+}
+
+/// Saved per-animal Hunting configuration (selected trap, bait toggle, trapless toggle).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HuntingAnimalConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_trap: Option<String>,
+    #[serde(default)]
+    pub use_bait: bool,
+    #[serde(default)]
+    pub trapless_enabled: bool,
+}
+
 /// Complete player progression, unlocks, owned-item pool, per-skill loadouts, and schedule profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerProfile {
@@ -792,6 +845,11 @@ pub struct PlayerProfile {
     /// Active quest ID -> current step index (0-based) for `QuestStepActive` requirements.
     #[serde(default)]
     pub active_quest_steps: HashMap<String, u32>,
+    /// Optional detailed active quest step task/goal progress (`QuestId -> ActiveQuestStepProgress`).
+    /// When absent for a quest/step, `QuestStepActive` / `QuestTaskGoalActive` fall back to
+    /// `active_quest_steps` step-index matching so synthetic/legacy profiles remain compatible.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub active_quest_step_progress: HashMap<String, ActiveQuestStepProgress>,
     /// Skill entity ID -> set of unlocked Mastery Guild rank IDs.
     #[serde(default)]
     pub mastery_guild_ranks: HashMap<String, BTreeSet<String>>,
@@ -842,6 +900,13 @@ pub struct PlayerProfile {
     /// Per-animal Hunting Journal state.
     #[serde(default)]
     pub hunting_journal: HashMap<String, HuntingAnimalProgress>,
+    /// Currently selected Hunting animal ID (imported from `.sav`, if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunting_selected_animal: Option<String>,
+    /// Saved per-animal Hunting configurations (`AnimalId -> HuntingAnimalConfig`), including
+    /// non-selected animals imported from `.sav`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hunting_animal_configs: BTreeMap<String, HuntingAnimalConfig>,
     /// Count of unique rare Hunting species discovered (`HuntingJournalComponent`).
     #[serde(default)]
     pub hunting_unique_rare_species_found: u32,
@@ -908,6 +973,10 @@ pub struct PlayerProfile {
     /// Slayer Master block/skip/extend rules and per-enemy loadout overrides.
     #[serde(default)]
     pub slayer_preferences: SlayerPreferences,
+    /// Slayer Master IDs whose saved active Slayer task has already been extended
+    /// (`ActiveSlayerMaster.IsExtended`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub slayer_current_task_extended: BTreeSet<String>,
     /// Farming plots, planted global-buff assignments, automation flags, and check-in lag.
     #[serde(default)]
     pub farming: FarmingProfileState,
@@ -940,6 +1009,7 @@ impl Default for PlayerProfile {
             completed_quests: BTreeSet::new(),
             claimable_quests: BTreeSet::new(),
             active_quest_steps: HashMap::new(),
+            active_quest_step_progress: HashMap::new(),
             mastery_guild_ranks: HashMap::new(),
             mastery_guild_task_progress: Shared::default(),
             mastery_guild_bonuses: BTreeSet::new(),
@@ -960,6 +1030,8 @@ impl Default for PlayerProfile {
             ranching_animal_statistics: Shared::default(),
             simple_statistics: HashMap::new(),
             hunting_journal: HashMap::new(),
+            hunting_selected_animal: None,
+            hunting_animal_configs: BTreeMap::new(),
             hunting_unique_rare_species_found: 0,
             hunting_unique_collectables_found: 0,
             agility_techniques: HashMap::new(),
@@ -981,6 +1053,7 @@ impl Default for PlayerProfile {
             owned_pool: OwnedPool::default(),
             skill_loadouts: BTreeMap::new(),
             slayer_preferences: SlayerPreferences::default(),
+            slayer_current_task_extended: BTreeSet::new(),
             farming: FarmingProfileState::default(),
             ranching: RanchingProfileState::default(),
             afk_schedule: AfkSchedule::default(),
@@ -1027,7 +1100,12 @@ impl PlayerProfile {
         let quest_id = quest_id.into();
         self.claimable_quests.remove(&quest_id);
         self.active_quest_steps.remove(&quest_id);
+        self.active_quest_step_progress.remove(&quest_id);
         self.completed_quests.insert(quest_id);
+    }
+
+    pub fn is_slayer_current_task_extended(&self, master_id: &str) -> bool {
+        self.slayer_current_task_extended.contains(master_id)
     }
 
     pub fn has_mastery_guild_rank(&self, skill_id: &str, rank_id: &str) -> bool {

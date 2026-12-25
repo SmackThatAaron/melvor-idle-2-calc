@@ -1657,7 +1657,16 @@ pub(crate) fn extract_schedule_candidates(
     }
     dfs_post(plan, plan.root_idx, &mut post_order);
 
-    let mut seen_keys: BTreeMap<String, usize> = BTreeMap::new();
+    type ScheduleDedupKey = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        SkillLoadout,
+        usize,
+    );
+    let mut seen_keys: Vec<ScheduleDedupKey> = Vec::new();
     let mut candidates = Vec::new();
     let mut root_step_idx: Option<usize> = None;
 
@@ -1678,15 +1687,31 @@ pub(crate) fn extract_schedule_candidates(
             continue;
         };
 
-        let dedup_key = format!("{}::{}", node.source_id, node.item_id);
-        if let Some(&existing_idx) = seen_keys.get(&dedup_key) {
+        if let Some(&(_, _, _, _, _, _, existing_idx)) = seen_keys.iter().find(
+            |(path_key, source_id, item_id, fish_prio, artisan_mode, loadout, _)| {
+                path_key == &node.node_path_key
+                    && source_id == &node.source_id
+                    && item_id == &node.item_id
+                    && fish_prio == &node.fishing_priority_product_id
+                    && artisan_mode == &node.artisan_reward_mode_id
+                    && loadout == &node.loadout
+            },
+        ) {
             if idx == plan.root_idx {
                 root_step_idx = Some(existing_idx);
             }
             continue;
         }
         let cand_idx = candidates.len();
-        seen_keys.insert(dedup_key, cand_idx);
+        seen_keys.push((
+            node.node_path_key.clone(),
+            node.source_id.clone(),
+            node.item_id.clone(),
+            node.fishing_priority_product_id.clone(),
+            node.artisan_reward_mode_id.clone(),
+            node.loadout.clone(),
+            cand_idx,
+        ));
         if idx == plan.root_idx {
             root_step_idx = Some(cand_idx);
         }
@@ -2491,7 +2516,7 @@ fn compute_continuous_balanced_blocks(
     let mut raw_blocks: Vec<(usize, f64)> = step_hours
         .iter()
         .enumerate()
-        .filter_map(|(idx, &h)| (h >= 0.05).then_some((idx, h)))
+        .filter_map(|(idx, &h)| (h > 1e-6).then_some((idx, h)))
         .collect();
     if raw_blocks.len() < 2 || !raw_blocks.iter().any(|(idx, _)| *idx == root_step_idx) {
         return None;
@@ -3240,5 +3265,178 @@ mod timing_tests {
         state.release(time);
         state.release(2.);
         assert_eq!(state.states[0].inventory["Flour"], 3);
+    }
+}
+
+#[cfg(test)]
+mod wave3b_unit_tests {
+    use super::*;
+    use mi2_data::{
+        Currency, CurrencyQty, Item, ItemCapabilities, ItemQty, Skill, WoodcuttingRecipe,
+    };
+
+    fn mini_wc_catalog() -> GameCatalog {
+        let mut c = GameCatalog::default();
+        c.skills.insert(
+            "MelvorBase:Woodcutting".into(),
+            Skill {
+                id: "MelvorBase:Woodcutting".into(),
+                display_name: "Woodcutting".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        c.currencies.insert(
+            "MelvorBase:GoldPieces".into(),
+            Currency {
+                id: "MelvorBase:GoldPieces".into(),
+                display_name: "Gold Pieces".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        c.items.insert(
+            "i:OakLog".into(),
+            Item {
+                id: "i:OakLog".into(),
+                display_name: "Oak Log".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 5,
+                },
+                capabilities: ItemCapabilities::default(),
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        c.woodcutting_recipes.insert(
+            "wc:Oak".into(),
+            WoodcuttingRecipe {
+                id: "wc:Oak".into(),
+                display_name: "Oak".into(),
+                icon: String::new(),
+                category: Some("MelvorBase:Trees".into()),
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 2000.0,
+                product: ItemQty {
+                    item_id: "i:OakLog".into(),
+                    quantity: 1,
+                },
+                base_max_health: 1,
+                random_products_per_hit: vec![],
+                random_products_per_cut: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        c.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&c);
+        c
+    }
+
+    #[test]
+    fn chain10_extract_schedule_candidates_keeps_distinct_paths_and_modes() {
+        let catalog = mini_wc_catalog();
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Woodcutting", 10);
+        let req = ChainRequest::new(
+            profile,
+            ChainTarget::Item {
+                item_id: "i:OakLog".into(),
+            },
+        );
+        let mut plan =
+            crate::chain::resolve_dag_plan(&catalog, &req, None).expect("resolve oak plan");
+        let root_idx = plan.root_idx;
+        let mut distinct = plan.nodes[root_idx].clone();
+        distinct.idx = plan.nodes.len();
+        distinct.parent_idx = Some(root_idx);
+        distinct.node_path_key = "alt/path".into();
+        distinct.artisan_reward_mode_id = Some("mode:Alt".into());
+        distinct.children.clear();
+        let mut duplicate = distinct.clone();
+        duplicate.idx = plan.nodes.len() + 1;
+        let d_idx = distinct.idx;
+        let dup_idx = duplicate.idx;
+        plan.nodes.push(distinct);
+        plan.nodes.push(duplicate);
+        plan.nodes[root_idx].children.push(d_idx);
+        plan.nodes[root_idx].children.push(dup_idx);
+
+        let (cands, root_cand_idx, _) = extract_schedule_candidates(&catalog, &plan, 24.0, false);
+        assert_eq!(
+            cands.len(),
+            2,
+            "distinct node_path_key/mode must not collapse, while identical duplicate must collapse: {cands:?}"
+        );
+        assert!(root_cand_idx.is_some());
+    }
+
+    #[test]
+    fn sch6_continuous_balanced_blocks_preserves_short_sub_3min_step() {
+        let catalog = mini_wc_catalog();
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Woodcutting", 10);
+        let req = ChainRequest::new(
+            profile.clone(),
+            ChainTarget::Item {
+                item_id: "i:OakLog".into(),
+            },
+        );
+        let plan = crate::chain::resolve_dag_plan(&catalog, &req, None).expect("resolve oak plan");
+        let offers = Offers::new(&catalog, &plan, &req);
+        let state = CycleState::new(&catalog, &profile, &[], false);
+        let start = FastStart::new(&state, &offers);
+        let candidates = vec![
+            ScheduleStepCandidate {
+                node_path_key: "producer".into(),
+                item_id: "i:OakLog".into(),
+                activity_label: "Producer".into(),
+                target: ChainTarget::Item {
+                    item_id: "i:OakLog".into(),
+                },
+                loadout: SkillLoadout::default(),
+                is_input_bounded: false,
+            },
+            ScheduleStepCandidate {
+                node_path_key: "consumer".into(),
+                item_id: "i:OakLog".into(),
+                activity_label: "Consumer".into(),
+                target: ChainTarget::Item {
+                    item_id: "i:OakLog".into(),
+                },
+                loadout: SkillLoadout::default(),
+                is_input_bounded: true,
+            },
+        ];
+        let mut prod = FastStepProfile::default();
+        prod.produced_per_hr.insert("i:OakLog".into(), 100.0);
+        let mut cons = FastStepProfile::default();
+        cons.consumed_ing_per_hr.insert("i:OakLog".into(), 1.0);
+        let fast_profiles = vec![prod, cons];
+
+        let (blocks, indices) = compute_continuous_balanced_blocks(
+            &catalog,
+            &candidates,
+            &fast_profiles,
+            &start,
+            &BTreeSet::new(),
+            1,
+            1.0,
+            false,
+        )
+        .expect("sub-0.05h upstream producer must be retained");
+        assert_eq!(indices, vec![0, 1]);
+        assert!(
+            blocks[0] > 1e-6 && blocks[0] < 0.05,
+            "expected short <0.05h producer block (~0.0099h), got {:?}",
+            blocks
+        );
     }
 }

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::chain::probes::ProbeBook;
 use crate::chain::{
     ChainRequest, ChainTarget, ObjectiveMetric, aggregate_chain_trials, is_gp_currency,
-    item_drop_value_gp, item_opportunity_value_gp, resolve_dag_plan, resolve_dag_plan_with_probes,
+    item_drop_value_gp, item_opportunity_value_gp, resolve_dag_plan_with_probes,
     simulate_chain_trial,
 };
 use crate::combat::tick::{
@@ -163,17 +163,19 @@ fn target_skill_and_base_loadout(
     profile: &PlayerProfile,
     target: &AutoEquipTarget,
     cache: Option<&MicroBracketCache>,
-) -> (String, SkillLoadout, ChainEvalContext) {
+    probes: Option<&ProbeBook>,
+    token: Option<&SimJobToken>,
+) -> Result<(String, SkillLoadout, ChainEvalContext), SimError> {
     match target {
         AutoEquipTarget::SkillAction(st) => {
             let sid = st.skill_id().to_string();
             let lo = profile.loadout_for_skill(&sid);
-            (sid, lo, ChainEvalContext::default())
+            Ok((sid, lo, ChainEvalContext::default()))
         }
         AutoEquipTarget::Passive(pt) => {
             let sid = pt.skill_id().to_string();
             let lo = profile.loadout_for_skill(&sid);
-            (sid, lo, ChainEvalContext::default())
+            Ok((sid, lo, ChainEvalContext::default()))
         }
         AutoEquipTarget::Combat(ct) => {
             let lo = match ct {
@@ -184,16 +186,29 @@ fn target_skill_and_base_loadout(
                     profile.loadout_for_skill("MelvorBase:Combat")
                 }
             };
-            (
+            Ok((
                 "MelvorBase:Combat".to_string(),
                 lo,
                 ChainEvalContext::default(),
-            )
+            ))
         }
         AutoEquipTarget::Chain(req) => {
+            if token.is_some_and(SimJobToken::is_cancelled) {
+                return Err(SimError::Cancelled);
+            }
             let mut probe_req = (**req).clone();
             probe_req.profile = profile.clone();
-            let resolved_plan = resolve_dag_plan(catalog, &probe_req, cache).ok();
+            let resolved_plan =
+                match resolve_dag_plan_with_probes(catalog, &probe_req, cache, probes) {
+                    Ok(plan) => Some(plan),
+                    Err(_) if token.is_some_and(SimJobToken::is_cancelled) => {
+                        return Err(SimError::Cancelled);
+                    }
+                    Err(_) => None,
+                };
+            if token.is_some_and(SimJobToken::is_cancelled) {
+                return Err(SimError::Cancelled);
+            }
             let raw_sid = req
                 .target_skill_id
                 .clone()
@@ -242,7 +257,7 @@ fn target_skill_and_base_loadout(
             } else {
                 profile.loadout_for_skill(&sid)
             };
-            (sid, lo, chain_ctx)
+            Ok((sid, lo, chain_ctx))
         }
     }
 }
@@ -699,26 +714,102 @@ fn quick_defense_heuristic(item: &Item) -> f64 {
     s
 }
 
-fn active_set_bonuses_for_loadout(catalog: &GameCatalog, loadout: &SkillLoadout) -> Vec<String> {
+fn active_set_bonuses_for_loadout(
+    catalog: &GameCatalog,
+    skill_id: &str,
+    loadout: &SkillLoadout,
+) -> Vec<String> {
     let eq_items: BTreeSet<&str> = loadout.equipment.values().map(String::as_str).collect();
-    let mut tb_items: BTreeSet<&str> = loadout.toolbelt.values().map(String::as_str).collect();
-    if let Some(p) = &loadout.potion
-        && p.enabled
-    {
-        tb_items.insert(p.item_id.as_str());
+    let mut tb_items_by_skill: BTreeMap<Option<&str>, BTreeSet<&str>> = BTreeMap::new();
+    for (slot_id, item_id) in &loadout.toolbelt {
+        let slot_skill = catalog
+            .toolbelt_slots
+            .get(slot_id)
+            .and_then(|s| s.skill_id.as_deref())
+            .or(Some(skill_id));
+        tb_items_by_skill
+            .entry(slot_skill)
+            .or_default()
+            .insert(item_id.as_str());
     }
+    if let Some(p) = loadout.potion.as_ref().filter(|p| p.enabled)
+        && let Some(item) = catalog.items.get(&p.item_id)
+        && let Some(tb) = &item.capabilities.toolbelt
+    {
+        let matched_slot = catalog
+            .toolbelt_slots
+            .values()
+            .filter(|s| s.fits_type == tb.fits_in_slot || s.id == tb.fits_in_slot)
+            .min_by_key(|s| {
+                if s.skill_id.as_deref() == Some(skill_id) {
+                    0
+                } else {
+                    1
+                }
+            });
+        let slot_skill = matched_slot
+            .and_then(|s| s.skill_id.as_deref())
+            .or(Some(skill_id));
+        tb_items_by_skill
+            .entry(slot_skill)
+            .or_default()
+            .insert(p.item_id.as_str());
+    }
+    for (slot_id, ec) in &loadout.extra_consumables {
+        if !ec.enabled {
+            continue;
+        }
+        if catalog
+            .items
+            .get(&ec.item_id)
+            .and_then(|i| i.capabilities.toolbelt.as_ref())
+            .is_some()
+        {
+            let slot_skill = catalog
+                .toolbelt_slots
+                .get(slot_id)
+                .and_then(|s| s.skill_id.as_deref())
+                .or(Some(skill_id));
+            tb_items_by_skill
+                .entry(slot_skill)
+                .or_default()
+                .insert(ec.item_id.as_str());
+        }
+    }
+
     let mut active = Vec::new();
     for set in catalog.equipment_set_bonuses.values() {
-        let eq_cnt = set
-            .items
+        let applies_to_equipment = set.applies_to.is_empty()
+            || set
+                .applies_to
+                .iter()
+                .any(|c| c.entity == "MelvorBase:Combat" && c.component == "Equipment");
+        let eq_cnt = if applies_to_equipment {
+            set.items
+                .iter()
+                .filter(|id| eq_items.contains(id.as_str()))
+                .count() as u32
+        } else {
+            0
+        };
+        let tb_cnt = tb_items_by_skill
             .iter()
-            .filter(|id| eq_items.contains(id.as_str()))
-            .count() as u32;
-        let tb_cnt = set
-            .items
-            .iter()
-            .filter(|id| tb_items.contains(id.as_str()))
-            .count() as u32;
+            .filter(|(skill_opt, _)| {
+                set.applies_to.is_empty()
+                    || skill_opt.is_some_and(|skill| {
+                        set.applies_to
+                            .iter()
+                            .any(|c| c.entity == skill && c.component == "Toolbelt")
+                    })
+            })
+            .map(|(_, items)| {
+                set.items
+                    .iter()
+                    .filter(|id| items.contains(id.as_str()))
+                    .count() as u32
+            })
+            .max()
+            .unwrap_or(0);
         if set
             .bonuses
             .iter()
@@ -1811,32 +1902,50 @@ pub fn optimize_owned_thieving_loadout(
     for _pass in 0..2 {
         let mut changed = false;
         for slot_id in &slot_ids {
-            if cur
-                .toolbelt
-                .get(slot_id)
-                .is_some_and(|id| protected_items.contains(id))
-            {
-                continue;
-            }
             let is_potion_slot = slot_id.contains("Potion")
                 || catalog
                     .toolbelt_slots
                     .get(slot_id)
                     .is_some_and(|sd| sd.fits_type.contains("Potion"));
+            if cur
+                .toolbelt
+                .get(slot_id)
+                .is_some_and(|id| protected_items.contains(id))
+                || (is_potion_slot
+                    && cur
+                        .potion
+                        .as_ref()
+                        .is_some_and(|p| p.enabled && protected_items.contains(&p.item_id)))
+            {
+                continue;
+            }
             let mut best_lo = cur.clone();
             let mut best_sc = cur_score;
+            let has_tb_potion = cur
+                .toolbelt
+                .iter()
+                .any(|(s, id)| is_potion_toolbelt_entry(catalog, s, id));
             // Allow unequipping a harmful (+Perception) or unprofitable consumable slot even when
             // no replacement item is owned.
             if cur.toolbelt.contains_key(slot_id)
-                || (is_potion_slot && cur.potion.as_ref().is_some_and(|p| p.enabled))
+                || (is_potion_slot
+                    && (cur.potion.as_ref().is_some_and(|p| p.enabled) || has_tb_potion))
             {
                 let mut trial = cur.clone();
-                let removed = trial.toolbelt.remove(slot_id);
                 if is_potion_slot {
-                    trial.potion = None;
-                }
-                if let Some(rem_id) = removed.as_deref() {
-                    trial.extra_consumables.retain(|_, c| c.item_id != rem_id);
+                    if let Some(prev_p) = trial.potion.take() {
+                        trial
+                            .extra_consumables
+                            .retain(|_, c| c.item_id != prev_p.item_id);
+                    }
+                    strip_toolbelt_potion_slots(catalog, &mut trial);
+                    trial.extra_consumables.remove(slot_id);
+                } else {
+                    let removed = trial.toolbelt.remove(slot_id);
+                    trial.extra_consumables.remove(slot_id);
+                    if let Some(rem_id) = removed.as_deref() {
+                        trial.extra_consumables.retain(|_, c| c.item_id != rem_id);
+                    }
                 }
                 let sc = score_loadout(&trial);
                 if better(sc, best_sc) {
@@ -1849,24 +1958,51 @@ pub fn optimize_owned_thieving_loadout(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             for item_id in candidates {
-                if cur.toolbelt.get(slot_id) == Some(item_id) {
-                    continue;
-                }
-                // Avoid putting the exact same item into two toolbelt slots simultaneously.
-                if cur
-                    .toolbelt
-                    .iter()
-                    .any(|(s, id)| s != slot_id && id == item_id)
-                {
-                    continue;
+                if is_potion_slot {
+                    if cur
+                        .potion
+                        .as_ref()
+                        .is_some_and(|p| p.enabled && p.item_id == *item_id)
+                        && !has_tb_potion
+                    {
+                        continue;
+                    }
+                } else {
+                    if cur.toolbelt.get(slot_id) == Some(item_id) {
+                        continue;
+                    }
+                    // Avoid putting the exact same item into two toolbelt slots simultaneously.
+                    if cur
+                        .toolbelt
+                        .iter()
+                        .any(|(s, id)| s != slot_id && id == item_id)
+                    {
+                        continue;
+                    }
                 }
                 let mut trial = cur.clone();
                 if is_potion_slot {
-                    trial.toolbelt.insert(slot_id.clone(), item_id.clone());
+                    if let Some(prev_p) = trial.potion.take() {
+                        trial
+                            .extra_consumables
+                            .retain(|_, c| c.item_id != prev_p.item_id);
+                    }
+                    strip_toolbelt_potion_slots(catalog, &mut trial);
+                    trial.extra_consumables.remove(slot_id);
                     let prev_mode = base
                         .potion
                         .as_ref()
                         .filter(|p| p.item_id == *item_id)
+                        .or_else(|| {
+                            base.extra_consumables
+                                .get(slot_id)
+                                .filter(|c| c.item_id == *item_id)
+                        })
+                        .or_else(|| {
+                            base.extra_consumables
+                                .values()
+                                .find(|c| c.item_id == *item_id)
+                        })
                         .map_or(DepletionMode::Deplete, |p| p.depletion_mode);
                     trial.potion = Some(ConsumableSlotConfig::new(item_id.clone(), prev_mode));
                 } else {
@@ -1933,11 +2069,27 @@ pub fn optimize_owned_thieving_loadout(
     }
 
     let mut diff_count = 0usize;
+    let is_potion_slot_key = |s: &str| {
+        s.contains("Potion")
+            || catalog
+                .toolbelt_slots
+                .get(s)
+                .is_some_and(|sd| sd.fits_type.contains("Potion"))
+            || base
+                .toolbelt
+                .get(s)
+                .is_some_and(|id| is_potion_toolbelt_entry(catalog, s, id))
+            || cur
+                .toolbelt
+                .get(s)
+                .is_some_and(|id| is_potion_toolbelt_entry(catalog, s, id))
+    };
     let all_tb_slots: BTreeSet<&str> = base
         .toolbelt
         .keys()
         .chain(cur.toolbelt.keys())
         .map(String::as_str)
+        .filter(|s| !is_potion_slot_key(s))
         .collect();
     for s in all_tb_slots {
         if base.toolbelt.get(s) != cur.toolbelt.get(s) {
@@ -1949,17 +2101,19 @@ pub fn optimize_owned_thieving_loadout(
     {
         diff_count += 1;
     }
-    if base
-        .potion
-        .as_ref()
-        .filter(|p| p.enabled)
-        .map(|p| &p.item_id)
-        != cur
-            .potion
-            .as_ref()
-            .filter(|p| p.enabled)
-            .map(|p| &p.item_id)
-    {
+    fn potion_items<'a>(catalog: &GameCatalog, lo: &'a SkillLoadout) -> BTreeSet<&'a str> {
+        let mut set = BTreeSet::new();
+        if let Some(p) = lo.potion.as_ref().filter(|p| p.enabled) {
+            set.insert(p.item_id.as_str());
+        }
+        for (s, id) in &lo.toolbelt {
+            if is_potion_toolbelt_entry(catalog, s, id) {
+                set.insert(id.as_str());
+            }
+        }
+        set
+    }
+    if potion_items(catalog, &base) != potion_items(catalog, &cur) {
         diff_count += 1;
     }
 
@@ -2021,8 +2175,12 @@ pub fn auto_equip_best_owned_with_token(
     check_cancel()?;
 
     let lookup = catalog.acquisition_index.lookup();
+    let chain_probes = matches!(target, AutoEquipTarget::Chain(_))
+        .then(|| token.map(ProbeBook::for_job).unwrap_or_default());
+    let probes_ref = chain_probes.as_ref();
+
     let (skill_id, mut base_loadout, chain_ctx) =
-        target_skill_and_base_loadout(catalog, profile, target, cache);
+        target_skill_and_base_loadout(catalog, profile, target, cache, probes_ref, token)?;
     strip_disabled_slots(&mut base_loadout);
     // Prevent double-potion stacking in baseline if both `loadout.potion` and a potion toolbelt slot are populated.
     if base_loadout.potion.is_some() {
@@ -2039,10 +2197,6 @@ pub fn auto_equip_best_owned_with_token(
     } else {
         4
     };
-
-    let chain_probes = matches!(target, AutoEquipTarget::Chain(_))
-        .then(|| token.map(ProbeBook::for_job).unwrap_or_default());
-    let probes_ref = chain_probes.as_ref();
 
     let mut eval_cache = EvalCache::new(catalog, profile, target);
     let mut candidates_evaluated = 0usize;
@@ -2281,6 +2435,13 @@ pub fn auto_equip_best_owned_with_token(
         }
         equip_candidates.insert(slot_id.to_owned(), pruned);
     }
+    for slot_id in base_loadout.equipment.keys() {
+        if !DISABLED_SLOT_IDS.contains(&slot_id.as_str())
+            && (include_consumables || !locked_cons_eq_slots.contains(slot_id.as_str()))
+        {
+            equip_candidates.entry(slot_id.clone()).or_default();
+        }
+    }
 
     // 2. Collect Toolbelt & Potion candidates in exact `catalog.toolbelt_slots` order
     let mut toolbelt_candidates: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2306,6 +2467,18 @@ pub fn auto_equip_best_owned_with_token(
                 .map(|(_, (id, _, _))| id)
                 .collect();
             toolbelt_candidates.insert(slot_id.clone(), pruned);
+        }
+    }
+    for (slot_id, item_id) in &base_loadout.toolbelt {
+        if is_potion_toolbelt_entry(catalog, slot_id, item_id)
+            || (!include_consumables && locked_cons_tb_slots.contains(slot_id.as_str()))
+        {
+            continue;
+        }
+        if catalog.toolbelt_slots.get(slot_id).is_some_and(|sd| {
+            sd.skill_id.as_deref() == Some(skill_id.as_str()) || sd.skill_id.is_none()
+        }) {
+            toolbelt_candidates.entry(slot_id.clone()).or_default();
         }
     }
 
@@ -2496,41 +2669,104 @@ pub fn auto_equip_best_owned_with_token(
         seeds.push(def_seed);
     }
 
-    // Explicit Set Bonus group seeds (equipment & toolbelt sets)
+    // Explicit Set Bonus group seeds (equipment & toolbelt sets, aligned with `stats.rs`)
     let mut set_group_loadouts: Vec<SkillLoadout> = Vec::new();
     for set_bonus in catalog.equipment_set_bonuses.values() {
-        let mut eq_pairs: Vec<(String, String)> = Vec::new();
-        let mut tb_pairs: Vec<(String, String)> = Vec::new();
-        let mut used_tb_slots: BTreeSet<String> = BTreeSet::new();
-        let mut used_tb_items: BTreeSet<String> = BTreeSet::new();
-        for item_id in &set_bonus.items {
-            if let Some((slot_id, _)) = equip_candidates
+        let applies_to_equipment = set_bonus.applies_to.is_empty()
+            || set_bonus
+                .applies_to
                 .iter()
-                .find(|(_, ids)| ids.iter().any(|x| x == item_id))
+                .any(|c| c.entity == "MelvorBase:Combat" && c.component == "Equipment");
+        let mut eq_pairs: Vec<(String, String)> = Vec::new();
+        let mut used_eq_slots: BTreeSet<String> = BTreeSet::new();
+        let mut tb_by_skill: BTreeMap<Option<String>, Vec<(String, String)>> = BTreeMap::new();
+        let mut used_tb_slots_by_skill: BTreeMap<Option<String>, BTreeSet<String>> =
+            BTreeMap::new();
+        let mut used_tb_items_by_skill: BTreeMap<Option<String>, BTreeSet<String>> =
+            BTreeMap::new();
+
+        for item_id in &set_bonus.items {
+            if applies_to_equipment
+                && let Some((slot_id, _)) = equip_candidates.iter().find(|(s, ids)| {
+                    !used_eq_slots.contains(*s) && ids.iter().any(|x| x == item_id)
+                })
             {
-                eq_pairs.push((slot_id.clone(), item_id.clone()));
-            } else if !used_tb_items.contains(item_id) {
-                let matched_slot = toolbelt_candidates
-                    .iter()
-                    .find(|(slot_id, ids)| {
-                        !used_tb_slots.contains(*slot_id)
-                            && base_loadout.toolbelt.get(*slot_id) == Some(item_id)
-                            && ids.iter().any(|x| x == item_id)
-                    })
-                    .or_else(|| {
-                        toolbelt_candidates.iter().find(|(slot_id, ids)| {
-                            !used_tb_slots.contains(*slot_id) && ids.iter().any(|x| x == item_id)
-                        })
-                    })
-                    .map(|(slot_id, _)| slot_id.clone());
-                if let Some(slot_id) = matched_slot {
-                    used_tb_slots.insert(slot_id.clone());
-                    used_tb_items.insert(item_id.clone());
-                    tb_pairs.push((slot_id, item_id.clone()));
+                let conflicts_occupied = catalog
+                    .items
+                    .get(item_id)
+                    .and_then(|it| it.capabilities.equipment.as_ref())
+                    .is_some_and(|eq| {
+                        eq.occupies_slots
+                            .iter()
+                            .any(|occ| occ != slot_id && used_eq_slots.contains(occ))
+                    });
+                if !conflicts_occupied {
+                    used_eq_slots.insert(slot_id.clone());
+                    eq_pairs.push((slot_id.clone(), item_id.clone()));
+                    continue;
                 }
             }
+            let matching_tb_slot = toolbelt_candidates
+                .iter()
+                .filter(|(slot_id, ids)| {
+                    let slot_skill = catalog
+                        .toolbelt_slots
+                        .get(*slot_id)
+                        .and_then(|sd| sd.skill_id.as_deref())
+                        .or(Some(skill_id.as_str()));
+                    let skill_ok = set_bonus.applies_to.is_empty()
+                        || slot_skill.is_some_and(|s| {
+                            set_bonus
+                                .applies_to
+                                .iter()
+                                .any(|c| c.entity == s && c.component == "Toolbelt")
+                        });
+                    let sk_key = slot_skill.map(str::to_owned);
+                    skill_ok
+                        && !used_tb_slots_by_skill
+                            .get(&sk_key)
+                            .is_some_and(|u| u.contains(*slot_id))
+                        && !used_tb_items_by_skill
+                            .get(&sk_key)
+                            .is_some_and(|u| u.contains(item_id))
+                        && ids.iter().any(|x| x == item_id)
+                })
+                .min_by_key(|(slot_id, _)| {
+                    if base_loadout.toolbelt.get(*slot_id) == Some(item_id) {
+                        0
+                    } else {
+                        1
+                    }
+                })
+                .map(|(slot_id, _)| {
+                    let slot_skill = catalog
+                        .toolbelt_slots
+                        .get(slot_id)
+                        .and_then(|sd| sd.skill_id.as_deref())
+                        .or(Some(skill_id.as_str()))
+                        .map(str::to_owned);
+                    (slot_skill, slot_id.clone())
+                });
+            if let Some((sk_key, slot_id)) = matching_tb_slot {
+                used_tb_slots_by_skill
+                    .entry(sk_key.clone())
+                    .or_default()
+                    .insert(slot_id.clone());
+                used_tb_items_by_skill
+                    .entry(sk_key.clone())
+                    .or_default()
+                    .insert(item_id.clone());
+                tb_by_skill
+                    .entry(sk_key)
+                    .or_default()
+                    .push((slot_id, item_id.clone()));
+            }
         }
-        let max_achievable = eq_pairs.len().max(tb_pairs.len()) as u32;
+        let best_tb_pairs = tb_by_skill
+            .into_values()
+            .max_by_key(Vec::len)
+            .unwrap_or_default();
+        let max_achievable = eq_pairs.len().max(best_tb_pairs.len()) as u32;
         let min_tier = set_bonus
             .bonuses
             .iter()
@@ -2539,21 +2775,30 @@ pub fn auto_equip_best_owned_with_token(
             .unwrap_or(u32::MAX);
         if max_achievable >= min_tier {
             let mut set_seed = base_loadout.clone();
-            for (slot_id, item_id) in &eq_pairs {
-                equip_item_safely(catalog, &mut set_seed, slot_id, item_id, &base_loadout);
-            }
-            for (slot_id, item_id) in &tb_pairs {
-                if set_seed
-                    .toolbelt
-                    .iter()
-                    .any(|(other_slot, other_id)| other_slot != slot_id && other_id == item_id)
-                {
-                    continue;
+            if eq_pairs.len() as u32 >= min_tier {
+                for (slot_id, item_id) in &eq_pairs {
+                    equip_item_safely(catalog, &mut set_seed, slot_id, item_id, &base_loadout);
                 }
-                equip_toolbelt_safely(catalog, &mut set_seed, slot_id, item_id, &base_loadout);
             }
-            set_group_loadouts.push(set_seed.clone());
-            seeds.push(set_seed);
+            if best_tb_pairs.len() as u32 >= min_tier {
+                for (slot_id, item_id) in &best_tb_pairs {
+                    if set_seed
+                        .toolbelt
+                        .iter()
+                        .any(|(other_slot, other_id)| other_slot != slot_id && other_id == item_id)
+                    {
+                        continue;
+                    }
+                    equip_toolbelt_safely(catalog, &mut set_seed, slot_id, item_id, &base_loadout);
+                }
+            }
+            if active_set_bonuses_for_loadout(catalog, &skill_id, &set_seed)
+                .iter()
+                .any(|id| id == &set_bonus.id)
+            {
+                set_group_loadouts.push(set_seed.clone());
+                seeds.push(set_seed);
+            }
         }
     }
 
@@ -2652,6 +2897,49 @@ pub fn auto_equip_best_owned_with_token(
                     .equipment
                     .get("MelvorBase:Weapon")
                     .is_some_and(|wid| weapon_occupies_offhand(catalog, wid));
+
+                // Evaluate unequipping a harmful piece (e.g. negative stats / interval penalty).
+                if cur_lo.equipment.contains_key(slot_id)
+                    && (include_consumables || !locked_cons_eq_slots.contains(slot_id.as_str()))
+                {
+                    check_cancel()?;
+                    let mut trial_lo = cur_lo.clone();
+                    if let Some(rem_id) = trial_lo.equipment.remove(slot_id) {
+                        trial_lo
+                            .extra_consumables
+                            .retain(|k, c| k != slot_id && c.item_id != rem_id);
+                        if slot_id == "MelvorBase:Ammo"
+                            || (slot_id == "MelvorBase:Weapon"
+                                && trial_lo.ammo.as_ref().is_some_and(|a| a.item_id == rem_id))
+                        {
+                            trial_lo.ammo = None;
+                        }
+                        if slot_id == "MelvorBase:Weapon" {
+                            reconcile_attack_stance(
+                                catalog,
+                                &mut trial_lo,
+                                &base_loadout,
+                                Some(rem_id.as_str()),
+                            );
+                        }
+                    }
+                    let m = eval_cache.evaluate(
+                        catalog,
+                        profile,
+                        target,
+                        &skill_id,
+                        &chain_ctx,
+                        &trial_lo,
+                        search_trials,
+                        cache,
+                        probes_ref,
+                    );
+                    candidates_evaluated += 1;
+                    if is_better_metrics(goal, &m, &best_slot_m) {
+                        best_slot_lo = trial_lo;
+                        best_slot_m = m;
+                    }
+                }
 
                 for item_id in cands {
                     check_cancel()?;
@@ -2817,6 +3105,33 @@ pub fn auto_equip_best_owned_with_token(
                 check_cancel()?;
                 let mut best_slot_lo = cur_lo.clone();
                 let mut best_slot_m = cur_m.clone();
+                if cur_lo.toolbelt.contains_key(slot_id)
+                    && (include_consumables || !locked_cons_tb_slots.contains(slot_id.as_str()))
+                {
+                    check_cancel()?;
+                    let mut trial_lo = cur_lo.clone();
+                    if let Some(rem_id) = trial_lo.toolbelt.remove(slot_id) {
+                        trial_lo
+                            .extra_consumables
+                            .retain(|k, c| k != slot_id && c.item_id != rem_id);
+                    }
+                    let m = eval_cache.evaluate(
+                        catalog,
+                        profile,
+                        target,
+                        &skill_id,
+                        &chain_ctx,
+                        &trial_lo,
+                        search_trials,
+                        cache,
+                        probes_ref,
+                    );
+                    candidates_evaluated += 1;
+                    if is_better_metrics(goal, &m, &best_slot_m) {
+                        best_slot_lo = trial_lo;
+                        best_slot_m = m;
+                    }
+                }
                 for item_id in cands {
                     check_cancel()?;
                     if cur_lo.toolbelt.get(slot_id) == Some(item_id) {
@@ -3083,6 +3398,7 @@ pub fn auto_equip_best_owned_with_token(
             probes_ref,
         )
     };
+    check_cancel()?;
     if best_loadout != base_loadout && !is_better_metrics(goal, &recommended, &baseline) {
         best_loadout = base_loadout.clone();
         recommended = baseline.clone();
@@ -3195,10 +3511,11 @@ pub fn auto_equip_best_owned_with_token(
         );
     }
 
+    let active_set_bonuses = active_set_bonuses_for_loadout(catalog, &skill_id, &best_loadout);
     Ok(AutoEquipResult {
         goal,
         skill_id,
-        active_set_bonuses: active_set_bonuses_for_loadout(catalog, &best_loadout),
+        active_set_bonuses,
         recommended_loadout: best_loadout,
         slot_diffs,
         baseline_xp_per_hr: baseline.xp_per_hr,
@@ -3437,8 +3754,12 @@ impl<'a> CombatPresetInventory<'a> {
             .magic_spells
             .values()
             .filter(|sp| {
-                evaluate_requirements_with_lookup(&sp.unlock_requirements, profile, lookup)
-                    .is_unlocked()
+                evaluate_requirements_with_lookup(
+                    &catalog.effective_magic_spell_requirements(sp),
+                    profile,
+                    lookup,
+                )
+                .is_unlocked()
                     && sp.rune_costs.iter().all(|rc| {
                         rc.quantity <= 0
                             || profile.owned_pool.consumable_quantity(&rc.item_id)
@@ -4916,5 +5237,162 @@ mod tests {
                 assert_eq!(*a < *b, i < j);
             }
         }
+    }
+
+    #[test]
+    fn cycle2_owned_combat_presets_enforce_spellbook_effective_requirements() {
+        let mut c = GameCatalog::default();
+        c.skills.insert(
+            "MelvorBase:Magic".into(),
+            mi2_data::Skill {
+                id: "MelvorBase:Magic".into(),
+                display_name: "Magic".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: true,
+                requirements: vec![],
+            },
+        );
+        c.equipment_slots.insert(
+            "MelvorBase:Weapon".into(),
+            mi2_data::EquipmentSlot {
+                id: "MelvorBase:Weapon".into(),
+                display_name: "Weapon".into(),
+                fits_type: "MelvorBase:Weapon".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        c.weapon_types.insert(
+            "MelvorBase:Wand".into(),
+            mi2_data::WeaponType {
+                id: "MelvorBase:Wand".into(),
+                display_name: "Wand".into(),
+                stances: vec!["MelvorBase:Magic".into()],
+            },
+        );
+        c.attack_stances.insert(
+            "MelvorBase:Magic".into(),
+            mi2_data::AttackStance {
+                id: "MelvorBase:Magic".into(),
+                display_name: "Standard".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Magic".into(),
+                accuracy_stat: "MelvorBase:MagicAccuracyRating".into(),
+                evasion_stat: "MelvorBase:MagicEvasionRating".into(),
+                experience_gain: vec![],
+                bonuses: None,
+            },
+        );
+        c.items.insert(
+            "i:Wand".into(),
+            Item {
+                id: "i:Wand".into(),
+                display_name: "Wand".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                capabilities: mi2_data::ItemCapabilities {
+                    equipment: Some(mi2_data::EquipmentCapability {
+                        equipment_type: "MelvorBase:Weapon".into(),
+                        occupies_slots: vec!["MelvorBase:Weapon".into()],
+                        requirements: vec![],
+                        stats: mi2_data::CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: false,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![],
+                    }),
+                    weapon: Some(mi2_data::WeaponCapability {
+                        weapon_type: "MelvorBase:Wand".into(),
+                        damage_type: "MelvorBase:Normal".into(),
+                        elements: vec!["MelvorBase:Air".into()],
+                        required_ammo_type: None,
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        c.spell_books.insert(
+            "sb:Open".into(),
+            mi2_data::SpellBook {
+                id: "sb:Open".into(),
+                display_name: "Open".into(),
+                icon: String::new(),
+                requirements: vec![],
+            },
+        );
+        c.spell_books.insert(
+            "sb:Locked".into(),
+            mi2_data::SpellBook {
+                id: "sb:Locked".into(),
+                display_name: "Locked".into(),
+                icon: String::new(),
+                requirements: vec![mi2_data::requirements::Requirement {
+                    is_or: false,
+                    kind: mi2_data::requirements::RequirementKind::Level {
+                        skill_id: "MelvorBase:Magic".into(),
+                        level: 99,
+                    },
+                }],
+            },
+        );
+        for (id, book, max_hit) in [
+            ("sp:OpenSmall", "sb:Open", 10.0),
+            ("sp:LockedBig", "sb:Locked", 500.0),
+        ] {
+            c.magic_spells.insert(
+                id.into(),
+                mi2_data::MagicSpell {
+                    id: id.into(),
+                    display_name: id.into(),
+                    icon: String::new(),
+                    book: book.into(),
+                    element: "MelvorBase:Air".into(),
+                    stats: mi2_data::CombatStatsBlock {
+                        stats: BTreeMap::from([("MelvorBase:MagicBaseMaxHit".into(), max_hit)]),
+                        ..Default::default()
+                    },
+                    rune_costs: vec![mi2_data::ItemQty {
+                        item_id: "i:AirRune".into(),
+                        quantity: 1,
+                    }],
+                    unlock_requirements: vec![],
+                    attack_override: None,
+                },
+            );
+        }
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Magic", 10);
+        profile.owned_pool.mark_owned("i:Wand");
+        profile.owned_pool.set_consumable_quantity("i:AirRune", 100);
+        let mut lo = SkillLoadout::default();
+        lo.equipment
+            .insert("MelvorBase:Weapon".into(), "i:Wand".into());
+        lo.attack_stance = Some("MelvorBase:Magic".into());
+        lo.magic_spell = None;
+        profile
+            .skill_loadouts
+            .insert("MelvorBase:Combat".into(), lo);
+
+        let presets = precompute_owned_combat_presets(&c, &profile);
+        assert!(
+            presets
+                .iter()
+                .all(|pr| pr.loadout.magic_spell.as_deref() != Some("sp:LockedBig")),
+            "CombatPresetInventory must enforce parent SpellBook requirements: {presets:?}"
+        );
+        assert!(
+            presets.iter().any(|pr| pr.style_label == "Magic"
+                && pr.loadout.magic_spell.as_deref() == Some("sp:OpenSmall")),
+            "Magic preset must select unlocked OpenSmall spell: {presets:?}"
+        );
     }
 }

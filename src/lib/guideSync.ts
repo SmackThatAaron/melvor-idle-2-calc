@@ -9,6 +9,7 @@ import type {
 import {
   getEffectiveConsumableQty,
   standardXpForLevel,
+  type CatalogIndexDto,
   type PlayerProfile,
 } from "./types";
 
@@ -59,7 +60,95 @@ function splitTwoNamespacedIds(rest: string): [string, string] | null {
   return null;
 }
 
-function isUnlockSatisfied(u: UnlockMilestone, profile: PlayerProfile): boolean {
+function parseRanchUnlock(
+  unlockId: string,
+): { subkind: string; landId: string; targetId: string } | null {
+  if (!unlockId.startsWith("ranch:")) return null;
+  // Handles both `ranch:<kind>:<land>:<target>` and legacy `ranch:ranch:<kind>:<land>:<target>`.
+  let rest = unlockId.slice("ranch:".length);
+  if (rest.startsWith("ranch:")) {
+    rest = rest.slice("ranch:".length);
+  }
+  const kindSep = rest.indexOf(":");
+  if (kindSep <= 0) return null;
+  const subkind = rest.slice(0, kindSep);
+  const pair = splitTwoNamespacedIds(rest.slice(kindSep + 1));
+  if (!pair) return null;
+  return { subkind, landId: pair[0], targetId: pair[1] };
+}
+
+function buildEnclosureUpgradeGraph(
+  strategy: GuideStrategy,
+  catalog?: Pick<CatalogIndexDto, "ranching_enclosures"> | null,
+): Map<string, Set<string>> {
+  const graph = new Map<string, Set<string>>();
+  const addEdge = (fromId: string, toId: string) => {
+    if (!fromId || !toId || fromId === toId) return;
+    let nexts = graph.get(fromId);
+    if (!nexts) {
+      nexts = new Set<string>();
+      graph.set(fromId, nexts);
+    }
+    nexts.add(toId);
+  };
+
+  for (const enc of catalog?.ranching_enclosures ?? []) {
+    if (enc.upgrades_to) {
+      addEdge(enc.id, enc.upgrades_to);
+    }
+  }
+
+  // Also infer per-land upgrade transitions from the guide's own ordered phases
+  // so callers without `catalog` still treat upgraded enclosures as satisfying earlier builds.
+  const lastEnclosureByLand = new Map<string, string>();
+  for (const phase of strategy.macro_phases) {
+    for (const u of phase.unlocks_gained) {
+      const parsed = parseRanchUnlock(u.id);
+      if (!parsed) continue;
+      if (parsed.subkind === "build" || parsed.subkind === "land_build") {
+        lastEnclosureByLand.set(parsed.landId, parsed.targetId);
+      } else if (parsed.subkind === "upgrade_enclosure") {
+        const prev = lastEnclosureByLand.get(parsed.landId);
+        if (prev && prev !== parsed.targetId) {
+          addEdge(prev, parsed.targetId);
+        }
+        lastEnclosureByLand.set(parsed.landId, parsed.targetId);
+      }
+    }
+  }
+
+  return graph;
+}
+
+function enclosureSatisfiesTarget(
+  currentId: string | undefined,
+  targetId: string,
+  upgradeGraph: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  if (!currentId) return false;
+  if (currentId === targetId) return true;
+  const visited = new Set<string>([targetId]);
+  const queue: string[] = [targetId];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    const nexts = upgradeGraph.get(id);
+    if (!nexts) continue;
+    for (const nextId of nexts) {
+      if (nextId === currentId) return true;
+      if (!visited.has(nextId)) {
+        visited.add(nextId);
+        queue.push(nextId);
+      }
+    }
+  }
+  return false;
+}
+
+function isUnlockSatisfied(
+  u: UnlockMilestone,
+  profile: PlayerProfile,
+  enclosureUpgrades: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
   if (u.id.startsWith("shop:")) {
     // Format: shop:<purchase_id>:<count>
     const lastColon = u.id.lastIndexOf(":");
@@ -103,37 +192,28 @@ function isUnlockSatisfied(u: UnlockMilestone, profile: PlayerProfile): boolean 
     }
   }
   if (u.id.startsWith("ranch:")) {
-    // Handles both `ranch:<kind>:<land>:<target>` and legacy `ranch:ranch:<kind>:<land>:<target>`.
-    let rest = u.id.slice("ranch:".length);
-    if (rest.startsWith("ranch:")) {
-      rest = rest.slice("ranch:".length);
-    }
-    const kindSep = rest.indexOf(":");
-    if (kindSep > 0) {
-      const subkind = rest.slice(0, kindSep);
-      const pair = splitTwoNamespacedIds(rest.slice(kindSep + 1));
-      if (pair) {
-        const [landId, targetId] = pair;
-        const enc = profile.ranching.enclosures[landId];
-        if (subkind === "enclosure_upgrade") {
-          return Boolean(enc?.active_upgrades.includes(targetId));
-        }
-        if (subkind === "build" || subkind === "upgrade_enclosure") {
-          return (
-            enc?.enclosure_id === targetId ||
-            profile.unlocked_ranching_enclosures[landId] === targetId
-          );
-        }
-        if (subkind === "land_build") {
-          const landUnlocked =
-            profile.ranching.unlocked_lands.includes(landId) ||
-            profile.unlocked_ranching_lands.includes(landId);
-          return (
-            landUnlocked &&
-            (enc?.enclosure_id === targetId ||
-              profile.unlocked_ranching_enclosures[landId] === targetId)
-          );
-        }
+    const parsed = parseRanchUnlock(u.id);
+    if (parsed) {
+      const { subkind, landId, targetId } = parsed;
+      const enc = profile.ranching.enclosures[landId];
+      if (subkind === "enclosure_upgrade") {
+        return Boolean(enc?.active_upgrades.includes(targetId));
+      }
+      const enclosureMatches =
+        enclosureSatisfiesTarget(enc?.enclosure_id, targetId, enclosureUpgrades) ||
+        enclosureSatisfiesTarget(
+          profile.unlocked_ranching_enclosures[landId],
+          targetId,
+          enclosureUpgrades,
+        );
+      if (subkind === "build" || subkind === "upgrade_enclosure") {
+        return enclosureMatches;
+      }
+      if (subkind === "land_build") {
+        const landUnlocked =
+          profile.ranching.unlocked_lands.includes(landId) ||
+          profile.unlocked_ranching_lands.includes(landId);
+        return landUnlocked && enclosureMatches;
       }
     }
   }
@@ -166,16 +246,20 @@ function isUnlockSatisfied(u: UnlockMilestone, profile: PlayerProfile): boolean 
   return false;
 }
 
-function isPhaseDone(phase: GuidePhase, profile: PlayerProfile): boolean {
+function isPhaseDone(
+  phase: GuidePhase,
+  profile: PlayerProfile,
+  enclosureUpgrades: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
   const checkpoints = Object.entries(phase.target_checkpoints);
   const advances = Object.entries(phase.skills_advanced);
   const unlocks = phase.unlocks_gained;
 
   if (phase.kind === "Mastery" && unlocks.length > 0) {
-    return unlocks.every((u) => isUnlockSatisfied(u, profile));
+    return unlocks.every((u) => isUnlockSatisfied(u, profile, enclosureUpgrades));
   }
   if (unlocks.length > 0 && checkpoints.length === 0 && advances.length === 0) {
-    return unlocks.every((u) => isUnlockSatisfied(u, profile));
+    return unlocks.every((u) => isUnlockSatisfied(u, profile, enclosureUpgrades));
   }
   if (checkpoints.length > 0) {
     return checkpoints.every(
@@ -314,6 +398,7 @@ export function syncGuideWithProfile(
   profile: PlayerProfile,
   pinnedRecord: PinnedGuideRecord | null,
   masteryTargets: Record<string, string> = {},
+  catalog?: Pick<CatalogIndexDto, "ranching_enclosures"> | null,
 ): GuideSyncState {
   const phaseStatus: Record<string, PhaseSyncStatus> = {};
   let completedPhases = 0;
@@ -331,7 +416,10 @@ export function syncGuideWithProfile(
   const allTargetsReached =
     (hasLevelTargets || hasMasteryTargets) && levelsMet && masteriesMet;
 
-  const rawDone = strategy.macro_phases.map((p) => isPhaseDone(p, profile));
+  const enclosureUpgrades = buildEnclosureUpgradeGraph(strategy, catalog);
+  const rawDone = strategy.macro_phases.map((p) =>
+    isPhaseDone(p, profile, enclosureUpgrades),
+  );
   let seenLaterDone = allTargetsReached;
   const effectiveDone = new Array<boolean>(rawDone.length).fill(false);
   for (let i = rawDone.length - 1; i >= 0; i--) {

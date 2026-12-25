@@ -82,26 +82,77 @@ pub fn apply_tier1_availability_gate(
 
     // Strip impossible-level (> 99) entries on skills, recipe categories/subcategories,
     // and item capabilities (Equipment, Toolbelt, Openable) unconditionally before reachability.
+    // Record stripped parent category IDs so child entries referencing an impossible parent are pruned.
     catalog
         .skills
         .retain(|_, s| !has_impossible_level(&s.requirements));
-    catalog.recipe_categories.retain(|_, c| {
-        !has_impossible_level(&c.requirements) && !has_impossible_level(&c.display_requirements)
+
+    let mut impossible_recipe_categories = HashSet::new();
+    catalog.recipe_categories.retain(|id, c| {
+        let keep = !has_impossible_level(&c.requirements)
+            && !has_impossible_level(&c.display_requirements);
+        if !keep {
+            impossible_recipe_categories.insert(id.clone());
+        }
+        keep
     });
-    catalog.recipe_subcategories.retain(|_, c| {
-        !has_impossible_level(&c.requirements) && !has_impossible_level(&c.display_requirements)
+    let mut impossible_recipe_subcategories = HashSet::new();
+    catalog.recipe_subcategories.retain(|id, c| {
+        let keep = !has_impossible_level(&c.requirements)
+            && !has_impossible_level(&c.display_requirements);
+        if !keep {
+            impossible_recipe_subcategories.insert(id.clone());
+        }
+        keep
     });
-    catalog.woodcutting_recipe_categories.retain(|_, c| {
-        !has_impossible_level(&c.requirements) && !has_impossible_level(&c.display_requirements)
+    let mut impossible_wc_categories = HashSet::new();
+    catalog.woodcutting_recipe_categories.retain(|id, c| {
+        let keep = !has_impossible_level(&c.requirements)
+            && !has_impossible_level(&c.display_requirements);
+        if !keep {
+            impossible_wc_categories.insert(id.clone());
+        }
+        keep
     });
-    catalog.mining_recipe_categories.retain(|_, c| {
-        !has_impossible_level(&c.requirements) && !has_impossible_level(&c.display_requirements)
+    let mut impossible_mining_categories = HashSet::new();
+    catalog.mining_recipe_categories.retain(|id, c| {
+        let keep = !has_impossible_level(&c.requirements)
+            && !has_impossible_level(&c.display_requirements);
+        if !keep {
+            impossible_mining_categories.insert(id.clone());
+        }
+        keep
     });
-    catalog.farming_mill_categories.retain(|_, c| {
-        !has_impossible_level(&c.requirements) && !has_impossible_level(&c.display_requirements)
+    let mut impossible_mill_categories = HashSet::new();
+    catalog.farming_mill_categories.retain(|id, c| {
+        let keep = !has_impossible_level(&c.requirements)
+            && !has_impossible_level(&c.display_requirements);
+        if !keep {
+            impossible_mill_categories.insert(id.clone());
+        }
+        keep
     });
-    catalog.ranching_categories.retain(|_, c| {
-        !has_impossible_level(&c.requirements) && !has_impossible_level(&c.display_requirements)
+    let mut impossible_ranching_categories = HashSet::new();
+    catalog.ranching_categories.retain(|id, c| {
+        let keep = !has_impossible_level(&c.requirements)
+            && !has_impossible_level(&c.display_requirements);
+        if !keep {
+            impossible_ranching_categories.insert(id.clone());
+        }
+        keep
+    });
+    let mut impossible_herblore_potion_groups = HashSet::new();
+    catalog.herblore_potion_groups.retain(|id, g| {
+        let keep = !has_impossible_level(&g.requirements)
+            && !has_impossible_level(&g.display_requirements)
+            && !g
+                .category
+                .as_ref()
+                .is_some_and(|cat| impossible_recipe_categories.contains(cat));
+        if !keep {
+            impossible_herblore_potion_groups.insert(id.clone());
+        }
+        keep
     });
     for item in catalog.items.values_mut() {
         if item
@@ -207,6 +258,15 @@ pub fn apply_tier1_availability_gate(
         .pet_xp_triggers
         .retain(|id, _| catalog.pets.contains_key(id));
 
+    let mut impossible_mg_categories = HashSet::new();
+    catalog.mastery_guild_categories.retain(|id, c| {
+        let keep = !has_impossible_level(&c.requirements)
+            && !has_impossible_level(&c.display_requirements);
+        if !keep {
+            impossible_mg_categories.insert(id.clone());
+        }
+        keep
+    });
     let mg_cats_ec = ec_union_field("MasteryGuildCategories");
     retain_by_ec(
         &mut catalog.mastery_guild_categories,
@@ -238,7 +298,7 @@ pub fn apply_tier1_availability_gate(
         &mut catalog.mastery_guild_tasks,
         &mg_tasks_ec,
         !mg_tasks_ec.is_empty(),
-        |_, _| true,
+        |_, t| !impossible_mg_categories.contains(&t.category),
     );
 
     catalog
@@ -253,7 +313,16 @@ pub fn apply_tier1_availability_gate(
         &wc_ec,
         wc_present,
         |_, r| {
-            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+            !has_impossible_level(&r.requirements)
+                && !has_impossible_level(&r.display_requirements)
+                && !r
+                    .category
+                    .as_ref()
+                    .is_some_and(|c| impossible_wc_categories.contains(c))
+                && !r
+                    .subcategory
+                    .as_ref()
+                    .is_some_and(|s| impossible_recipe_subcategories.contains(s))
         },
     );
     let mut wc_cats_ec = ec_set("MelvorBase:Woodcutting", "Categories");
@@ -287,7 +356,16 @@ pub fn apply_tier1_availability_gate(
         &mining_ec,
         mining_present,
         |_, r| {
-            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+            !has_impossible_level(&r.requirements)
+                && !has_impossible_level(&r.display_requirements)
+                && !r
+                    .category
+                    .as_ref()
+                    .is_some_and(|c| impossible_mining_categories.contains(c))
+                && !r
+                    .subcategory
+                    .as_ref()
+                    .is_some_and(|s| impossible_recipe_subcategories.contains(s))
         },
     );
     let mut mining_cats_ec = ec_set("MelvorBase:Mining", "Categories");
@@ -326,6 +404,10 @@ pub fn apply_tier1_availability_gate(
             (!had_fishing_locations || live_fishing_locs.contains(&r.location))
                 && !has_impossible_level(&r.requirements)
                 && !has_impossible_level(&r.display_requirements)
+                && !r
+                    .subcategory
+                    .as_ref()
+                    .is_some_and(|s| impossible_recipe_subcategories.contains(s))
         },
     );
 
@@ -348,7 +430,16 @@ pub fn apply_tier1_availability_gate(
         &artisan_ec,
         artisan_entity_present,
         |_, r| {
-            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+            !has_impossible_level(&r.requirements)
+                && !has_impossible_level(&r.display_requirements)
+                && !r
+                    .category
+                    .as_ref()
+                    .is_some_and(|c| impossible_recipe_categories.contains(c))
+                && !r
+                    .subcategory
+                    .as_ref()
+                    .is_some_and(|s| impossible_recipe_subcategories.contains(s))
         },
     );
 
@@ -358,7 +449,16 @@ pub fn apply_tier1_availability_gate(
         &cooking_ec,
         entity_config.contains_key("MelvorBase:Cooking"),
         |_, r| {
-            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+            !has_impossible_level(&r.requirements)
+                && !has_impossible_level(&r.display_requirements)
+                && !r
+                    .category
+                    .as_ref()
+                    .is_some_and(|c| impossible_recipe_categories.contains(c))
+                && !r
+                    .subcategory
+                    .as_ref()
+                    .is_some_and(|s| impossible_recipe_subcategories.contains(s))
         },
     );
 
@@ -368,7 +468,20 @@ pub fn apply_tier1_availability_gate(
         &herblore_ec,
         entity_config.contains_key("MelvorBase:Herblore"),
         |_, r| {
-            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+            !has_impossible_level(&r.requirements)
+                && !has_impossible_level(&r.display_requirements)
+                && !r
+                    .potion_group
+                    .as_ref()
+                    .is_some_and(|g| impossible_herblore_potion_groups.contains(g))
+                && !r
+                    .category
+                    .as_ref()
+                    .is_some_and(|c| impossible_recipe_categories.contains(c))
+                && !r
+                    .subcategory
+                    .as_ref()
+                    .is_some_and(|s| impossible_recipe_subcategories.contains(s))
         },
     );
     let mut herb_groups_ec = ec_set("MelvorBase:Herblore", "PotionGroups");
@@ -384,7 +497,12 @@ pub fn apply_tier1_availability_gate(
         &herb_groups_ec,
         herb_groups_present,
         |_, g| {
-            !has_impossible_level(&g.requirements) && !has_impossible_level(&g.display_requirements)
+            !has_impossible_level(&g.requirements)
+                && !has_impossible_level(&g.display_requirements)
+                && !g
+                    .category
+                    .as_ref()
+                    .is_some_and(|c| impossible_recipe_categories.contains(c))
         },
     );
 
@@ -394,7 +512,16 @@ pub fn apply_tier1_availability_gate(
         &fm_ec,
         entity_config.contains_key("MelvorBase:Firemaking"),
         |_, r| {
-            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+            !has_impossible_level(&r.requirements)
+                && !has_impossible_level(&r.display_requirements)
+                && !r
+                    .category
+                    .as_ref()
+                    .is_some_and(|c| impossible_recipe_categories.contains(c))
+                && !r
+                    .subcategory
+                    .as_ref()
+                    .is_some_and(|s| impossible_recipe_subcategories.contains(s))
         },
     );
     let fm_events_ec = ec_set("MelvorBase:Firemaking", "Events");
@@ -402,7 +529,13 @@ pub fn apply_tier1_availability_gate(
         &mut catalog.firemaking_events,
         &fm_events_ec,
         entity_config.contains_key("MelvorBase:Firemaking") && !fm_events_ec.is_empty(),
-        |_, e| !has_impossible_level(&e.requirements),
+        |_, e| {
+            !has_impossible_level(&e.requirements)
+                && !e
+                    .category
+                    .as_ref()
+                    .is_some_and(|c| impossible_recipe_categories.contains(c))
+        },
     );
 
     let reward_modes_ec = ec_union_field("RewardModes");
@@ -594,6 +727,10 @@ pub fn apply_tier1_availability_gate(
             !has_impossible_level(&c.requirements)
                 && !has_impossible_level(&c.secondary_requirements)
                 && !has_impossible_level(&c.display_requirements)
+                && !c
+                    .category
+                    .as_ref()
+                    .is_some_and(|cat| impossible_recipe_categories.contains(cat))
         },
     );
     catalog
@@ -749,7 +886,12 @@ pub fn apply_tier1_availability_gate(
         &mill_recipes_ec,
         farming_present && !mill_recipes_ec.is_empty(),
         |_, r| {
-            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+            !has_impossible_level(&r.requirements)
+                && !has_impossible_level(&r.display_requirements)
+                && !r
+                    .category
+                    .as_ref()
+                    .is_some_and(|c| impossible_mill_categories.contains(c))
         },
     );
     let mut mill_cats_ec = ec_set("MelvorBase:Farming", "MillCategories");
@@ -780,7 +922,12 @@ pub fn apply_tier1_availability_gate(
         },
     );
     catalog.ranching_enclosures.retain(|_, e| {
-        !has_impossible_level(&e.requirements) && !has_impossible_level(&e.display_requirements)
+        !has_impossible_level(&e.requirements)
+            && !has_impossible_level(&e.display_requirements)
+            && !e
+                .category
+                .as_ref()
+                .is_some_and(|c| impossible_ranching_categories.contains(c))
     });
     if ranch_present {
         let base_enclosures = ec_set("MelvorBase:Ranching", "Enclosures");
@@ -819,7 +966,12 @@ pub fn apply_tier1_availability_gate(
         &ranch_animals_ec,
         ranch_present,
         |_, a| {
-            !has_impossible_level(&a.requirements) && !has_impossible_level(&a.display_requirements)
+            !has_impossible_level(&a.requirements)
+                && !has_impossible_level(&a.display_requirements)
+                && !a
+                    .category
+                    .as_ref()
+                    .is_some_and(|c| impossible_ranching_categories.contains(c))
         },
     );
     catalog
@@ -1057,7 +1209,9 @@ pub fn apply_tier1_availability_gate(
     }
     for r in catalog.fishing_recipes.values() {
         let mut prods = Vec::new();
-        if let Some(junk) = &r.junk_item {
+        if let Some(junk) = &r.junk_item
+            && r.fish_chance < 1.0
+        {
             prods.push(junk.clone());
         }
         prods.extend(r.random_products.iter().map(|p| p.item_id.clone()));
@@ -1125,7 +1279,7 @@ pub fn apply_tier1_availability_gate(
             .iter()
             .map(|i| i.item_id.clone())
             .collect();
-        let prods = r.products.iter().map(|p| p.item_id.clone()).collect();
+        let prods = r.possible_products().map(|p| p.item_id.clone()).collect();
         rules.push((reqs, prods));
     }
     for r in catalog.cooking_recipes.values() {

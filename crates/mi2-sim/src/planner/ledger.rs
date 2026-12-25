@@ -574,6 +574,15 @@ impl Ledger {
     }
 
     pub fn new(mut profile: PlayerProfile, schedule: AfkSchedule) -> Self {
+        if profile.owned_pool.currencies.contains_key(GOLD)
+            && let Some(gp) = profile.owned_pool.currencies.remove("MelvorBase:GP")
+        {
+            *profile
+                .owned_pool
+                .currencies
+                .entry(GOLD.into())
+                .or_default() += gp;
+        }
         for (id, &quantity) in &profile.owned_pool.consumable_quantities {
             profile
                 .owned_pool
@@ -1355,8 +1364,7 @@ fn resolve_currency_keys(profile: &PlayerProfile, currencies: &mut Stock) {
     if gold_key != GOLD {
         let amount = currencies.remove(GOLD).unwrap_or(0);
         add_quantity(currencies, gold_key, amount);
-    } else if currency_balance_key(profile, gp) != gp {
-        let amount = currencies.remove(gp).unwrap_or(0);
+    } else if let Some(amount) = currencies.remove(gp) {
         add_quantity(currencies, GOLD, amount);
     }
 }

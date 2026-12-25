@@ -7,10 +7,13 @@
 //! - Fastest total wall-clock campaign
 //! - Fewer-Switches / AFK-friendly comparison campaign
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::time::Instant;
 
+use mi2_data::GameCatalog;
 use mi2_data::profile::PlayerProfile;
+use mi2_data::requirements::{Requirement, RequirementKind};
 
 use super::lp::{LpOverlay, LpSolution, solve_macro_lp};
 use super::matrix::{ActivityKind, ActivityMatrix, build_activity_matrix_for_skills};
@@ -449,7 +452,7 @@ where
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     });
                 },
-            );
+            )?;
             cached_candidates = Some(fresh.clone());
             fresh
         };
@@ -497,6 +500,9 @@ where
             shortlist_cap,
             token,
         );
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled);
+        }
         if screened.is_empty() {
             break;
         }
@@ -688,34 +694,198 @@ fn build_fewer_switches_variant(fastest: &CampaignState) -> Option<CampaignState
 }
 
 /// Causally order active allocations using topological dependency sorting:
-/// producers (gathering/mining/woodcutting/fishing/thieving) before consumers
-/// (smithing/runecrafting/cooking/fletching/herblore/crafting/combat),
-/// and lower epochs before higher epochs.
+/// producers (including Herblore potion supply) before consumers, cross-skill
+/// level unlock gates before dependent skills, and lower epochs before higher epochs.
+#[cfg(test)]
 pub fn order_active_allocations(matrix: &ActivityMatrix, sol: &LpSolution) -> Vec<(usize, f64)> {
-    let mut items: Vec<(usize, f64)> = sol
+    order_active_allocations_inner(None, matrix, sol)
+}
+
+/// Catalog-aware causal ordering of active allocations that inspects live cross-skill
+/// level unlock gates on skills, recipes, courses, constellations, and combat targets.
+pub(crate) fn order_active_allocations_with_catalog(
+    catalog: &GameCatalog,
+    matrix: &ActivityMatrix,
+    sol: &LpSolution,
+) -> Vec<(usize, f64)> {
+    order_active_allocations_inner(Some(catalog), matrix, sol)
+}
+
+fn collect_column_cross_skill_prereqs(
+    catalog: Option<&GameCatalog>,
+    col: &super::matrix::ActivityColumn,
+) -> BTreeMap<String, u32> {
+    let mut prereqs: BTreeMap<String, u32> = BTreeMap::new();
+    let own_sid = col.primary_skill_id.as_deref().unwrap_or("");
+    let mut record = |reqs: &[Requirement]| {
+        for r in reqs {
+            if let RequirementKind::Level { skill_id, level } = &r.kind
+                && skill_id != own_sid
+            {
+                let e = prereqs.entry(skill_id.clone()).or_default();
+                *e = (*e).max(*level);
+            }
+        }
+    };
+
+    if let Some(cat) = catalog {
+        if let Some(sk) = cat.skills.get(own_sid) {
+            record(&sk.requirements);
+        }
+        match &col.action {
+            super::matrix::ColumnAction::Skill { target, .. } => {
+                use crate::skills::SkillActionTarget;
+                if let Some(sk) = cat.skills.get(target.skill_id()) {
+                    record(&sk.requirements);
+                }
+                match target {
+                    SkillActionTarget::Woodcutting { recipe_id } => {
+                        if let Some(r) = cat.woodcutting_recipes.get(recipe_id) {
+                            record(&cat.effective_woodcutting_recipe_requirements(r));
+                        }
+                    }
+                    SkillActionTarget::Mining { recipe_id } => {
+                        if let Some(r) = cat.mining_recipes.get(recipe_id) {
+                            record(&cat.effective_mining_recipe_requirements(r));
+                        }
+                    }
+                    SkillActionTarget::Fishing { recipe_id, .. } => {
+                        if let Some(r) = cat.fishing_recipes.get(recipe_id) {
+                            record(&cat.effective_fishing_recipe_requirements(r));
+                        }
+                    }
+                    SkillActionTarget::Artisan { recipe_id, .. } => {
+                        if let Some(r) = cat.artisan_recipes.get(recipe_id) {
+                            record(&cat.effective_artisan_recipe_requirements(r));
+                        }
+                    }
+                    SkillActionTarget::Cooking { recipe_id } => {
+                        if let Some(r) = cat.cooking_recipes.get(recipe_id) {
+                            record(&cat.effective_cooking_recipe_requirements(r));
+                        }
+                    }
+                    SkillActionTarget::Herblore { recipe_id } => {
+                        if let Some(r) = cat.herblore_recipes.get(recipe_id) {
+                            record(&cat.effective_herblore_recipe_requirements(r));
+                        }
+                    }
+                    SkillActionTarget::Firemaking { recipe_id } => {
+                        if let Some(r) = cat.firemaking_recipes.get(recipe_id) {
+                            record(&cat.effective_firemaking_recipe_requirements(r));
+                        }
+                    }
+                    SkillActionTarget::Hunting { animal_id } => {
+                        if let Some(a) = cat.hunting_animals.get(animal_id) {
+                            record(&cat.effective_hunting_animal_requirements(a));
+                        }
+                    }
+                    SkillActionTarget::Agility { course_id, .. } => {
+                        if let Some(c) = cat.agility_courses.get(course_id) {
+                            record(&cat.effective_agility_course_requirements(c));
+                        }
+                    }
+                    SkillActionTarget::Thieving { recipe_id } => {
+                        if let Some(r) = cat.thieving_recipes.get(recipe_id) {
+                            record(&cat.effective_thieving_recipe_requirements(r));
+                        }
+                    }
+                    SkillActionTarget::Astrology { constellation_id } => {
+                        if let Some(c) = cat.astrology_constellations.get(constellation_id) {
+                            record(&cat.effective_astrology_constellation_requirements(c));
+                        }
+                    }
+                }
+            }
+            super::matrix::ColumnAction::Combat { target, .. } => {
+                use crate::combat::CombatTarget;
+                match target {
+                    CombatTarget::Enemy(eid) => {
+                        if let Some(en) = cat.enemies.get(eid) {
+                            record(&cat.effective_enemy_requirements(en));
+                        }
+                    }
+                    CombatTarget::EnemyInArea { enemy_id, area_id } => {
+                        if let Some(en) = cat.enemies.get(enemy_id) {
+                            record(&cat.effective_enemy_requirements(en));
+                        }
+                        if let Some(area) = cat.combat_areas.get(area_id) {
+                            record(&cat.effective_combat_area_requirements(area));
+                        }
+                    }
+                    CombatTarget::Dungeon(did) => {
+                        if let Some(d) = cat.dungeons.get(did) {
+                            record(&cat.effective_dungeon_requirements(d));
+                        }
+                    }
+                    CombatTarget::SlayerMaster(mid) => {
+                        if let Some(m) = cat.slayer_masters.get(mid) {
+                            record(&m.unlock_requirements);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else {
+        // Built-in fallback for Melvor Base skill-level unlock gates when called without a catalog.
+        match own_sid {
+            "MelvorBase:Thieving" => {
+                prereqs.insert("MelvorBase:Cooking".into(), 10);
+            }
+            "MelvorBase:Agility" => {
+                prereqs.insert("MelvorBase:Cooking".into(), 15);
+            }
+            "MelvorBase:Astrology" => {
+                prereqs.insert("MelvorBase:Woodcutting".into(), 8);
+                prereqs.insert("MelvorBase:Farming".into(), 5);
+            }
+            _ => {}
+        }
+    }
+
+    prereqs
+}
+
+fn order_active_allocations_inner(
+    catalog: Option<&GameCatalog>,
+    matrix: &ActivityMatrix,
+    sol: &LpSolution,
+) -> Vec<(usize, f64)> {
+    let items: Vec<(usize, f64)> = sol
         .column_allocations
         .iter()
         .copied()
         .filter(|&(idx, h)| matches!(matrix.columns[idx].kind, ActivityKind::Active) && h > 1e-4)
         .collect();
+    if items.len() <= 1 {
+        return items;
+    }
 
-    // Compute which items are produced by active columns so producers come before consumers.
+    // Track items produced and consumed among active allocations so supply producers
+    // (including Herblore potion brewing!) are ordered before their downstream consumers.
     let mut active_produced: BTreeSet<String> = BTreeSet::new();
+    let mut active_consumed: BTreeSet<String> = BTreeSet::new();
     for &(idx, _) in &items {
-        for (iid, &r) in &matrix.columns[idx].outputs_per_unit {
+        let col = &matrix.columns[idx];
+        for (iid, &r) in &col.outputs_per_unit {
             if r > 0.0 {
                 active_produced.insert(iid.clone());
             }
         }
+        for (iid, &r) in &col.inputs_per_unit {
+            if r > 0.0 {
+                active_consumed.insert(iid.clone());
+            }
+        }
     }
 
-    // Causal 5-tier macro ordering:
+    // Causal 5-tier macro priority key (used as Kahn tie-breaker and cycle-breaker):
     // Tier 0: Pure gatherers (Mining, Woodcutting, Fishing, Astrology, Agility — no active inputs).
     // Tier 1: Core supply producers & refiners (Cooking food, Smithing bars, Crafting traps,
-    //         Fletching ammo, Runecrafting runes) that feed downstream steps.
+    //         Fletching ammo, Runecrafting runes, Herblore potions consumed by other steps).
     // Tier 2: Thieving & Hunting (consume food/traps from Tier 1, produce hides/seeds/bones).
-    // Tier 3: Combat & Slayer (consume food/ammo/runes/bones from Tiers 1-2, loot drops/bones).
-    // Tier 4: Pure end-consumers (Firemaking, Beastcrafting, Herblore, remaining Artisan XP).
+    // Tier 3: Combat & Slayer (consume food/ammo/runes/potions/bones from Tiers 1-2).
+    // Tier 4: Pure end-consumers (Firemaking, Beastcrafting/Herblore when not feeding consumers).
     let tier_of = |idx: usize| -> (u8, u8) {
         let col = &matrix.columns[idx];
         let sid = col.primary_skill_id.as_deref().unwrap_or("");
@@ -732,8 +902,6 @@ pub fn order_active_allocations(matrix: &ActivityMatrix, sol: &LpSolution) -> Ve
                     | "MelvorBase:Slayer"
             );
         if is_combat {
-            // Put non-Prayer melee/ranged/magic/slayer before dedicated Prayer if both exist,
-            // so bone drops and combat levels build up naturally.
             let sub = if sid == "MelvorBase:Prayer" { 1 } else { 0 };
             return (3, sub);
         }
@@ -744,33 +912,354 @@ pub fn order_active_allocations(matrix: &ActivityMatrix, sol: &LpSolution) -> Ve
             .inputs_per_unit
             .keys()
             .any(|k| active_produced.contains(k));
-        let produces_consumed = col
-            .outputs_per_unit
-            .keys()
-            .any(|k| sol.consumed_items.get(k).copied().unwrap_or(0.0) > 1.0);
+        let produces_consumed = col.outputs_per_unit.iter().any(|(k, &r)| {
+            r > 0.0
+                && (active_consumed.contains(k)
+                    || sol.consumed_items.get(k).copied().unwrap_or(0.0) > 1.0)
+        });
         if !consumes_active {
             (0, if produces_consumed { 0 } else { 1 })
-        } else if produces_consumed
-            && !matches!(sid, "MelvorBase:Beastcrafting" | "MelvorBase:Herblore")
-        {
+        } else if produces_consumed {
             (1, 0)
         } else {
-            (4, if produces_consumed { 0 } else { 1 })
+            (4, 1)
         }
     };
 
-    items.sort_by(|&(a, _), &(b, _)| {
-        let ca = &matrix.columns[a];
-        let cb = &matrix.columns[b];
-        let (ga, sa) = tier_of(a);
-        let (gb, sb) = tier_of(b);
-        ga.cmp(&gb)
-            .then_with(|| ca.epoch_idx.cmp(&cb.epoch_idx))
-            .then_with(|| ca.min_level_required.cmp(&cb.min_level_required))
-            .then_with(|| sa.cmp(&sb))
-            .then_with(|| ca.primary_skill_id.cmp(&cb.primary_skill_id))
-            .then_with(|| ca.id.cmp(&cb.id))
-    });
+    let n = items.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut edge_set: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut in_deg: Vec<usize> = vec![0; n];
+    let mut add_edge = |u: usize, v: usize| {
+        if u != v && edge_set.insert((u, v)) {
+            adj[u].push(v);
+            in_deg[v] += 1;
+        }
+    };
 
-    items
+    // 1. Same-skill epoch / level progression edges.
+    for a in 0..n {
+        let ca = &matrix.columns[items[a].0];
+        let Some(sa) = ca.primary_skill_id.as_deref() else {
+            continue;
+        };
+        for b in 0..n {
+            if a == b {
+                continue;
+            }
+            let cb = &matrix.columns[items[b].0];
+            if cb.primary_skill_id.as_deref() == Some(sa)
+                && (ca.epoch_idx, ca.min_level_required) < (cb.epoch_idx, cb.min_level_required)
+            {
+                add_edge(a, b);
+            }
+        }
+    }
+
+    // 2. Item producer -> consumer causal supply edges (e.g., Herblore potions -> Combat/Skilling,
+    //    Fishing -> Cooking -> Thieving/Combat, Mining -> Smithing -> Fletching).
+    for v in 0..n {
+        let cv = &matrix.columns[items[v].0];
+        for (iid, &in_rate) in &cv.inputs_per_unit {
+            if in_rate <= 0.0 {
+                continue;
+            }
+            for u in 0..n {
+                if u == v {
+                    continue;
+                }
+                let cu = &matrix.columns[items[u].0];
+                if cu.outputs_per_unit.get(iid).copied().unwrap_or(0.0) > 0.0
+                    && (cu.primary_skill_id != cv.primary_skill_id || cu.epoch_idx <= cv.epoch_idx)
+                {
+                    add_edge(u, v);
+                }
+            }
+        }
+    }
+
+    // 3. Cross-skill level unlock gate edges (e.g., Cooking Lv 15 -> Agility,
+    //    Woodcutting Lv 8 -> Astrology, Cooking Lv 10 -> Thieving).
+    for v in 0..n {
+        let cv = &matrix.columns[items[v].0];
+        let prereqs = collect_column_cross_skill_prereqs(catalog, cv);
+        for (req_sid, req_lvl) in prereqs {
+            if matrix.starting_levels.get(&req_sid).copied().unwrap_or(0) >= req_lvl {
+                continue;
+            }
+            let mut matched_below_gate = false;
+            for u in 0..n {
+                let cu = &matrix.columns[items[u].0];
+                if cu.primary_skill_id.as_deref() == Some(req_sid.as_str())
+                    && cu.min_level_required < req_lvl
+                {
+                    add_edge(u, v);
+                    matched_below_gate = true;
+                }
+            }
+            if !matched_below_gate {
+                for u in 0..n {
+                    let cu = &matrix.columns[items[u].0];
+                    if cu.primary_skill_id.as_deref() == Some(req_sid.as_str()) {
+                        add_edge(u, v);
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority key for deterministic Kahn scheduling and cycle-breaking.
+    let key_of = |i: usize| {
+        let col = &matrix.columns[items[i].0];
+        let (g, s) = tier_of(items[i].0);
+        (
+            g,
+            col.epoch_idx,
+            col.min_level_required,
+            s,
+            col.primary_skill_id.as_deref().unwrap_or(""),
+            col.id.as_str(),
+            i,
+        )
+    };
+
+    let mut ready = BinaryHeap::new();
+    for (i, &deg) in in_deg.iter().enumerate().take(n) {
+        if deg == 0 {
+            ready.push(Reverse((key_of(i), i)));
+        }
+    }
+    let mut visited = vec![false; n];
+    let mut ordered = Vec::with_capacity(n);
+    while ordered.len() < n {
+        let next = if let Some(Reverse((_, u))) = ready.pop() {
+            if visited[u] {
+                continue;
+            }
+            u
+        } else {
+            // Break any mutual dependency cycle deterministically by lowest macro priority key.
+            let Some(u) = (0..n).filter(|&i| !visited[i]).min_by_key(|&i| key_of(i)) else {
+                break;
+            };
+            u
+        };
+        visited[next] = true;
+        ordered.push(items[next]);
+        for &w in &adj[next] {
+            if !visited[w] {
+                in_deg[w] = in_deg[w].saturating_sub(1);
+                if in_deg[w] == 0 {
+                    ready.push(Reverse((key_of(w), w)));
+                }
+            }
+        }
+    }
+
+    ordered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::guide::matrix::{ActivityColumn, ColumnAction};
+    use crate::skills::SkillActionTarget;
+    use mi2_data::Skill;
+
+    #[test]
+    fn order_active_allocations_respects_cross_skill_gates_and_herblore_supply() {
+        let mut matrix = ActivityMatrix::default();
+        matrix
+            .starting_levels
+            .insert("MelvorBase:Cooking".into(), 1);
+        matrix
+            .starting_levels
+            .insert("MelvorBase:Woodcutting".into(), 1);
+        matrix
+            .starting_levels
+            .insert("MelvorBase:Agility".into(), 1);
+        matrix
+            .starting_levels
+            .insert("MelvorBase:Astrology".into(), 1);
+        matrix
+            .starting_levels
+            .insert("MelvorBase:Herblore".into(), 1);
+        matrix.starting_levels.insert("MelvorBase:Attack".into(), 1);
+
+        // 0: Agility (requires Cooking Lv 15, consumes no items)
+        matrix.columns.push(ActivityColumn {
+            id: "agil".into(),
+            label: "Agility".into(),
+            primary_skill_id: Some("MelvorBase:Agility".into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Active,
+            ..Default::default()
+        });
+        // 1: Astrology (requires Woodcutting Lv 8, alphabetically before Woodcutting!)
+        matrix.columns.push(ActivityColumn {
+            id: "astro".into(),
+            label: "Astrology".into(),
+            primary_skill_id: Some("MelvorBase:Astrology".into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Active,
+            ..Default::default()
+        });
+        // 2: Woodcutting (produces logs)
+        matrix.columns.push(ActivityColumn {
+            id: "wc".into(),
+            label: "Woodcutting".into(),
+            primary_skill_id: Some("MelvorBase:Woodcutting".into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Active,
+            outputs_per_unit: BTreeMap::from([("MelvorBase:NormalLogs".into(), 100.0)]),
+            ..Default::default()
+        });
+        // 3: Fishing (produces raw fish)
+        matrix.columns.push(ActivityColumn {
+            id: "fish".into(),
+            label: "Fishing".into(),
+            primary_skill_id: Some("MelvorBase:Fishing".into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Active,
+            outputs_per_unit: BTreeMap::from([("MelvorBase:RawShrimp".into(), 100.0)]),
+            ..Default::default()
+        });
+        // 4: Cooking (consumes raw fish, unlocks Agility Lv 15)
+        matrix.columns.push(ActivityColumn {
+            id: "cook".into(),
+            label: "Cooking".into(),
+            primary_skill_id: Some("MelvorBase:Cooking".into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Active,
+            inputs_per_unit: BTreeMap::from([("MelvorBase:RawShrimp".into(), 80.0)]),
+            outputs_per_unit: BTreeMap::from([("MelvorBase:Shrimp".into(), 80.0)]),
+            ..Default::default()
+        });
+        // 5: Herblore (brews MeleePotion consumed by Combat)
+        matrix.columns.push(ActivityColumn {
+            id: "herb".into(),
+            label: "Herblore".into(),
+            primary_skill_id: Some("MelvorBase:Herblore".into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Active,
+            inputs_per_unit: BTreeMap::from([("MelvorBase:NormalLogs".into(), 10.0)]),
+            outputs_per_unit: BTreeMap::from([("MelvorBase:MeleePotion".into(), 50.0)]),
+            ..Default::default()
+        });
+        // 6: Combat (consumes Shrimp and MeleePotion)
+        matrix.columns.push(ActivityColumn {
+            id: "combat".into(),
+            label: "Attack".into(),
+            primary_skill_id: Some("MelvorBase:Attack".into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Active,
+            inputs_per_unit: BTreeMap::from([
+                ("MelvorBase:Shrimp".into(), 20.0),
+                ("MelvorBase:MeleePotion".into(), 10.0),
+            ]),
+            ..Default::default()
+        });
+
+        let mut sol = LpSolution::default();
+        for idx in 0..matrix.columns.len() {
+            sol.column_allocations.push((idx, 2.0));
+        }
+        sol.consumed_items
+            .insert("MelvorBase:RawShrimp".into(), 160.0);
+        sol.consumed_items.insert("MelvorBase:Shrimp".into(), 40.0);
+        sol.consumed_items
+            .insert("MelvorBase:MeleePotion".into(), 20.0);
+        sol.consumed_items
+            .insert("MelvorBase:NormalLogs".into(), 20.0);
+
+        let ordered = order_active_allocations(&matrix, &sol);
+        let pos = |id: &str| {
+            ordered
+                .iter()
+                .position(|&(idx, _)| matrix.columns[idx].id == id)
+                .expect("column present")
+        };
+
+        assert!(pos("fish") < pos("cook"), "Fishing must precede Cooking");
+        assert!(
+            pos("cook") < pos("agil"),
+            "Cooking (gate) must precede Agility"
+        );
+        assert!(
+            pos("wc") < pos("astro"),
+            "Woodcutting (gate) must precede Astrology"
+        );
+        assert!(
+            pos("wc") < pos("herb"),
+            "Herblore ingredient producer must precede Herblore"
+        );
+        assert!(
+            pos("herb") < pos("combat"),
+            "Herblore potion supply must precede Combat consumer"
+        );
+
+        // Catalog-driven custom cross-skill gate (e.g., Smithing Lv 20 unlocks Mining column).
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Mining".into(),
+            Skill {
+                id: "MelvorBase:Mining".into(),
+                display_name: "Mining".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::Level {
+                        skill_id: "MelvorBase:Smithing".into(),
+                        level: 20,
+                    },
+                }],
+            },
+        );
+        let mut custom_matrix = ActivityMatrix::default();
+        custom_matrix
+            .starting_levels
+            .insert("MelvorBase:Smithing".into(), 1);
+        custom_matrix.columns.push(ActivityColumn {
+            id: "mine".into(),
+            label: "Mine".into(),
+            primary_skill_id: Some("MelvorBase:Mining".into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Active,
+            action: ColumnAction::Skill {
+                target: SkillActionTarget::Mining {
+                    recipe_id: "r".into(),
+                },
+                loadout: Default::default(),
+                variant_label: String::new(),
+            },
+            ..Default::default()
+        });
+        custom_matrix.columns.push(ActivityColumn {
+            id: "smith".into(),
+            label: "Smith".into(),
+            primary_skill_id: Some("MelvorBase:Smithing".into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Active,
+            ..Default::default()
+        });
+        let custom_sol = LpSolution {
+            column_allocations: vec![(0, 1.0), (1, 1.0)],
+            ..Default::default()
+        };
+        let ordered_cat =
+            order_active_allocations_with_catalog(&catalog, &custom_matrix, &custom_sol);
+        assert_eq!(custom_matrix.columns[ordered_cat[0].0].id, "smith");
+        assert_eq!(custom_matrix.columns[ordered_cat[1].0].id, "mine");
+    }
 }

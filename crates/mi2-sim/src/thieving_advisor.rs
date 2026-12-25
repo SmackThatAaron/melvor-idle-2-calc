@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
-use mi2_data::profile::{PlayerProfile, SkillLoadout};
+use mi2_data::profile::{PlayerProfile, SkillLoadout, TimeWeatherConfig};
 use mi2_data::requirements::evaluate_requirements;
-use mi2_data::{ComponentModifier, GameCatalog, ThievingRecipe};
+use mi2_data::{ComponentModifier, GameCatalog, ThievingRecipe, TypedData};
 use serde::{Deserialize, Serialize};
 
 use crate::stats::{
@@ -58,7 +58,243 @@ pub struct ThievingSafetyAdvisory {
     pub suggestions: Vec<ThievingStealthSuggestion>,
 }
 
+fn matches_thieving_id(
+    id: &str,
+    recipe: &ThievingRecipe,
+    allow_template_placeholder: bool,
+) -> bool {
+    id == recipe.id
+        || id == recipe.category
+        || recipe.recipe_type.as_deref() == Some(id)
+        || id == "MelvorBase:Thieving"
+        || (allow_template_placeholder && id == "Placeholder:Placeholder")
+}
+
+fn thieving_context_matches(
+    val: &serde_json::Value,
+    recipe: &ThievingRecipe,
+    allow_template_placeholder: bool,
+    allow_wrapper_keys: bool,
+) -> bool {
+    match val {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(id) => {
+            matches_thieving_id(id, recipe, allow_template_placeholder)
+        }
+        serde_json::Value::Object(map) => map.iter().all(|(k, v)| match k.as_str() {
+            "Type" if allow_wrapper_keys => true,
+            "Data" if allow_wrapper_keys => {
+                thieving_context_matches(v, recipe, allow_template_placeholder, false)
+            }
+            "Component" => {
+                v.is_null()
+                    || v.as_object().is_some_and(|c| {
+                        c.get("Entity").is_none_or(|ev| {
+                            ev.is_null()
+                                || ev.as_str().is_some_and(|e| {
+                                    e == "MelvorBase:Thieving"
+                                        || (allow_template_placeholder
+                                            && e == "Placeholder:Placeholder")
+                                })
+                        })
+                    })
+            }
+            _ => {
+                v.is_null()
+                    || v.as_str().is_some_and(|id| {
+                        matches_thieving_id(id, recipe, allow_template_placeholder)
+                    })
+            }
+        }),
+        _ => false,
+    }
+}
+
+fn day_segment_weight(catalog: &GameCatalog, seg_id: &str) -> f64 {
+    const SECONDS_PER_DAY: f64 = 86_400.0;
+    let mut segments: Vec<(&str, i64)> = catalog
+        .day_segments
+        .values()
+        .map(|s| (s.id.as_str(), s.start_time))
+        .collect();
+    if segments.is_empty() {
+        return match seg_id {
+            "MelvorBase:Day" => 28_800.0 / SECONDS_PER_DAY,
+            "MelvorBase:Sunset" => 14_400.0 / SECONDS_PER_DAY,
+            "MelvorBase:Night" => 43_200.0 / SECONDS_PER_DAY,
+            _ => 0.0,
+        };
+    }
+    segments.sort_by_key(|&(_, start)| start);
+    let n = segments.len();
+    for i in 0..n {
+        let (id, start) = segments[i];
+        if id == seg_id {
+            let duration = if i + 1 < n {
+                (segments[i + 1].1 - start).max(0) as f64
+            } else {
+                ((SECONDS_PER_DAY as i64 - start) + segments[0].1).max(0) as f64
+            };
+            return duration / SECONDS_PER_DAY;
+        }
+    }
+    0.0
+}
+
+fn weather_weight(catalog: &GameCatalog, weather_id: &str) -> f64 {
+    if catalog.weather_types.is_empty() {
+        return match weather_id {
+            "MelvorBase:Clear" => 0.9,
+            "MelvorBase:Rain" => 0.1,
+            _ => 0.0,
+        };
+    }
+    let total: f64 = catalog
+        .weather_types
+        .values()
+        .map(|w| w.weight.max(0.0))
+        .sum();
+    if total <= 0.0 {
+        return 0.0;
+    }
+    catalog
+        .weather_types
+        .get(weather_id)
+        .map_or(0.0, |w| w.weight.max(0.0) / total)
+}
+
+fn evaluate_thieving_condition(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    cond: Option<&TypedData>,
+) -> f64 {
+    let Some(cond) = cond else {
+        return 1.0;
+    };
+    let data = &cond.data;
+    match cond.kind.as_str() {
+        "MelvorBase:DaySegment" => {
+            let Some(seg_id) = data
+                .get("DaySegment")
+                .or_else(|| data.get("Segment"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                return 0.0;
+            };
+            match &profile.time_weather {
+                TimeWeatherConfig::Pinned {
+                    day_segment: Some(pinned),
+                    ..
+                } => {
+                    if pinned == seg_id {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                TimeWeatherConfig::AverageFullCycle
+                | TimeWeatherConfig::Pinned {
+                    day_segment: None, ..
+                } => day_segment_weight(catalog, seg_id),
+            }
+        }
+        "MelvorBase:Weather" => {
+            let Some(w_id) = data
+                .get("Weather")
+                .or_else(|| data.get("WeatherType"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                return 0.0;
+            };
+            match &profile.time_weather {
+                TimeWeatherConfig::Pinned {
+                    weather_type: Some(pinned),
+                    ..
+                } => {
+                    if pinned == w_id {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                TimeWeatherConfig::AverageFullCycle
+                | TimeWeatherConfig::Pinned {
+                    weather_type: None, ..
+                } => weather_weight(catalog, w_id),
+            }
+        }
+        "MelvorBase:EquipmentSlotEquipped" => {
+            let Some(slot) = data.get("Slot").and_then(serde_json::Value::as_str) else {
+                return 0.0;
+            };
+            if loadout.equipment.contains_key(slot) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        "MelvorBase:PrayerActive" => {
+            let prayer = data.get("Prayer").and_then(serde_json::Value::as_str);
+            match prayer {
+                None => {
+                    if loadout.prayers.is_empty() {
+                        0.0
+                    } else {
+                        1.0
+                    }
+                }
+                Some(p) => {
+                    if loadout.prayers.values().any(|v| v == p) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+            }
+        }
+        "MelvorBase:UsingSpell" => {
+            let target = data.get("Spell").and_then(serde_json::Value::as_str);
+            if target.is_some() && loadout.magic_spell.as_deref() == target {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    }
+}
+
+fn evaluate_thieving_scaling(profile: &PlayerProfile, scaling: Option<&TypedData>) -> f64 {
+    let Some(scaling) = scaling else {
+        return 1.0;
+    };
+    match scaling.kind.as_str() {
+        "MelvorBase:Level" => {
+            let entity = scaling
+                .data
+                .get("Experience")
+                .and_then(|e| e.get("Entity"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    scaling
+                        .data
+                        .get("Skill")
+                        .and_then(serde_json::Value::as_str)
+                });
+            match entity {
+                Some(skill_id) => f64::from(profile.skill_level(skill_id)),
+                None => 0.0,
+            }
+        }
+        _ => 1.0,
+    }
+}
+
 fn extract_thieving_mods(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
     mods: &[ComponentModifier],
     recipe: &ThievingRecipe,
     allow_template_placeholder: bool,
@@ -74,32 +310,34 @@ fn extract_thieving_mods(
         if m.stat.stats_type != "MelvorBase:ThievingAction" {
             continue;
         }
-        let scope_ok = match m
+        let local_ok = m
             .local_context
             .as_ref()
-            .and_then(serde_json::Value::as_object)
-        {
-            None => true,
-            Some(map) => map.values().all(|v| {
-                v.as_str().is_none_or(|id| {
-                    id == recipe.id
-                        || id == recipe.category
-                        || recipe.recipe_type.as_deref() == Some(id)
-                        || id == "MelvorBase:Thieving"
-                        || (allow_template_placeholder && id == "Placeholder:Placeholder")
-                })
-            }),
-        };
-        if !scope_ok {
+            .is_none_or(|v| thieving_context_matches(v, recipe, allow_template_placeholder, false));
+        if !local_ok {
             continue;
         }
+        let from_ok = m
+            .from_context
+            .as_ref()
+            .is_none_or(|v| thieving_context_matches(v, recipe, allow_template_placeholder, true));
+        if !from_ok {
+            continue;
+        }
+        let cond_mult =
+            evaluate_thieving_condition(catalog, profile, loadout, m.condition.as_ref());
+        if cond_mult <= 0.0 {
+            continue;
+        }
+        let scale_mult = evaluate_thieving_scaling(profile, m.scaling.as_ref());
+        let val = m.value * cond_mult * scale_mult;
         match m.stat.name.as_str() {
-            "FlatStealth" => flat_stealth += m.value,
-            "PercentStealth" => pct_stealth += m.value,
-            "FlatPerception" => flat_perc += m.value,
-            "PercentPerception" => pct_perc += m.value,
-            "DamageAvoidanceChance" => dmg_avoid += m.value,
-            "StunAvoidanceChance" => stun_avoid += m.value,
+            "FlatStealth" => flat_stealth += val,
+            "PercentStealth" => pct_stealth += val,
+            "FlatPerception" => flat_perc += val,
+            "PercentPerception" => pct_perc += val,
+            "DamageAvoidanceChance" => dmg_avoid += val,
+            "StunAvoidanceChance" => stun_avoid += val,
             _ => {}
         }
     }
@@ -121,6 +359,7 @@ fn compute_player_max_hp(
     let mut ctx = ModifierContext::for_combat();
     ctx.time_weather = Some(profile.time_weather.clone());
     ctx.require_consumable_stock = true;
+    crate::stats::populate_profile_bonus_events(&mut ctx, profile, Some("MelvorBase:Thieving"));
     crate::stats::compute_player_max_hp(catalog, profile, loadout, &ctx)
 }
 
@@ -188,13 +427,16 @@ pub fn evaluate_thieving_advisory(
     let required_stealth_for_threshold = if threshold <= 0.0 {
         0.0
     } else {
-        (threshold * (100.0 + perception) - 100.0).ceil().max(0.0)
+        (threshold * (100.0 + perception) - 100.0 - 1e-9)
+            .ceil()
+            .max(0.0)
     };
-    let required_stealth_for_100 = perception.ceil().max(0.0);
+    let required_stealth_for_100 = (perception - 1e-9).ceil().max(0.0);
 
-    let stealth_needed_for_threshold =
-        (required_stealth_for_threshold - stealth).ceil().max(0.0) as i64;
-    let stealth_needed_for_100 = (required_stealth_for_100 - stealth).ceil().max(0.0) as i64;
+    let stealth_needed_for_threshold = (required_stealth_for_threshold - stealth - 1e-9)
+        .ceil()
+        .max(0.0) as i64;
+    let stealth_needed_for_100 = (required_stealth_for_100 - stealth - 1e-9).ceil().max(0.0) as i64;
 
     let pct_mult = (1.0 + pct_stealth).max(0.1);
     let levels_needed_for_threshold = if stealth_needed_for_threshold > 0 {
@@ -214,7 +456,7 @@ pub fn evaluate_thieving_advisory(
     };
 
     // Food & Auto-Eat safety evaluation
-    let max_hitpoints = compute_player_max_hp(catalog, profile, loadout);
+    let max_hitpoints = compute_player_max_hp(catalog, profile, &eff_loadout);
     let has_usable_food = loadout.food.as_ref().is_some_and(|f| {
         f.enabled
             && (f.depletion_mode != mi2_data::profile::DepletionMode::Deplete
@@ -304,7 +546,8 @@ pub fn evaluate_thieving_advisory(
                 continue;
             }
             let owned_mods: Vec<ComponentModifier> = mods.into_iter().cloned().collect();
-            let (fs, ps, fp, pp, da, sa) = extract_thieving_mods(&owned_mods, recipe, false);
+            let (fs, ps, fp, pp, da, sa) =
+                extract_thieving_mods(catalog, profile, &eff_loadout, &owned_mods, recipe, false);
             if fs <= 0.0 && ps <= 0.0 && fp >= 0.0 && pp >= 0.0 && da <= 0.0 && sa <= 0.0 {
                 continue;
             }
@@ -396,7 +639,14 @@ pub fn evaluate_thieving_advisory(
                 if profile.thieving_distractions.contains(dist_id) || derived_ok {
                     continue;
                 }
-                let (fs, ps, fp, pp, da, sa) = extract_thieving_mods(&dist.bonuses, recipe, true);
+                let (fs, ps, fp, pp, da, sa) = extract_thieving_mods(
+                    catalog,
+                    profile,
+                    &eff_loadout,
+                    &dist.bonuses,
+                    recipe,
+                    true,
+                );
                 if fs <= 0.0 && ps <= 0.0 && fp >= 0.0 && pp >= 0.0 && da <= 0.0 && sa <= 0.0 {
                     continue;
                 }
@@ -438,7 +688,14 @@ pub fn evaluate_thieving_advisory(
             let Some(bonuses) = &sp.provides.bonuses else {
                 continue;
             };
-            let (fs, ps, fp, pp, da, sa) = extract_thieving_mods(&bonuses.component, recipe, false);
+            let (fs, ps, fp, pp, da, sa) = extract_thieving_mods(
+                catalog,
+                profile,
+                &eff_loadout,
+                &bonuses.component,
+                recipe,
+                false,
+            );
             if fs <= 0.0 && ps <= 0.0 && fp >= 0.0 && pp >= 0.0 && da <= 0.0 && sa <= 0.0 {
                 continue;
             }

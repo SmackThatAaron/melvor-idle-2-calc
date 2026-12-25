@@ -32,7 +32,7 @@ use crate::optimizer::{equip_item_safely, equip_toolbelt_safely};
 use crate::planner::upgrades::{UpgradeCandidate, UpgradePrep, UpgradeSetup};
 use crate::planner::{purchases, ranch, upgrades};
 use crate::quests::{QuestProgressionRequest, QuestStatus, plan_quest_progression};
-use crate::runner::{SimJobToken, SimRunner};
+use crate::runner::{SimError, SimJobToken, SimRunner};
 use crate::skills::{
     ProgressionMode, SkillSimConfig, StopCondition, simulate_skill_trial, standard_xp_for_level,
 };
@@ -872,7 +872,11 @@ fn estimate_item_acquisition_hours_inner(
                 for aid in area_ids {
                     if let Some(area) = catalog.combat_areas.get(aid) {
                         let mut ap = BTreeMap::new();
-                        if extract_level_prereqs(&area.unlock_requirements, profile, &mut ap) {
+                        if extract_level_prereqs(
+                            &catalog.effective_combat_area_requirements(area),
+                            profile,
+                            &mut ap,
+                        ) {
                             let score: u32 = ap.values().sum();
                             if best_area_prereqs
                                 .as_ref()
@@ -910,7 +914,11 @@ fn estimate_item_acquisition_hours_inner(
                 let Some(dungeon) = catalog.dungeons.get(dungeon_id) else {
                     continue;
                 };
-                if !extract_level_prereqs(&dungeon.unlock_requirements, profile, &mut prereqs) {
+                if !extract_level_prereqs(
+                    &catalog.effective_dungeon_requirements(dungeon),
+                    profile,
+                    &mut prereqs,
+                ) {
                     continue;
                 }
                 let total_hp: f64 = dungeon
@@ -937,7 +945,11 @@ fn estimate_item_acquisition_hours_inner(
                 let Some(area) = catalog.combat_areas.get(area_id) else {
                     continue;
                 };
-                if !extract_level_prereqs(&area.unlock_requirements, profile, &mut prereqs) {
+                if !extract_level_prereqs(
+                    &catalog.effective_combat_area_requirements(area),
+                    profile,
+                    &mut prereqs,
+                ) {
                     continue;
                 }
                 let clear_h = ((area.enemies.len().max(1) as f64) * 15.0) / 3600.0;
@@ -977,7 +989,11 @@ fn estimate_item_acquisition_hours_inner(
                 let Some(course) = catalog.agility_courses.get(course_id) else {
                     continue;
                 };
-                if !extract_level_prereqs(&course.requirements, profile, &mut prereqs) {
+                if !extract_level_prereqs(
+                    &catalog.effective_agility_course_requirements(course),
+                    profile,
+                    &mut prereqs,
+                ) {
                     continue;
                 }
                 let lap_ms = path_id
@@ -1133,7 +1149,10 @@ pub(crate) fn discover_campaign_unlocks(
     already_applied: &BTreeSet<String>,
     token: &SimJobToken,
     mut on_stage: impl FnMut(&str),
-) -> Vec<CampaignUnlock> {
+) -> Result<Vec<CampaignUnlock>, SimError> {
+    if token.is_cancelled() {
+        return Err(SimError::Cancelled);
+    }
     let catalog = runner.catalog();
     let target_skills: BTreeSet<String> = matrix.target_levels.keys().cloned().collect();
     let all_relevant_skills: BTreeSet<String> = {
@@ -1190,11 +1209,14 @@ pub(crate) fn discover_campaign_unlocks(
     }
     let astro_set = BTreeSet::from(["MelvorBase:Astrology".to_string()]);
     for c in catalog.astrology_constellations.values() {
-        record_shop_reqs(&c.requirements, &astro_set);
+        record_shop_reqs(
+            &catalog.effective_astrology_constellation_requirements(c),
+            &astro_set,
+        );
     }
     let agil_set = BTreeSet::from([AGILITY.to_string()]);
     for c in catalog.agility_courses.values() {
-        record_shop_reqs(&c.requirements, &agil_set);
+        record_shop_reqs(&catalog.effective_agility_course_requirements(c), &agil_set);
     }
     for slot in catalog.toolbelt_slots.values() {
         let sks = slot
@@ -1205,17 +1227,29 @@ pub(crate) fn discover_campaign_unlocks(
         record_shop_reqs(&slot.unlock_requirements, &sks);
     }
     for area in catalog.combat_areas.values() {
-        record_shop_reqs(&area.unlock_requirements, &combat_and_slayer);
+        record_shop_reqs(
+            &catalog.effective_combat_area_requirements(area),
+            &combat_and_slayer,
+        );
     }
     for dungeon in catalog.dungeons.values() {
-        record_shop_reqs(&dungeon.unlock_requirements, &combat_and_slayer);
+        record_shop_reqs(
+            &catalog.effective_dungeon_requirements(dungeon),
+            &combat_and_slayer,
+        );
     }
     for rec in catalog.artisan_recipes.values() {
-        record_shop_reqs(&rec.requirements, &BTreeSet::from([rec.skill_id.clone()]));
+        record_shop_reqs(
+            &catalog.effective_artisan_recipe_requirements(rec),
+            &BTreeSet::from([rec.skill_id.clone()]),
+        );
     }
     let thiev_set = BTreeSet::from([THIEVING.to_string()]);
     for rec in catalog.thieving_recipes.values() {
-        record_shop_reqs(&rec.requirements, &thiev_set);
+        record_shop_reqs(
+            &catalog.effective_thieving_recipe_requirements(rec),
+            &thiev_set,
+        );
     }
     for shop in catalog.shop_purchases.values() {
         if DISABLED_SHOP_PURCHASES.contains(&shop.id.as_str()) {
@@ -1473,100 +1507,111 @@ pub(crate) fn discover_campaign_unlocks(
     }
     let guild_unlocks: Vec<CampaignUnlock> = guild_entries
         .into_par_iter()
-        .filter_map(|((skill_id, rank_id), bonus_ids)| {
-            if token.is_cancelled() {
-                return None;
-            }
-            let rank = catalog.mastery_guild_ranks.get(&rank_id)?;
-            let is_combat = catalog.skills.get(&skill_id).is_some_and(|s| s.is_combat);
-            let hours = if use_full_rush_sim && !is_combat {
-                let mut projected = profile.clone();
-                if let Some(&planned_xp) = sol.total_xp_by_skill.get(&skill_id) {
-                    let start_xp = matrix.starting_xp.get(&skill_id).copied().unwrap_or(0.0);
-                    let mid_xp = start_xp + planned_xp * 0.4;
-                    let mid_lvl =
-                        crate::skills::standard_level_from_xp(mid_xp, MAX_LIVE_SKILL_LEVEL);
-                    projected.set_skill_progress(&skill_id, mid_lvl, mid_xp);
+        .map(
+            |((skill_id, rank_id), bonus_ids)| -> Result<Option<CampaignUnlock>, SimError> {
+                if token.is_cancelled() {
+                    return Err(SimError::Cancelled);
                 }
-                let req = MasteryRushRequest {
-                    profile: projected,
-                    skill_id: skill_id.clone(),
-                    target_rank_id: Some(rank_id.clone()),
-                    include_locked: false,
-                    use_bank_stock: matrix.use_bank_stock,
-                    min_thieving_success_chance: None,
+                let Some(rank) = catalog.mastery_guild_ranks.get(&rank_id) else {
+                    return Ok(None);
                 };
-                let rush = plan_mastery_rush(catalog, &req, Some(runner.cache()), token).ok()?;
-                if !rush.can_reach_target {
-                    return None;
-                }
-                rush.total_rush_hours
-            } else {
-                let total_tasks = catalog
-                    .mastery_guild_tasks
-                    .values()
-                    .filter(|t| t.skill_id.as_deref() == Some(skill_id.as_str()))
-                    .count()
-                    .max(1);
-                let completed_tasks = profile
-                    .mastery_guild_task_progress
-                    .get(&skill_id)
-                    .map(|m| m.values().filter(|p| p.completed).count())
-                    .unwrap_or(0);
-                let cur_frac = (completed_tasks as f64 / total_tasks as f64).clamp(0.0, 1.0);
-                let missing_frac = (rank.point_percent_required - cur_frac).max(0.0);
-                if missing_frac <= 1e-6 {
-                    0.05
+                let is_combat = catalog.skills.get(&skill_id).is_some_and(|s| s.is_combat);
+                let hours = if use_full_rush_sim && !is_combat {
+                    let mut projected = profile.clone();
+                    if let Some(&planned_xp) = sol.total_xp_by_skill.get(&skill_id) {
+                        let start_xp = matrix.starting_xp.get(&skill_id).copied().unwrap_or(0.0);
+                        let mid_xp = start_xp + planned_xp * 0.4;
+                        let mid_lvl =
+                            crate::skills::standard_level_from_xp(mid_xp, MAX_LIVE_SKILL_LEVEL);
+                        projected.set_skill_progress(&skill_id, mid_lvl, mid_xp);
+                    }
+                    let req = MasteryRushRequest {
+                        profile: projected,
+                        skill_id: skill_id.clone(),
+                        target_rank_id: Some(rank_id.clone()),
+                        include_locked: false,
+                        use_bank_stock: matrix.use_bank_stock,
+                        min_thieving_success_chance: None,
+                    };
+                    let rush = match plan_mastery_rush(catalog, &req, Some(runner.cache()), token) {
+                        Ok(r) => r,
+                        Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                        Err(_) => return Ok(None),
+                    };
+                    if !rush.can_reach_target {
+                        return Ok(None);
+                    }
+                    rush.total_rush_hours
                 } else {
-                    let missing_tasks = (missing_frac * total_tasks as f64).ceil();
-                    (missing_tasks * 0.45).clamp(0.25, 120.0)
+                    let total_tasks = catalog
+                        .mastery_guild_tasks
+                        .values()
+                        .filter(|t| t.skill_id.as_deref() == Some(skill_id.as_str()))
+                        .count()
+                        .max(1);
+                    let completed_tasks = profile
+                        .mastery_guild_task_progress
+                        .get(&skill_id)
+                        .map(|m| m.values().filter(|p| p.completed).count())
+                        .unwrap_or(0);
+                    let cur_frac = (completed_tasks as f64 / total_tasks as f64).clamp(0.0, 1.0);
+                    let missing_frac = (rank.point_percent_required - cur_frac).max(0.0);
+                    if missing_frac <= 1e-6 {
+                        0.05
+                    } else {
+                        let missing_tasks = (missing_frac * total_tasks as f64).ceil();
+                        (missing_tasks * 0.45).clamp(0.25, 120.0)
+                    }
+                };
+                if !hours.is_finite() || hours > 200.0 {
+                    return Ok(None);
                 }
-            };
-            if !hours.is_finite() || hours > 200.0 {
-                return None;
-            }
-            let rank_name = rank.display_name.as_str();
-            let skill_name = catalog
-                .skills
-                .get(&skill_id)
-                .map_or(skill_id.as_str(), |s| s.display_name.as_str());
-            let mut affected = BTreeSet::new();
-            for bid in &bonus_ids {
-                if let Some(b) = catalog.mastery_guild_bonuses.get(bid) {
-                    affected.extend(infer_modifier_skills(
-                        catalog,
-                        b.rewards.bonuses.as_ref(),
-                        &all_relevant_skills,
-                    ));
+                let rank_name = rank.display_name.as_str();
+                let skill_name = catalog
+                    .skills
+                    .get(&skill_id)
+                    .map_or(skill_id.as_str(), |s| s.display_name.as_str());
+                let mut affected = BTreeSet::new();
+                for bid in &bonus_ids {
+                    if let Some(b) = catalog.mastery_guild_bonuses.get(bid) {
+                        affected.extend(infer_modifier_skills(
+                            catalog,
+                            b.rewards.bonuses.as_ref(),
+                            &all_relevant_skills,
+                        ));
+                    }
                 }
-            }
-            affected.insert(skill_id.clone());
-            let mut prereq_levels = BTreeMap::new();
-            let est_lvl = ((rank.point_percent_required * 85.0).round() as u32)
-                .clamp(1, MAX_LIVE_SKILL_LEVEL);
-            if est_lvl > profile.skill_level(&skill_id) {
-                prereq_levels.insert(skill_id.clone(), est_lvl);
-            }
-            Some(CampaignUnlock {
-                id: format!("guild:{rank_id}"),
-                kind: UnlockKind::MasteryGuild,
-                label: format!("Mastery Guild · {skill_name} {rank_name}"),
-                affected_skills: affected,
-                item_costs: BTreeMap::new(),
-                currency_costs: BTreeMap::new(),
-                prereq_levels,
-                direct_setup_hours: hours.max(0.05),
-                extra_passive_slots: BTreeMap::new(),
-                extra_passive_bucket_slots: BTreeMap::new(),
-                enables_columns: BTreeSet::new(),
-                unblocks_deficit: false,
-                effect: UnlockEffect::MasteryGuild {
-                    skill_id,
-                    rank_id,
-                    bonus_ids,
-                },
-            })
-        })
+                affected.insert(skill_id.clone());
+                let mut prereq_levels = BTreeMap::new();
+                let est_lvl = ((rank.point_percent_required * 85.0).round() as u32)
+                    .clamp(1, MAX_LIVE_SKILL_LEVEL);
+                if est_lvl > profile.skill_level(&skill_id) {
+                    prereq_levels.insert(skill_id.clone(), est_lvl);
+                }
+                Ok(Some(CampaignUnlock {
+                    id: format!("guild:{rank_id}"),
+                    kind: UnlockKind::MasteryGuild,
+                    label: format!("Mastery Guild · {skill_name} {rank_name}"),
+                    affected_skills: affected,
+                    item_costs: BTreeMap::new(),
+                    currency_costs: BTreeMap::new(),
+                    prereq_levels,
+                    direct_setup_hours: hours.max(0.05),
+                    extra_passive_slots: BTreeMap::new(),
+                    extra_passive_bucket_slots: BTreeMap::new(),
+                    enables_columns: BTreeSet::new(),
+                    unblocks_deficit: false,
+                    effect: UnlockEffect::MasteryGuild {
+                        skill_id,
+                        rank_id,
+                        bonus_ids,
+                    },
+                }))
+            },
+        )
+        .collect::<Result<Vec<_>, SimError>>()?
+        .into_iter()
+        .flatten()
         .collect();
     for u in guild_unlocks {
         push_unique(u);
@@ -1578,7 +1623,7 @@ pub(crate) fn discover_campaign_unlocks(
         upgrades::account_upgrades(catalog, profile, &all_relevant_skills, excluded)
     {
         if token.is_cancelled() {
-            break;
+            return Err(SimError::Cancelled);
         }
         let is_astro = matches!(cand.setup, UpgradeSetup::AstrologyNodes { .. });
         let is_potion = matches!(
@@ -1843,7 +1888,10 @@ pub(crate) fn discover_campaign_unlocks(
 
     // ==================== 5. Quests (Claimable + Content-Unlocking Quests) ====================
     on_stage("Quests & Slayer area unlocks");
-    if !token.is_cancelled() {
+    if token.is_cancelled() {
+        return Err(SimError::Cancelled);
+    }
+    {
         let mut quests_unlocking_content: BTreeSet<String> = BTreeSet::new();
         let collect_quest_reqs = |reqs: &[mi2_data::requirements::Requirement],
                                   set: &mut BTreeSet<String>| {
@@ -1854,16 +1902,28 @@ pub(crate) fn discover_campaign_unlocks(
             }
         };
         for sp in catalog.shop_purchases.values() {
-            collect_quest_reqs(&sp.requirements, &mut quests_unlocking_content);
+            collect_quest_reqs(
+                &catalog.effective_shop_purchase_requirements(sp),
+                &mut quests_unlocking_content,
+            );
         }
         for area in catalog.combat_areas.values() {
-            collect_quest_reqs(&area.unlock_requirements, &mut quests_unlocking_content);
+            collect_quest_reqs(
+                &catalog.effective_combat_area_requirements(area),
+                &mut quests_unlocking_content,
+            );
         }
         for dungeon in catalog.dungeons.values() {
-            collect_quest_reqs(&dungeon.unlock_requirements, &mut quests_unlocking_content);
+            collect_quest_reqs(
+                &catalog.effective_dungeon_requirements(dungeon),
+                &mut quests_unlocking_content,
+            );
         }
         for rec in catalog.artisan_recipes.values() {
-            collect_quest_reqs(&rec.requirements, &mut quests_unlocking_content);
+            collect_quest_reqs(
+                &catalog.effective_artisan_recipe_requirements(rec),
+                &mut quests_unlocking_content,
+            );
         }
         for sk in catalog.skills.values() {
             collect_quest_reqs(&sk.requirements, &mut quests_unlocking_content);
@@ -1877,7 +1937,12 @@ pub(crate) fn discover_campaign_unlocks(
             use_bank_stock: matrix.use_bank_stock,
             min_thieving_success_chance: None,
         };
-        if let Ok(qreport) = plan_quest_progression(catalog, &qreq, token) {
+        let qreport = match plan_quest_progression(catalog, &qreq, token) {
+            Ok(report) => Some(report),
+            Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+            Err(_) => None,
+        };
+        if let Some(qreport) = qreport {
             for q in qreport.quests {
                 if matches!(q.status, QuestStatus::Completed) {
                     continue;
@@ -2040,10 +2105,11 @@ pub(crate) fn discover_campaign_unlocks(
             .map(|s| s.id.clone())
             .collect();
         for area in catalog.combat_areas.values() {
-            if evaluate_requirements(&area.unlock_requirements, profile, catalog).is_unlocked() {
+            let area_reqs = catalog.effective_combat_area_requirements(area);
+            if evaluate_requirements(&area_reqs, profile, catalog).is_unlocked() {
                 continue;
             }
-            for req in &area.unlock_requirements {
+            for req in &area_reqs {
                 let (item_id, is_toolbelt, slot_hint) = match &req.kind {
                     RequirementKind::EquipmentItemEquipped { item_id, .. } => {
                         (item_id.as_str(), false, None)
@@ -2315,7 +2381,7 @@ pub(crate) fn discover_campaign_unlocks(
         }
     }
 
-    out
+    Ok(out)
 }
 
 fn infer_modifier_skills(
@@ -2716,4 +2782,241 @@ pub(crate) fn screen_unlocks(
         kept.push(item);
     }
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mi2_data::acquisition::AcquisitionIndex;
+    use mi2_data::requirements::Requirement;
+    use mi2_data::{
+        CombatArea, CombatStatsBlock, Currency, CurrencyQty, EquipmentCapability, EquipmentSlot,
+        Item, ItemCapabilities, ItemQty, MasteryGuildBonus, MasteryGuildBonusRewards,
+        MasteryGuildRank, ShopProvides, ShopPurchase, Skill,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn cancel_swallow_discover_campaign_unlocks_propagates_cancelled() {
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Mining".into(),
+            Skill {
+                id: "MelvorBase:Mining".into(),
+                display_name: "Mining".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        catalog.mastery_guild_ranks.insert(
+            "MelvorBase:MiningRank1".into(),
+            MasteryGuildRank {
+                id: "MelvorBase:MiningRank1".into(),
+                skill_id: Some("MelvorBase:Mining".into()),
+                display_name: "Novice".into(),
+                point_percent_required: 0.25,
+            },
+        );
+        catalog.mastery_guild_bonuses.insert(
+            "MelvorBase:MiningBonus1".into(),
+            MasteryGuildBonus {
+                id: "MelvorBase:MiningBonus1".into(),
+                skill_id: Some("MelvorBase:Mining".into()),
+                display_name: "Bonus".into(),
+                requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::MasteryGuildRank {
+                        skill_id: "MelvorBase:Mining".into(),
+                        rank_id: "MelvorBase:MiningRank1".into(),
+                    },
+                }],
+                custom_description: None,
+                rewards: MasteryGuildBonusRewards {
+                    bonuses: Some(mi2_data::ModifierBundle::default()),
+                    ..Default::default()
+                },
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+        let profile = PlayerProfile::default();
+        let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+        let mut matrix = ActivityMatrix::default();
+        matrix.target_levels.insert("MelvorBase:Mining".into(), 10);
+        let sol = LpSolution::default();
+
+        // Case 1: cancelled right when entering Mastery Guild stage (exercises par_iter path)
+        let token = SimJobToken::new();
+        let token_cb = token.clone();
+        let res = discover_campaign_unlocks(
+            &runner,
+            &profile,
+            &matrix,
+            &sol,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &token,
+            move |stage| {
+                if stage.contains("Mastery") {
+                    token_cb.cancel();
+                }
+            },
+        );
+        assert!(
+            matches!(res, Err(SimError::Cancelled)),
+            "discover_campaign_unlocks must propagate SimError::Cancelled from Mastery Guild rush discovery"
+        );
+    }
+
+    #[test]
+    fn raw_requirements_combat_area_gear_unlock_uses_effective_combat_area_requirements() {
+        let mut catalog = GameCatalog::default();
+        catalog.currencies.insert(
+            "MelvorBase:GoldPieces".into(),
+            Currency {
+                id: "MelvorBase:GoldPieces".into(),
+                display_name: "Gold Pieces".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        catalog.skills.insert(
+            "MelvorBase:Attack".into(),
+            Skill {
+                id: "MelvorBase:Attack".into(),
+                display_name: "Attack".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: true,
+                requirements: vec![],
+            },
+        );
+        catalog.equipment_slots.insert(
+            "MelvorBase:Cape".into(),
+            EquipmentSlot {
+                id: "MelvorBase:Cape".into(),
+                display_name: "Cape".into(),
+                fits_type: "MelvorBase:Cape".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        catalog.items.insert(
+            "MelvorBase:DesertCloak".into(),
+            Item {
+                id: "MelvorBase:DesertCloak".into(),
+                display_name: "Desert Cloak".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 10,
+                },
+                capabilities: ItemCapabilities {
+                    equipment: Some(EquipmentCapability {
+                        equipment_type: "MelvorBase:Cape".into(),
+                        occupies_slots: vec!["MelvorBase:Cape".into()],
+                        requirements: vec![],
+                        stats: CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: false,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.shop_purchases.insert(
+            "MelvorBase:BuyDesertCloak".into(),
+            ShopPurchase {
+                id: "MelvorBase:BuyDesertCloak".into(),
+                display_name: "Desert Cloak".into(),
+                icon: String::new(),
+                description: None,
+                subcategory: String::new(),
+                provides: ShopProvides {
+                    items: vec![ItemQty {
+                        item_id: "MelvorBase:DesertCloak".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                    bonuses: None,
+                },
+                costs: CostBundle {
+                    items: vec![],
+                    currencies: vec![CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 100,
+                    }],
+                },
+                allow_bulk_purchase: false,
+                default_buy_limit: 0,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        // Area puts its gear gate in `display_requirements` while `unlock_requirements` is empty!
+        catalog.combat_areas.insert(
+            "MelvorBase:HiddenDesert".into(),
+            CombatArea {
+                id: "MelvorBase:HiddenDesert".into(),
+                display_name: "Hidden Desert".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec![],
+                passives: vec![],
+                effect: None,
+                rewards: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::EquipmentItemEquipped {
+                        item_id: "MelvorBase:DesertCloak".into(),
+                        quantity: 1,
+                    },
+                }],
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+        let profile = PlayerProfile::default();
+        let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+        let mut matrix = ActivityMatrix::default();
+        matrix.target_levels.insert("MelvorBase:Attack".into(), 10);
+        let sol = LpSolution::default();
+        let token = SimJobToken::new();
+
+        let unlocks = discover_campaign_unlocks(
+            &runner,
+            &profile,
+            &matrix,
+            &sol,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &token,
+            |_| {},
+        )
+        .expect("discovery succeeds");
+
+        assert!(
+            unlocks.iter().any(|u| {
+                u.id == "gear|MelvorBase:Combat|MelvorBase:Cape|MelvorBase:DesertCloak"
+                    && u.label.contains("Hidden Desert")
+            }),
+            "Combat area gear unlock in display_requirements must be discovered via effective_combat_area_requirements; got {:?}",
+            unlocks
+                .iter()
+                .map(|u| (&u.id, &u.label))
+                .collect::<Vec<_>>()
+        );
+    }
 }

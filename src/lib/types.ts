@@ -361,6 +361,25 @@ export type TimeWeatherConfig =
   | "AverageFullCycle"
   | { Pinned: { day_segment?: string | null; weather_type?: string | null } };
 
+export interface QuestGoalProgress {
+  progress: number;
+  is_complete: boolean;
+  is_active: boolean;
+}
+
+export interface QuestTaskProgress {
+  task_index: number;
+  task_id?: string | null;
+  is_active: boolean;
+  is_complete: boolean;
+  goals?: Record<string, QuestGoalProgress>;
+}
+
+export interface ActiveQuestStepProgress {
+  step: number;
+  tasks?: Record<string, QuestTaskProgress>;
+}
+
 export interface PlayerProfile {
   schema_version: number;
   id: string;
@@ -375,6 +394,7 @@ export interface PlayerProfile {
   completed_quests: string[];
   claimable_quests?: string[];
   active_quest_steps: Record<string, number>;
+  active_quest_step_progress?: Record<string, ActiveQuestStepProgress>;
   mastery_guild_ranks: Record<string, string[]>;
   mastery_guild_task_progress?: Record<string, Record<string, MasteryTaskProgress>>;
   mastery_guild_bonuses: string[];
@@ -2661,23 +2681,50 @@ function resolveCombatStyleLocal(
   catalog?: CatalogIndexDto | null,
   activeLoadoutOverride?: SkillLoadout | null,
 ): string {
+  if (!catalog) return "MelvorBase:Melee";
+  const weaponStyleForItem = (itemId: string, preferredStance?: string | null): string | null => {
+    const item = catalog.items.find((i) => i.id === itemId);
+    if (!item?.weapon_type) return null;
+    const wt = catalog.weapon_types.find((w) => w.id === item.weapon_type);
+    if (!wt || wt.stances.length === 0) return null;
+    const chosenStanceId =
+      preferredStance && wt.stances.includes(preferredStance) ? preferredStance : wt.stances[0];
+    const st = catalog.attack_stances.find((s) => s.id === chosenStanceId);
+    return st ? st.combat_style : null;
+  };
+  const deterministicEquippedStyle = (): string | null => {
+    const itemIds = Object.entries(profile.equipped_items ?? {})
+      .filter(([, qty]) => qty > 0)
+      .map(([id]) => id)
+      .sort();
+    for (const itemId of itemIds) {
+      const style = weaponStyleForItem(itemId);
+      if (style) return style;
+    }
+    return null;
+  };
+
   const combatLo = activeLoadoutOverride ?? profile.skill_loadouts["MelvorBase:Combat"];
-  if (!combatLo || !catalog) return "MelvorBase:Melee";
-  if (combatLo.attack_stance) {
-    const st = catalog.attack_stances.find((s) => s.id === combatLo.attack_stance);
-    if (st) return st.combat_style;
+  if (!combatLo) {
+    return deterministicEquippedStyle() ?? "MelvorBase:Melee";
   }
   const weaponId = combatLo.equipment["MelvorBase:Weapon"];
   if (weaponId) {
-    const item = catalog.items.find((i) => i.id === weaponId);
-    if (item?.weapon_type) {
-      const wt = catalog.weapon_types.find((w) => w.id === item.weapon_type);
-      const firstStanceId = wt?.stances[0];
-      if (firstStanceId) {
-        const st = catalog.attack_stances.find((s) => s.id === firstStanceId);
-        if (st) return st.combat_style;
-      }
-    }
+    return weaponStyleForItem(weaponId, combatLo.attack_stance) ?? "MelvorBase:Melee";
+  }
+  const eqKeys = Object.keys(combatLo.equipment).sort();
+  for (const key of eqKeys) {
+    const style = weaponStyleForItem(combatLo.equipment[key], combatLo.attack_stance);
+    if (style) return style;
+  }
+  if (eqKeys.length > 0) {
+    return "MelvorBase:Melee";
+  }
+  const equippedFallback = deterministicEquippedStyle();
+  if (equippedFallback) return equippedFallback;
+  if (combatLo.attack_stance) {
+    const st = catalog.attack_stances.find((s) => s.id === combatLo.attack_stance);
+    if (st) return st.combat_style;
   }
   return "MelvorBase:Melee";
 }
@@ -2741,16 +2788,83 @@ function evaluateSingleRequirement(
     return { met, reason: `Quest: ${name}` };
   }
   if ("QuestStepActive" in k) {
-    const activeStep = profile.active_quest_steps[k.QuestStepActive.quest_id];
-    const met = activeStep === k.QuestStepActive.step;
-    const name = labelForId(k.QuestStepActive.quest_id, catalog);
-    return { met, reason: `Quest Step: ${name} Step ${k.QuestStepActive.step}` };
+    const { quest_id, step, task, goal_id_incomplete } = k.QuestStepActive;
+    const stepActive = profile.active_quest_steps[quest_id] === step;
+    const stepProg = profile.active_quest_step_progress?.[quest_id];
+    const tasks =
+      stepProg && stepProg.step === step && stepProg.tasks && Object.keys(stepProg.tasks).length > 0
+        ? stepProg.tasks
+        : null;
+    let met: boolean;
+    if (!stepActive) {
+      met = false;
+    } else if (tasks) {
+      if (task !== null) {
+        const t = tasks[String(task)];
+        if (!t) {
+          met = false;
+        } else {
+          const taskActive = t.is_active && !t.is_complete;
+          const goalOk =
+            !goal_id_incomplete ||
+            !t.goals?.[goal_id_incomplete] ||
+            !t.goals[goal_id_incomplete].is_complete;
+          met = taskActive && goalOk;
+        }
+      } else if (!goal_id_incomplete) {
+        met = true;
+      } else {
+        let found = false;
+        let incomplete = false;
+        for (const t of Object.values(tasks)) {
+          const g = t.goals?.[goal_id_incomplete];
+          if (g) {
+            found = true;
+            if (!g.is_complete) incomplete = true;
+          }
+        }
+        met = !found || incomplete;
+      }
+    } else {
+      met = true;
+    }
+    const name = labelForId(quest_id, catalog);
+    let reason = `Quest Step: ${name} Step ${step}`;
+    if (task !== null) reason += ` Task ${task + 1}`;
+    if (goal_id_incomplete) reason += ` (goal ${goal_id_incomplete} incomplete)`;
+    return { met, reason };
   }
   if ("QuestTaskGoalActive" in k) {
-    const activeStep = profile.active_quest_steps[k.QuestTaskGoalActive.quest_id];
-    const met = activeStep === k.QuestTaskGoalActive.step;
-    const name = labelForId(k.QuestTaskGoalActive.quest_id, catalog);
-    return { met, reason: `Quest Goal: ${name} Step ${k.QuestTaskGoalActive.step}` };
+    const { quest_id, step, task, goal_id } = k.QuestTaskGoalActive;
+    const stepActive = profile.active_quest_steps[quest_id] === step;
+    const stepProg = profile.active_quest_step_progress?.[quest_id];
+    const tasks =
+      stepProg && stepProg.step === step && stepProg.tasks && Object.keys(stepProg.tasks).length > 0
+        ? stepProg.tasks
+        : null;
+    let met: boolean;
+    if (!stepActive) {
+      met = false;
+    } else if (tasks) {
+      const t = tasks[String(task)];
+      if (!t || !t.is_active || t.is_complete) {
+        met = false;
+      } else if (!goal_id) {
+        met = true;
+      } else {
+        const g = t.goals?.[goal_id];
+        met = Boolean(g && g.is_active && !g.is_complete);
+      }
+    } else {
+      met = true;
+    }
+    const name = labelForId(quest_id, catalog);
+    return {
+      met,
+      reason: goal_id
+        ? `Quest Goal: ${name} Step ${step} Task ${task + 1} (${goal_id})`
+        : `Quest Step: ${name} Step ${step} Task ${task + 1}`,
+    };
   }
   if ("MasteryGuildRank" in k) {
     const met = isMasteryRankMetLocal(

@@ -39,6 +39,7 @@ export type AppUpdateState =
     };
 
 let pendingUpdateHandle: Update | null = null;
+let isInstalling = false;
 
 export async function getInstalledAppVersion(): Promise<string> {
   if (!isTauriRuntime()) return bundledVersion;
@@ -60,8 +61,28 @@ export async function checkForOtaUpdate(): Promise<AppUpdateState> {
     };
   }
 
+  if (isInstalling) {
+    return {
+      status: "error",
+      phase: "check",
+      currentVersion,
+      message: "An update is already being installed.",
+    };
+  }
+
   try {
     const update = await check({ timeout: 10_000 });
+    if (isInstalling) {
+      if (update && update !== pendingUpdateHandle) {
+        void update.close().catch(() => {});
+      }
+      return {
+        status: "error",
+        phase: "check",
+        currentVersion,
+        message: "An update is already being installed.",
+      };
+    }
     if (pendingUpdateHandle && pendingUpdateHandle !== update) {
       void pendingUpdateHandle.close().catch(() => {});
       pendingUpdateHandle = null;
@@ -115,6 +136,16 @@ export async function downloadAndInstallOtaUpdate(
     };
   }
 
+  if (isInstalling) {
+    return {
+      status: "error",
+      phase: "install",
+      version: reviewedVersion,
+      currentVersion,
+      message: "An update is already being installed.",
+    };
+  }
+
   // Only install the handle whose version was reviewed. A new check needs a fresh review.
   const update = pendingUpdateHandle;
   if (!update || update.version !== reviewedVersion) {
@@ -126,6 +157,7 @@ export async function downloadAndInstallOtaUpdate(
     };
   }
   let phase: "download" | "install" | "restart" = "download";
+  isInstalling = true;
   try {
     const targetVersion = update.version;
     let totalBytes: number | null = null;
@@ -176,7 +208,10 @@ export async function downloadAndInstallOtaUpdate(
       }
     });
 
-    pendingUpdateHandle = null;
+    if (pendingUpdateHandle === update) {
+      pendingUpdateHandle = null;
+    }
+    void update.close().catch(() => {});
     phase = "restart";
     onProgress({
       status: "restarting",
@@ -202,5 +237,7 @@ export async function downloadAndInstallOtaUpdate(
       currentVersion,
       message: friendly,
     };
+  } finally {
+    isInstalling = false;
   }
 }

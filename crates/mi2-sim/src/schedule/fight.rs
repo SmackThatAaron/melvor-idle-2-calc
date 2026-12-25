@@ -96,6 +96,7 @@ pub(crate) struct Draw {
     pub food: BTreeMap<String, (u64, u64)>,
     pub debits: ScheduleStock,
     pub fees: ScheduleStock,
+    pub fee_deficits: ScheduleStock,
 }
 
 impl Draw {
@@ -147,6 +148,11 @@ impl Draw {
                 && let Some(master) = catalog.slayer_masters.get(id)
             {
                 draw.fees.insert(master.reward_currency.clone(), fee);
+                let net_deficit = fee.saturating_sub(sl.slayer_coins_gross);
+                if net_deficit > 0 {
+                    draw.fee_deficits
+                        .insert(master.reward_currency.clone(), net_deficit);
+                }
             }
             project_slayer_outcome(sl)
         } else {
@@ -233,8 +239,23 @@ impl Draw {
             *costs.entry(PRAYER_POINTS_CURRENCY.into()).or_default() +=
                 self.result.prayer_points_consumed;
         }
+        let mut fee_deficits = self.fee_deficits;
+        for (id, fee) in self.fees {
+            if let std::collections::btree_map::Entry::Vacant(e) = fee_deficits.entry(id) {
+                let earned = self
+                    .result
+                    .currency_looted
+                    .get(e.key())
+                    .copied()
+                    .unwrap_or(0);
+                let deficit = fee.saturating_sub(earned);
+                if deficit > 0 {
+                    e.insert(deficit);
+                }
+            }
+        }
         let runes = self.result.runes_consumed.keys().cloned().collect();
-        demand.combat(costs, held, runes);
+        demand.combat(costs, held, fee_deficits, runes);
     }
 }
 
@@ -267,6 +288,40 @@ mod tests {
                 ("rune".into(), 4),
                 (PRAYER_POINTS_CURRENCY.into(), 9)
             ])
+        );
+    }
+
+    #[test]
+    fn slayer_fee_demand_tracks_net_deficit_not_gross_fees() {
+        let mut funded_draw = Draw::default();
+        funded_draw
+            .fees
+            .insert("MelvorBase:SlayerCoins".into(), 300);
+        funded_draw
+            .result
+            .currency_looted
+            .insert("MelvorBase:SlayerCoins".into(), 500);
+        let mut funded_rows = DemandRows::default();
+        funded_draw.record_demand(&mut funded_rows);
+        assert!(
+            !funded_rows.rows[0].contains_key("MelvorBase:SlayerCoins"),
+            "intra-block earnings covering fees must not create a starting-stock demand"
+        );
+
+        let mut deficit_draw = Draw::default();
+        deficit_draw
+            .fees
+            .insert("MelvorBase:SlayerCoins".into(), 500);
+        deficit_draw
+            .result
+            .currency_looted
+            .insert("MelvorBase:SlayerCoins".into(), 200);
+        let mut deficit_rows = DemandRows::default();
+        deficit_draw.record_demand(&mut deficit_rows);
+        assert_eq!(
+            deficit_rows.rows[0].get("MelvorBase:SlayerCoins").copied(),
+            Some(300),
+            "only the net intra-block Slayer Coin deficit (500 - 200 = 300) should be demanded"
         );
     }
 

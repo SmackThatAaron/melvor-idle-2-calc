@@ -41,7 +41,7 @@ import {
   getCachedCombatLab,
   setCachedCombatLab,
 } from "../../lib/simCache";
-import { acquireForegroundSim } from "../../lib/simScheduler";
+import { acquireForegroundSim, type ForegroundReleaseFn } from "../../lib/simScheduler";
 import {
   evaluateRequirementsLocal,
   type AutoEquipResult,
@@ -286,6 +286,15 @@ export function CombatLabView({
   const targetSelectId = useId();
   const areaSelectId = useId();
 
+  const autoEquipReleaseRef = useRef<ForegroundReleaseFn | null>(null);
+  const releaseAutoEquipSlot = useCallback(() => {
+    const rel = autoEquipReleaseRef.current;
+    if (rel) {
+      autoEquipReleaseRef.current = null;
+      rel();
+    }
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
@@ -296,6 +305,7 @@ export function CombatLabView({
       isAutoEquippingRef.current = false;
       runSeqRef.current += 1;
       autoEquipSeqRef.current += 1;
+      releaseAutoEquipSlot();
       if (wasRunning) {
         void cancelSim("combat_lab").catch(() => {});
       }
@@ -303,7 +313,7 @@ export function CombatLabView({
         void cancelSim("auto_equip").catch(() => {});
       }
     };
-  }, []);
+  }, [releaseAutoEquipSlot]);
 
   // Keep picker category synced when selectedTarget changes externally (e.g. from CalculatorView)
   useEffect(() => {
@@ -315,10 +325,15 @@ export function CombatLabView({
 
   // Invalidate in-flight Auto-Equip requests whenever target or profile changes
   useEffect(() => {
+    const wasAutoEquipping = isAutoEquippingRef.current;
     autoEquipSeqRef.current += 1;
     isAutoEquippingRef.current = false;
     setIsAutoEquipping(false);
-  }, [currentTargetKey, fingerprint]);
+    releaseAutoEquipSlot();
+    if (wasAutoEquipping) {
+      void cancelSim("auto_equip").catch(() => {});
+    }
+  }, [currentTargetKey, fingerprint, releaseAutoEquipSlot]);
 
   // Respond to GlobalHeader cancelGeneration
   useEffect(() => {
@@ -328,9 +343,10 @@ export function CombatLabView({
     autoEquipSeqRef.current += 1;
     isRunningRef.current = false;
     isAutoEquippingRef.current = false;
+    releaseAutoEquipSlot();
     setIsRunning(false);
     setIsAutoEquipping(false);
-  }, [cancelGeneration]);
+  }, [cancelGeneration, releaseAutoEquipSlot]);
 
   const combatRequest = useMemo<CombatLabRequest | null>(() => {
     if (!selectedTarget) return null;
@@ -464,6 +480,10 @@ export function CombatLabView({
     if (!selectedTarget) return;
     const seq = ++autoEquipSeqRef.current;
     const reqKey = combatTargetKey(selectedTarget);
+    const release = acquireForegroundSim();
+    const prevRelease = autoEquipReleaseRef.current;
+    autoEquipReleaseRef.current = release;
+    prevRelease?.();
     isAutoEquippingRef.current = true;
     setIsAutoEquipping(true);
     setErrorBundle(null);
@@ -495,6 +515,11 @@ export function CombatLabView({
         targetKey: reqKey,
         message: msg,
       });
+    } finally {
+      if (autoEquipReleaseRef.current === release) {
+        autoEquipReleaseRef.current = null;
+      }
+      release();
     }
   }, [selectedTarget, profile, fingerprint, includeConsumablesAutoEquip]);
 

@@ -742,6 +742,16 @@ fn analytical_rates(
                 );
 
                 if same_area > 0.0 && succ_hr > 0.0 {
+                    let synced_profile: std::borrow::Cow<'_, PlayerProfile> =
+                        if profile.skill_loadouts.get("MelvorBase:Thieving") == Some(loadout) {
+                            std::borrow::Cow::Borrowed(profile)
+                        } else {
+                            let mut p = profile.clone();
+                            p.skill_loadouts
+                                .insert("MelvorBase:Thieving".into(), loadout.clone());
+                            std::borrow::Cow::Owned(p)
+                        };
+                    let req_profile = synced_profile.as_ref();
                     for other in catalog.thieving_recipes.values() {
                         if other.id == recipe.id
                             || other.category != recipe.category
@@ -749,10 +759,20 @@ fn analytical_rates(
                         {
                             continue;
                         }
-                        if !evaluate_requirements(&other.requirements, profile, catalog)
+                        if !evaluate_requirements(&other.requirements, req_profile, catalog)
                             .is_unlocked()
-                            || !evaluate_requirements(&other.display_requirements, profile, catalog)
-                                .is_unlocked()
+                            || !evaluate_requirements(
+                                &other.access_requirements,
+                                req_profile,
+                                catalog,
+                            )
+                            .is_unlocked()
+                            || !evaluate_requirements(
+                                &other.display_requirements,
+                                req_profile,
+                                catalog,
+                            )
+                            .is_unlocked()
                         {
                             continue;
                         }
@@ -4529,6 +4549,7 @@ fn credit_incidental_task_progress(
     working_profile: &mut PlayerProfile,
     group_steps: Option<&[(usize, f64)]>,
     stage_rows: Option<&[MasteryRushTaskRow]>,
+    record_agility_course_stat: bool,
 ) -> bool {
     let mut replanned = false;
     // Update cumulative activity statistics on `working_profile` unconditionally once per active
@@ -4536,7 +4557,9 @@ fn credit_incidental_task_progress(
     // still trigger even after all milestone tasks for that entity are complete.
     if active_hours > 0.0 && activity.is_safe_combat && activity.actions_per_hr > 1e-6 {
         match &activity.target {
-            ChainTarget::SkillAction(SkillActionTarget::Agility { course_id, .. }) => {
+            ChainTarget::SkillAction(SkillActionTarget::Agility { course_id, .. })
+                if record_agility_course_stat =>
+            {
                 *working_profile
                     .agility_course_statistics
                     .entry("MelvorBase:AgilityCourseCompleted".to_string())
@@ -4747,10 +4770,13 @@ fn find_next_skill_unlock_level(
             for p in catalog.prayers.values() {
                 consider(&p.unlock_requirements);
             }
+            for s in catalog.prayer_slots.values() {
+                consider(&s.unlock_requirements);
+            }
         }
         "MelvorBase:Magic" => {
             for sp in catalog.magic_spells.values() {
-                consider(&sp.unlock_requirements);
+                consider(&catalog.effective_magic_spell_requirements(sp));
             }
             for a in catalog.combat_areas.values() {
                 consider(&catalog.effective_combat_area_requirements(a));
@@ -5984,16 +6010,44 @@ fn plan_mastery_with_handoff_cost_and_progress(
                         *completed = true;
                     }
 
-                    if let Some(work) = current.supply_bill.training.as_ref()
-                        && !work.hunting_increments.is_empty()
-                    {
-                        // A journal leg can also make catches on several animals.
-                        // Use the measured task counters once, across the whole leg.
-                        for (id, amount) in &work.hunting_increments {
-                            if let Some((progress, max, false)) =
-                                working_goal_prog.get_mut(id.as_str())
-                            {
-                                *progress = (*progress + *amount as f64).min(*max);
+                    if let Some(work) = current.supply_bill.training.as_ref() {
+                        if !work.hunting_increments.is_empty() {
+                            // A journal leg can also make catches on several animals.
+                            // Use the measured task counters once, across the whole leg.
+                            for (id, amount) in &work.hunting_increments {
+                                if let Some((progress, max, false)) =
+                                    working_goal_prog.get_mut(id.as_str())
+                                {
+                                    *progress = (*progress + *amount as f64).min(*max);
+                                }
+                            }
+                        } else if !work.legs.is_empty() {
+                            // Preserve incidental task progress for multi-leg `training::quote`
+                            // tasks (Astrology node-unlock, Agility technique, Hunting discovery).
+                            for leg in &work.legs {
+                                if leg.hours <= 0.0 {
+                                    continue;
+                                }
+                                let leg_target = ChainTarget::SkillAction(leg.target.clone());
+                                if let Some(activity) = working_rates.iter().find(|activity| {
+                                    activity.target == leg_target
+                                        && activity.action_setup == leg.setup
+                                }) {
+                                    let changed = credit_incidental_task_progress(
+                                        catalog,
+                                        &tasks,
+                                        &completed_in_plan,
+                                        activity,
+                                        leg.hours,
+                                        leg.laps as f64,
+                                        &mut working_goal_prog,
+                                        &mut working_profile,
+                                        Some(&group_steps),
+                                        Some(stage_rows),
+                                        false,
+                                    );
+                                    replanned |= changed;
+                                }
                             }
                         }
                     } else if current.supply_bill.passive_result.is_none()
@@ -6017,6 +6071,7 @@ fn plan_mastery_with_handoff_cost_and_progress(
                             &mut working_profile,
                             Some(&group_steps),
                             Some(stage_rows),
+                            true,
                         );
                         replanned |= changed;
                     }
@@ -6183,6 +6238,7 @@ fn plan_mastery_with_handoff_cost_and_progress(
                                 &mut working_profile,
                                 None,
                                 None,
+                                true,
                             );
                         }
                         let mut detail =
@@ -6275,6 +6331,10 @@ fn plan_mastery_with_handoff_cost_and_progress(
                     r.progress_per_hour = step.progress_per_hour;
                     r.includes_upstream_crafting = step.includes_upstream_crafting;
                     r.upstream_time_share = step.upstream_time_share;
+                    r.active_hours = step.active_hours;
+                    r.prep_hours = step.prep_hours;
+                    r.bank_inputs = step.bank_inputs.clone();
+                    r.prep_steps = step.prep_steps.clone();
                     r.thieving_advisory = step.thieving_advisory.clone();
                     r.estimated_hours = step.estimated_hours;
                     r.points_per_hour = step.points_per_hour;
@@ -6441,6 +6501,49 @@ mod audit_phase2_tests {
         assert_eq!(
             find_next_skill_unlock_level(&catalog, "MelvorBase:Ranching", 1),
             Some(8)
+        );
+
+        // MAST-5: Prayer slot unlock levels (e.g. CombatSlot2 at Lv 50) are included.
+        catalog.prayer_slots.insert(
+            "MelvorBase:CombatSlot2".into(),
+            mi2_data::PrayerSlot {
+                id: "MelvorBase:CombatSlot2".into(),
+                fits_type: "MelvorBase:CombatPrayer".into(),
+                unlock_requirements: req_lvl("MelvorBase:Prayer", 50),
+            },
+        );
+        assert_eq!(
+            find_next_skill_unlock_level(&catalog, "MelvorBase:Prayer", 7),
+            Some(50)
+        );
+
+        // Cycle 2 P1 #1: SpellBook requirements are included for Magic unlock levels.
+        catalog.spell_books.insert(
+            "sb:Astral".into(),
+            mi2_data::SpellBook {
+                id: "sb:Astral".into(),
+                display_name: "Astral".into(),
+                icon: String::new(),
+                requirements: req_lvl("MelvorBase:Magic", 65),
+            },
+        );
+        catalog.magic_spells.insert(
+            "sp:AstralBolt".into(),
+            mi2_data::MagicSpell {
+                id: "sp:AstralBolt".into(),
+                display_name: "Astral Bolt".into(),
+                icon: String::new(),
+                book: "sb:Astral".into(),
+                element: "MelvorBase:Air".into(),
+                stats: mi2_data::CombatStatsBlock::default(),
+                rune_costs: vec![],
+                unlock_requirements: vec![],
+                attack_override: None,
+            },
+        );
+        assert_eq!(
+            find_next_skill_unlock_level(&catalog, "MelvorBase:Magic", 10),
+            Some(65)
         );
     }
 }

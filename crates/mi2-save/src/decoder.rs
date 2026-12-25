@@ -836,6 +836,8 @@ fn decode_quests(cursor: &mut BinCursor<'_>, out: &mut DecodedSave) -> Result<()
             let task_count = step_cursor.read_count("ActiveQuestStep.TaskCount")?;
             for _ in 0..task_count {
                 let _task_id = step_cursor.read_string("ActiveQuestStep.TaskId")?;
+                // Deferred pending DLL / live `.sav` verification of `ActiveQuestTask.Serialize`
+                // binary layout and `SaveVersion` guards (prevents silent flag inversion).
                 step_cursor.skip_region("ActiveQuestTask")?;
             }
             let _visible = step_cursor.read_bool("ActiveQuestStep.Visible")?;

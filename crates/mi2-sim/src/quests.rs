@@ -551,6 +551,12 @@ fn find_best_skill_xp_method(
                 } else {
                     evaluate_requirements_with_lookup(&land.requirements, profile, lookup)
                         .is_unlocked()
+                        && evaluate_requirements_with_lookup(
+                            &land.display_requirements,
+                            profile,
+                            lookup,
+                        )
+                        .is_unlocked()
                 }
             })
             .count() as u32;
@@ -584,6 +590,29 @@ fn find_best_skill_xp_method(
                                             lookup,
                                         )
                                         .is_unlocked()
+                                        && evaluate_requirements_with_lookup(
+                                            &e.display_requirements,
+                                            profile,
+                                            lookup,
+                                        )
+                                        .is_unlocked()
+                                        && e.category
+                                            .as_deref()
+                                            .and_then(|cid| catalog.ranching_categories.get(cid))
+                                            .is_none_or(|cat| {
+                                                evaluate_requirements_with_lookup(
+                                                    &cat.requirements,
+                                                    profile,
+                                                    lookup,
+                                                )
+                                                .is_unlocked()
+                                                    && evaluate_requirements_with_lookup(
+                                                        &cat.display_requirements,
+                                                        profile,
+                                                        lookup,
+                                                    )
+                                                    .is_unlocked()
+                                            })
                                 })
                                 .map(|e| e.animal_limit.max(1))
                                 .max()
@@ -840,6 +869,7 @@ impl<'a> QuestPlanCache<'a> {
             for (qid, step) in gates {
                 let mut step_profile = profile.clone();
                 step_profile.active_quest_steps.insert(qid.clone(), step);
+                step_profile.active_quest_step_progress.remove(&qid);
                 if evaluate_requirements(reqs, &step_profile, catalog).is_unlocked() {
                     let map = step_scoped_targets.entry((qid, step)).or_default();
                     for &iid in items {
@@ -1694,6 +1724,38 @@ pub fn plan_quest_progression(
                 active_step.unwrap_or(0) as usize
             };
 
+            // Handle non-Level entries in `visual_required.conditions` (e.g. MQ14 / MQ17)
+            let mut non_level_visual_reqs: Vec<mi2_data::requirements::Requirement> = Vec::new();
+            for r in &q.visual_required.conditions {
+                if matches!(r.kind, RequirementKind::Level { .. }) {
+                    continue;
+                }
+                if let RequirementKind::QuestComplete { quest_id } = &r.kind {
+                    let qname = catalog.quests.get(quest_id).map_or_else(
+                        || short_id(quest_id).to_string(),
+                        |pq| pq.display_name.clone(),
+                    );
+                    if !prereqs.contains(&qname) {
+                        prereqs.push(qname.clone());
+                    }
+                    if !profile.completed_quests.contains(quest_id)
+                        && !unmet_prereqs.contains(&qname)
+                    {
+                        unmet_prereqs.push(qname);
+                    }
+                }
+                non_level_visual_reqs.push(r.clone());
+            }
+            let unmet_visual_non_level: Vec<(String, String)> =
+                match evaluate_requirements(&non_level_visual_reqs, profile, catalog) {
+                    mi2_data::requirements::RequirementStatus::Unlocked => Vec::new(),
+                    mi2_data::requirements::RequirementStatus::Locked(reasons) => reasons
+                        .into_iter()
+                        .filter(|u| !u.description.is_empty())
+                        .map(|u| (u.kind, u.description))
+                        .collect(),
+                };
+
             // Skill requirements (keep required and recommended levels distinct)
             let mut skill_req_map: BTreeMap<String, (Option<u32>, Option<u32>)> = BTreeMap::new();
             for (r, is_req) in q
@@ -1782,7 +1844,7 @@ pub fn plan_quest_progression(
                     .then_with(|| b.estimated_hours.total_cmp(&a.estimated_hours))
             });
 
-            let custom_requirements: Vec<String> = q
+            let mut custom_requirements: Vec<String> = q
                 .visual_required
                 .custom_conditions
                 .iter()
@@ -1790,6 +1852,11 @@ pub fn plan_quest_progression(
                 .map(|s| strip_bbcode(s))
                 .filter(|s| !s.is_empty())
                 .collect();
+            for (kind, desc) in &unmet_visual_non_level {
+                if kind != "QuestComplete" && !custom_requirements.contains(desc) {
+                    custom_requirements.push(desc.clone());
+                }
+            }
 
             // Step-by-step pathing
             let mut steps_out: Vec<QuestStepPlan> = Vec::with_capacity(q.steps.len());
@@ -1810,11 +1877,14 @@ pub fn plan_quest_progression(
                 // `QuestStepActive`/`QuestTaskGoalActive` gates on THIS quest's step pass while
                 // real skill/shop/other-quest gates continue to enforce lockouts.
                 let step_profile_cow: std::borrow::Cow<'_, PlayerProfile> =
-                    if profile.active_quest_steps.get(&q.id) == Some(&step_u32) {
+                    if profile.active_quest_steps.get(&q.id) == Some(&step_u32)
+                        && !profile.active_quest_step_progress.contains_key(&q.id)
+                    {
                         std::borrow::Cow::Borrowed(profile)
                     } else {
                         let mut p = profile.clone();
                         p.active_quest_steps.insert(q.id.clone(), step_u32);
+                        p.active_quest_step_progress.remove(&q.id);
                         std::borrow::Cow::Owned(p)
                     };
                 let step_profile = step_profile_cow.as_ref();
@@ -2033,34 +2103,118 @@ pub fn plan_quest_progression(
                             }
                             "MelvorBase:CompleteDungeon" => {
                                 if let Some(did) = d_str("Dungeon") {
-                                    let dname = catalog
-                                        .dungeons
-                                        .get(did)
-                                        .map_or_else(|| short_id(did).to_string(), |d| d.display_name.clone());
-                                    let icon = catalog.dungeons.get(did).map(|d| d.icon.clone());
-                                    let boss_adv = catalog
-                                        .dungeons
-                                        .get(did)
-                                        .and_then(|d| d.waves.last())
-                                        .and_then(|w| w.enemies.first())
-                                        .and_then(|we| {
-                                            evaluate_quest_combat_advisory_cached(
-                                                catalog,
-                                                step_profile,
-                                                &we.enemy_id,
-                                                max_p,
-                                                None,
-                                                Some(did),
-                                                Some(&plan_cache.best_weapon_by_style),
-                                            )
-                                        });
-                                    let eta = if step_done {
-                                        0.0
+                                    let dungeon = catalog.dungeons.get(did);
+                                    let dname = dungeon.map_or_else(
+                                        || short_id(did).to_string(),
+                                        |d| d.display_name.clone(),
+                                    );
+                                    let icon = dungeon.map(|d| d.icon.clone());
+                                    let req_style = d_str("PlayerCombatStyle");
+                                    let mut total_clear_s = 0.0_f64;
+                                    let mut wave_timing_valid =
+                                        dungeon.is_some_and(|d| !d.waves.is_empty());
+                                    let mut any_lethal = false;
+                                    let mut any_unsafe = false;
+                                    let mut last_wave_boss: Option<QuestCombatAdvisory> = None;
+                                    let mut fallback_adv: Option<QuestCombatAdvisory> = None;
+                                    if let Some(d) = dungeon {
+                                        for (widx, wave) in d.waves.iter().enumerate() {
+                                            let total_weight: f64 = wave
+                                                .enemies
+                                                .iter()
+                                                .map(|we| we.weight.max(0.0))
+                                                .sum();
+                                            let uniform = total_weight <= 0.0;
+                                            let denom = if uniform {
+                                                wave.enemies.len().max(1) as f64
+                                            } else {
+                                                total_weight
+                                            };
+                                            let mut wave_kill_s = 0.0_f64;
+                                            let mut wave_has_positive = false;
+                                            let mut wave_all_valid = true;
+                                            for we in &wave.enemies {
+                                                let w = if uniform {
+                                                    1.0
+                                                } else {
+                                                    we.weight.max(0.0)
+                                                };
+                                                if !uniform && w <= 0.0 {
+                                                    continue;
+                                                }
+                                                wave_has_positive = true;
+                                                let Some(adv) =
+                                                    evaluate_quest_combat_advisory_cached(
+                                                        catalog,
+                                                        step_profile,
+                                                        &we.enemy_id,
+                                                        max_p,
+                                                        req_style,
+                                                        Some(did),
+                                                        Some(&plan_cache.best_weapon_by_style),
+                                                    )
+                                                else {
+                                                    wave_all_valid = false;
+                                                    continue;
+                                                };
+                                                if adv.estimated_kill_time_s.is_finite()
+                                                    && adv.estimated_kill_time_s > 0.0
+                                                {
+                                                    wave_kill_s +=
+                                                        (w / denom) * adv.estimated_kill_time_s;
+                                                } else {
+                                                    wave_all_valid = false;
+                                                }
+                                                any_lethal |= adv.lethal_oneshot_warning;
+                                                any_unsafe |= !adv.safe_in_current_gear;
+                                                if widx + 1 == d.waves.len() {
+                                                    if last_wave_boss.is_none() {
+                                                        last_wave_boss = Some(adv);
+                                                    }
+                                                } else {
+                                                    fallback_adv = Some(adv);
+                                                }
+                                            }
+                                            if wave_has_positive && wave_all_valid {
+                                                total_clear_s +=
+                                                    wave_kill_s * (wave.count.max(1) as f64);
+                                            } else {
+                                                wave_timing_valid = false;
+                                            }
+                                        }
+                                    }
+                                    let has_waves = dungeon.is_some_and(|d| !d.waves.is_empty());
+                                    let mut boss_adv = last_wave_boss.or(fallback_adv);
+                                    if let Some(ref mut adv) = boss_adv {
+                                        if any_lethal {
+                                            adv.lethal_oneshot_warning = true;
+                                            adv.safe_in_current_gear = false;
+                                        } else if any_unsafe {
+                                            adv.safe_in_current_gear = false;
+                                        }
+                                        if wave_timing_valid && total_clear_s > 0.0 {
+                                            adv.estimated_total_hours =
+                                                (total_clear_s * max_p as f64) / 3600.0;
+                                        } else if has_waves {
+                                            adv.estimated_total_hours = 0.0;
+                                        }
+                                    }
+                                    let eta_opt = if step_done {
+                                        Some(0.0)
+                                    } else if wave_timing_valid && total_clear_s > 0.0 {
+                                        Some((total_clear_s * max_p as f64) / 3600.0)
+                                    } else if has_waves {
+                                        None
                                     } else {
                                         boss_adv
                                             .as_ref()
-                                            .map_or(0.2, |a| (a.estimated_total_hours * 3.0).max(0.08))
+                                            .filter(|a| {
+                                                a.estimated_total_hours.is_finite()
+                                                    && a.estimated_total_hours > 0.0
+                                            })
+                                            .map(|a| (a.estimated_total_hours * 3.0).max(0.08))
                                     };
+                                    let eta = eta_opt.unwrap_or(0.0);
                                     step_h += eta;
                                     if let Some(a) = &boss_adv
                                         && seen_enemies.insert(a.enemy_id.clone())
@@ -2100,7 +2254,23 @@ pub fn plan_quest_progression(
                                         combat_advisory: boss_adv,
                                         thieving_advisory: None,
                                     });
-                                    objective_unpriced.push(false);
+                                    objective_unpriced.push(!step_done && eta_opt.is_none());
+                                } else {
+                                    objectives.push(QuestObjectivePlan {
+                                        kind: "Dungeon".to_string(),
+                                        title: format!("Complete any Dungeon ({max_p}×)"),
+                                        detail: "Clear any unlocked dungeon".to_string(),
+                                        icon: None,
+                                        target_quantity: max_p,
+                                        owned_in_bank: 0,
+                                        remaining_quantity: if step_done { 0 } else { max_p },
+                                        is_satisfied: step_done,
+                                        estimated_hours: 0.0,
+                                        calculator_target: None,
+                                        combat_advisory: None,
+                                        thieving_advisory: None,
+                                    });
+                                    objective_unpriced.push(!step_done);
                                 }
                             }
                             "MelvorBase:ThievingPickpocketTarget" => {
@@ -2753,6 +2923,7 @@ pub fn plan_quest_progression(
                 .all(|r| r.is_met);
             let ready_to_start = matches!(status, QuestStatus::InProgress | QuestStatus::Available)
                 && all_req_skills_met
+                && unmet_visual_non_level.is_empty()
                 && !incomplete_timing;
 
             // Fast-path tips
@@ -2765,6 +2936,11 @@ pub fn plan_quest_progression(
                     "Finish prerequisite quest(s) first: {}.",
                     unmet_prereqs.join(", ")
                 ));
+            }
+            for (kind, desc) in &unmet_visual_non_level {
+                if kind != "QuestComplete" {
+                    fast_path_tips.push(format!("Requirement: {desc}."));
+                }
             }
             for sr in skill_requirements.iter().filter(|r| !r.is_met && r.is_required) {
                 if let Some(m) = &sr.best_method_name {

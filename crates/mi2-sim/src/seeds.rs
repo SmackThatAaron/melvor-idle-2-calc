@@ -831,8 +831,8 @@ pub fn plan_seed_finder(
                 if !only_gp || gp_cost <= 0.0 {
                     continue;
                 }
-                let req_status =
-                    evaluate_requirements_with_lookup(&sp.requirements, profile, lookup);
+                let sp_reqs = catalog.effective_shop_purchase_requirements(sp);
+                let req_status = evaluate_requirements_with_lookup(&sp_reqs, profile, lookup);
                 if !req.include_locked && !req_status.is_unlocked() {
                     continue;
                 }
@@ -927,8 +927,8 @@ pub fn plan_seed_finder(
                         }
                     }
 
-                    let req_status =
-                        evaluate_requirements_with_lookup(&sp.requirements, profile, lookup);
+                    let sp_reqs = catalog.effective_shop_purchase_requirements(sp);
+                    let req_status = evaluate_requirements_with_lookup(&sp_reqs, profile, lookup);
                     shop_steps.push(SeedPlanStep {
                         activity_id: format!("shop:{}", sp.id),
                         activity_name: format!("Buy {}× {}", buys_needed, sp.display_name),
@@ -1257,10 +1257,11 @@ pub fn plan_seed_finder(
                             reasons.first().map(|u| u.description.clone())
                         }
                     };
+                    let enemy_loadout = profile.loadout_for_enemy(enemy_id);
                     let sum = build_seed_encounter_summary_if_can_attack(
                         catalog,
                         profile,
-                        &combat_loadout,
+                        &enemy_loadout,
                         enemy_id,
                         Some(area_id.as_str()),
                     )?;
@@ -1273,7 +1274,7 @@ pub fn plan_seed_finder(
                     let items_per_hr = compute_analytical_combat_drops(
                         catalog,
                         profile,
-                        &combat_loadout,
+                        &enemy_loadout,
                         enemy_id,
                         area_id,
                         kph,
@@ -1546,11 +1547,7 @@ pub fn plan_seed_finder(
                 });
             }
         }
-        yields.sort_by(|a, b| {
-            b.expected_quantity
-                .partial_cmp(&a.expected_quantity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        yields.sort_by(|a, b| b.expected_quantity.total_cmp(&a.expected_quantity));
 
         active_steps.push(SeedPlanStep {
             activity_id: cand.activity_id.clone(),
@@ -1571,11 +1568,7 @@ pub fn plan_seed_finder(
             yields,
         });
     }
-    active_steps.sort_by(|a, b| {
-        b.hours
-            .partial_cmp(&a.hours)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    active_steps.sort_by(|a, b| b.hours.total_cmp(&a.hours));
     steps.extend(active_steps);
 
     // 5. Build per-seed goal summaries & compute naive separate farming hours
@@ -1666,8 +1659,7 @@ pub fn plan_seed_finder(
         })
         .collect();
     ranked_alts.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        b.0.total_cmp(&a.0)
             .then_with(|| a.1.activity_name.cmp(&b.1.activity_name))
     });
 
@@ -1694,11 +1686,7 @@ pub fn plan_seed_finder(
                     })
                 })
                 .collect();
-            yields.sort_by(|a, b| {
-                b.rate_per_hr
-                    .partial_cmp(&a.rate_per_hr)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            yields.sort_by(|a, b| b.rate_per_hr.total_cmp(&a.rate_per_hr));
             SeedPlanStep {
                 activity_id: cand.activity_id.clone(),
                 activity_name: cand.activity_name.clone(),

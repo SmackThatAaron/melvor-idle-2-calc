@@ -1370,6 +1370,20 @@ impl<'a> SimRuntime<'a> {
             | StopCondition::AgilityTechnique { .. } => {
                 let done = match &self.cfg.stop_condition {
                     StopCondition::HuntingJournalLevel(level) => {
+                        let max_journal_lvl = if self
+                            .catalog
+                            .hunting_animals
+                            .get(&self.target_id)
+                            .is_some_and(|a| !a.log_to_journal)
+                        {
+                            1
+                        } else {
+                            HUNTING_JOURNAL_LEVEL_CAP
+                        };
+                        if !(1..=max_journal_lvl).contains(level) {
+                            self.stop_reason = Some(StopReason::InvalidTarget);
+                            return true;
+                        }
                         if self.cfg.progression_mode == ProgressionMode::Dynamic {
                             self.working_profile
                                 .hunting_journal
@@ -1431,17 +1445,34 @@ impl<'a> SimRuntime<'a> {
                         technique_id,
                         level,
                     } => {
-                        let base = self
-                            .starting_profile
+                        let max_tech_lvl = self
+                            .catalog
                             .agility_techniques
                             .get(technique_id)
-                            .map_or(0., |p| p.xp.max(agility_technique_xp_for_level(p.level)));
-                        base + self
-                            .agility_technique_xp_gained
-                            .get(technique_id)
-                            .copied()
-                            .unwrap_or(0.)
-                            >= agility_technique_xp_for_level(*level)
+                            .map_or(50, |t| t.level_cap.max(1));
+                        if !(1..=max_tech_lvl).contains(level) {
+                            self.stop_reason = Some(StopReason::InvalidTarget);
+                            return true;
+                        }
+                        if self.cfg.progression_mode == ProgressionMode::Dynamic {
+                            self.working_profile
+                                .agility_techniques
+                                .get(technique_id)
+                                .map_or(1, |entry| entry.level)
+                                >= *level
+                        } else {
+                            let base = self
+                                .working_profile
+                                .agility_techniques
+                                .get(technique_id)
+                                .map_or(0.0, |p| p.xp.max(agility_technique_xp_for_level(p.level)));
+                            base + self
+                                .agility_technique_xp_gained
+                                .get(technique_id)
+                                .copied()
+                                .unwrap_or(0.0)
+                                >= agility_technique_xp_for_level(*level)
+                        }
                     }
                     _ => unreachable!(),
                 };
@@ -2609,6 +2640,47 @@ impl<'a> SimRuntime<'a> {
                 } else {
                     None
                 }
+            }
+            "AgilityNumTechniquesLevel" => {
+                if self.skill_id != "MelvorBase:Agility" {
+                    return None;
+                }
+                let req_count = data.get("NumTechniques").and_then(|v| {
+                    v.as_u64().or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && *f >= 0.0)
+                            .map(|f| f as u64)
+                    })
+                })?;
+                let req_lvl = data
+                    .get("Level")
+                    .and_then(|v| {
+                        v.as_u64().or_else(|| {
+                            v.as_f64()
+                                .filter(|f| f.is_finite() && *f >= 0.0)
+                                .map(|f| f as u64)
+                        })
+                    })
+                    .and_then(|v| u32::try_from(v).ok())?;
+                let count_at = |profile: &PlayerProfile| -> u64 {
+                    if !self.catalog.agility_techniques.is_empty() {
+                        self.catalog
+                            .agility_techniques
+                            .keys()
+                            .filter(|tid| profile.agility_technique_level(tid) >= req_lvl)
+                            .count() as u64
+                    } else {
+                        profile
+                            .agility_techniques
+                            .values()
+                            .filter(|t| t.level >= req_lvl)
+                            .count() as u64
+                    }
+                };
+                let start_count = count_at(self.starting_profile);
+                let final_count = count_at(&self.working_profile);
+                (start_count < req_count && final_count >= req_count)
+                    .then_some((req_count, final_count))
             }
             _ if self.skill_id == "MelvorBase:Hunting" => {
                 let (start, threshold) =

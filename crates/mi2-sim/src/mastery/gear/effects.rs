@@ -150,23 +150,35 @@ pub(super) fn presets<'a>(
         for anchor in anchors {
             let mut kit = anchor.clone();
             let lo = &mut kit.loadout;
-            let mut used = BTreeSet::new();
+            let mut used: BTreeSet<&str> = BTreeSet::new();
             for &(_, slot, item, eq) in &sources {
                 if (tried && slot == WEAPON)
-                    || used.contains(slot)
+                    || used.contains(slot.as_str())
                     || lo.extra_consumables.contains_key(slot)
-                    || eq
-                        .occupies_slots
-                        .iter()
-                        .any(|s| s != slot && lo.equipment.contains_key(s))
-                    || lo.equipment.iter().any(|(s, id)| {
+                    || eq.occupies_slots.iter().any(|s| {
                         s != slot
+                            && (used.contains(s.as_str()) || lo.extra_consumables.contains_key(s))
+                    })
+                {
+                    continue;
+                }
+                let blocking_slots: Vec<String> = lo
+                    .equipment
+                    .iter()
+                    .filter(|(s, id)| {
+                        s.as_str() != slot.as_str()
                             && c.items
-                                .get(id)
+                                .get(*id)
                                 .and_then(|i| i.capabilities.equipment.as_ref())
                                 .is_some_and(|e| e.occupies_slots.contains(slot))
                     })
-                {
+                    .map(|(s, _)| s.clone())
+                    .collect();
+                if blocking_slots.iter().any(|s| {
+                    used.contains(s.as_str())
+                        || lo.extra_consumables.contains_key(s)
+                        || (tried && s == WEAPON)
+                }) {
                     continue;
                 }
                 if slot == WEAPON
@@ -178,7 +190,83 @@ pub(super) fn presets<'a>(
                 {
                     continue;
                 }
-                used.insert(slot);
+                let evicts_weapon = blocking_slots.iter().any(|s| s == WEAPON);
+                let fallback_1h = if evicts_weapon {
+                    let prev_w_id = lo.equipment.get(WEAPON).map(String::as_str);
+                    let mut lo_after = lo.clone();
+                    lo_after.equipment.remove(WEAPON);
+                    if !lo_after.equipment.contains_key(AMMO)
+                        && prev_w_id.is_some_and(|pid| {
+                            lo_after.ammo.as_ref().is_some_and(|a| a.item_id == pid)
+                        })
+                    {
+                        lo_after.ammo = None;
+                    }
+                    let is_valid_1h = |w: &mi2_data::Item| {
+                        w.capabilities.equipment.as_ref().is_some_and(|weq| {
+                            weq.occupies_slots.iter().all(|os| os == WEAPON)
+                                && !weq.occupies_slots.contains(slot)
+                        }) && stances(c, Some(&w.id))
+                            .iter()
+                            .filter_map(|sid| c.attack_stances.get(sid))
+                            .any(eligible)
+                            && compatible_ammo(c, &lo_after, w)
+                    };
+                    let found = anchors
+                        .iter()
+                        .filter_map(|a| a.loadout.equipment.get(WEAPON))
+                        .filter_map(|wid| c.items.get(wid))
+                        .find(|w| is_valid_1h(w))
+                        .or_else(|| {
+                            c.items.values().find(|w| {
+                                let Some(weq) = w.capabilities.equipment.as_ref() else {
+                                    return false;
+                                };
+                                w.capabilities.weapon.is_some()
+                                    && !weq.can_equip_quantity
+                                    && weq.consumes_on.is_empty()
+                                    && p.owned_pool.is_owned(&w.id)
+                                    && evaluate_requirements(&weq.requirements, p, c).is_unlocked()
+                                    && is_valid_1h(w)
+                            })
+                        });
+                    if found.is_none()
+                        && !stances(c, None)
+                            .iter()
+                            .filter_map(|sid| c.attack_stances.get(sid))
+                            .any(eligible)
+                    {
+                        continue;
+                    }
+                    found
+                } else {
+                    None
+                };
+                for s in &eq.occupies_slots {
+                    if s != slot {
+                        lo.equipment.remove(s);
+                    }
+                }
+                let mut evicted_weapon = false;
+                for s in &blocking_slots {
+                    if let Some(prev_id) = lo.equipment.remove(s)
+                        && s == WEAPON
+                    {
+                        evicted_weapon = true;
+                        if !lo.equipment.contains_key(AMMO)
+                            && lo.ammo.as_ref().is_some_and(|a| a.item_id == prev_id)
+                        {
+                            lo.ammo = None;
+                        }
+                    }
+                }
+                if evicted_weapon
+                    && !lo.equipment.contains_key(WEAPON)
+                    && let Some(w) = fallback_1h
+                {
+                    lo.equipment.insert(WEAPON.to_string(), w.id.clone());
+                }
+                used.insert(slot.as_str());
                 let prev = lo.equipment.insert(slot.clone(), item.id.clone());
                 if slot == WEAPON {
                     if let Some(prev_id) = prev.as_deref()

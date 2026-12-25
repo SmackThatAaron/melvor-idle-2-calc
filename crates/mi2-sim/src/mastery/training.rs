@@ -19,7 +19,7 @@ pub(crate) struct Leg {
     pub hours: f64,
     gains: BTreeMap<String, f64>,
     knowledge: f64,
-    laps: u64,
+    pub(super) laps: u64,
     minor: Vec<String>,
     major: Vec<String>,
 }

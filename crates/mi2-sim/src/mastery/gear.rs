@@ -332,7 +332,8 @@ pub(super) fn alternatives(
         if choices[0].combat_style == "MelvorBase:Magic" {
             let compatible = |sp: &mi2_data::MagicSpell| {
                 w.is_none_or(|w| w.elements.is_empty() || w.elements.contains(&sp.element))
-                    && evaluate_requirements(&sp.unlock_requirements, profile, c).is_unlocked()
+                    && evaluate_requirements(&c.effective_magic_spell_requirements(sp), profile, c)
+                        .is_unlocked()
             };
             if !lo
                 .magic_spell
@@ -924,6 +925,364 @@ mod tests {
         assert_eq!(
             stance_priority("MelvorBase:Attack", &c.attack_stances["MelvorBase:Crush"]),
             2
+        );
+    }
+
+    #[test]
+    fn chain13_ranged_2h_eviction_preserves_kit_without_1h_and_swaps_with_1h() {
+        let mut c = GameCatalog::default();
+        c.attack_stances.insert(
+            "MelvorBase:Rapid".into(),
+            AttackStance {
+                id: "MelvorBase:Rapid".into(),
+                display_name: "Rapid".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Ranged".into(),
+                accuracy_stat: String::new(),
+                evasion_stat: String::new(),
+                experience_gain: vec![],
+                bonuses: None,
+            },
+        );
+        c.weapon_types.insert(
+            "MelvorBase:Bow".into(),
+            mi2_data::WeaponType {
+                id: "MelvorBase:Bow".into(),
+                display_name: "Bow".into(),
+                stances: vec!["MelvorBase:Rapid".into()],
+            },
+        );
+        c.weapon_types.insert(
+            "MelvorBase:Crossbow".into(),
+            mi2_data::WeaponType {
+                id: "MelvorBase:Crossbow".into(),
+                display_name: "Crossbow".into(),
+                stances: vec!["MelvorBase:Rapid".into()],
+            },
+        );
+        for (slot_id, fits) in [
+            (WEAPON, "MelvorBase:Weapon"),
+            ("MelvorBase:Offhand", "MelvorBase:Offhand"),
+            ("MelvorBase:RingSlot1", "MelvorBase:Ring"),
+        ] {
+            c.equipment_slots.insert(
+                slot_id.into(),
+                mi2_data::EquipmentSlot {
+                    id: slot_id.into(),
+                    display_name: slot_id.into(),
+                    fits_type: fits.into(),
+                    unlock_requirements: vec![],
+                },
+            );
+        }
+
+        let make_eq_item =
+            |id: &str, eq_type: &str, occupies: Vec<&str>, wt: Option<&str>, lifesteal: f64| {
+                let bonuses = (lifesteal > 0.0).then(|| mi2_data::ModifierBundle {
+                    component: vec![mi2_data::ComponentModifier {
+                        stat: mi2_data::StatKey {
+                            stats_type: "MelvorBase:Combat".into(),
+                            name: "FlatCombatStatValue".into(),
+                        },
+                        value: lifesteal,
+                        condition: None,
+                        scaling: None,
+                        from_context: None,
+                        local_context: Some(serde_json::json!({
+                            "CombatStat": "MelvorBase:Lifesteal",
+                            "Component": { "Component": "Player" }
+                        })),
+                    }],
+                    ..Default::default()
+                });
+                mi2_data::Item {
+                    id: id.into(),
+                    display_name: id.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 1,
+                    },
+                    capabilities: mi2_data::ItemCapabilities {
+                        equipment: Some(mi2_data::EquipmentCapability {
+                            equipment_type: eq_type.into(),
+                            occupies_slots: occupies.into_iter().map(str::to_string).collect(),
+                            requirements: vec![],
+                            stats: mi2_data::CombatStatsBlock::default(),
+                            bonuses,
+                            can_equip_quantity: false,
+                            attacks: vec![],
+                            ammo_type: None,
+                            consumes_on: vec![],
+                        }),
+                        weapon: wt.map(|t| mi2_data::WeaponCapability {
+                            weapon_type: t.into(),
+                            damage_type: "MelvorBase:Physical".into(),
+                            elements: vec![],
+                            required_ammo_type: None,
+                        }),
+                        ..Default::default()
+                    },
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                }
+            };
+
+        c.items.insert(
+            "i:TwoHBow".into(),
+            make_eq_item(
+                "i:TwoHBow",
+                "MelvorBase:Weapon",
+                vec![WEAPON, "MelvorBase:Offhand"],
+                Some("MelvorBase:Bow"),
+                0.0,
+            ),
+        );
+        c.items.insert(
+            "i:OneHCrossbow".into(),
+            make_eq_item(
+                "i:OneHCrossbow",
+                "MelvorBase:Weapon",
+                vec![WEAPON],
+                Some("MelvorBase:Crossbow"),
+                0.0,
+            ),
+        );
+        c.items.insert(
+            "i:LifestealOffhand".into(),
+            make_eq_item(
+                "i:LifestealOffhand",
+                "MelvorBase:Offhand",
+                vec!["MelvorBase:Offhand"],
+                None,
+                100.0,
+            ),
+        );
+        c.items.insert(
+            "i:LifestealRing".into(),
+            make_eq_item(
+                "i:LifestealRing",
+                "MelvorBase:Ring",
+                vec!["MelvorBase:RingSlot1"],
+                None,
+                50.0,
+            ),
+        );
+        c.mastery_guild_tasks.insert(
+            "task:StealHp".into(),
+            mi2_data::MasteryGuildTask {
+                id: "task:StealHp".into(),
+                skill_id: Some("MelvorBase:Ranged".into()),
+                category: "cat:Easy".into(),
+                custom_description: None,
+                goal: Some(serde_json::json!({
+                    "Type": "MelvorBase:CombatStealHitpoints",
+                    "Data": { "PlayerCombatStyle": "MelvorBase:Ranged", "MaxProgress": 1 }
+                })),
+                condition_goal: None,
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+
+        let mut p = PlayerProfile::default();
+        p.set_skill_level("MelvorBase:Ranged", 20);
+        p.owned_pool.mark_owned("i:TwoHBow");
+        p.owned_pool.mark_owned("i:LifestealOffhand");
+        p.owned_pool.mark_owned("i:LifestealRing");
+        let mut base = SkillLoadout::default();
+        base.equipment.insert(WEAPON.into(), "i:TwoHBow".into());
+        base.attack_stance = Some("MelvorBase:Rapid".into());
+        p.skill_loadouts.insert(COMBAT.into(), base.clone());
+
+        let equipped_2h_anchor = crate::optimizer::OwnedCombatPreset {
+            style_label: "Ranged",
+            is_equipped_baseline: true,
+            loadout: base,
+            swaps: 0,
+        };
+
+        // Case A: no 1H Ranged weapon owned -> effects::presets must keep 2H Bow and equip LifestealRing.
+        let kits_a = effects::presets(
+            &c,
+            &p,
+            "MelvorBase:Ranged",
+            std::slice::from_ref(&equipped_2h_anchor),
+        );
+        assert!(
+            kits_a.iter().any(|(preset, _)| {
+                preset.loadout.equipment.get(WEAPON).map(String::as_str) == Some("i:TwoHBow")
+                    && preset
+                        .loadout
+                        .equipment
+                        .get("MelvorBase:RingSlot1")
+                        .map(String::as_str)
+                        == Some("i:LifestealRing")
+            }),
+            "Case A expected 2H Bow + LifestealRing kit from effects::presets, got {kits_a:?}"
+        );
+
+        // Case B: 1H Crossbow owned -> effects::presets must swap cleanly to 1H Crossbow + LifestealOffhand.
+        p.owned_pool.mark_owned("i:OneHCrossbow");
+        let kits_b = effects::presets(&c, &p, "MelvorBase:Ranged", &[equipped_2h_anchor]);
+        assert!(
+            kits_b.iter().any(|(preset, _)| {
+                preset.loadout.equipment.get(WEAPON).map(String::as_str) == Some("i:OneHCrossbow")
+                    && preset
+                        .loadout
+                        .equipment
+                        .get("MelvorBase:Offhand")
+                        .map(String::as_str)
+                        == Some("i:LifestealOffhand")
+            }),
+            "Case B expected 1H Crossbow + LifestealOffhand kit from effects::presets, got {kits_b:?}"
+        );
+    }
+
+    #[test]
+    fn cycle2_mastery_gear_enforces_spellbook_effective_requirements() {
+        let mut c = GameCatalog::default();
+        c.attack_stances.insert(
+            "MelvorBase:Magic".into(),
+            AttackStance {
+                id: "MelvorBase:Magic".into(),
+                display_name: "Magic".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Magic".into(),
+                accuracy_stat: String::new(),
+                evasion_stat: String::new(),
+                experience_gain: vec![],
+                bonuses: None,
+            },
+        );
+        c.weapon_types.insert(
+            "MelvorBase:Wand".into(),
+            mi2_data::WeaponType {
+                id: "MelvorBase:Wand".into(),
+                display_name: "Wand".into(),
+                stances: vec!["MelvorBase:Magic".into()],
+            },
+        );
+        c.equipment_slots.insert(
+            WEAPON.into(),
+            mi2_data::EquipmentSlot {
+                id: WEAPON.into(),
+                display_name: "Weapon".into(),
+                fits_type: "MelvorBase:Weapon".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        c.items.insert(
+            "i:Wand".into(),
+            mi2_data::Item {
+                id: "i:Wand".into(),
+                display_name: "Wand".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                capabilities: mi2_data::ItemCapabilities {
+                    equipment: Some(mi2_data::EquipmentCapability {
+                        equipment_type: "MelvorBase:Weapon".into(),
+                        occupies_slots: vec![WEAPON.into()],
+                        requirements: vec![],
+                        stats: mi2_data::CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: false,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![],
+                    }),
+                    weapon: Some(mi2_data::WeaponCapability {
+                        weapon_type: "MelvorBase:Wand".into(),
+                        damage_type: "MelvorBase:Normal".into(),
+                        elements: vec!["MelvorBase:Air".into()],
+                        required_ammo_type: None,
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        c.spell_books.insert(
+            "sb:Open".into(),
+            mi2_data::SpellBook {
+                id: "sb:Open".into(),
+                display_name: "Open".into(),
+                icon: String::new(),
+                requirements: vec![],
+            },
+        );
+        c.spell_books.insert(
+            "sb:Locked".into(),
+            mi2_data::SpellBook {
+                id: "sb:Locked".into(),
+                display_name: "Locked".into(),
+                icon: String::new(),
+                requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::Level {
+                        skill_id: "MelvorBase:Magic".into(),
+                        level: 99,
+                    },
+                }],
+            },
+        );
+        for (id, book, max_hit) in [
+            ("sp:OpenSmall", "sb:Open", 10.0),
+            ("sp:LockedBig", "sb:Locked", 500.0),
+        ] {
+            c.magic_spells.insert(
+                id.into(),
+                mi2_data::MagicSpell {
+                    id: id.into(),
+                    display_name: id.into(),
+                    icon: String::new(),
+                    book: book.into(),
+                    element: "MelvorBase:Air".into(),
+                    stats: mi2_data::CombatStatsBlock {
+                        stats: std::collections::BTreeMap::from([(
+                            "MelvorBase:MagicBaseMaxHit".into(),
+                            max_hit,
+                        )]),
+                        ..Default::default()
+                    },
+                    rune_costs: vec![mi2_data::ItemQty {
+                        item_id: "i:AirRune".into(),
+                        quantity: 1,
+                    }],
+                    unlock_requirements: vec![],
+                    attack_override: None,
+                },
+            );
+        }
+
+        let mut p = PlayerProfile::default();
+        p.set_skill_level("MelvorBase:Magic", 10);
+        p.owned_pool.mark_owned("i:Wand");
+        p.owned_pool.set_consumable_quantity("i:AirRune", 100);
+        let mut base = SkillLoadout::default();
+        base.equipment.insert(WEAPON.into(), "i:Wand".into());
+        base.attack_stance = Some("MelvorBase:Magic".into());
+        p.skill_loadouts.insert(COMBAT.into(), base);
+
+        let kits = alternatives(&c, &p, "MelvorBase:Magic");
+        assert!(!kits.is_empty(), "expected at least one Magic kit");
+        assert!(
+            kits.iter()
+                .all(|(_, lo)| lo.magic_spell.as_deref() != Some("sp:LockedBig")),
+            "mastery gear must not select spell from locked SpellBook: {kits:?}"
+        );
+        assert!(
+            kits.iter()
+                .any(|(_, lo)| lo.magic_spell.as_deref() == Some("sp:OpenSmall")),
+            "mastery gear should select unlocked OpenSmall spell: {kits:?}"
         );
     }
 }

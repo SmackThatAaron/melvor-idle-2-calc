@@ -18,7 +18,7 @@ import {
   ThievingAdvisoryBadge,
   ThievingMinSuccessFilterBar,
 } from "../../components/ThievingAdvisoryCard";
-import { formatCompact, formatHours, formatNumber } from "../../lib/format";
+import { formatCompact, formatHours, formatNumber, shortEntityId } from "../../lib/format";
 import { getGameUiIcon, getSkillIconUrl } from "../../lib/gameIcons";
 import { cancelSim, planQuestProgression } from "../../lib/ipc";
 import {
@@ -339,6 +339,11 @@ export function QuestsView({
       return true;
     });
   }, [report, filter]);
+
+  const currencyById = useMemo(
+    () => new Map((catalog?.currencies ?? []).map((c) => [c.id, c])),
+    [catalog?.currencies],
+  );
 
   const selectedQuest: QuestPlanSummary | null = useMemo(() => {
     if (!report) return null;
@@ -662,20 +667,40 @@ export function QuestsView({
                   selectedQuest.reward_currencies.length > 0) && (
                   <div className="mt-3 flex flex-wrap items-center gap-1.5">
                     <span className="text-[11px] font-medium text-slate-400">Rewards:</span>
-                    {selectedQuest.reward_currencies.map((rc) => (
-                      <span
-                        key={rc.currency_id}
-                        className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-200"
-                      >
-                        <GameIcon
-                          iconUrl={getGameUiIcon(catalog, "gp")}
-                          label="GP"
-                          size={14}
-                          decorative
-                        />
-                        {formatCompact(rc.quantity)} GP
-                      </span>
-                    ))}
+                    {selectedQuest.reward_currencies.map((rc, idx) => {
+                      const cur =
+                        currencyById.get(rc.currency_id) ??
+                        (rc.currency_id === "MelvorBase:GP"
+                          ? currencyById.get("MelvorBase:GoldPieces")
+                          : rc.currency_id === "MelvorBase:GoldPieces"
+                            ? currencyById.get("MelvorBase:GP")
+                            : undefined);
+                      const isGp =
+                        rc.currency_id === "MelvorBase:GP" ||
+                        rc.currency_id === "MelvorBase:GoldPieces";
+                      const currencyLabel =
+                        cur?.display_name_short ||
+                        cur?.display_name ||
+                        (isGp ? "GP" : shortEntityId(rc.currency_id));
+                      const currencyIcon =
+                        cur?.icon_url ?? (isGp ? getGameUiIcon(catalog, "gp") : null);
+                      return (
+                        <span
+                          key={`${rc.currency_id}:${idx}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-200"
+                        >
+                          {currencyIcon && (
+                            <GameIcon
+                              iconUrl={currencyIcon}
+                              label={currencyLabel}
+                              size={14}
+                              decorative
+                            />
+                          )}
+                          {formatCompact(rc.quantity)} {currencyLabel}
+                        </span>
+                      );
+                    })}
                     {selectedQuest.reward_items.map((ri) => (
                       <span
                         key={ri.item_id}

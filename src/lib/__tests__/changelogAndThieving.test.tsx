@@ -47,6 +47,42 @@ describe("Cumulative OTA Patch Notes & Thieving Stealth Advisory", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("dismisses WhatsNewModal on Escape key and backdrop click without closing on inner clicks", () => {
+    const onClose = vi.fn();
+    const entries = getReleaseNotesSince("0.1.8", "0.1.9");
+    render(
+      <WhatsNewModal
+        open={true}
+        fromVersion="0.1.8"
+        toVersion="0.1.9"
+        entries={entries}
+        onClose={onClose}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Release Patch Notes" });
+    // Clicking inside modal content must not close it.
+    fireEvent.click(screen.getByText("v0.1.9"));
+    expect(onClose).not.toHaveBeenCalled();
+    // Clicking backdrop closes it.
+    fireEvent.click(dialog);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    // Pressing Escape closes it.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("clamps custom Thieving Min Success percent inputs cleanly", () => {
+    const onChange = vi.fn();
+    render(<ThievingMinSuccessFilterBar value={0.85} onChange={onChange} />);
+    const input = screen.getByLabelText("Custom minimum Thieving success percent");
+    fireEvent.change(input, { target: { value: "250" } });
+    expect(onChange).toHaveBeenLastCalledWith(1);
+    fireEvent.change(input, { target: { value: "-20" } });
+    expect(onChange).toHaveBeenLastCalledWith(0);
+    fireEvent.change(input, { target: { value: "" } });
+    expect(onChange).toHaveBeenLastCalledWith(0);
+  });
+
   it("lets users pick Thieving Min Success % and expand Gear/Potion/Food stealth suggestions", () => {
     const onChange = vi.fn();
     render(<ThievingMinSuccessFilterBar value={0.85} onChange={onChange} />);

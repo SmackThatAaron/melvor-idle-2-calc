@@ -1505,6 +1505,29 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
         },
         &mut h,
     );
+    hash_unordered(
+        profile.active_quest_step_progress.iter(),
+        |(qid, prog), eh| {
+            qid.hash(eh);
+            prog.step.hash(eh);
+            prog.tasks.len().hash(eh);
+            for (idx, t) in &prog.tasks {
+                idx.hash(eh);
+                t.task_index.hash(eh);
+                t.task_id.hash(eh);
+                t.is_active.hash(eh);
+                t.is_complete.hash(eh);
+                t.goals.len().hash(eh);
+                for (gid, g) in &t.goals {
+                    gid.hash(eh);
+                    g.is_complete.hash(eh);
+                    g.is_active.hash(eh);
+                    hash_f64_bits(g.progress, eh);
+                }
+            }
+        },
+        &mut h,
+    );
     profile.owned_pets.len().hash(&mut h);
     for p in &profile.owned_pets {
         p.hash(&mut h);
@@ -1758,6 +1781,34 @@ mod tests {
                 "active_quest_steps",
                 Box::new(|p, _| {
                     p.active_quest_steps.insert("quest:b".into(), 2);
+                }),
+            ),
+            (
+                "active_quest_step_progress",
+                Box::new(|p, _| {
+                    p.active_quest_step_progress.insert(
+                        "quest:b".into(),
+                        mi2_data::profile::ActiveQuestStepProgress {
+                            step: 2,
+                            tasks: BTreeMap::from([(
+                                0,
+                                mi2_data::profile::QuestTaskProgress {
+                                    task_index: 0,
+                                    task_id: Some("t0".into()),
+                                    is_active: true,
+                                    is_complete: false,
+                                    goals: BTreeMap::from([(
+                                        "g0".into(),
+                                        mi2_data::profile::QuestGoalProgress {
+                                            progress: 1.5,
+                                            is_complete: false,
+                                            is_active: true,
+                                        },
+                                    )]),
+                                },
+                            )]),
+                        },
+                    );
                 }),
             ),
             (

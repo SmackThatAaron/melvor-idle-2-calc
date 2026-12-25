@@ -1,4 +1,5 @@
 import { Sparkles, X } from "lucide-react";
+import { useEffect } from "react";
 
 import type { ReleaseNoteEntry } from "../lib/changelog";
 
@@ -17,6 +18,18 @@ export function WhatsNewModal({
   entries,
   onClose,
 }: WhatsNewModalProps) {
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (
@@ -25,6 +38,11 @@ export function WhatsNewModal({
       role="dialog"
       aria-modal="true"
       aria-label="Release Patch Notes"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
     >
       <div className="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900 shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">

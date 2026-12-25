@@ -1691,6 +1691,7 @@ struct ComputedRanchingVariantStats {
     purchase_item_costs: Vec<(String, u64)>,
     purchase_currency_costs: Vec<(String, u64)>,
     xp_to_add: f64,
+    first_pet_xp: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1845,6 +1846,7 @@ fn compute_ranching_variant_stats(
             .compute_xp_to_add(animal.base_experience)
             .final_value
             .max(0.0),
+        first_pet_xp: stats.compute_xp_to_add(10.0).final_value.max(0.0),
     }
 }
 
@@ -6399,19 +6401,22 @@ fn simulate_ranching_allocation(
         let (wants_pets, pet_count, next_pet_time) = if animal.requires_pets {
             if pet_immediately || immediate_continuous_pet {
                 outcome.ranching_pets += 1;
-                record_xp(outcome, "MelvorBase:Ranching", 10.0);
-                any_depleted |= consumables.fire(
-                    "MelvorBase:GainExperience",
-                    None,
-                    None,
-                    None,
-                    Some(&animal.id),
-                    None,
-                    Some(10.0),
-                    stock,
-                    outcome,
-                    rng,
-                );
+                let pet_xp = base_stats.first_pet_xp;
+                if pet_xp > 0.0 && pet_xp.is_finite() {
+                    record_xp(outcome, "MelvorBase:Ranching", pet_xp);
+                    any_depleted |= consumables.fire(
+                        "MelvorBase:GainExperience",
+                        None,
+                        None,
+                        None,
+                        Some(&animal.id),
+                        None,
+                        Some(pet_xp),
+                        stock,
+                        outcome,
+                        rng,
+                    );
+                }
                 if !pet_immediately {
                     outcome.active_overhead_hours += MANUAL_INTERACTION_OVERHEAD_HOURS;
                 }
@@ -7305,16 +7310,21 @@ fn simulate_ranching_allocation(
             // 5c. TickPet (`_petCooldown`)
             let animal_len = enclosures[e_idx].animals.len();
             for a_idx in (0..animal_len).rev() {
-                let mut gained_first_pet_xp = false;
+                let mut first_pet_xp = 0.0;
                 {
-                    let a = &mut enclosures[e_idx].animals[a_idx];
+                    let enc = &mut enclosures[e_idx];
+                    let a = &mut enc.animals[a_idx];
                     if animal.requires_pets && a.next_pet_time <= next_t + TIME_EPS {
                         if plan.schedule.is_continuous() && lag <= 0.0 {
                             outcome.ranching_pets += 1;
                             a.pet_count += 1;
                             if a.pet_count == 1 {
-                                record_xp(outcome, "MelvorBase:Ranching", 10.0);
-                                gained_first_pet_xp = true;
+                                let v_idx = variant_index(a.variant_id.as_deref());
+                                let pet_xp = enc.variant_stats[v_idx].first_pet_xp;
+                                if pet_xp > 0.0 && pet_xp.is_finite() {
+                                    record_xp(outcome, "MelvorBase:Ranching", pet_xp);
+                                    first_pet_xp = pet_xp;
+                                }
                             }
                             a.wants_pets = false;
                             a.next_pet_time = advance_passive_timer(
@@ -7334,7 +7344,7 @@ fn simulate_ranching_allocation(
                         }
                     }
                 }
-                if gained_first_pet_xp
+                if first_pet_xp > 0.0
                     && consumables.fire(
                         "MelvorBase:GainExperience",
                         None,
@@ -7342,7 +7352,7 @@ fn simulate_ranching_allocation(
                         None,
                         Some(&animal.id),
                         None,
-                        Some(10.0),
+                        Some(first_pet_xp),
                         stock,
                         outcome,
                         rng,
@@ -7469,15 +7479,20 @@ fn simulate_ranching_allocation(
                 }
                 let animal_len = enclosures[e_idx].animals.len();
                 for a_idx in 0..animal_len {
-                    let mut gained_first_pet_xp = false;
+                    let mut first_pet_xp = 0.0;
                     {
-                        let a = &mut enclosures[e_idx].animals[a_idx];
+                        let enc = &mut enclosures[e_idx];
+                        let a = &mut enc.animals[a_idx];
                         if animal.requires_pets && a.wants_pets {
                             outcome.ranching_pets += 1;
                             a.pet_count += 1;
                             if a.pet_count == 1 {
-                                record_xp(outcome, "MelvorBase:Ranching", 10.0);
-                                gained_first_pet_xp = true;
+                                let v_idx = variant_index(a.variant_id.as_deref());
+                                let pet_xp = enc.variant_stats[v_idx].first_pet_xp;
+                                if pet_xp > 0.0 && pet_xp.is_finite() {
+                                    record_xp(outcome, "MelvorBase:Ranching", pet_xp);
+                                    first_pet_xp = pet_xp;
+                                }
                             }
                             a.wants_pets = false;
                             a.next_pet_time = advance_passive_timer(
@@ -7489,7 +7504,7 @@ fn simulate_ranching_allocation(
                             did_manual = true;
                         }
                     }
-                    if gained_first_pet_xp
+                    if first_pet_xp > 0.0
                         && consumables.fire(
                             "MelvorBase:GainExperience",
                             None,
@@ -7497,7 +7512,7 @@ fn simulate_ranching_allocation(
                             None,
                             Some(&animal.id),
                             None,
-                            Some(10.0),
+                            Some(first_pet_xp),
                             stock,
                             outcome,
                             rng,
