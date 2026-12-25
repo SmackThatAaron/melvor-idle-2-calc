@@ -330,15 +330,25 @@ fn accumulate_table_ev(
     if table.is_empty() || roll_prob <= 0.0 {
         return;
     }
-    let total_w: f64 = table.iter().map(|d| d.weight.max(0.0)).sum();
-    if total_w <= 0.0 {
+    let total_w: f64 = table
+        .iter()
+        .map(|d| {
+            if d.weight.is_finite() && d.weight > 0.0 {
+                d.weight
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    if !total_w.is_finite() || total_w <= 0.0 {
         return;
     }
     for drop in table {
-        let w = drop.weight.max(0.0);
-        if w <= 0.0 {
+        let w = if drop.weight.is_finite() && drop.weight > 0.0 {
+            drop.weight
+        } else {
             continue;
-        }
+        };
         let exp_q = expected_fortune_qty(
             drop.min_quantity,
             drop.max_quantity,
@@ -1287,5 +1297,34 @@ mod tests {
             "XP/hr mismatch: sim={sim_xp_hr:.1} vs an={:.1} ({xp_rel:.4})",
             an.xp_per_hr
         );
+    }
+
+    #[test]
+    fn accumulate_table_ev_ignores_non_finite_weights_without_zeroing_table() {
+        let table = vec![
+            mi2_data::WeightedItemDrop {
+                item_id: "test:Finite".into(),
+                weight: 10.0,
+                min_quantity: 2,
+                max_quantity: 2,
+            },
+            mi2_data::WeightedItemDrop {
+                item_id: "test:Inf".into(),
+                weight: f64::INFINITY,
+                min_quantity: 1,
+                max_quantity: 1,
+            },
+            mi2_data::WeightedItemDrop {
+                item_id: "test:Nan".into(),
+                weight: f64::NAN,
+                min_quantity: 1,
+                max_quantity: 1,
+            },
+        ];
+        let mut out = BTreeMap::new();
+        accumulate_table_ev(&table, 1.0, 0.0, 0.0, &mut out);
+        assert!((out.get("test:Finite").copied().unwrap_or(0.0) - 2.0).abs() < 1e-9);
+        assert!(!out.contains_key("test:Inf"));
+        assert!(!out.contains_key("test:Nan"));
     }
 }

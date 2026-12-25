@@ -28,7 +28,13 @@ impl std::fmt::Debug for PricePool {
 
 impl PricePool {
     pub(crate) fn clear(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = match self.0.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                self.0.clear_poison();
+                e.into_inner()
+            }
+        };
         state.generation = state.generation.wrapping_add(1);
         state.idle = None;
     }
@@ -49,7 +55,16 @@ impl PricePool {
         token: &'a SimJobToken,
     ) -> Lease<'a> {
         let (idle, generation) = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = match self.0.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    let mut g = e.into_inner();
+                    g.generation = g.generation.wrapping_add(1);
+                    g.idle = None;
+                    self.0.clear_poison();
+                    g
+                }
+            };
             (state.idle.take(), state.generation)
         };
         let mut book = ProbeBook::for_job(token);
@@ -100,7 +115,16 @@ impl Drop for Lease<'_> {
             profile: self.profile.clone(),
             prices: Arc::clone(&self.book.shared),
         };
-        let mut state = self.pool.0.lock().unwrap();
+        let mut state = match self.pool.0.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.generation = g.generation.wrapping_add(1);
+                g.idle = None;
+                self.pool.0.clear_poison();
+                g
+            }
+        };
         if state.generation == self.generation {
             state.idle = Some(idle);
         }

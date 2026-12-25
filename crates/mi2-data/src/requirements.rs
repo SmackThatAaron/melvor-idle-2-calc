@@ -451,7 +451,9 @@ fn parse_single_requirement(
     path: &str,
     warnings: &mut Vec<SchemaWarning>,
 ) -> Requirement {
-    for extra_key in raw.extra.keys() {
+    let mut extra_keys: Vec<&String> = raw.extra.keys().collect();
+    extra_keys.sort();
+    for extra_key in extra_keys {
         warnings.push(SchemaWarning {
             kind: SchemaWarningKind::UnknownField,
             path: path.to_string(),

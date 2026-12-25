@@ -881,3 +881,90 @@ fn mastery_guild_rank_requirement_rejects_negative_and_non_finite_thresholds() {
         "0.0 threshold rank must unlock on empty profile"
     );
 }
+
+#[test]
+fn unmodeled_schema_warnings_are_deterministic_across_extra_collections_and_capabilities() {
+    let raw = json!({
+        "Namespace": "TestNS",
+        "Objects": {
+            "ZebraCollection": [],
+            "AlphaCollection": [],
+            "MiddleCollection": [],
+            "Item": [
+                {
+                    "Id": "MultiCapItem",
+                    "DisplayName": "Multi Cap",
+                    "SellsFor": { "Currency": "TestNS:GP", "Quantity": 1 },
+                    "Capabilities": {
+                        "TestNS:ZebraCap": { "Unknown": 1 },
+                        "TestNS:AlphaCap": { "Unknown": 2 },
+                        "TestNS:MiddleCap": { "Unknown": 3 }
+                    }
+                }
+            ],
+            "ShopPurchase": [
+                {
+                    "Id": "MultiExtraReqShop",
+                    "DisplayName": "Shop With Extra Req Fields",
+                    "Subcategory": "General",
+                    "Requirements": [
+                        {
+                            "Type": "MelvorBase:Level",
+                            "Data": { "Component": { "Entity": "MelvorBase:Mining", "Component": "Experience" }, "Level": 1 },
+                            "ZebraReqExtra": 1,
+                            "AlphaReqExtra": 2,
+                            "MiddleReqExtra": 3
+                        }
+                    ]
+                }
+            ]
+        }
+    })
+    .to_string();
+
+    let baseline = load_catalog_from_str(&raw, "", HashMap::new())
+        .expect("catalog load must succeed")
+        .unmodeled_schema_warnings;
+    let obj_paths: Vec<&str> = baseline
+        .iter()
+        .filter(|w| w.path.starts_with("Objects."))
+        .map(|w| w.path.as_str())
+        .collect();
+    assert_eq!(
+        obj_paths,
+        vec![
+            "Objects.AlphaCollection",
+            "Objects.MiddleCollection",
+            "Objects.ZebraCollection"
+        ]
+    );
+    let cap_paths: Vec<&str> = baseline
+        .iter()
+        .filter(|w| w.path.contains(".Capabilities."))
+        .map(|w| w.path.as_str())
+        .collect();
+    assert_eq!(
+        cap_paths,
+        vec![
+            "Item.TestNS:MultiCapItem.Capabilities.TestNS:AlphaCap",
+            "Item.TestNS:MultiCapItem.Capabilities.TestNS:MiddleCap",
+            "Item.TestNS:MultiCapItem.Capabilities.TestNS:ZebraCap"
+        ]
+    );
+    let req_keys: Vec<&str> = baseline
+        .iter()
+        .filter(|w| w.path.contains("MultiExtraReqShop.Requirements[0]"))
+        .map(|w| w.key.as_str())
+        .collect();
+    assert_eq!(
+        req_keys,
+        vec!["AlphaReqExtra", "MiddleReqExtra", "ZebraReqExtra"]
+    );
+
+    for _ in 0..8 {
+        let next = load_catalog_from_str(&raw, "", HashMap::new())
+            .expect("repeat catalog load")
+            .unmodeled_schema_warnings;
+        assert_eq!(next, baseline);
+    }
+}

@@ -2394,7 +2394,9 @@ pub fn load_catalog_from_str(
     let ns = raw.namespace.clone();
 
     record_extra_fields(&raw.extra, "Package", &mut warnings);
-    for key in raw.objects.extra.keys() {
+    let mut extra_obj_keys: Vec<&String> = raw.objects.extra.keys().collect();
+    extra_obj_keys.sort();
+    for key in extra_obj_keys {
         if !is_known_object_collection(key) {
             warnings.push(SchemaWarning {
                 kind: SchemaWarningKind::UnknownObjectCollection,
@@ -2603,7 +2605,10 @@ pub fn load_catalog_from_str(
         record_extra_fields(&raw_item.extra, &p, &mut warnings);
 
         let mut caps = ItemCapabilities::default();
-        for (cap_key, cap_val) in &raw_item.capabilities {
+        let mut cap_keys: Vec<&String> = raw_item.capabilities.keys().collect();
+        cap_keys.sort();
+        for cap_key in cap_keys {
+            let cap_val = &raw_item.capabilities[cap_key];
             let cp = format!("{p}.Capabilities.{cap_key}");
             match cap_key.as_str() {
                 "MelvorBase:Equipment" => {

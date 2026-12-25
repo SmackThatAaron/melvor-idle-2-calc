@@ -319,6 +319,9 @@ pub(super) fn prepare<'a>(
         if remaining == Some(0) {
             return false;
         }
+        if !seen_items.insert(item.clone()) {
+            return false;
+        }
         consumers.push(Consumer {
             slot: Slot::Toolbelt(slot.clone()),
             item: item.clone(),

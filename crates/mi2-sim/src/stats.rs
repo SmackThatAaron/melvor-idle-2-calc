@@ -566,18 +566,26 @@ impl StatBreakdown {
     }
 
     fn apply_clamp(raw: f64, min: Option<f64>, max: Option<f64>) -> (f64, Option<f64>) {
-        let mut clamped = raw;
-        if let Some(lo) = min
+        let lo = min.filter(|v| v.is_finite());
+        let hi = max.filter(|v| v.is_finite());
+        let mut clamped = if raw.is_finite() {
+            raw
+        } else if raw.is_infinite() && raw.is_sign_positive() {
+            hi.or(lo).unwrap_or(0.0)
+        } else {
+            lo.unwrap_or(0.0)
+        };
+        if let Some(lo) = lo
             && clamped < lo
         {
             clamped = lo;
         }
-        if let Some(hi) = max
+        if let Some(hi) = hi
             && clamped > hi
         {
             clamped = hi;
         }
-        let clamped_from = if (clamped - raw).abs() > 0.0 {
+        let clamped_from = if raw.is_finite() && (clamped - raw).abs() > 0.0 {
             Some(raw)
         } else {
             None
@@ -898,22 +906,31 @@ fn cached_time_weather_weights(catalog: &GameCatalog) -> (WeightMapArc, WeightMa
         std::sync::OnceLock::new();
     let lock = CACHE.get_or_init(|| std::sync::RwLock::new(None));
     let id = catalog.identity.downgrade();
-    if let Some((w, ds, wt)) = lock.read().unwrap().as_ref()
+    if let Ok(guard) = lock.read()
+        && let Some((w, ds, wt)) = guard.as_ref()
         && w.ptr_eq(&id)
     {
         return (std::sync::Arc::clone(ds), std::sync::Arc::clone(wt));
     }
     let ds = std::sync::Arc::new(compute_day_segment_weights(catalog));
     let wt = std::sync::Arc::new(compute_weather_weights(catalog));
-    *lock.write().unwrap() = Some((id, std::sync::Arc::clone(&ds), std::sync::Arc::clone(&wt)));
+    let mut guard = match lock.write() {
+        Ok(g) => g,
+        Err(e) => {
+            lock.clear_poison();
+            e.into_inner()
+        }
+    };
+    *guard = Some((id, std::sync::Arc::clone(&ds), std::sync::Arc::clone(&wt)));
     (ds, wt)
 }
 
 fn compute_day_segment_weights(catalog: &GameCatalog) -> BTreeMap<String, f64> {
+    let day_max = SECONDS_PER_DAY as i64;
     let mut segments: Vec<(&str, i64)> = catalog
         .day_segments
         .values()
-        .map(|s| (s.id.as_str(), s.start_time))
+        .map(|s| (s.id.as_str(), s.start_time.clamp(0, day_max)))
         .collect();
     if segments.is_empty() {
         return BTreeMap::from([
@@ -928,9 +945,12 @@ fn compute_day_segment_weights(catalog: &GameCatalog) -> BTreeMap<String, f64> {
     for i in 0..n {
         let (id, start) = segments[i];
         let duration = if i + 1 < n {
-            (segments[i + 1].1 - start).max(0) as f64
+            segments[i + 1].1.saturating_sub(start).max(0) as f64
         } else {
-            ((SECONDS_PER_DAY as i64 - start) + segments[0].1).max(0) as f64
+            day_max
+                .saturating_sub(start)
+                .saturating_add(segments[0].1)
+                .max(0) as f64
         };
         weights.insert(id.to_string(), duration / SECONDS_PER_DAY);
     }
@@ -947,12 +967,28 @@ fn compute_weather_weights(catalog: &GameCatalog) -> BTreeMap<String, f64> {
     let total: f64 = catalog
         .weather_types
         .values()
-        .map(|w| w.weight.max(0.0))
+        .map(|w| {
+            if w.weight.is_finite() && w.weight > 0.0 {
+                w.weight
+            } else {
+                0.0
+            }
+        })
         .sum();
     let mut weights = BTreeMap::new();
-    if total > 0.0 {
+    if total.is_finite() && total > 0.0 {
         for w in catalog.weather_types.values() {
-            weights.insert(w.id.clone(), w.weight.max(0.0) / total);
+            let wt = if w.weight.is_finite() && w.weight > 0.0 {
+                w.weight
+            } else {
+                0.0
+            };
+            weights.insert(w.id.clone(), wt / total);
+        }
+    } else {
+        let uniform = 1.0 / catalog.weather_types.len() as f64;
+        for w in catalog.weather_types.values() {
+            weights.insert(w.id.clone(), uniform);
         }
     }
     weights
@@ -2363,7 +2399,7 @@ impl<'a, 'query> Collector<'a, 'query> {
             source_id,
         );
         let effective = modifier.value * source_multiplier * scaling * cond_weight;
-        if effective == 0.0 {
+        if !effective.is_finite() || effective == 0.0 {
             return;
         }
         if self.numeric_only {
@@ -2441,7 +2477,7 @@ impl<'a, 'query> Collector<'a, 'query> {
             source_id,
         );
         let effective = modifier.value * source_multiplier * scaling * cond_weight;
-        if effective == 0.0 {
+        if !effective.is_finite() || effective == 0.0 {
             return;
         }
         if self.numeric_only {
@@ -2820,7 +2856,9 @@ fn aggregate_selected(
             }
         }
         applied_extra_slots.insert(slot_id.clone());
-        applied_toolbelt_items.insert(item_id.clone());
+        if !applied_toolbelt_items.insert(item_id.clone()) {
+            continue;
+        }
         toolbelt_items_by_skill
             .entry(slot_skill_id)
             .or_default()
@@ -4314,4 +4352,32 @@ pub fn compute_player_max_hp(
     );
     let hp_level = profile.skill_level("MelvorBase:Hitpoints").max(1);
     compute_max_hitpoints_from_values(hp_level, flat_hp, pct_hp) as f64
+}
+
+#[cfg(test)]
+mod apply_clamp_tests {
+    use super::StatBreakdown;
+
+    #[test]
+    fn apply_clamp_handles_non_finite_without_leaking_clamped_from() {
+        let (v, from) = StatBreakdown::apply_clamp(f64::INFINITY, Some(0.0), Some(1.0));
+        assert_eq!((v, from), (1.0, None));
+
+        let (v, from) = StatBreakdown::apply_clamp(f64::NEG_INFINITY, Some(0.0), Some(1.0));
+        assert_eq!((v, from), (0.0, None));
+
+        let (v, from) = StatBreakdown::apply_clamp(f64::NAN, Some(0.0), Some(1.0));
+        assert_eq!((v, from), (0.0, None));
+
+        let (v, from) = StatBreakdown::apply_clamp(1.5, Some(0.0), Some(1.0));
+        assert_eq!((v, from), (1.0, Some(1.5)));
+
+        let bd = StatBreakdown {
+            stat_key: "test".into(),
+            final_value: 0.0,
+            clamped_from: StatBreakdown::apply_clamp(f64::NAN, Some(0.0), Some(1.0)).1,
+            contributions: vec![],
+        };
+        assert_eq!(bd, bd);
+    }
 }

@@ -136,16 +136,28 @@ impl<V: Default> BoundedProfileMap<V> {
         let mut h = FxHasher::default();
         hash_profile_bucket(&key, &mut h);
         let hash = h.finish();
-        if let Some(found) = lock.read().unwrap().buckets.get(&hash).and_then(|bucket| {
-            bucket
-                .iter()
-                .rev()
-                .find(|(_, p, _)| *p == key)
-                .map(|(_, _, v)| Arc::clone(v))
-        }) {
+        if let Ok(guard) = lock.read()
+            && let Some(found) = guard.buckets.get(&hash).and_then(|bucket| {
+                bucket
+                    .iter()
+                    .rev()
+                    .find(|(_, p, _)| *p == key)
+                    .map(|(_, _, v)| Arc::clone(v))
+            })
+        {
             return found;
         }
-        let mut map = lock.write().unwrap();
+        let mut map = match lock.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.buckets.clear();
+                g.fifo.clear();
+                g.next_seq = 0;
+                lock.clear_poison();
+                g
+            }
+        };
         if let Some(found) = map.buckets.get(&hash).and_then(|bucket| {
             bucket
                 .iter()
@@ -197,6 +209,12 @@ pub(crate) struct ProbeBook {
     pub(crate) reserved_outputs: BTreeSet<String>,
     pub(super) cancel_token: Option<crate::runner::SimJobToken>,
     shared: Arc<SharedCaches>,
+}
+
+impl ProbeBook {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel_token.as_ref().is_some_and(|t| t.is_cancelled())
+    }
 }
 
 /// A frozen quote does not evaluate mastery goals. Actual gates can still
@@ -507,13 +525,8 @@ impl<T: PartialEq + Clone + FastHashKey, V, const LIMIT: usize> Rows<T, V, LIMIT
         run: impl FnOnce() -> V,
     ) -> Arc<V> {
         let hash = hash_row_key(target, loadout, preview_locked, &inputs);
-        let hit = self
-            .0
-            .read()
-            .unwrap()
-            .buckets
-            .get(&hash)
-            .and_then(|bucket| {
+        let hit = self.0.read().ok().and_then(|guard| {
+            guard.buckets.get(&hash).and_then(|bucket| {
                 bucket
                     .iter()
                     .rev()
@@ -524,11 +537,22 @@ impl<T: PartialEq + Clone + FastHashKey, V, const LIMIT: usize> Rows<T, V, LIMIT
                             && &entry.loadout == loadout
                     })
                     .map(|entry| Arc::clone(&entry.result))
-            });
+            })
+        });
         let cell = match hit {
             Some(c) => c,
             None => {
-                let mut rows = self.0.write().unwrap();
+                let mut rows = match self.0.write() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let mut g = e.into_inner();
+                        g.buckets.clear();
+                        g.fifo.clear();
+                        g.next_seq = 0;
+                        self.0.clear_poison();
+                        g
+                    }
+                };
                 if let Some(entry) = rows.buckets.get(&hash).and_then(|bucket| {
                     bucket.iter().rev().find(|entry| {
                         &entry.target == target
@@ -1042,13 +1066,8 @@ pub(super) fn passive(
         )
     });
     let hash = hash_passive_key(demand, schedule, displace);
-    let hit = prices
-        .0
-        .read()
-        .unwrap()
-        .buckets
-        .get(&hash)
-        .and_then(|bucket| {
+    let hit = prices.0.read().ok().and_then(|guard| {
+        guard.buckets.get(&hash).and_then(|bucket| {
             bucket
                 .iter()
                 .rev()
@@ -1056,11 +1075,22 @@ pub(super) fn passive(
                     &row.demand == demand && &row.schedule == schedule && row.displace == displace
                 })
                 .map(|row| Arc::clone(&row.result))
-        });
+        })
+    });
     let cell = match hit {
         Some(c) => c,
         None => {
-            let mut rows = prices.0.write().unwrap();
+            let mut rows = match prices.0.write() {
+                Ok(g) => g,
+                Err(e) => {
+                    let mut g = e.into_inner();
+                    g.buckets.clear();
+                    g.fifo.clear();
+                    g.next_seq = 0;
+                    prices.0.clear_poison();
+                    g
+                }
+            };
             if let Some(row) = rows.buckets.get(&hash).and_then(|bucket| {
                 bucket.iter().rev().find(|row| {
                     &row.demand == demand && &row.schedule == schedule && row.displace == displace

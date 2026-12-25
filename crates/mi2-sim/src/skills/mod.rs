@@ -751,11 +751,14 @@ pub(crate) struct SimRuntime<'a> {
 }
 
 fn hours_to_ticks(hours: f64) -> u64 {
-    if !hours.is_finite() || hours <= 0.0 {
+    if hours.is_nan() || hours <= 0.0 {
         return 0;
     }
+    if hours.is_infinite() {
+        return u64::MAX;
+    }
     let ticks = (hours * 3600.0 * TICKS_PER_SECOND).round();
-    if ticks >= u64::MAX as f64 {
+    if !ticks.is_finite() || ticks >= u64::MAX as f64 {
         u64::MAX
     } else {
         ticks as u64
@@ -849,10 +852,10 @@ impl<'a> SimRuntime<'a> {
         for (id, progress) in &profile.skills {
             let level = progress.level.max(1);
             let min_xp = standard_xp_for_level(level);
-            if progress.level != level || progress.xp < min_xp {
+            if progress.level != level || !progress.xp.is_finite() || progress.xp < min_xp {
                 let entry = working_profile.to_mut().skills.get_mut(id).unwrap();
                 entry.level = level;
-                if entry.xp < min_xp {
+                if !entry.xp.is_finite() || entry.xp < min_xp {
                     entry.xp = min_xp;
                 }
             }
@@ -877,14 +880,17 @@ impl<'a> SimRuntime<'a> {
             };
             let level = entry.journal_level.clamp(1, cap);
             let min_xp = hunting_journal_xp_for_level(level);
-            if entry.journal_level != level || entry.journal_xp < min_xp {
+            if entry.journal_level != level
+                || !entry.journal_xp.is_finite()
+                || entry.journal_xp < min_xp
+            {
                 let changed = working_profile
                     .to_mut()
                     .hunting_journal
                     .get_mut(aid)
                     .unwrap();
                 changed.journal_level = level;
-                if changed.journal_xp < min_xp {
+                if !changed.journal_xp.is_finite() || changed.journal_xp < min_xp {
                     changed.journal_xp = min_xp;
                 }
             }
@@ -897,14 +903,14 @@ impl<'a> SimRuntime<'a> {
                 .map_or(50, |t| t.level_cap.max(1));
             let level = entry.level.clamp(1, cap);
             let min_xp = agility_technique_xp_for_level(level);
-            if entry.level != level || entry.xp < min_xp {
+            if entry.level != level || !entry.xp.is_finite() || entry.xp < min_xp {
                 let changed = working_profile
                     .to_mut()
                     .agility_techniques
                     .get_mut(tid)
                     .unwrap();
                 changed.level = level;
-                if changed.xp < min_xp {
+                if !changed.xp.is_finite() || changed.xp < min_xp {
                     changed.xp = min_xp;
                 }
             }
@@ -958,7 +964,12 @@ impl<'a> SimRuntime<'a> {
             .cloned()
             .filter(|e| e.is_activated && e.charges_left > 0);
 
-        let max_ticks = hours_to_ticks(cfg.max_duration_hours.max(1.0 / 3600.0));
+        let safe_max_hours = if cfg.max_duration_hours.is_finite() {
+            cfg.max_duration_hours.max(1.0 / 3600.0)
+        } else {
+            DEFAULT_MAX_DURATION_HOURS
+        };
+        let max_ticks = hours_to_ticks(safe_max_hours);
         let duration_limit_ticks = match cfg.stop_condition {
             StopCondition::DurationHours(h) => Some(hours_to_ticks(h)),
             _ => None,
@@ -990,20 +1001,29 @@ impl<'a> SimRuntime<'a> {
                 skill_id: opt_sid,
                 target_xp,
             } => {
-                let sid = opt_sid.as_deref().unwrap_or(&skill_id).to_owned();
-                let start_xp = profile
-                    .skills
-                    .get(&sid)
-                    .map_or(0.0, |s| s.xp.max(standard_xp_for_level(s.level.max(1))));
-                Some((sid, start_xp, *target_xp, StopReason::TargetXpReached))
+                if !target_xp.is_finite() {
+                    None
+                } else {
+                    let sid = opt_sid.as_deref().unwrap_or(&skill_id).to_owned();
+                    let start_xp = working_profile
+                        .skills
+                        .get(&sid)
+                        .map_or(0.0, |s| s.xp.max(standard_xp_for_level(s.level.max(1))));
+                    Some((
+                        sid,
+                        start_xp,
+                        target_xp.max(0.0),
+                        StopReason::TargetXpReached,
+                    ))
+                }
             }
             StopCondition::TargetLevel {
                 skill_id: opt_sid,
                 target_level,
             } if (1..=cfg.skill_level_cap).contains(target_level) => {
                 let sid = opt_sid.as_deref().unwrap_or(&skill_id).to_owned();
-                let start_lvl = profile.skill_level(&sid);
-                let start_xp = profile
+                let start_lvl = working_profile.skill_level(&sid);
+                let start_xp = working_profile
                     .skills
                     .get(&sid)
                     .map_or(0.0, |s| s.xp.max(standard_xp_for_level(start_lvl)));
@@ -1564,9 +1584,9 @@ impl<'a> SimRuntime<'a> {
                         {
                             start_xp + self.skill_xp_gained(sid) >= *target_xp
                         } else {
-                            let start_lvl = self.starting_profile.skill_level(sid);
+                            let start_lvl = self.working_profile.skill_level(sid);
                             let start_xp = self
-                                .starting_profile
+                                .working_profile
                                 .skills
                                 .get(sid)
                                 .map_or(0.0, |s| s.xp.max(standard_xp_for_level(start_lvl)));

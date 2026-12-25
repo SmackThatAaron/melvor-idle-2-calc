@@ -112,10 +112,11 @@ fn thieving_context_matches(
 
 fn day_segment_weight(catalog: &GameCatalog, seg_id: &str) -> f64 {
     const SECONDS_PER_DAY: f64 = 86_400.0;
+    let day_max = SECONDS_PER_DAY as i64;
     let mut segments: Vec<(&str, i64)> = catalog
         .day_segments
         .values()
-        .map(|s| (s.id.as_str(), s.start_time))
+        .map(|s| (s.id.as_str(), s.start_time.clamp(0, day_max)))
         .collect();
     if segments.is_empty() {
         return match seg_id {
@@ -131,9 +132,12 @@ fn day_segment_weight(catalog: &GameCatalog, seg_id: &str) -> f64 {
         let (id, start) = segments[i];
         if id == seg_id {
             let duration = if i + 1 < n {
-                (segments[i + 1].1 - start).max(0) as f64
+                segments[i + 1].1.saturating_sub(start).max(0) as f64
             } else {
-                ((SECONDS_PER_DAY as i64 - start) + segments[0].1).max(0) as f64
+                day_max
+                    .saturating_sub(start)
+                    .saturating_add(segments[0].1)
+                    .max(0) as f64
             };
             return duration / SECONDS_PER_DAY;
         }
@@ -152,15 +156,28 @@ fn weather_weight(catalog: &GameCatalog, weather_id: &str) -> f64 {
     let total: f64 = catalog
         .weather_types
         .values()
-        .map(|w| w.weight.max(0.0))
+        .map(|w| {
+            if w.weight.is_finite() && w.weight > 0.0 {
+                w.weight
+            } else {
+                0.0
+            }
+        })
         .sum();
-    if total <= 0.0 {
-        return 0.0;
+    if !total.is_finite() || total <= 0.0 {
+        return if catalog.weather_types.contains_key(weather_id) {
+            1.0 / catalog.weather_types.len() as f64
+        } else {
+            0.0
+        };
     }
-    catalog
-        .weather_types
-        .get(weather_id)
-        .map_or(0.0, |w| w.weight.max(0.0) / total)
+    catalog.weather_types.get(weather_id).map_or(0.0, |w| {
+        if w.weight.is_finite() && w.weight > 0.0 {
+            w.weight / total
+        } else {
+            0.0
+        }
+    })
 }
 
 fn evaluate_thieving_condition(
@@ -331,6 +348,9 @@ fn extract_thieving_mods(
         }
         let scale_mult = evaluate_thieving_scaling(profile, m.scaling.as_ref());
         let val = m.value * cond_mult * scale_mult;
+        if !val.is_finite() {
+            continue;
+        }
         match m.stat.name.as_str() {
             "FlatStealth" => flat_stealth += val,
             "PercentStealth" => pct_stealth += val,
@@ -373,7 +393,11 @@ pub fn evaluate_thieving_advisory(
     recipe: &ThievingRecipe,
     min_success_threshold: f64,
 ) -> ThievingSafetyAdvisory {
-    let threshold = min_success_threshold.clamp(0.0, 1.0);
+    let threshold = if min_success_threshold.is_nan() {
+        0.0
+    } else {
+        min_success_threshold.clamp(0.0, 1.0)
+    };
     let mut ctx = ModifierContext::for_skill("MelvorBase:Thieving")
         .with_recipe(&recipe.id)
         .with_category(&recipe.category)
