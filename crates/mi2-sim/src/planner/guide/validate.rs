@@ -1990,7 +1990,12 @@ fn grow_farming_item_honestly(
                     .set_currency(cid, h.saturating_sub(q) as i64);
             }
         }
-        if t.direct_gp_cost > 0 && !t.currencies_consumed.contains_key(GOLD) {
+        if t.direct_gp_cost > 0
+            && !t
+                .currencies_consumed
+                .keys()
+                .any(|k| crate::chain::is_gp_currency(k))
+        {
             let h = ledger.profile.owned_pool.currency(GOLD).max(0) as u64;
             ledger
                 .profile
@@ -2674,6 +2679,30 @@ fn replay_unlock_prep(
     }
 }
 
+fn is_permanent_owned_item(catalog: &GameCatalog, item_id: &str) -> bool {
+    let Some(item) = catalog.items.get(item_id) else {
+        return true;
+    };
+    !item
+        .capabilities
+        .toolbelt
+        .as_ref()
+        .is_some_and(|tb| !tb.consumes_on.is_empty())
+        && !item
+            .capabilities
+            .equipment
+            .as_ref()
+            .is_some_and(|eq| !eq.consumes_on.is_empty())
+        && item.capabilities.food.is_none()
+        && item.capabilities.fishing_bait.is_none()
+        && item.capabilities.hunting_trap.is_none()
+        && item
+            .capabilities
+            .equipment
+            .as_ref()
+            .is_none_or(|eq| eq.ammo_type.is_none())
+}
+
 /// Replay one seeded full-campaign trial on the real `Ledger` + `PassiveLaneEngine`.
 #[allow(clippy::too_many_arguments)]
 fn run_campaign_trial(
@@ -2689,8 +2718,39 @@ fn run_campaign_trial(
     let catalog = runner.catalog();
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let mut start_snapshot = starting_profile.clone();
-    // Honor `use_bank_stock: false` consistently in Stage 3 as well as LP.
+    // Honor `use_bank_stock: false` consistently in Stage 3 as well as LP, while
+    // preserving ownership of permanent bank-held and equipped gear.
     if !campaign.matrix.use_bank_stock {
+        for (item_id, &qty) in starting_profile
+            .owned_pool
+            .bank_quantities
+            .iter()
+            .chain(&starting_profile.owned_pool.consumable_quantities)
+        {
+            if qty > 0 && is_permanent_owned_item(catalog, item_id) {
+                start_snapshot.owned_pool.mark_owned(item_id.clone());
+            }
+        }
+        for lo in starting_profile
+            .skill_loadouts
+            .values()
+            .chain(starting_profile.slayer_preferences.enemy_loadouts.values())
+        {
+            for item_id in lo.equipment.values().chain(lo.toolbelt.values()) {
+                if is_permanent_owned_item(catalog, item_id) {
+                    start_snapshot.owned_pool.mark_owned(item_id.clone());
+                }
+            }
+        }
+        for (item_id, &qty) in starting_profile
+            .equipped_items
+            .iter()
+            .chain(&starting_profile.equipped_toolbelt_items)
+        {
+            if qty > 0 && is_permanent_owned_item(catalog, item_id) {
+                start_snapshot.owned_pool.mark_owned(item_id.clone());
+            }
+        }
         start_snapshot.owned_pool.bank_quantities.clear();
         start_snapshot.owned_pool.consumable_quantities.clear();
     }
@@ -2770,7 +2830,10 @@ fn run_campaign_trial(
         let mut sale_candidates: Vec<(String, u64, f64)> = newly_produced
             .iter()
             .filter_map(|(iid, &qty)| {
-                if qty == 0 {
+                if qty == 0
+                    || ledger.profile.locked_bank_items.contains(iid)
+                    || ledger.profile.keep_items.contains(iid)
+                {
                     return None;
                 }
                 let price = item_sell_price_gp(catalog, iid);

@@ -1,0 +1,3004 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use mi2_data::acquisition::AcquisitionIndex;
+use mi2_data::profile::{
+    ActiveAstrologyBonusEvent, AfkSchedule, ConsumableSlotConfig, DepletionMode,
+    FarmingPlotAssignment, PlayerProfile, RanchingEnclosureAssignment, SkillLoadout,
+};
+use mi2_data::{
+    AgilityCourse, AgilityCoursePath, AgilityObstacle, ArtisanRecipe, AstrologyBonusesEvent,
+    Attack, AttackChance, ChanceItemQty, CombatArea, CombatEffectDef, CombatStatsBlock,
+    ComponentModifier, CostBundle, CurrencyQty, DropPool, Enemy, EquipmentCapability,
+    EquipmentSlot, FarmingCategory, FarmingPlot, FarmingRecipe, GameCatalog, GrainMill,
+    GrainMillRecipe, HuntingAnimal, HuntingTrapCapability, Item, ItemCapabilities, ItemQty,
+    ModifierBundle, RanchingAnimal, RanchingEnclosure, RanchingLand, Shared, ShopProvides,
+    ShopPurchase, SlayerMaster, StatKey, ToolbeltCapability, ToolbeltSlot, TypedData,
+};
+use mi2_sim::chain::{
+    CalcMode, ChainNodeOverride, ChainRequest, ChainTarget, NodeReport, ObjectiveMetric,
+    RateDenominator,
+};
+use mi2_sim::runner::{RankingSimOptions, SimJobToken, SimRunner};
+
+#[path = "support/real_catalog.rs"]
+mod real_catalog;
+use mi2_sim::combat::cache::build_bracket_key;
+use mi2_sim::combat::effects::{
+    CombatEffectsStore, CombatSide, ConfiguredEffectSpec, EffectKind, FormulaRollInput,
+    compute_dynamic_char_mods,
+};
+use mi2_sim::combat::tick::{ActiveConsumableMask, build_fight_snapshot};
+use mi2_sim::combat::{
+    CombatSimConfig, CombatStopCondition, CombatStopReason, CombatTarget, SlayerStopCondition,
+    simulate_combat_trial_with_config, simulate_slayer_master_trial_with_config,
+};
+use mi2_sim::passive::{
+    PassiveDemand, partition_passive_slots, passive_rate_horizon, simulate_passive_trial,
+};
+use mi2_sim::skills::{
+    ProgressionMode, SkillActionTarget, SkillSimConfig, StopCondition, simulate_skill_trial,
+};
+use rand_core::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+use serde_json::json;
+
+fn make_item(id: &str) -> Item {
+    Item {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        display_name_plural: None,
+        description: None,
+        icon: String::new(),
+        sells_for: CurrencyQty {
+            currency_id: "MelvorBase:GoldPieces".to_string(),
+            quantity: 1,
+        },
+        capabilities: ItemCapabilities::default(),
+        bank_tags: Vec::new(),
+        ignore_completion: false,
+    }
+}
+
+fn comp_mod(
+    stats_type: &str,
+    name: &str,
+    value: f64,
+    local_context: Option<serde_json::Value>,
+) -> ComponentModifier {
+    ComponentModifier {
+        stat: StatKey {
+            stats_type: stats_type.to_string(),
+            name: name.to_string(),
+        },
+        value,
+        local_context,
+        from_context: None,
+        condition: None,
+        scaling: None,
+    }
+}
+
+fn make_effect_def(id: &str, is_positive: bool) -> CombatEffectDef {
+    CombatEffectDef {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        icon: String::new(),
+        is_positive,
+        modifiers: Shared::from(Vec::new()),
+        default_turns: None,
+        default_attacks: None,
+        removal_effect: None,
+        proc_interval: None,
+        proc_count: None,
+        damage_per_proc: None,
+        percent_damage_dealt_per_proc: None,
+        damage_per_turn: None,
+        healing_per_turn: None,
+        max_stacks: None,
+        default_stacks_to_add: None,
+        stacks_required: None,
+        remove_on_miss: None,
+        should_interrupt_turn: None,
+        default_min_stacks: None,
+        default_max_stacks: None,
+    }
+}
+
+fn make_farming_catalog() -> GameCatalog {
+    let mut catalog = GameCatalog::default();
+    for id in ["MelvorBase:PotatoSeed", "MelvorBase:Potato"] {
+        catalog.items.insert(id.to_string(), make_item(id));
+    }
+    for (slot_id, fits_type) in [
+        ("MelvorBase:Weapon", "MelvorBase:Weapon"),
+        ("MelvorBase:Offhand", "MelvorBase:Offhand"),
+    ] {
+        catalog.equipment_slots.insert(
+            slot_id.to_string(),
+            EquipmentSlot {
+                id: slot_id.to_string(),
+                display_name: slot_id.to_string(),
+                fits_type: fits_type.to_string(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+    }
+    for (slot_id, fits_type) in [
+        ("MelvorBase:FarmingPotionSlot", "MelvorBase:FarmingPotion"),
+        ("MelvorBase:FarmingUtility1", "MelvorBase:FarmingUtility"),
+        ("MelvorBase:FarmingTool1", "MelvorBase:FarmingTool"),
+    ] {
+        catalog.toolbelt_slots.insert(
+            slot_id.to_string(),
+            ToolbeltSlot {
+                id: slot_id.to_string(),
+                display_name: slot_id.to_string(),
+                skill_id: Some("MelvorBase:Farming".to_string()),
+                fits_type: fits_type.to_string(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+    }
+
+    catalog.farming_categories.insert(
+        "MelvorBase:Allotments".to_string(),
+        FarmingCategory {
+            id: "MelvorBase:Allotments".to_string(),
+            display_name: "Allotments".to_string(),
+            icon: String::new(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            can_water: false,
+            can_compost: false,
+            attracts_disease: false,
+            attracts_pests: false,
+            watering_modifier_template: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.farming_plots.insert(
+        "MelvorBase:Allotment1".to_string(),
+        FarmingPlot {
+            id: "MelvorBase:Allotment1".to_string(),
+            display_name: "Allotment 1".to_string(),
+            category: "MelvorBase:Allotments".to_string(),
+            costs: CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.farming_recipes.insert(
+        "MelvorBase:Potato".to_string(),
+        FarmingRecipe {
+            id: "MelvorBase:Potato".to_string(),
+            display_name: "Potato".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Allotments".to_string(),
+            base_experience: 10.0,
+            base_interval: 7_200_000.0, // 2.0h base
+            product: ItemQty {
+                item_id: "MelvorBase:Potato".to_string(),
+                quantity: 10,
+            },
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:PotatoSeed".to_string(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+            },
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            automation_costs: CostBundle::default(),
+            automation_requirements: Vec::new(),
+            free_auto_watering_requirements: Vec::new(),
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 0.0,
+            bonuses_when_grown: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
+        },
+    );
+    catalog
+}
+
+fn make_bee_ranching_catalog() -> GameCatalog {
+    let mut catalog = GameCatalog::default();
+    for id in ["MelvorBase:Flower", "MelvorBase:Honey"] {
+        catalog.items.insert(id.to_string(), make_item(id));
+    }
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:RanchingUtility1".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:RanchingUtility1".to_string(),
+            display_name: "Ranching Utility 1".to_string(),
+            skill_id: Some("MelvorBase:Ranching".to_string()),
+            fits_type: "MelvorBase:RanchingUtility".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    let mut honeycomb = make_item("MelvorBase:GiantHoneycomb");
+    honeycomb.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:RanchingUtility".to_string(),
+        requirements: Vec::new(),
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:RanchingAction",
+                "PercentEatsQuantity",
+                -0.10,
+                Some(json!({
+                    "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" },
+                    "Animal": null,
+                    "Item": null
+                })),
+            )],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:RanchingAnimalFed".to_string(),
+            data: json!({ "Chance": 1.0 }),
+        }],
+    });
+    catalog.items.insert(honeycomb.id.clone(), honeycomb);
+
+    catalog.ranching_lands.insert(
+        "MelvorBase:Meadow1".to_string(),
+        RanchingLand {
+            id: "MelvorBase:Meadow1".to_string(),
+            display_name: "Meadow 1".to_string(),
+            icon: String::new(),
+            costs: CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.ranching_enclosures.insert(
+        "MelvorBase:Hive1".to_string(),
+        RanchingEnclosure {
+            id: "MelvorBase:Hive1".to_string(),
+            display_name: "Hive 1".to_string(),
+            icon: String::new(),
+            category: None,
+            animals: vec!["MelvorBase:Bee".to_string()],
+            animal_limit: 1,
+            costs: CostBundle::default(),
+            upgrades_to: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.ranching_animals.insert(
+        "MelvorBase:Bee".to_string(),
+        RanchingAnimal {
+            id: "MelvorBase:Bee".to_string(),
+            display_name: "Bee".to_string(),
+            display_name_plural: None,
+            icon: String::new(),
+            category: None,
+            base_experience: 10.0,
+            purchase_costs: CostBundle::default(),
+            base_variant_interval: 0.0,
+            lifespan_interval: 36_000_000.0, // 10h
+            product_interval: 3_600_000.0,   // 1h
+            base_variant: None,
+            variants: Vec::new(),
+            products: vec![ItemQty {
+                item_id: "MelvorBase:Honey".to_string(),
+                quantity: 1,
+            }],
+            eats: vec![ItemQty {
+                item_id: "MelvorBase:Flower".to_string(),
+                quantity: 2,
+            }],
+            treats: Vec::new(),
+            requires_pets: false,
+            pack_satisfaction_bonuses: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog
+}
+
+fn make_ranching_profile() -> PlayerProfile {
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Ranching", 99, 0.0);
+    profile
+        .ranching
+        .unlocked_lands
+        .insert("MelvorBase:Meadow1".to_string());
+    profile.ranching.enclosures.insert(
+        "MelvorBase:Meadow1".to_string(),
+        RanchingEnclosureAssignment {
+            enclosure_id: "MelvorBase:Hive1".to_string(),
+            auto_buy_animals: BTreeSet::from(["MelvorBase:Bee".to_string()]),
+            ..RanchingEnclosureAssignment::default()
+        },
+    );
+    profile
+}
+
+#[test]
+fn test_h2_passive_1_ranching_eats_quantity_modifiers_and_mid_trial_depletion() {
+    let catalog = make_bee_ranching_catalog();
+    let schedule = AfkSchedule::Continuous;
+
+    // 3.5h -> 3 hourly feed ticks (at t = 1h, 2h, 3h) for 1 Bee with base eats = 2 Flowers.
+    let demand = PassiveDemand::ranching("MelvorBase:Bee", Some("MelvorBase:Honey".to_string()), 0)
+        .with_duration_hours(3.5)
+        .with_demand_id("bee_feed");
+
+    // 1. Control without GiantHoneycomb: 3 ticks * 2 Flowers = 6 Flowers.
+    let base_prof = make_ranching_profile();
+    let base_plan = partition_passive_slots(
+        &catalog,
+        &base_prof,
+        std::slice::from_ref(&demand),
+        &schedule,
+        false,
+    );
+    let base_out = simulate_passive_trial(
+        &catalog,
+        &base_prof,
+        &base_plan,
+        &mut Xoshiro256PlusPlus::seed_from_u64(101),
+    );
+    assert_eq!(
+        base_out
+            .ingredients_consumed
+            .get("MelvorBase:Flower")
+            .copied()
+            .unwrap_or(0),
+        6,
+        "2-feed Bee without GiantHoneycomb must consume 6 Flowers across 3 feed ticks"
+    );
+
+    // 2. Infinite GiantHoneycomb (-10% PercentEatsQuantity): trunc(2 * 0.9) = 1 Flower/tick -> 3 Flowers.
+    let mut inf_prof = make_ranching_profile();
+    let mut inf_lo = SkillLoadout::default();
+    inf_lo.toolbelt.insert(
+        "MelvorBase:RanchingUtility1".to_string(),
+        "MelvorBase:GiantHoneycomb".to_string(),
+    );
+    inf_lo.extra_consumables.insert(
+        "MelvorBase:RanchingUtility1".to_string(),
+        ConsumableSlotConfig::new("MelvorBase:GiantHoneycomb", DepletionMode::Infinite),
+    );
+    inf_prof
+        .skill_loadouts
+        .insert("MelvorBase:Ranching".to_string(), inf_lo);
+    let inf_plan = partition_passive_slots(
+        &catalog,
+        &inf_prof,
+        std::slice::from_ref(&demand),
+        &schedule,
+        false,
+    );
+    let inf_out = simulate_passive_trial(
+        &catalog,
+        &inf_prof,
+        &inf_plan,
+        &mut Xoshiro256PlusPlus::seed_from_u64(101),
+    );
+    assert_eq!(
+        inf_out
+            .ingredients_consumed
+            .get("MelvorBase:Flower")
+            .copied()
+            .unwrap_or(0),
+        3,
+        "H2-PASSIVE-1: GiantHoneycomb (-10% PercentEatsQuantity) must truncate 2-feed Bee to 1 Flower/tick"
+    );
+
+    // 3. Mid-trial depletion: Deplete GiantHoneycomb with stock = 1 -> tick 1 eats 1, depletes, ticks 2 & 3 eat 2 each = 5 total.
+    let mut dep_prof = make_ranching_profile();
+    dep_prof
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:GiantHoneycomb", 1);
+    let mut dep_lo = SkillLoadout::default();
+    dep_lo.toolbelt.insert(
+        "MelvorBase:RanchingUtility1".to_string(),
+        "MelvorBase:GiantHoneycomb".to_string(),
+    );
+    dep_lo.extra_consumables.insert(
+        "MelvorBase:RanchingUtility1".to_string(),
+        ConsumableSlotConfig::new("MelvorBase:GiantHoneycomb", DepletionMode::Deplete),
+    );
+    dep_prof
+        .skill_loadouts
+        .insert("MelvorBase:Ranching".to_string(), dep_lo);
+    let dep_plan = partition_passive_slots(
+        &catalog,
+        &dep_prof,
+        std::slice::from_ref(&demand),
+        &schedule,
+        false,
+    );
+    let dep_out = simulate_passive_trial(
+        &catalog,
+        &dep_prof,
+        &dep_plan,
+        &mut Xoshiro256PlusPlus::seed_from_u64(101),
+    );
+    assert_eq!(
+        dep_out
+            .consumables_consumed
+            .get("MelvorBase:GiantHoneycomb")
+            .copied()
+            .unwrap_or(0),
+        1
+    );
+    assert_eq!(
+        dep_out
+            .ingredients_consumed
+            .get("MelvorBase:Flower")
+            .copied()
+            .unwrap_or(0),
+        5,
+        "H2-PASSIVE-1: mid-trial GiantHoneycomb depletion must transition 2-feed Bee from 1 Flower/tick back to 2 Flowers/tick (1 + 2 + 2 = 5)"
+    );
+
+    // 4. Finite feed stock = 1 with Infinite GiantHoneycomb: Bee can afford tick 1 (1 Flower) instead of starving/halting.
+    let mut finite_demand =
+        PassiveDemand::ranching("MelvorBase:Bee", Some("MelvorBase:Honey".to_string()), 10)
+            .with_duration_hours(1.5)
+            .with_demand_id("bee_finite_one_flower");
+    finite_demand.assume_infinite_inputs = false;
+    let mut finite_prof = inf_prof.clone();
+    finite_prof
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Flower", 1);
+    let finite_plan = partition_passive_slots(
+        &catalog,
+        &finite_prof,
+        std::slice::from_ref(&finite_demand),
+        &schedule,
+        false,
+    );
+    let finite_out = simulate_passive_trial(
+        &catalog,
+        &finite_prof,
+        &finite_plan,
+        &mut Xoshiro256PlusPlus::seed_from_u64(102),
+    );
+    assert_eq!(
+        finite_out
+            .ingredients_consumed
+            .get("MelvorBase:Flower")
+            .copied()
+            .unwrap_or(0),
+        1,
+        "H2-PASSIVE-1: Bee with 1 Flower and active GiantHoneycomb must feed on tick 1 without false starvation/halt"
+    );
+}
+
+#[test]
+fn test_h2_passive_2_per_slot_stripping_dual_equip_potion_shadow_and_non_consuming_parity() {
+    let mut catalog = make_farming_catalog();
+
+    // Dual Equipment + Toolbelt item (`FarmersScythe`):
+    // - Equipment (Weapon, non-consuming): -50% Farming interval -> 1.0h
+    // - Toolbelt (FarmingTool, consuming): -25% Farming interval -> 0.5h if both active
+    let mut scythe = make_item("MelvorBase:FarmersScythe");
+    scythe.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Weapon".to_string(),
+        occupies_slots: vec!["MelvorBase:Weapon".to_string()],
+        requirements: Vec::new(),
+        stats: CombatStatsBlock::default(),
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:FarmingAction",
+                "PercentInterval",
+                -0.5,
+                None,
+            )],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: false,
+        attacks: Vec::new(),
+        ammo_type: None,
+        consumes_on: Vec::new(),
+    });
+    scythe.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:FarmingTool".to_string(),
+        requirements: Vec::new(),
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:FarmingAction",
+                "PercentInterval",
+                -0.25,
+                None,
+            )],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:FarmingRecipeHarvested".to_string(),
+            data: json!({ "Chance": 1.0 }),
+        }],
+    });
+    catalog.items.insert(scythe.id.clone(), scythe);
+
+    // Consuming Farming potion (-50% interval)
+    let mut speed_pot = make_item("MelvorBase:FarmSpeedPot");
+    speed_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:FarmingPotion".to_string(),
+        requirements: Vec::new(),
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:FarmingAction",
+                "PercentInterval",
+                -0.5,
+                None,
+            )],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:FarmingRecipeHarvested".to_string(),
+            data: json!({ "Chance": 1.0 }),
+        }],
+    });
+    catalog.items.insert(speed_pot.id.clone(), speed_pot);
+
+    // Non-consuming toolbelt charm (-50% interval)
+    let mut static_charm = make_item("MelvorBase:StaticFarmCharm");
+    static_charm.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:FarmingUtility".to_string(),
+        requirements: Vec::new(),
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:FarmingAction",
+                "PercentInterval",
+                -0.5,
+                None,
+            )],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: false,
+        consumes_on: Vec::new(),
+    });
+    catalog.items.insert(static_charm.id.clone(), static_charm);
+
+    // Consuming equipment (`FarmLantern`, Offhand, -50% interval)
+    let mut lantern = make_item("MelvorBase:FarmLantern");
+    lantern.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Offhand".to_string(),
+        occupies_slots: vec!["MelvorBase:Offhand".to_string()],
+        requirements: Vec::new(),
+        stats: CombatStatsBlock::default(),
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:FarmingAction",
+                "PercentInterval",
+                -0.5,
+                None,
+            )],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: true,
+        attacks: Vec::new(),
+        ammo_type: None,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:FarmingRecipePlanted".to_string(),
+            data: json!({ "Chance": 1.0 }),
+        }],
+    });
+    catalog.items.insert(lantern.id.clone(), lantern);
+
+    let make_prof = |loadout: SkillLoadout, stock: &[(&str, u64)]| {
+        let mut p = PlayerProfile::default();
+        p.set_skill_progress("MelvorBase:Farming", 99, 0.0);
+        p.farming
+            .unlocked_plots
+            .insert("MelvorBase:Allotment1".to_string());
+        for &(id, qty) in stock {
+            p.owned_pool.set_consumable_quantity(id, qty);
+        }
+        p.skill_loadouts
+            .insert("MelvorBase:Farming".to_string(), loadout);
+        p
+    };
+
+    let demand = PassiveDemand::farming("MelvorBase:Potato", 10);
+    let schedule = AfkSchedule::Continuous;
+
+    // 2a. Dual Equipment + Toolbelt `FarmersScythe` with 0 stock:
+    // Toolbelt entry (-25%) is stripped, Equipment entry (-50%) MUST stay intact -> 1.0h (not 2.0h, not 0.5h).
+    let mut scythe_lo = SkillLoadout::default();
+    scythe_lo.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:FarmersScythe".to_string(),
+    );
+    scythe_lo.toolbelt.insert(
+        "MelvorBase:FarmingTool1".to_string(),
+        "MelvorBase:FarmersScythe".to_string(),
+    );
+    let prof_scythe = make_prof(scythe_lo, &[]);
+    let plan_scythe = partition_passive_slots(
+        &catalog,
+        &prof_scythe,
+        std::slice::from_ref(&demand),
+        &schedule,
+        false,
+    );
+    let out_scythe = simulate_passive_trial(
+        &catalog,
+        &prof_scythe,
+        &plan_scythe,
+        &mut Xoshiro256PlusPlus::seed_from_u64(201),
+    );
+    assert!(
+        (plan_scythe.allocations[0].estimated_wall_hours - 1.0).abs() < 1e-6,
+        "H2-PASSIVE-2: estimator must preserve FarmersScythe equipment (-50% -> 1.0h) while stripping 0-stock consuming toolbelt (got {})",
+        plan_scythe.allocations[0].estimated_wall_hours
+    );
+    assert!(
+        (out_scythe.passive_wall_hours - 1.0).abs() < 1e-6,
+        "H2-PASSIVE-2: Farming sim must preserve FarmersScythe equipment (-50% -> 1.0h) while stripping 0-stock consuming toolbelt (got {})",
+        out_scythe.passive_wall_hours
+    );
+
+    // 2b. Disabled `potion` must NOT shadow enabled `Infinite` `extra_consumables` sharing the same `item_id`.
+    let mut shadow_lo = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:FarmSpeedPot".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: None,
+            enabled: false,
+        }),
+        ..SkillLoadout::default()
+    };
+    shadow_lo.extra_consumables.insert(
+        "MelvorBase:FarmingPotionSlot".to_string(),
+        ConsumableSlotConfig::new("MelvorBase:FarmSpeedPot", DepletionMode::Infinite),
+    );
+    let prof_shadow = make_prof(shadow_lo, &[]);
+    let plan_shadow = partition_passive_slots(
+        &catalog,
+        &prof_shadow,
+        std::slice::from_ref(&demand),
+        &schedule,
+        false,
+    );
+    let out_shadow = simulate_passive_trial(
+        &catalog,
+        &prof_shadow,
+        &plan_shadow,
+        &mut Xoshiro256PlusPlus::seed_from_u64(202),
+    );
+    assert!(
+        (plan_shadow.allocations[0].estimated_wall_hours - 1.0).abs() < 1e-6,
+        "H2-PASSIVE-2: disabled potion must not shadow enabled Infinite extra_consumables in estimator (got {})",
+        plan_shadow.allocations[0].estimated_wall_hours
+    );
+    assert!(
+        (out_shadow.passive_wall_hours - 1.0).abs() < 1e-6,
+        "H2-PASSIVE-2: disabled potion must not shadow enabled Infinite extra_consumables in Farming sim (got {})",
+        out_shadow.passive_wall_hours
+    );
+
+    // 2c. Non-consuming `extra_consumables` parity between estimator and Farming sim (Deplete @ 0 stock stays active when enabled, stripped when disabled).
+    let mut non_cons_lo = SkillLoadout::default();
+    non_cons_lo.extra_consumables.insert(
+        "MelvorBase:FarmingUtility1".to_string(),
+        ConsumableSlotConfig::new("MelvorBase:StaticFarmCharm", DepletionMode::Deplete),
+    );
+    let prof_nc = make_prof(non_cons_lo, &[]);
+    let plan_nc = partition_passive_slots(
+        &catalog,
+        &prof_nc,
+        std::slice::from_ref(&demand),
+        &schedule,
+        false,
+    );
+    let out_nc = simulate_passive_trial(
+        &catalog,
+        &prof_nc,
+        &plan_nc,
+        &mut Xoshiro256PlusPlus::seed_from_u64(203),
+    );
+    assert!(
+        (plan_nc.allocations[0].estimated_wall_hours - 1.0).abs() < 1e-6
+            && (out_nc.passive_wall_hours - 1.0).abs() < 1e-6,
+        "H2-PASSIVE-2: enabled non-consuming extra_consumables must stay active in BOTH estimator ({}) and Farming sim ({})",
+        plan_nc.allocations[0].estimated_wall_hours,
+        out_nc.passive_wall_hours
+    );
+
+    // 2d. `FarmLantern` equipment + extra_consumables stripping preserved (`R1-A-P1-1`).
+    for (label, qty, cfg) in [
+        (
+            "disabled",
+            10_u64,
+            ConsumableSlotConfig {
+                item_id: "MelvorBase:FarmLantern".to_string(),
+                depletion_mode: DepletionMode::Deplete,
+                quantity_override: None,
+                enabled: false,
+            },
+        ),
+        (
+            "quantity_override=0",
+            10_u64,
+            ConsumableSlotConfig {
+                item_id: "MelvorBase:FarmLantern".to_string(),
+                depletion_mode: DepletionMode::Deplete,
+                quantity_override: Some(0),
+                enabled: true,
+            },
+        ),
+        (
+            "0-stock Deplete",
+            0_u64,
+            ConsumableSlotConfig::new("MelvorBase:FarmLantern", DepletionMode::Deplete),
+        ),
+    ] {
+        let mut lo = SkillLoadout::default();
+        lo.equipment.insert(
+            "MelvorBase:Offhand".to_string(),
+            "MelvorBase:FarmLantern".to_string(),
+        );
+        lo.extra_consumables
+            .insert("MelvorBase:Offhand".to_string(), cfg);
+        let prof = make_prof(lo, &[("MelvorBase:FarmLantern", qty)]);
+        let plan = partition_passive_slots(
+            &catalog,
+            &prof,
+            std::slice::from_ref(&demand),
+            &schedule,
+            false,
+        );
+        let out = simulate_passive_trial(
+            &catalog,
+            &prof,
+            &plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(204),
+        );
+        assert!(
+            (plan.allocations[0].estimated_wall_hours - 2.0).abs() < 1e-6
+                && (out.passive_wall_hours - 2.0).abs() < 1e-6,
+            "H2-PASSIVE-2 / R1-A-P1-1: {label} FarmLantern must strip both extra_consumables and Offhand equipment (est={}, sim={})",
+            plan.allocations[0].estimated_wall_hours,
+            out.passive_wall_hours
+        );
+    }
+    let mut stocked_lo = SkillLoadout::default();
+    stocked_lo.equipment.insert(
+        "MelvorBase:Offhand".to_string(),
+        "MelvorBase:FarmLantern".to_string(),
+    );
+    stocked_lo.extra_consumables.insert(
+        "MelvorBase:Offhand".to_string(),
+        ConsumableSlotConfig::new("MelvorBase:FarmLantern", DepletionMode::Deplete),
+    );
+    let prof_stocked = make_prof(stocked_lo, &[("MelvorBase:FarmLantern", 10)]);
+    let plan_stocked = partition_passive_slots(
+        &catalog,
+        &prof_stocked,
+        std::slice::from_ref(&demand),
+        &schedule,
+        false,
+    );
+    assert!(
+        (plan_stocked.allocations[0].estimated_wall_hours - 1.0).abs() < 1e-6,
+        "H2-PASSIVE-2 positive control: stocked enabled FarmLantern must halve wall hours to 1.0h"
+    );
+}
+
+#[test]
+fn test_h2_agil_1_agility_course_completion_drains_aurora() {
+    let mut catalog = GameCatalog::default();
+    catalog.astrology_bonuses_events.insert(
+        "MelvorBase:Aurora".to_string(),
+        AstrologyBonusesEvent {
+            id: "MelvorBase:Aurora".to_string(),
+            display_name: "Aurora".to_string(),
+            icon: String::new(),
+            event_type: "MelvorBase:RareEvent".to_string(),
+            chance: 1.0,
+            bonuses: None,
+            charges: 100,
+            consumes_on: vec![TypedData {
+                kind: "MelvorBase:GlobalActionPerformed".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:EventBus", "Component": "Bus" },
+                    "IsSubAction": false
+                }),
+            }],
+            requirements: Vec::new(),
+        },
+    );
+    for oid in ["test:Obs1", "test:Obs2"] {
+        catalog.agility_obstacles.insert(
+            oid.to_string(),
+            AgilityObstacle {
+                id: oid.to_string(),
+                display_name: oid.to_string(),
+                icon: String::new(),
+                base_interval: 1000.0,
+                technique: Some("MelvorBase:Jumping".to_string()),
+                difficulty: 0.0,
+                damage: 0.0,
+                is_trap: false,
+                shortcut_costs: None,
+                shortcut_requirements: Vec::new(),
+            },
+        );
+    }
+    catalog.agility_course_paths.insert(
+        "test:PathTwo".to_string(),
+        AgilityCoursePath {
+            id: "test:PathTwo".to_string(),
+            display_name: "Two Obstacle Path".to_string(),
+            obstacles: vec!["test:Obs1".to_string(), "test:Obs2".to_string()],
+            base_experience: 10.0,
+            base_technique_experience: 0.0,
+            random_obstacle_products: Vec::new(),
+        },
+    );
+    catalog.agility_course_paths.insert(
+        "test:PathOne".to_string(),
+        AgilityCoursePath {
+            id: "test:PathOne".to_string(),
+            display_name: "One Obstacle Path".to_string(),
+            obstacles: vec!["test:Obs1".to_string()],
+            base_experience: 10.0,
+            base_technique_experience: 0.0,
+            random_obstacle_products: Vec::new(),
+        },
+    );
+    catalog.agility_courses.insert(
+        "test:Course".to_string(),
+        AgilityCourse {
+            id: "test:Course".to_string(),
+            display_name: "Test Course".to_string(),
+            icon: String::new(),
+            location: String::new(),
+            paths: vec!["test:PathTwo".to_string(), "test:PathOne".to_string()],
+            entry_cost: None,
+            completion_rewards: None,
+            timed_completion_rewards: Vec::new(),
+            gives_technique_xp: false,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    let run_courses = |path_id: &str, courses: u64, with_shortcut: bool| {
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_progress("MelvorBase:Agility", 99, 0.0);
+        profile.active_astrology_bonus_event = Some(ActiveAstrologyBonusEvent {
+            event_id: "MelvorBase:Aurora".to_string(),
+            charges_left: 20,
+            is_activated: true,
+        });
+        if with_shortcut {
+            profile.agility_shortcuts.insert("test:Obs1".to_string());
+        }
+        simulate_skill_trial(
+            &catalog,
+            &profile,
+            &SkillLoadout::default(),
+            &SkillActionTarget::Agility {
+                course_id: "test:Course".to_string(),
+                path_id: path_id.to_string(),
+            },
+            &SkillSimConfig {
+                stop_condition: StopCondition::Actions(courses),
+                progression_mode: ProgressionMode::FrozenSnapshot,
+                max_duration_hours: 10.0,
+                stop_on_death: false,
+                ..SkillSimConfig::default()
+            },
+            &mut Xoshiro256PlusPlus::seed_from_u64(301),
+        )
+    };
+
+    // 2-obstacle path: 1 obstacle attempt (Obs1) + 1 course completion (Obs2) = 2 Aurora charges per course.
+    let out_two = run_courses("test:PathTwo", 2, false);
+    assert_eq!(out_two.actions_completed, 2);
+    assert_eq!(
+        out_two
+            .final_active_astrology_bonus_event
+            .as_ref()
+            .map(|e| e.charges_left),
+        Some(16),
+        "H2-AGIL-1: 2-obstacle Agility course must drain 2 Aurora charges per course (20 - 4 = 16)"
+    );
+
+    // 1-obstacle path (normal): 1 course completion = 1 Aurora charge per course.
+    let out_one = run_courses("test:PathOne", 3, false);
+    assert_eq!(out_one.actions_completed, 3);
+    assert_eq!(
+        out_one
+            .final_active_astrology_bonus_event
+            .as_ref()
+            .map(|e| e.charges_left),
+        Some(17),
+        "H2-AGIL-1: 1-obstacle Agility course must drain 1 Aurora charge per course (20 - 3 = 17)"
+    );
+
+    // 1-obstacle path with shortcut: skips Obs1 and completes via complete_agility_path -> 1 Aurora charge per course.
+    let out_shortcut = run_courses("test:PathOne", 3, true);
+    assert_eq!(out_shortcut.actions_completed, 3);
+    assert_eq!(
+        out_shortcut
+            .final_active_astrology_bonus_event
+            .as_ref()
+            .map(|e| e.charges_left),
+        Some(17),
+        "H2-AGIL-1: 1-obstacle shortcut Agility course must drain 1 Aurora charge per course (20 - 3 = 17)"
+    );
+}
+
+#[test]
+fn test_h2_comb_1_scent_of_blood_effect_context_excluded_from_general_char_queries() {
+    let mut catalog = GameCatalog::default();
+
+    let mut scent = make_effect_def("MelvorBase:ScentOfBlood", true);
+    scent.default_turns = Some(3);
+    scent.modifiers = Shared::from(vec![
+        comp_mod(
+            "MelvorBase:Character",
+            "PercentMaxHit",
+            0.05,
+            Some(json!({ "Effect": "MelvorBase:Bleed" })),
+        ),
+        comp_mod(
+            "MelvorBase:Character",
+            "PercentAttackInterval",
+            -0.05,
+            Some(json!({ "Effect": "MelvorBase:Bleed" })),
+        ),
+    ]);
+    catalog
+        .turn_counting_effects
+        .insert(scent.id.clone(), scent);
+
+    let mut general = make_effect_def("test:GeneralBuff", true);
+    general.default_turns = Some(3);
+    general.modifiers = Shared::from(vec![comp_mod(
+        "MelvorBase:Character",
+        "PercentMaxHit",
+        0.10,
+        None,
+    )]);
+    catalog
+        .turn_counting_effects
+        .insert(general.id.clone(), general);
+
+    let mut store = CombatEffectsStore::default();
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(401);
+    let roll = FormulaRollInput {
+        min_hit: 10,
+        max_hit: 100,
+        current_hp: 200,
+        max_hp: 200,
+        last_attack_damage_dealt: 0,
+    };
+    let applied = store.apply_effect(
+        &catalog,
+        &ConfiguredEffectSpec {
+            kind: EffectKind::TurnCounting,
+            effect_id: "MelvorBase:ScentOfBlood".to_string(),
+            turns: Some(3),
+            attacks: None,
+            stacks_to_add: None,
+            min_stacks: None,
+            max_stacks: None,
+        },
+        CombatSide::Player,
+        CombatSide::Player,
+        0,
+        false,
+        0.0,
+        roll,
+        roll,
+        "MelvorBase:Normal",
+        false,
+        false,
+        false,
+        &mut rng,
+    );
+    assert!(applied.applied_or_reapplied);
+
+    let mods = compute_dynamic_char_mods(
+        &store,
+        CombatSide::Player,
+        "MelvorBase:Melee",
+        "MelvorBase:Slash",
+        "MelvorBase:Neutral",
+        &["MelvorBase:Normal".to_string()],
+        "MelvorBase:Melee",
+        "MelvorBase:Slash",
+        "MelvorBase:Neutral",
+    );
+    assert_eq!(
+        mods.percent_max_hit, 0.0,
+        "H2-COMB-1: LocalContext.Effect (Bleed) PercentMaxHit on ScentOfBlood must not match general Character queries"
+    );
+    assert_eq!(
+        mods.percent_attack_interval, 0.0,
+        "H2-COMB-1: LocalContext.Effect (Bleed) PercentAttackInterval on ScentOfBlood must not match general Character queries"
+    );
+
+    // Positive control: unscoped Character modifier IS included.
+    store.apply_effect(
+        &catalog,
+        &ConfiguredEffectSpec {
+            kind: EffectKind::TurnCounting,
+            effect_id: "test:GeneralBuff".to_string(),
+            turns: Some(3),
+            attacks: None,
+            stacks_to_add: None,
+            min_stacks: None,
+            max_stacks: None,
+        },
+        CombatSide::Player,
+        CombatSide::Player,
+        0,
+        false,
+        0.0,
+        roll,
+        roll,
+        "MelvorBase:Normal",
+        false,
+        false,
+        false,
+        &mut rng,
+    );
+    let mods_with_general = compute_dynamic_char_mods(
+        &store,
+        CombatSide::Player,
+        "MelvorBase:Melee",
+        "MelvorBase:Slash",
+        "MelvorBase:Neutral",
+        &["MelvorBase:Normal".to_string()],
+        "MelvorBase:Melee",
+        "MelvorBase:Slash",
+        "MelvorBase:Neutral",
+    );
+    assert!(
+        (mods_with_general.percent_max_hit - 0.10).abs() < 1e-9,
+        "Positive control: unscoped Character modifier must apply cleanly"
+    );
+}
+
+#[test]
+fn test_h2_comb_2_disabled_infinite_extra_consumable_falls_back_to_deplete() {
+    let mut catalog = GameCatalog::default();
+    catalog.equipment_slots.insert(
+        "MelvorBase:Offhand".to_string(),
+        EquipmentSlot {
+            id: "MelvorBase:Offhand".to_string(),
+            display_name: "Offhand".to_string(),
+            fits_type: "MelvorBase:Offhand".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:CombatUtility1".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:CombatUtility1".to_string(),
+            display_name: "Combat Utility 1".to_string(),
+            skill_id: Some("MelvorBase:Combat".to_string()),
+            fits_type: "MelvorBase:CombatUtility".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+
+    let mut lantern = make_item("test:LitLantern");
+    lantern.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Offhand".to_string(),
+        occupies_slots: vec!["MelvorBase:Offhand".to_string()],
+        requirements: Vec::new(),
+        stats: CombatStatsBlock::default(),
+        bonuses: None,
+        can_equip_quantity: true,
+        attacks: Vec::new(),
+        ammo_type: None,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:CharacterAttacked".to_string(),
+            data: json!({ "Chance": 1.0 }),
+        }],
+    });
+    catalog.items.insert(lantern.id.clone(), lantern);
+
+    let mut charm = make_item("test:CombatCharm");
+    charm.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:CombatUtility".to_string(),
+        requirements: Vec::new(),
+        bonuses: None,
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:CharacterAttacked".to_string(),
+            data: json!({ "Chance": 1.0 }),
+        }],
+    });
+    catalog.items.insert(charm.id.clone(), charm);
+
+    let enemy = Enemy {
+        id: "test:Target".to_string(),
+        display_name: "Target".to_string(),
+        icon: String::new(),
+        levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 100)]),
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 2400.0)]),
+            ..CombatStatsBlock::default()
+        },
+        damage_type: None,
+        element: None,
+        stances: Vec::new(),
+        drops: DropPool::default(),
+        attacks: Vec::new(),
+        passives: Vec::new(),
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+        ignore_completion: false,
+    };
+    catalog.enemies.insert(enemy.id.clone(), enemy.clone());
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Hitpoints", 20, 0.0);
+
+    let mut disabled_lo = SkillLoadout::default();
+    disabled_lo.equipment.insert(
+        "MelvorBase:Offhand".to_string(),
+        "test:LitLantern".to_string(),
+    );
+    disabled_lo.toolbelt.insert(
+        "MelvorBase:CombatUtility1".to_string(),
+        "test:CombatCharm".to_string(),
+    );
+    disabled_lo.extra_consumables.insert(
+        "MelvorBase:Offhand".to_string(),
+        ConsumableSlotConfig {
+            item_id: "test:LitLantern".to_string(),
+            depletion_mode: DepletionMode::Infinite,
+            quantity_override: None,
+            enabled: false,
+        },
+    );
+    disabled_lo.extra_consumables.insert(
+        "MelvorBase:CombatUtility1".to_string(),
+        ConsumableSlotConfig {
+            item_id: "test:CombatCharm".to_string(),
+            depletion_mode: DepletionMode::Infinite,
+            quantity_override: None,
+            enabled: false,
+        },
+    );
+
+    let cfg = CombatSimConfig::default();
+    let open_mask = ActiveConsumableMask {
+        food_active: false,
+        ammo_active: false,
+        potion_active: false,
+        imbuement_active: false,
+        active_prayer_slots: BTreeSet::new(),
+        depleted_items: BTreeSet::new(),
+    };
+    let snap_disabled = build_fight_snapshot(
+        &catalog,
+        &profile,
+        &disabled_lo,
+        &open_mask,
+        &enemy,
+        "",
+        None,
+        false,
+        &cfg,
+    );
+    let lantern_mode = snap_disabled
+        .player_consumable_triggers
+        .iter()
+        .find(|t| t.item_id == "test:LitLantern")
+        .map(|t| t.depletion_mode);
+    let charm_mode = snap_disabled
+        .player_consumable_triggers
+        .iter()
+        .find(|t| t.item_id == "test:CombatCharm")
+        .map(|t| t.depletion_mode);
+    assert_eq!(
+        lantern_mode,
+        Some(DepletionMode::Deplete),
+        "H2-COMB-2: disabled Infinite extra_consumables lantern must fall back to Deplete"
+    );
+    assert_eq!(
+        charm_mode,
+        Some(DepletionMode::Deplete),
+        "H2-COMB-2: disabled Infinite extra_consumables toolbelt item must fall back to Deplete"
+    );
+
+    // Positive control: enabling the Infinite extra_consumables resolves to Infinite.
+    let mut enabled_lo = disabled_lo.clone();
+    for c in enabled_lo.extra_consumables.values_mut() {
+        c.enabled = true;
+    }
+    let snap_enabled = build_fight_snapshot(
+        &catalog,
+        &profile,
+        &enabled_lo,
+        &open_mask,
+        &enemy,
+        "",
+        None,
+        false,
+        &cfg,
+    );
+    assert_eq!(
+        snap_enabled
+            .player_consumable_triggers
+            .iter()
+            .find(|t| t.item_id == "test:LitLantern")
+            .map(|t| t.depletion_mode),
+        Some(DepletionMode::Infinite)
+    );
+    assert_eq!(
+        snap_enabled
+            .player_consumable_triggers
+            .iter()
+            .find(|t| t.item_id == "test:CombatCharm")
+            .map(|t| t.depletion_mode),
+        Some(DepletionMode::Infinite)
+    );
+}
+
+#[test]
+fn test_h2_comb_3_chained_stun_effect_in_combat_trial() {
+    let mut catalog = GameCatalog::default();
+    let mut stun = make_effect_def("test:ChainedStun", false);
+    stun.default_turns = Some(1);
+    catalog.stun_effects.insert(stun.id.clone(), stun);
+
+    let mut delayed = make_effect_def("test:DelayedStun", false);
+    delayed.default_turns = Some(1);
+    delayed.removal_effect = Some(json!({
+        "Type": "MelvorBase:Stun",
+        "Data": {
+            "Effect": "test:ChainedStun",
+            "Configuration": { "Turns": 1 }
+        }
+    }));
+    catalog
+        .turn_counting_effects
+        .insert(delayed.id.clone(), delayed);
+
+    catalog.attacks.insert(
+        "test:DelayStunAttack".to_string(),
+        Attack {
+            id: "test:DelayStunAttack".to_string(),
+            display_name: "Delay Stun".to_string(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 100,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 1 } }
+                }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: vec![json!({
+                "Effect": {
+                    "Type": "MelvorBase:TurnCounting",
+                    "Data": {
+                        "Effect": "test:DelayedStun",
+                        "Configuration": { "Turns": 1 }
+                    }
+                },
+                "Chance": 1.0,
+                "AppliesTo": "Target"
+            })],
+        },
+    );
+    catalog.enemies.insert(
+        "test:StunCaster".to_string(),
+        Enemy {
+            id: "test:StunCaster".to_string(),
+            display_name: "Stun Caster".to_string(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 80)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 1000.0)]),
+                ..CombatStatsBlock::default()
+            },
+            damage_type: None,
+            element: None,
+            stances: Vec::new(),
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:DelayStunAttack".to_string(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Hitpoints", 99, 0.0);
+    profile.set_skill_progress("MelvorBase:Attack", 1, 0.0);
+    profile.set_skill_progress("MelvorBase:Strength", 1, 0.0);
+
+    let cfg = CombatSimConfig {
+        max_duration_hours: 0.25,
+        ..CombatSimConfig::default()
+    };
+    let out = simulate_combat_trial_with_config(
+        &catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &CombatTarget::Enemy("test:StunCaster".to_string()),
+        CombatStopCondition::DurationHours(0.05),
+        None,
+        &cfg,
+        &mut Xoshiro256PlusPlus::seed_from_u64(501),
+    );
+    assert!(
+        out.stop_reason != CombatStopReason::PlayerDied,
+        "player with 99 HP should survive 1-damage enemy; got {:?}",
+        out.stop_reason
+    );
+    assert!(
+        out.effects_applied
+            .get("test:ChainedStun")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "H2-COMB-3: TurnCounting removal_effect must apply chained StunEffect during combat"
+    );
+}
+
+#[test]
+fn test_h2_comb_4_micro_bracket_key_differs_on_farming_consumable_mode_and_stock() {
+    let base_loadout = SkillLoadout::default();
+    let mask = ActiveConsumableMask {
+        food_active: false,
+        ammo_active: false,
+        potion_active: false,
+        imbuement_active: false,
+        active_prayer_slots: BTreeSet::new(),
+        depleted_items: BTreeSet::new(),
+    };
+    let cfg = CombatSimConfig::default();
+
+    let key_for = |profile: &PlayerProfile| {
+        build_bracket_key(
+            profile,
+            &base_loadout,
+            &mask,
+            "test:Enemy",
+            None,
+            false,
+            &cfg,
+        )
+    };
+
+    // 1. Farming potion: Deplete @ 0 stock vs Deplete @ 5 stock vs Infinite @ 0 stock
+    let mut prof_pot_zero = PlayerProfile::default();
+    prof_pot_zero.skill_loadouts.insert(
+        "MelvorBase:Farming".to_string(),
+        SkillLoadout {
+            potion: Some(ConsumableSlotConfig::new(
+                "MelvorBase:FarmPot",
+                DepletionMode::Deplete,
+            )),
+            ..SkillLoadout::default()
+        },
+    );
+    let mut prof_pot_stocked = prof_pot_zero.clone();
+    prof_pot_stocked
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:FarmPot", 5);
+    let mut prof_pot_more_stock = prof_pot_zero.clone();
+    prof_pot_more_stock
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:FarmPot", 10);
+    let mut prof_pot_inf = prof_pot_zero.clone();
+    prof_pot_inf
+        .skill_loadouts
+        .get_mut("MelvorBase:Farming")
+        .unwrap()
+        .potion
+        .as_mut()
+        .unwrap()
+        .depletion_mode = DepletionMode::Infinite;
+
+    assert_ne!(
+        key_for(&prof_pot_zero),
+        key_for(&prof_pot_stocked),
+        "H2-COMB-4: MicroBracketKey must differ when Farming Deplete potion flips from 0 stock to positive stock"
+    );
+    assert_eq!(
+        key_for(&prof_pot_stocked),
+        key_for(&prof_pot_more_stock),
+        "H2-COMB-4: MicroBracketKey should stay stable across positive stock levels when Farming potion remains active"
+    );
+    assert_ne!(
+        key_for(&prof_pot_zero),
+        key_for(&prof_pot_inf),
+        "H2-COMB-4: MicroBracketKey must differ between Deplete@0 and Infinite@0 Farming potion"
+    );
+
+    // 2. Farming extra_consumables: Deplete @ 0 stock vs stocked vs Infinite vs quantity_override=Some(3)
+    let mut prof_ext_zero = PlayerProfile::default();
+    let mut ext_lo = SkillLoadout::default();
+    ext_lo.extra_consumables.insert(
+        "MelvorBase:FarmingUtility1".to_string(),
+        ConsumableSlotConfig::new("MelvorBase:FarmCharm", DepletionMode::Deplete),
+    );
+    prof_ext_zero
+        .skill_loadouts
+        .insert("MelvorBase:Farming".to_string(), ext_lo);
+
+    let mut prof_ext_stocked = prof_ext_zero.clone();
+    prof_ext_stocked
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:FarmCharm", 5);
+    let mut prof_ext_inf = prof_ext_zero.clone();
+    prof_ext_inf
+        .skill_loadouts
+        .get_mut("MelvorBase:Farming")
+        .unwrap()
+        .extra_consumables
+        .get_mut("MelvorBase:FarmingUtility1")
+        .unwrap()
+        .depletion_mode = DepletionMode::Infinite;
+    let mut prof_ext_ov = prof_ext_zero.clone();
+    prof_ext_ov
+        .skill_loadouts
+        .get_mut("MelvorBase:Farming")
+        .unwrap()
+        .extra_consumables
+        .get_mut("MelvorBase:FarmingUtility1")
+        .unwrap()
+        .quantity_override = Some(3);
+
+    assert_ne!(
+        key_for(&prof_ext_zero),
+        key_for(&prof_ext_stocked),
+        "H2-COMB-4: MicroBracketKey must differ when Farming Deplete extra_consumables flips from 0 stock to positive stock"
+    );
+    assert_ne!(
+        key_for(&prof_ext_zero),
+        key_for(&prof_ext_inf),
+        "H2-COMB-4: MicroBracketKey must differ between Deplete@0 and Infinite@0 Farming extra_consumables"
+    );
+    assert_ne!(
+        key_for(&prof_ext_zero),
+        key_for(&prof_ext_ov),
+        "H2-COMB-4: MicroBracketKey must differ when Farming Deplete extra_consumables gains positive quantity_override"
+    );
+}
+
+#[test]
+fn test_h2_float_1_non_finite_lag_duration_and_max_duration_terminate_cleanly() {
+    // 1. Passive Farming + Ranching with NaN / Inf manual_checkin_lag_hours and duration_hours
+    let farm_cat = make_farming_catalog();
+    let schedule_cap = AfkSchedule::SingleWindow {
+        hours: 8.0,
+        offline_cap_hours: Some(4.0),
+    };
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut prof = PlayerProfile::default();
+        prof.set_skill_progress("MelvorBase:Farming", 99, 0.0);
+        prof.farming
+            .unlocked_plots
+            .insert("MelvorBase:Allotment1".to_string());
+        prof.farming.manual_checkin_lag_hours = bad;
+
+        let demand = PassiveDemand::farming("MelvorBase:Potato", 10);
+        let plan = partition_passive_slots(
+            &farm_cat,
+            &prof,
+            std::slice::from_ref(&demand),
+            &AfkSchedule::Continuous,
+            false,
+        );
+        let horizon = passive_rate_horizon(&farm_cat, &prof, &plan, &plan.allocations[0], 0.1);
+        let out = simulate_passive_trial(
+            &farm_cat,
+            &prof,
+            &plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(601),
+        );
+        assert!(
+            plan.allocations[0].estimated_wall_hours.is_finite()
+                && horizon.is_finite()
+                && out.passive_wall_hours.is_finite(),
+            "H2-FLOAT-1: Farming must stay finite for manual_checkin_lag_hours={bad:?}"
+        );
+
+        let bad_dur_demand =
+            PassiveDemand::farming("MelvorBase:Potato", 0).with_duration_hours(bad);
+        let bad_dur_plan = partition_passive_slots(
+            &farm_cat,
+            &prof,
+            std::slice::from_ref(&bad_dur_demand),
+            &schedule_cap,
+            false,
+        );
+        let bad_dur_out = simulate_passive_trial(
+            &farm_cat,
+            &prof,
+            &bad_dur_plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(602),
+        );
+        assert!(
+            bad_dur_plan.allocations[0].estimated_wall_hours.is_finite()
+                && bad_dur_plan.allocations[0].estimated_wall_hours == 0.0
+                && bad_dur_out.passive_wall_hours.is_finite(),
+            "H2-FLOAT-1: Farming duration_hours={bad:?} (qty=0) must sanitize estimated_wall_hours and output to 0.0"
+        );
+
+        let bad_dur_qty_demand =
+            PassiveDemand::farming("MelvorBase:Potato", 5).with_duration_hours(bad);
+        let bad_dur_qty_plan = partition_passive_slots(
+            &farm_cat,
+            &prof,
+            std::slice::from_ref(&bad_dur_qty_demand),
+            &schedule_cap,
+            false,
+        );
+        assert!(
+            bad_dur_qty_plan.allocations[0]
+                .estimated_wall_hours
+                .is_finite()
+                && bad_dur_qty_plan.allocations[0].estimated_wall_hours == 0.0,
+            "H2-FLOAT-1: Farming duration_hours={bad:?} (qty>0) must sanitize estimated_wall_hours to 0.0"
+        );
+    }
+
+    // GrainMill and Ranching estimators must also sanitize non-finite duration_hours_cap to 0.0.
+    let mut gm_cat = GameCatalog::default();
+    for id in ["MelvorBase:Wheat", "MelvorBase:Flour"] {
+        gm_cat.items.insert(id.to_string(), make_item(id));
+    }
+    gm_cat.grain_mills.insert(
+        "MelvorBase:Mill1".to_string(),
+        GrainMill {
+            id: "MelvorBase:Mill1".to_string(),
+            display_name: "Mill 1".to_string(),
+            icon: String::new(),
+            storage_items: vec!["MelvorBase:Wheat".to_string()],
+            requirements: Vec::new(),
+        },
+    );
+    gm_cat.grain_mill_recipes.insert(
+        "MelvorBase:GrindFlour".to_string(),
+        GrainMillRecipe {
+            id: "MelvorBase:GrindFlour".to_string(),
+            display_name: "Grind Flour".to_string(),
+            icon: String::new(),
+            category: None,
+            base_experience: 10.0,
+            product: ItemQty {
+                item_id: "MelvorBase:Flour".to_string(),
+                quantity: 1,
+            },
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:Wheat".to_string(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+            },
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    let mut gm_prof = PlayerProfile::default();
+    gm_prof.set_skill_progress("MelvorBase:Farming", 99, 0.0);
+    gm_prof
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Wheat", 100);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for qty in [0u64, 5u64] {
+            let gm_demand =
+                PassiveDemand::grain_mill("MelvorBase:GrindFlour", qty).with_duration_hours(bad);
+            let gm_plan = partition_passive_slots(
+                &gm_cat,
+                &gm_prof,
+                std::slice::from_ref(&gm_demand),
+                &schedule_cap,
+                false,
+            );
+            assert_eq!(
+                gm_plan.allocations[0].estimated_wall_hours, 0.0,
+                "H2-FLOAT-1: GrainMill duration_hours={bad:?} qty={qty} must sanitize to 0.0"
+            );
+        }
+    }
+
+    let ranch_cap_cat = make_bee_ranching_catalog();
+    let ranch_cap_prof = make_ranching_profile();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for qty in [0u64, 5u64] {
+            let r_demand =
+                PassiveDemand::ranching("MelvorBase:Bee", Some("MelvorBase:Honey".into()), qty)
+                    .with_duration_hours(bad);
+            let r_plan = partition_passive_slots(
+                &ranch_cap_cat,
+                &ranch_cap_prof,
+                std::slice::from_ref(&r_demand),
+                &schedule_cap,
+                false,
+            );
+            assert_eq!(
+                r_plan.allocations[0].estimated_wall_hours, 0.0,
+                "H2-FLOAT-1: Ranching duration_hours={bad:?} qty={qty} must sanitize to 0.0"
+            );
+        }
+    }
+
+    // Immortal Ranching animal (lifespan_interval = 0.0 -> lifespan_hours = INF) under offline cap
+    let mut ranch_cat = make_bee_ranching_catalog();
+    ranch_cat
+        .ranching_animals
+        .get_mut("MelvorBase:Bee")
+        .unwrap()
+        .lifespan_interval = 0.0;
+    let mut ranch_prof = make_ranching_profile();
+    ranch_prof.ranching.manual_checkin_lag_hours = f64::NAN;
+    let ranch_demand =
+        PassiveDemand::ranching("MelvorBase:Bee", Some("MelvorBase:Honey".to_string()), 0)
+            .with_duration_hours(4.0);
+    let ranch_plan = partition_passive_slots(
+        &ranch_cat,
+        &ranch_prof,
+        std::slice::from_ref(&ranch_demand),
+        &schedule_cap,
+        false,
+    );
+    let ranch_horizon = passive_rate_horizon(
+        &ranch_cat,
+        &ranch_prof,
+        &ranch_plan,
+        &ranch_plan.allocations[0],
+        0.1,
+    );
+    let ranch_out = simulate_passive_trial(
+        &ranch_cat,
+        &ranch_prof,
+        &ranch_plan,
+        &mut Xoshiro256PlusPlus::seed_from_u64(603),
+    );
+    assert!(
+        ranch_horizon.is_finite() && ranch_out.passive_wall_hours.is_finite(),
+        "H2-FLOAT-1: Immortal Ranching animal + NaN lag under offline cap must stay finite"
+    );
+
+    // 2. Combat & Slayer with NaN / Inf max_duration_hours and DurationHours
+    let mut combat_cat = GameCatalog::default();
+    combat_cat.attacks.insert(
+        "test:Poke".to_string(),
+        Attack {
+            id: "test:Poke".to_string(),
+            display_name: "Poke".to_string(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 100,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 1 } }
+                }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    combat_cat.enemies.insert(
+        "test:Slime".to_string(),
+        Enemy {
+            id: "test:Slime".to_string(),
+            display_name: "Slime".to_string(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 10)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 2000.0)]),
+                ..CombatStatsBlock::default()
+            },
+            damage_type: None,
+            element: None,
+            stances: Vec::new(),
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:Poke".to_string(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    combat_cat.combat_areas.insert(
+        "test:SlimeArea".to_string(),
+        CombatArea {
+            id: "test:SlimeArea".to_string(),
+            display_name: "Slime Area".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:CombatAreas".to_string(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec!["test:Slime".to_string()],
+            passives: Vec::new(),
+            effect: None,
+            rewards: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    combat_cat.slayer_masters.insert(
+        "test:Master".to_string(),
+        SlayerMaster {
+            id: "test:Master".to_string(),
+            display_name: "Test Master".to_string(),
+            icon: String::new(),
+            areas: vec!["test:SlimeArea".to_string()],
+            unlock_requirements: Vec::new(),
+            base_task_length: 3,
+            reroll_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".to_string(),
+                quantity: 0,
+            },
+            block_slots: Vec::new(),
+            block_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".to_string(),
+                quantity: 0,
+            },
+            reward_currency: "MelvorBase:SlayerCoins".to_string(),
+        },
+    );
+
+    let mut combat_prof = PlayerProfile::default();
+    combat_prof.set_skill_progress("MelvorBase:Hitpoints", 50, 0.0);
+    combat_prof.set_skill_progress("MelvorBase:Attack", 50, 0.0);
+    combat_prof.set_skill_progress("MelvorBase:Strength", 50, 0.0);
+    combat_prof.set_skill_progress("MelvorBase:Slayer", 50, 0.0);
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let cfg = CombatSimConfig {
+            max_duration_hours: bad,
+            ..CombatSimConfig::default()
+        };
+
+        let combat_kills = simulate_combat_trial_with_config(
+            &combat_cat,
+            &combat_prof,
+            &SkillLoadout::default(),
+            &CombatTarget::Enemy("test:Slime".to_string()),
+            CombatStopCondition::Kills(1),
+            None,
+            &cfg,
+            &mut Xoshiro256PlusPlus::seed_from_u64(604),
+        );
+        assert_eq!(combat_kills.stop_reason, CombatStopReason::KillsReached);
+        assert!(combat_kills.elapsed_hours.is_finite());
+
+        let combat_dur = simulate_combat_trial_with_config(
+            &combat_cat,
+            &combat_prof,
+            &SkillLoadout::default(),
+            &CombatTarget::Enemy("test:Slime".to_string()),
+            CombatStopCondition::DurationHours(bad),
+            None,
+            &cfg,
+            &mut Xoshiro256PlusPlus::seed_from_u64(605),
+        );
+        assert_eq!(combat_dur.stop_reason, CombatStopReason::DurationReached);
+        assert!(combat_dur.elapsed_hours.is_finite());
+
+        let slayer_kills = simulate_slayer_master_trial_with_config(
+            &combat_cat,
+            &combat_prof,
+            "test:Master",
+            SlayerStopCondition::Kills(1),
+            None,
+            &cfg,
+            &mut Xoshiro256PlusPlus::seed_from_u64(606),
+        );
+        assert_eq!(slayer_kills.stop_reason, CombatStopReason::KillsReached);
+        assert!(slayer_kills.elapsed_hours.is_finite());
+
+        let slayer_dur = simulate_slayer_master_trial_with_config(
+            &combat_cat,
+            &combat_prof,
+            "test:Master",
+            SlayerStopCondition::DurationHours(bad),
+            None,
+            &cfg,
+            &mut Xoshiro256PlusPlus::seed_from_u64(607),
+        );
+        assert_eq!(slayer_dur.stop_reason, CombatStopReason::DurationReached);
+        assert!(slayer_dur.elapsed_hours.is_finite());
+    }
+}
+
+fn tree_metrics(node: &NodeReport, depth: usize, total: &mut usize, max_depth: &mut usize) {
+    *total += 1;
+    *max_depth = (*max_depth).max(depth);
+    for child in &node.children {
+        tree_metrics(child, depth + 1, total, max_depth);
+    }
+}
+
+fn find_tree_node<'a>(node: &'a NodeReport, item_id: &str) -> Option<&'a NodeReport> {
+    if node.item_id == item_id {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_tree_node(child, item_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn tree_diagnostics(
+    node: &NodeReport,
+    depth: usize,
+    deepest: &mut Vec<(usize, String)>,
+    repeats: &mut BTreeMap<(String, String), usize>,
+) {
+    deepest.push((depth, node.node_path_key.clone()));
+    *repeats
+        .entry((node.item_id.clone(), node.source_id.clone()))
+        .or_default() += 1;
+    for child in &node.children {
+        tree_diagnostics(child, depth + 1, deepest, repeats);
+    }
+}
+
+#[test]
+fn hunting_supply_pricing_does_not_overwrite_fast_trap_with_slower_byproduct_detour() {
+    let mut catalog = GameCatalog::default();
+    let make_trap = |id: &str, trap_type: &str| {
+        let mut it = make_item(id);
+        it.capabilities.hunting_trap = Some(HuntingTrapCapability {
+            trap_type: trap_type.to_string(),
+            trap_bonuses: Vec::new(),
+            fail_bonuses: Vec::new(),
+        });
+        it
+    };
+    catalog.items.insert(
+        "MelvorBase:TrapA".into(),
+        make_trap("MelvorBase:TrapA", "trap_a"),
+    );
+    catalog.items.insert(
+        "MelvorBase:TrapB".into(),
+        make_trap("MelvorBase:TrapB", "trap_b"),
+    );
+    catalog.items.insert(
+        "MelvorBase:TargetPelt".into(),
+        make_item("MelvorBase:TargetPelt"),
+    );
+    catalog
+        .items
+        .insert("MelvorBase:SubPelt".into(), make_item("MelvorBase:SubPelt"));
+    let mut gem = make_item("MelvorBase:RichGem");
+    gem.sells_for.quantity = 100_000;
+    catalog.items.insert("MelvorBase:RichGem".into(), gem);
+
+    catalog.artisan_recipes.insert(
+        "MelvorBase:MakeTrapAFast".into(),
+        ArtisanRecipe {
+            id: "MelvorBase:MakeTrapAFast".into(),
+            skill_id: "MelvorBase:Smithing".into(),
+            display_name: "Make Trap A Fast".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 1.0,
+            base_interval: 1_000.0,
+            steps: 1,
+            ingredients: CostBundle::default(),
+            products: vec![ChanceItemQty {
+                item_id: "MelvorBase:TrapA".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
+        },
+    );
+    catalog.artisan_recipes.insert(
+        "MelvorBase:MakeTrapASlow".into(),
+        ArtisanRecipe {
+            id: "MelvorBase:MakeTrapASlow".into(),
+            skill_id: "MelvorBase:Smithing".into(),
+            display_name: "Make Trap A Slow".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 1.0,
+            base_interval: 100_000.0,
+            steps: 1,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:SubPelt".into(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+            },
+            products: vec![ChanceItemQty {
+                item_id: "MelvorBase:TrapA".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
+        },
+    );
+    catalog.artisan_recipes.insert(
+        "MelvorBase:MakeTrapB".into(),
+        ArtisanRecipe {
+            id: "MelvorBase:MakeTrapB".into(),
+            skill_id: "MelvorBase:Smithing".into(),
+            display_name: "Make Trap B".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 1.0,
+            base_interval: 1_000.0,
+            steps: 1,
+            ingredients: CostBundle::default(),
+            products: vec![ChanceItemQty {
+                item_id: "MelvorBase:TrapB".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
+        },
+    );
+    catalog.hunting_animals.insert(
+        "MelvorBase:AnimalA".into(),
+        HuntingAnimal {
+            id: "MelvorBase:AnimalA".into(),
+            display_name: "Animal A".into(),
+            icon: String::new(),
+            location: String::new(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: Vec::new(),
+            trap_type: Some("trap_a".into()),
+            base_experience: 1.0,
+            log_to_journal: false,
+            base_journal_tracking_experience: 0.0,
+            base_journal_trapping_experience: 0.0,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 1_000.0,
+            base_max_track_interval: 1_000.0,
+            base_min_trap_interval: 1_000.0,
+            base_max_trap_interval: 1_000.0,
+            base_track_success_chance: 1.0,
+            base_trap_success_chance: 1.0,
+            products: vec![ChanceItemQty {
+                item_id: "MelvorBase:TargetPelt".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            surveying_products: Vec::new(),
+            rare_species: Vec::new(),
+            base_rare_species_chance: 0.0,
+            enable_trapless: false,
+            trapless_bonuses: Vec::new(),
+            trapless_requirements: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.hunting_animals.insert(
+        "MelvorBase:AnimalB".into(),
+        HuntingAnimal {
+            id: "MelvorBase:AnimalB".into(),
+            display_name: "Animal B".into(),
+            icon: String::new(),
+            location: String::new(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: Vec::new(),
+            trap_type: Some("trap_b".into()),
+            base_experience: 1.0,
+            log_to_journal: false,
+            base_journal_tracking_experience: 0.0,
+            base_journal_trapping_experience: 0.0,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 1_000.0,
+            base_max_track_interval: 1_000.0,
+            base_min_trap_interval: 1_000.0,
+            base_max_trap_interval: 1_000.0,
+            base_track_success_chance: 1.0,
+            base_trap_success_chance: 1.0,
+            products: vec![
+                ChanceItemQty {
+                    item_id: "MelvorBase:SubPelt".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                },
+                ChanceItemQty {
+                    item_id: "MelvorBase:RichGem".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                },
+            ],
+            surveying_products: Vec::new(),
+            rare_species: Vec::new(),
+            base_rare_species_chance: 0.0,
+            enable_trapless: false,
+            trapless_bonuses: Vec::new(),
+            trapless_requirements: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+    let mut profile = PlayerProfile::default();
+    let hunt_lo = SkillLoadout {
+        trap: Some(ConsumableSlotConfig::new(
+            "MelvorBase:TrapA",
+            DepletionMode::SelfSustain,
+        )),
+        ..Default::default()
+    };
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Hunting".into(), hunt_lo);
+
+    let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+    let mut req = ChainRequest::new(
+        profile,
+        ChainTarget::Item {
+            item_id: "MelvorBase:TargetPelt".into(),
+        },
+    );
+    req.mode = CalcMode::SteadyState;
+    req.objective = ObjectiveMetric::TrueNetGpPerHr;
+    req.stage1_trials = 4;
+    req.stage2_trials = 4;
+    let rep = runner
+        .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+        .expect("hunting supply chain");
+    let trap_node = find_tree_node(&rep.root, "MelvorBase:TrapA").expect("TrapA child node");
+    assert_eq!(
+        trap_node.source_id, "recipe:MelvorBase:Smithing:MelvorBase:MakeTrapAFast",
+        "fast base trap must not be overwritten by slower nested Hunting byproduct detour"
+    );
+    assert!(
+        find_tree_node(&rep.root, "MelvorBase:TrapB").is_none(),
+        "nested TrapB detour must not be selected when fast direct TrapA exists"
+    );
+}
+
+#[test]
+fn firemaking_no_bank_self_sustain_dags_stay_bounded_live_catalog() {
+    let Some(base_cat) = real_catalog::real_catalog() else {
+        return;
+    };
+    let catalog = Arc::new(base_cat.clone());
+    let mut profile = PlayerProfile::default();
+    for skill in catalog.skills.keys() {
+        profile.set_skill_level(skill, 85);
+    }
+    for sp in catalog.shop_purchases.values() {
+        if sp.id.to_lowercase().contains("autoeat") {
+            profile.shop_purchases.insert(sp.id.clone(), 1);
+        }
+    }
+    profile.farming.unlocked_plots = catalog.farming_plots.keys().cloned().collect();
+    for pid in &profile.farming.unlocked_plots {
+        profile.farming.plot_assignments.insert(
+            pid.clone(),
+            FarmingPlotAssignment {
+                auto_harvest: true,
+                auto_plant: true,
+                ..Default::default()
+            },
+        );
+    }
+    profile.ranching.unlocked_lands = catalog.ranching_lands.keys().cloned().collect();
+    profile.afk_schedule = AfkSchedule::Repeating(vec![6.0, 6.0, 12.0]);
+
+    let mut combat = SkillLoadout::default();
+    combat.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:MapleBow".to_string(),
+    );
+    combat.food = Some(ConsumableSlotConfig::new(
+        "MelvorBase:LobsterSandwich",
+        DepletionMode::Deplete,
+    ));
+    combat.ammo = Some(ConsumableSlotConfig::new(
+        "MelvorBase:MithrilArrows",
+        DepletionMode::Deplete,
+    ));
+    combat.potion = Some(ConsumableSlotConfig::new(
+        "MelvorBase:RangedPotionP1A",
+        DepletionMode::Deplete,
+    ));
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".to_string(), combat);
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:LobsterSandwich", 500);
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:MithrilArrows", 5_000);
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:RangedPotionP1A", 500);
+    profile
+        .owned_pool
+        .mark_owned("MelvorBase:MapleBow".to_string());
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    for tid in [
+        "MelvorBase:BlessedLog",
+        "MelvorBase:BlessedCore",
+        "MelvorBase:Brazier1",
+        "MelvorBase:Brazier2",
+        "MelvorBase:Brazier3",
+        "MelvorBase:StonehopperSmokeOut",
+    ] {
+        let mut req = ChainRequest::new(
+            profile.clone(),
+            ChainTarget::SkillAction(SkillActionTarget::Firemaking {
+                recipe_id: tid.to_string(),
+            }),
+        );
+        req.mode = CalcMode::SteadyState;
+        req.denominator = RateDenominator::WallClockMax;
+        req.objective = ObjectiveMetric::TrueNetGpPerHr;
+        req.preview_locked = true;
+        req.no_bank_consumables = true;
+        req.use_bank_for_submaterials = false;
+        req.fund_gp = false;
+        req.progression_mode = Some(ProgressionMode::FrozenSnapshot);
+        req.steady_state_hours = 1.0;
+        req.afk_schedule = Some(AfkSchedule::Repeating(vec![6.0, 6.0, 12.0]));
+        req.stage1_trials = 4;
+        req.stage2_trials = 4;
+
+        let t0 = Instant::now();
+        let rep = runner
+            .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+            .unwrap_or_else(|e| panic!("{tid} failed: {e:?}"));
+        let elapsed_ms = t0.elapsed().as_millis();
+        let (mut total_nodes, mut max_depth) = (0usize, 0usize);
+        tree_metrics(&rep.root, 0, &mut total_nodes, &mut max_depth);
+        eprintln!(
+            "fm_bounded {tid}: {elapsed_ms}ms nodes={total_nodes} max_d={max_depth} prod={:.1} act_h={:.2} pass_h={:.2}",
+            rep.root.qty_produced, rep.active_hours, rep.passive_wall_hours
+        );
+        // `BlessedLog`'s legitimate `memo_compatible == false` tier-1 fallback reaches ~192 nodes /
+        // depth 16 (vs the pre-fix 3,089-node / depth-34 blowup on 6f36391).
+        if total_nodes > 256 || max_depth > 18 {
+            let mut deepest = Vec::new();
+            let mut repeats = BTreeMap::new();
+            tree_diagnostics(&rep.root, 0, &mut deepest, &mut repeats);
+            deepest.sort_by_key(|a| std::cmp::Reverse(a.0));
+            let mut rep_vec: Vec<_> = repeats.into_iter().collect();
+            rep_vec.sort_by_key(|a| std::cmp::Reverse(a.1));
+            eprintln!("  deepest5:");
+            for (d, p) in deepest.into_iter().take(5) {
+                eprintln!("    d={d}: {p}");
+            }
+            eprintln!("  repeats5:");
+            for ((i, s), c) in rep_vec.into_iter().take(5) {
+                eprintln!("    x{c}: {i} <- {s}");
+            }
+        }
+        assert!(
+            total_nodes <= 256,
+            "{tid} exceeded node cap: nodes={total_nodes} max_d={max_depth}"
+        );
+        assert!(
+            max_depth <= 18,
+            "{tid} exceeded depth cap: nodes={total_nodes} max_d={max_depth}"
+        );
+    }
+
+    let t0 = Instant::now();
+    let rows = runner
+        .rank_skill_methods_with_config(
+            &profile,
+            Some("MelvorBase:Firemaking"),
+            ObjectiveMetric::TrueNetGpPerHr,
+            RankingSimOptions {
+                schedule_aware: true,
+                preview_locked: true,
+                use_bank_stock: false,
+                optimize_owned_gear: true,
+                include_craft_ups: true,
+                dynamic_leveling: false,
+                steady_state_hours: 1.0,
+                trials: 4,
+            },
+            &SimJobToken::new(),
+            |_| {},
+        )
+        .expect("firemaking ranking succeeds");
+    let rank_ms = t0.elapsed().as_millis();
+    eprintln!("fm_rank: {rank_ms}ms rows={}", rows.len());
+    assert!(
+        rows.len() >= 25,
+        "expected >= 25 Firemaking rows, got {}",
+        rows.len()
+    );
+    assert!(
+        rank_ms < 20_000,
+        "Firemaking ranking took too long: {rank_ms}ms"
+    );
+}
+
+fn make_test_trap(id: &str, trap_type: &str) -> Item {
+    let mut it = make_item(id);
+    it.capabilities.hunting_trap = Some(HuntingTrapCapability {
+        trap_type: trap_type.to_string(),
+        trap_bonuses: Vec::new(),
+        fail_bonuses: Vec::new(),
+    });
+    it
+}
+
+fn make_test_animal(
+    id: &str,
+    trap_type: &str,
+    interval_ms: f64,
+    product_id: &str,
+) -> HuntingAnimal {
+    HuntingAnimal {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        icon: String::new(),
+        location: String::new(),
+        tool: None,
+        preferred_bait: None,
+        bait_modifier_template: Vec::new(),
+        trap_type: Some(trap_type.to_string()),
+        base_experience: 1.0,
+        log_to_journal: false,
+        base_journal_tracking_experience: 0.0,
+        base_journal_trapping_experience: 0.0,
+        base_min_tracking_steps: 1,
+        base_max_tracking_steps: 1,
+        base_min_track_interval: interval_ms,
+        base_max_track_interval: interval_ms,
+        base_min_trap_interval: interval_ms,
+        base_max_trap_interval: interval_ms,
+        base_track_success_chance: 1.0,
+        base_trap_success_chance: 1.0,
+        products: vec![ChanceItemQty {
+            item_id: product_id.to_string(),
+            quantity: 1,
+            chance: 1.0,
+            is_collectable: false,
+        }],
+        surveying_products: Vec::new(),
+        rare_species: Vec::new(),
+        base_rare_species_chance: 0.0,
+        enable_trapless: false,
+        trapless_bonuses: Vec::new(),
+        trapless_requirements: Vec::new(),
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+    }
+}
+
+fn make_test_craft(
+    id: &str,
+    interval_ms: f64,
+    ingredient_id: Option<&str>,
+    product_id: &str,
+) -> ArtisanRecipe {
+    ArtisanRecipe {
+        id: id.to_string(),
+        skill_id: "MelvorBase:Smithing".to_string(),
+        display_name: id.to_string(),
+        icon: String::new(),
+        category: None,
+        subcategory: None,
+        base_experience: 1.0,
+        base_interval: interval_ms,
+        steps: 1,
+        ingredients: CostBundle {
+            items: ingredient_id
+                .map(|iid| {
+                    vec![ItemQty {
+                        item_id: iid.to_string(),
+                        quantity: 1,
+                    }]
+                })
+                .unwrap_or_default(),
+            currencies: Vec::new(),
+        },
+        products: vec![ChanceItemQty {
+            item_id: product_id.to_string(),
+            quantity: 1,
+            chance: 1.0,
+            is_collectable: false,
+        }],
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+        goal_categories: Vec::new(),
+    }
+}
+
+#[test]
+fn hunting_steady_state_ancestor_conflict_falls_back_to_tier1_route() {
+    let mut catalog = GameCatalog::default();
+    catalog.items.insert(
+        "MelvorBase:RootItem".into(),
+        make_item("MelvorBase:RootItem"),
+    );
+    catalog
+        .items
+        .insert("MelvorBase:SubPelt".into(), make_item("MelvorBase:SubPelt"));
+    catalog.items.insert(
+        "MelvorBase:TrapA".into(),
+        make_test_trap("MelvorBase:TrapA", "trap_a"),
+    );
+    catalog.items.insert(
+        "MelvorBase:TrapB".into(),
+        make_test_trap("MelvorBase:TrapB", "trap_b"),
+    );
+
+    // Fast tier-0 craft consumes RootItem (ancestor cycle when optimizing RootItem).
+    catalog.artisan_recipes.insert(
+        "MelvorBase:MakeTrapAFast".into(),
+        make_test_craft(
+            "MelvorBase:MakeTrapAFast",
+            1_000.0,
+            Some("MelvorBase:RootItem"),
+            "MelvorBase:TrapA",
+        ),
+    );
+    // Tier-1 fallback consumes SubPelt from AnimalB -> TrapB (free craft).
+    catalog.artisan_recipes.insert(
+        "MelvorBase:MakeTrapAFallback".into(),
+        make_test_craft(
+            "MelvorBase:MakeTrapAFallback",
+            5_000.0,
+            Some("MelvorBase:SubPelt"),
+            "MelvorBase:TrapA",
+        ),
+    );
+    catalog.artisan_recipes.insert(
+        "MelvorBase:MakeTrapB".into(),
+        make_test_craft("MelvorBase:MakeTrapB", 1_000.0, None, "MelvorBase:TrapB"),
+    );
+    catalog.hunting_animals.insert(
+        "MelvorBase:AnimalA".into(),
+        make_test_animal(
+            "MelvorBase:AnimalA",
+            "trap_a",
+            1_000.0,
+            "MelvorBase:RootItem",
+        ),
+    );
+    catalog.hunting_animals.insert(
+        "MelvorBase:AnimalB".into(),
+        make_test_animal(
+            "MelvorBase:AnimalB",
+            "trap_b",
+            1_000.0,
+            "MelvorBase:SubPelt",
+        ),
+    );
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+    let mut profile = PlayerProfile::default();
+    profile.skill_loadouts.insert(
+        "MelvorBase:Hunting".into(),
+        SkillLoadout {
+            trap: Some(ConsumableSlotConfig::new(
+                "MelvorBase:TrapA",
+                DepletionMode::SelfSustain,
+            )),
+            ..Default::default()
+        },
+    );
+
+    let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+    let mut req = ChainRequest::new(
+        profile,
+        ChainTarget::Item {
+            item_id: "MelvorBase:RootItem".into(),
+        },
+    );
+    req.mode = CalcMode::SteadyState;
+    req.objective = ObjectiveMetric::FastestTime;
+    req.stage1_trials = 4;
+    req.stage2_trials = 4;
+
+    let rep = runner
+        .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+        .expect("ancestor-conflict hunting fallback must succeed");
+    assert!(
+        rep.active_hours.is_finite() && rep.active_hours < 1e6,
+        "R1-B-2: expected finite fallback plan, got active_hours={}",
+        rep.active_hours
+    );
+    let trap_a = find_tree_node(&rep.root, "MelvorBase:TrapA").expect("TrapA node");
+    assert_eq!(
+        trap_a.source_id, "recipe:MelvorBase:Smithing:MelvorBase:MakeTrapAFallback",
+        "R1-B-2: TrapA must fall back to MakeTrapAFallback instead of blocking at depth=2"
+    );
+    assert!(
+        find_tree_node(&rep.root, "MelvorBase:TrapB").is_some(),
+        "R1-B-2: TrapB must be expanded under the tier-1 fallback route"
+    );
+}
+
+#[test]
+fn hunting_finite_demand_three_hop_chain_stays_feasible() {
+    let mut catalog = GameCatalog::default();
+    for item in [
+        "MelvorBase:TargetPelt",
+        "MelvorBase:SubPelt1",
+        "MelvorBase:SubPelt2",
+    ] {
+        catalog.items.insert(item.into(), make_item(item));
+    }
+    for (trap, tt) in [
+        ("MelvorBase:Trap1", "t1"),
+        ("MelvorBase:Trap2", "t2"),
+        ("MelvorBase:Trap3", "t3"),
+    ] {
+        catalog.items.insert(trap.into(), make_test_trap(trap, tt));
+    }
+    catalog.artisan_recipes.insert(
+        "MelvorBase:MakeTrap1".into(),
+        make_test_craft(
+            "MelvorBase:MakeTrap1",
+            1_000.0,
+            Some("MelvorBase:SubPelt1"),
+            "MelvorBase:Trap1",
+        ),
+    );
+    catalog.artisan_recipes.insert(
+        "MelvorBase:MakeTrap2".into(),
+        make_test_craft(
+            "MelvorBase:MakeTrap2",
+            1_000.0,
+            Some("MelvorBase:SubPelt2"),
+            "MelvorBase:Trap2",
+        ),
+    );
+    catalog.shop_purchases.insert(
+        "MelvorBase:BuyTrap3".into(),
+        ShopPurchase {
+            id: "MelvorBase:BuyTrap3".into(),
+            display_name: "Buy Trap 3".into(),
+            icon: String::new(),
+            description: None,
+            subcategory: String::new(),
+            provides: ShopProvides {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:Trap3".into(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+                bonuses: None,
+            },
+            costs: CostBundle::default(),
+            allow_bulk_purchase: true,
+            default_buy_limit: 0,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.hunting_animals.insert(
+        "MelvorBase:Animal0".into(),
+        make_test_animal("MelvorBase:Animal0", "t1", 1_000.0, "MelvorBase:TargetPelt"),
+    );
+    catalog.hunting_animals.insert(
+        "MelvorBase:Animal1".into(),
+        make_test_animal("MelvorBase:Animal1", "t2", 1_000.0, "MelvorBase:SubPelt1"),
+    );
+    catalog.hunting_animals.insert(
+        "MelvorBase:Animal2".into(),
+        make_test_animal("MelvorBase:Animal2", "t3", 1_000.0, "MelvorBase:SubPelt2"),
+    );
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+    let mut profile = PlayerProfile::default();
+    profile.skill_loadouts.insert(
+        "MelvorBase:Hunting".into(),
+        SkillLoadout {
+            trap: Some(ConsumableSlotConfig::new(
+                "MelvorBase:Trap1",
+                DepletionMode::SelfSustain,
+            )),
+            ..Default::default()
+        },
+    );
+
+    let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+    let mut req = ChainRequest::new(
+        profile,
+        ChainTarget::Item {
+            item_id: "MelvorBase:TargetPelt".into(),
+        },
+    );
+    req.mode = CalcMode::TargetQuantity(1);
+    req.objective = ObjectiveMetric::FastestTime;
+    req.stage1_trials = 4;
+    req.stage2_trials = 4;
+
+    let rep = runner
+        .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+        .expect("3-hop finite-demand hunting chain must succeed");
+    assert!(
+        rep.active_hours.is_finite() && rep.active_hours < 1e6,
+        "R1-B-3: 3-hop finite-demand hunting chain must stay feasible, got active_hours={}",
+        rep.active_hours
+    );
+    let trap3 = find_tree_node(&rep.root, "MelvorBase:Trap3").expect("Trap3 leaf");
+    assert_eq!(trap3.source_id, "shop:MelvorBase:BuyTrap3");
+}
+
+#[test]
+fn hunting_fastest_time_nested_bound_pruning_does_not_leak_context() {
+    // Shared-TrapAB design:
+    // - Both AnimalA and AnimalB use TrapAB so BranchB finds TrapAB already priced and NEVER
+    //   calls `price_hunting_supplies` / `contexts.clear()` between BranchA and BranchB.
+    // - MakeTrapABCycle (100ms + BranchA + BranchB = 300ms) wins `quotes_by_tier[*]["TrapAB"]`,
+    //   conflicting with BOTH BranchA and BranchB and forcing both into `TrapAB -> SharedSub`
+    //   at `depth = 1` (where `time_bound` and `any_viable` are active).
+    // - Sub-case A (`time_pruned_1e9_cache`): SlowHuntSub passes `any_viable` (~2.4s << 30.1s bound)
+    //   then hits `is_time_pruned -> 1e9` (TrapSlow = 40s, total ~45s > 30.1s). Reverting
+    //   `&& time_bound.is_none()` caches `1e9` in `contexts.hunts`, forcing BranchB -> TrapAB onto
+    //   MakeTrapABFallback (120s).
+    // - Sub-case B (`any_viable_stack_leak`): SlowHuntSub fails `any_viable` (~402s >> 30.1s),
+    //   returning early. Reverting `&& time_bound.is_none()` leaks an empty Checks frame onto
+    //   `contexts.stack`, causing BranchB -> SharedSub to reuse a bogus FastCraftSub (30.1s) hit
+    //   and wrongly pick MakeTrapABAlt instead of MakeTrapABFallback (120s).
+    let run_case =
+        |case_name: &str, slow_animal_ms: f64, trap_slow_ms: f64| -> Result<(), String> {
+            let mut catalog = GameCatalog::default();
+            for item in [
+                "MelvorBase:RootProduct",
+                "MelvorBase:WarmupAB",
+                "MelvorBase:WarmupSlow",
+                "MelvorBase:BranchA",
+                "MelvorBase:BranchB",
+                "MelvorBase:SharedSub",
+            ] {
+                catalog.items.insert(item.into(), make_item(item));
+            }
+            for (trap, tt) in [
+                ("MelvorBase:TrapAB", "t_ab"),
+                ("MelvorBase:TrapSlow", "t_slow"),
+            ] {
+                catalog.items.insert(trap.into(), make_test_trap(trap, tt));
+            }
+
+            let mut craft_root = make_test_craft(
+                "MelvorBase:CraftRoot",
+                1_000.0,
+                None,
+                "MelvorBase:RootProduct",
+            );
+            // WarmupAB and WarmupSlow pre-price TrapAB and TrapSlow before BranchA runs so
+            // `price_hunting_supplies` never clears `self.hunting.contexts` during BranchA/BranchB.
+            craft_root.ingredients = CostBundle {
+                items: vec![
+                    ItemQty {
+                        item_id: "MelvorBase:WarmupAB".into(),
+                        quantity: 1,
+                    },
+                    ItemQty {
+                        item_id: "MelvorBase:WarmupSlow".into(),
+                        quantity: 1,
+                    },
+                    ItemQty {
+                        item_id: "MelvorBase:BranchA".into(),
+                        quantity: 1,
+                    },
+                    ItemQty {
+                        item_id: "MelvorBase:BranchB".into(),
+                        quantity: 1,
+                    },
+                ],
+                currencies: Vec::new(),
+            };
+            catalog
+                .artisan_recipes
+                .insert("MelvorBase:CraftRoot".into(), craft_root);
+
+            catalog.artisan_recipes.insert(
+                "MelvorBase:MakeBranchAFree".into(),
+                make_test_craft(
+                    "MelvorBase:MakeBranchAFree",
+                    100.0,
+                    None,
+                    "MelvorBase:BranchA",
+                ),
+            );
+            catalog.artisan_recipes.insert(
+                "MelvorBase:MakeBranchBFree".into(),
+                make_test_craft(
+                    "MelvorBase:MakeBranchBFree",
+                    100.0,
+                    None,
+                    "MelvorBase:BranchB",
+                ),
+            );
+            catalog.artisan_recipes.insert(
+                "MelvorBase:FastCraftSub".into(),
+                make_test_craft(
+                    "MelvorBase:FastCraftSub",
+                    30_000.0,
+                    Some("MelvorBase:BranchB"),
+                    "MelvorBase:SharedSub",
+                ),
+            );
+            // "MakeTrapABAlt" sorts before "MakeTrapABCycle" so pricing also visits TrapSlow in Sub-case A.
+            catalog.artisan_recipes.insert(
+                "MelvorBase:MakeTrapABAlt".into(),
+                make_test_craft(
+                    "MelvorBase:MakeTrapABAlt",
+                    1_000.0,
+                    Some("MelvorBase:SharedSub"),
+                    "MelvorBase:TrapAB",
+                ),
+            );
+            let mut trap_ab_cycle = make_test_craft(
+                "MelvorBase:MakeTrapABCycle",
+                100.0,
+                None,
+                "MelvorBase:TrapAB",
+            );
+            trap_ab_cycle.ingredients = CostBundle {
+                items: vec![
+                    ItemQty {
+                        item_id: "MelvorBase:BranchA".into(),
+                        quantity: 1,
+                    },
+                    ItemQty {
+                        item_id: "MelvorBase:BranchB".into(),
+                        quantity: 1,
+                    },
+                ],
+                currencies: Vec::new(),
+            };
+            catalog
+                .artisan_recipes
+                .insert("MelvorBase:MakeTrapABCycle".into(), trap_ab_cycle);
+            catalog.artisan_recipes.insert(
+                "MelvorBase:MakeTrapABFallback".into(),
+                make_test_craft(
+                    "MelvorBase:MakeTrapABFallback",
+                    120_000.0,
+                    None,
+                    "MelvorBase:TrapAB",
+                ),
+            );
+            catalog.artisan_recipes.insert(
+                "MelvorBase:MakeTrapSlow".into(),
+                make_test_craft(
+                    "MelvorBase:MakeTrapSlow",
+                    trap_slow_ms,
+                    None,
+                    "MelvorBase:TrapSlow",
+                ),
+            );
+            catalog.hunting_animals.insert(
+                "MelvorBase:AnimalWarmupAB".into(),
+                make_test_animal(
+                    "MelvorBase:AnimalWarmupAB",
+                    "t_ab",
+                    100.0,
+                    "MelvorBase:WarmupAB",
+                ),
+            );
+            catalog.hunting_animals.insert(
+                "MelvorBase:AnimalWarmupSlow".into(),
+                make_test_animal(
+                    "MelvorBase:AnimalWarmupSlow",
+                    "t_slow",
+                    100.0,
+                    "MelvorBase:WarmupSlow",
+                ),
+            );
+            catalog.hunting_animals.insert(
+                "MelvorBase:AnimalA".into(),
+                make_test_animal("MelvorBase:AnimalA", "t_ab", 1_000.0, "MelvorBase:BranchA"),
+            );
+            catalog.hunting_animals.insert(
+                "MelvorBase:AnimalB".into(),
+                make_test_animal("MelvorBase:AnimalB", "t_ab", 1_000.0, "MelvorBase:BranchB"),
+            );
+            catalog.hunting_animals.insert(
+                "MelvorBase:SlowHuntSub".into(),
+                make_test_animal(
+                    "MelvorBase:SlowHuntSub",
+                    "t_slow",
+                    slow_animal_ms,
+                    "MelvorBase:SharedSub",
+                ),
+            );
+            catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+            let mut profile = PlayerProfile::default();
+            profile.skill_loadouts.insert(
+                "MelvorBase:Hunting".into(),
+                SkillLoadout {
+                    trap: Some(ConsumableSlotConfig::new(
+                        "MelvorBase:TrapAB",
+                        DepletionMode::SelfSustain,
+                    )),
+                    ..Default::default()
+                },
+            );
+
+            let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+            let mut req = ChainRequest::new(
+                profile,
+                ChainTarget::SkillAction(SkillActionTarget::Artisan {
+                    skill_id: "MelvorBase:Smithing".into(),
+                    recipe_id: "MelvorBase:CraftRoot".into(),
+                    alternative_reward_mode_id: None,
+                }),
+            );
+            req.mode = CalcMode::SteadyState;
+            req.objective = ObjectiveMetric::FastestTime;
+            req.stage1_trials = 4;
+            req.stage2_trials = 4;
+            // Pin BOTH BranchA and BranchB to their hunts; SharedSub remains unpinned.
+            req.node_overrides.insert(
+                "MelvorBase:RootProduct/MelvorBase:BranchA".into(),
+                ChainNodeOverride {
+                    source_id: Some("gather:MelvorBase:Hunting:MelvorBase:AnimalA".into()),
+                    ..Default::default()
+                },
+            );
+            req.node_overrides.insert(
+                "MelvorBase:RootProduct/MelvorBase:BranchB".into(),
+                ChainNodeOverride {
+                    source_id: Some("gather:MelvorBase:Hunting:MelvorBase:AnimalB".into()),
+                    ..Default::default()
+                },
+            );
+
+            let rep = runner
+                .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+                .map_err(|e| format!("{case_name}: failed: {e:?}"))?;
+            if !rep.active_hours.is_finite() || rep.active_hours >= 1e6 {
+                return Err(format!(
+                    "{case_name}: expected finite plan, got active_hours={}",
+                    rep.active_hours
+                ));
+            }
+
+            let branch_a = rep
+                .root
+                .children
+                .iter()
+                .find(|c| c.item_id == "MelvorBase:BranchA")
+                .ok_or_else(|| format!("{case_name}: missing BranchA"))?;
+            let trap_a = find_tree_node(branch_a, "MelvorBase:TrapAB")
+                .ok_or_else(|| format!("{case_name}: missing TrapAB under BranchA"))?;
+            if trap_a.source_id != "recipe:MelvorBase:Smithing:MelvorBase:MakeTrapABAlt" {
+                return Err(format!(
+                    "{case_name}: BranchA TrapAB expected MakeTrapABAlt, got {}",
+                    trap_a.source_id
+                ));
+            }
+            let sub_a = find_tree_node(branch_a, "MelvorBase:SharedSub")
+                .ok_or_else(|| format!("{case_name}: missing SharedSub under BranchA"))?;
+            if sub_a.source_id != "recipe:MelvorBase:Smithing:MelvorBase:FastCraftSub" {
+                return Err(format!(
+                    "{case_name}: BranchA SharedSub expected FastCraftSub, got {}",
+                    sub_a.source_id
+                ));
+            }
+
+            let branch_b = rep
+                .root
+                .children
+                .iter()
+                .find(|c| c.item_id == "MelvorBase:BranchB")
+                .ok_or_else(|| format!("{case_name}: missing BranchB"))?;
+            let trap_b = find_tree_node(branch_b, "MelvorBase:TrapAB")
+                .ok_or_else(|| format!("{case_name}: missing TrapAB under BranchB"))?;
+            if case_name == "time_pruned_1e9_cache" {
+                if trap_b.source_id != "recipe:MelvorBase:Smithing:MelvorBase:MakeTrapABAlt" {
+                    return Err(format!(
+                        "{case_name}: BranchB TrapAB expected MakeTrapABAlt (~46s < 120s), got {}",
+                        trap_b.source_id
+                    ));
+                }
+                let sub_b = find_tree_node(branch_b, "MelvorBase:SharedSub")
+                    .ok_or_else(|| format!("{case_name}: missing SharedSub under BranchB"))?;
+                if sub_b.source_id != "gather:MelvorBase:Hunting:MelvorBase:SlowHuntSub" {
+                    return Err(format!(
+                        "{case_name}: BranchB SharedSub expected SlowHuntSub, got {}",
+                        sub_b.source_id
+                    ));
+                }
+            } else if trap_b.source_id != "recipe:MelvorBase:Smithing:MelvorBase:MakeTrapABFallback"
+            {
+                return Err(format!(
+                    "{case_name}: BranchB TrapAB expected MakeTrapABFallback (120s < 404s), got {}",
+                    trap_b.source_id
+                ));
+            }
+            Ok(())
+        };
+
+    let mut errors = Vec::new();
+    for (name, slow_ms, trap_ms) in [
+        ("time_pruned_1e9_cache", 200.0, 40_000.0),
+        ("any_viable_stack_leak", 200_000.0, 1_000.0),
+    ] {
+        if let Err(err) = run_case(name, slow_ms, trap_ms) {
+            errors.push(err);
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "R2-B-2 / R3-B-1 failures:\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn hunting_deep_branch_does_not_poison_unpriced_trap_for_depth0_sibling() {
+    // 5-trap chain (`Trap0 -> Trap1 -> Trap2 -> Trap3 -> Trap4`) where the 4-iteration
+    // `price_hunting_supplies` outer loop discovers `Trap4` on iteration 4 (`_outer == 3`),
+    // leaving `Trap4` in `requested` when the loop exits. A depth-0 sibling ingredient (`Ing2`)
+    // then requires `Trap4`, which must still be priced via `self.hunting.priced`.
+    for mode in [CalcMode::SteadyState, CalcMode::TargetQuantity(1)] {
+        let mut catalog = GameCatalog::default();
+        for item in ["MelvorBase:GoalItem", "MelvorBase:Ing1", "MelvorBase:Ing2"] {
+            catalog.items.insert(item.into(), make_item(item));
+        }
+        for i in 0..=4 {
+            let trap_id = format!("MelvorBase:Trap{i}");
+            let trap_type = format!("t{i}");
+            catalog
+                .items
+                .insert(trap_id.clone(), make_test_trap(&trap_id, &trap_type));
+        }
+
+        let mut craft_goal =
+            make_test_craft("MelvorBase:CraftGoal", 1_000.0, None, "MelvorBase:GoalItem");
+        craft_goal.ingredients = CostBundle {
+            items: vec![
+                ItemQty {
+                    item_id: "MelvorBase:Ing1".into(),
+                    quantity: 1,
+                },
+                ItemQty {
+                    item_id: "MelvorBase:Ing2".into(),
+                    quantity: 1,
+                },
+            ],
+            currencies: Vec::new(),
+        };
+        catalog
+            .artisan_recipes
+            .insert("MelvorBase:CraftGoal".into(), craft_goal);
+
+        // Ing1 uses Animal0 -> Trap0. Each Trap_i (0..=3) can be hunted via Animal_{i+1} (Trap_{i+1})
+        // or bought via a slow shop/craft fallback so Ing1 stays feasible while pricing walks Trap0..Trap4.
+        catalog.hunting_animals.insert(
+            "MelvorBase:Animal0".into(),
+            make_test_animal("MelvorBase:Animal0", "t0", 1_000.0, "MelvorBase:Ing1"),
+        );
+        for i in 0..=3 {
+            let trap_id = format!("MelvorBase:Trap{i}");
+            let next_tt = format!("t{}", i + 1);
+            let animal_id = format!("MelvorBase:Animal{}", i + 1);
+            catalog.hunting_animals.insert(
+                animal_id.clone(),
+                make_test_animal(&animal_id, &next_tt, 1_000.0, &trap_id),
+            );
+            let craft_id = format!("MelvorBase:MakeTrap{i}Slow");
+            catalog.artisan_recipes.insert(
+                craft_id.clone(),
+                make_test_craft(&craft_id, 50_000.0, None, &trap_id),
+            );
+        }
+
+        // Ing2 (depth 0 sibling) uses AnimalSibling -> Trap4 (direct fast craft MakeTrap4).
+        catalog.artisan_recipes.insert(
+            "MelvorBase:MakeTrap4".into(),
+            make_test_craft("MelvorBase:MakeTrap4", 1_000.0, None, "MelvorBase:Trap4"),
+        );
+        catalog.hunting_animals.insert(
+            "MelvorBase:AnimalSibling".into(),
+            make_test_animal("MelvorBase:AnimalSibling", "t4", 1_000.0, "MelvorBase:Ing2"),
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.skill_loadouts.insert(
+            "MelvorBase:Hunting".into(),
+            SkillLoadout {
+                trap: Some(ConsumableSlotConfig::new(
+                    "MelvorBase:Trap0",
+                    DepletionMode::SelfSustain,
+                )),
+                ..Default::default()
+            },
+        );
+
+        let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+        let mut req = ChainRequest::new(
+            profile,
+            ChainTarget::SkillAction(SkillActionTarget::Artisan {
+                skill_id: "MelvorBase:Smithing".into(),
+                recipe_id: "MelvorBase:CraftGoal".into(),
+                alternative_reward_mode_id: None,
+            }),
+        );
+        req.mode = mode.clone();
+        req.objective = ObjectiveMetric::TrueNetGpPerHr;
+        req.stage1_trials = 4;
+        req.stage2_trials = 4;
+
+        let rep = runner
+            .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+            .unwrap_or_else(|e| panic!("R2-B-1 ({mode:?}) failed: {e:?}"));
+        assert!(
+            rep.active_hours.is_finite() && rep.active_hours < 1e6,
+            "R2-B-1 ({mode:?}): unpriced Trap4 poisoned requested set, got active_hours={}",
+            rep.active_hours
+        );
+        let ing2 = rep
+            .root
+            .children
+            .iter()
+            .find(|c| c.item_id == "MelvorBase:Ing2")
+            .expect("Ing2 child");
+        assert_eq!(
+            ing2.source_id,
+            "gather:MelvorBase:Hunting:MelvorBase:AnimalSibling"
+        );
+        let trap4 = find_tree_node(ing2, "MelvorBase:Trap4").expect("Trap4 under Ing2");
+        assert_eq!(
+            trap4.source_id,
+            "recipe:MelvorBase:Smithing:MelvorBase:MakeTrap4"
+        );
+    }
+}

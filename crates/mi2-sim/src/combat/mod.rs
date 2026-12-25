@@ -47,7 +47,25 @@ use crate::skills::{LevelMilestone, ProgressionMode};
 use crate::stats::{AggregatedStats, TICKS_PER_SECOND};
 
 const DEFAULT_MAX_DURATION_HOURS: f64 = 10_000.0;
+const MAX_FINITE_DURATION_HOURS: f64 = 1e9;
 const DEFAULT_SKILL_LEVEL_CAP: u32 = mi2_data::requirements::MAX_LIVE_SKILL_LEVEL;
+
+pub(crate) fn sanitize_max_duration_hours(hours: f64) -> f64 {
+    if hours.is_finite() {
+        hours.clamp(0.01, MAX_FINITE_DURATION_HOURS)
+    } else {
+        DEFAULT_MAX_DURATION_HOURS
+    }
+}
+
+pub(crate) fn duration_hours_to_ticks(hours: f64) -> u64 {
+    let safe_hours = if hours.is_finite() {
+        hours.clamp(0.0, MAX_FINITE_DURATION_HOURS)
+    } else {
+        0.0
+    };
+    (safe_hours * TICKS_PER_SECOND * 3600.0).round() as u64
+}
 
 fn default_max_duration_hours() -> f64 {
     DEFAULT_MAX_DURATION_HOURS
@@ -673,11 +691,10 @@ fn simulate_from_start(
     }
 
     let max_ticks_cap =
-        (cfg.max_duration_hours.max(0.01) * TICKS_PER_SECOND * 3600.0).round() as u64;
+        (sanitize_max_duration_hours(cfg.max_duration_hours) * TICKS_PER_SECOND * 3600.0).round()
+            as u64;
     let duration_target_ticks = match &duration_or_kills {
-        CombatStopCondition::DurationHours(h) => {
-            Some(((*h).max(0.0) * TICKS_PER_SECOND * 3600.0).round() as u64)
-        }
+        CombatStopCondition::DurationHours(h) => Some(duration_hours_to_ticks(*h)),
         _ => None,
     };
 

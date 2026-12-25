@@ -3868,13 +3868,13 @@ impl<'a> CombatPresetInventory<'a> {
             let sa: f64 = a
                 .stats
                 .stats
-                .get("MelvorBase:MagicBaseMaxHit")
+                .get("MelvorBase:SpellMaxHit")
                 .copied()
                 .unwrap_or_else(|| a.stats.power_ratings.values().sum());
             let sb: f64 = b
                 .stats
                 .stats
-                .get("MelvorBase:MagicBaseMaxHit")
+                .get("MelvorBase:SpellMaxHit")
                 .copied()
                 .unwrap_or_else(|| b.stats.power_ratings.values().sum());
             sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
@@ -5469,7 +5469,7 @@ mod tests {
                     book: book.into(),
                     element: "MelvorBase:Air".into(),
                     stats: mi2_data::CombatStatsBlock {
-                        stats: BTreeMap::from([("MelvorBase:MagicBaseMaxHit".into(), max_hit)]),
+                        stats: BTreeMap::from([("MelvorBase:SpellMaxHit".into(), max_hit)]),
                         ..Default::default()
                     },
                     rune_costs: vec![mi2_data::ItemQty {

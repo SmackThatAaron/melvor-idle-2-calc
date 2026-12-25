@@ -7,11 +7,15 @@ use mi2_sim::runner::{SimJobToken, SimRunner};
 use mi2_sim::skills::ProgressionMode;
 use std::sync::Arc;
 
+#[path = "support/real_catalog.rs"]
+mod real_catalog;
+
 fn catalog() -> Arc<GameCatalog> {
-    let install = mi2_pck::steam::detect_melvor_install(None).unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let bundle = mi2_pck::extract_game_bundle(&install, temp.path()).unwrap();
-    Arc::new(mi2_data::load_catalog(&bundle).unwrap())
+    Arc::new(
+        real_catalog::real_catalog()
+            .expect("installed game or MI2_BASE_JSON")
+            .clone(),
+    )
 }
 
 fn synthetic_profile(catalog: &GameCatalog, level: u32) -> PlayerProfile {

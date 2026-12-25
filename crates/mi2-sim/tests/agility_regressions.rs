@@ -9,6 +9,9 @@ use mi2_sim::skills::{
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+#[path = "support/real_catalog.rs"]
+mod real_catalog;
+
 const AGILITY: &str = "MelvorBase:Agility";
 const COURSE: &str = "MelvorBase:TimedTest";
 const PATH: &str = "MelvorBase:TimedTestPath";
@@ -168,10 +171,9 @@ fn midnight_escape_is_attainable_with_three_light_pieces() {
     const MIDNIGHT: &str = "MelvorBase:MidnightEscape";
     const ADVANCED: &str = "MelvorBase:MidnightEscapeAdvancedPath";
     const BOX: &str = "MelvorBase:MidnightEscapeRewardBox";
-    let install = mi2_pck::steam::detect_melvor_install(None).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let bundle = mi2_pck::extract_game_bundle(&install, tmp.path()).unwrap();
-    let catalog = mi2_data::load_catalog(&bundle).unwrap();
+    let catalog = real_catalog::real_catalog()
+        .expect("installed game or MI2_BASE_JSON")
+        .clone();
 
     let mut profile = PlayerProfile::default();
     profile.set_skill_level(AGILITY, 90);

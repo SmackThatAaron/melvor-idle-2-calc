@@ -2402,6 +2402,18 @@ fn infer_modifier_skills(
     if has_skill_global {
         return relevant.clone();
     }
+    let insert_combat = |out: &mut BTreeSet<String>| {
+        for sid in relevant {
+            if catalog.skills.get(sid).is_some_and(|s| s.is_combat) {
+                out.insert(sid.clone());
+            }
+        }
+    };
+    let insert_if_relevant = |out: &mut BTreeSet<String>, sid: &str| {
+        if relevant.contains(sid) {
+            out.insert(sid.to_string());
+        }
+    };
     let mut out = BTreeSet::new();
     for m in &bundle.component {
         let ty = m.stat.stats_type.as_str();
@@ -2409,26 +2421,64 @@ fn infer_modifier_skills(
         if ty.contains("Bank") || name.contains("Bank") || name.contains("Offline") {
             continue;
         }
+        let scoped_entity = m
+            .local_context
+            .as_ref()
+            .and_then(|c| c.get("Component"))
+            .and_then(|c| c.get("Entity"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|ent| *ent != "Placeholder:Placeholder");
+        if let Some(ent) = scoped_entity {
+            if ent == COMBAT {
+                insert_combat(&mut out);
+                continue;
+            }
+            if catalog.skills.contains_key(ent) || relevant.contains(ent) {
+                insert_if_relevant(&mut out, ent);
+                continue;
+            }
+        }
         if ty == "MelvorBase:ArtisanAction" {
             for r in catalog.artisan_recipes.values() {
                 if relevant.contains(&r.skill_id) {
                     out.insert(r.skill_id.clone());
                 }
             }
-        } else if ty == "MelvorBase:SkillAction" || ty == "MelvorBase:GatheringAction" {
+        } else if ty == "MelvorBase:SkillAction"
+            || ty == "MelvorBase:GatheringAction"
+            || (ty == "MelvorBase:Experience" && scoped_entity.is_none())
+        {
             return relevant.clone();
         } else {
+            match ty {
+                "MelvorBase:Character"
+                | "MelvorBase:MagicSpell"
+                | "MelvorBase:AmmoConsumption"
+                | "MelvorBase:Prayer"
+                | "MelvorBase:Target" => {
+                    insert_combat(&mut out);
+                }
+                "MelvorBase:FishingBait" => {
+                    insert_if_relevant(&mut out, "MelvorBase:Fishing");
+                }
+                "MelvorBase:GrainMill" | "MelvorBase:GrainMillInventory" => {
+                    insert_if_relevant(&mut out, FARMING);
+                }
+                "MelvorBase:FiremakingBonfire" => {
+                    insert_if_relevant(&mut out, "MelvorBase:Firemaking");
+                }
+                "MelvorBase:ItemBurying" => {
+                    insert_if_relevant(&mut out, "MelvorBase:Prayer");
+                }
+                _ => {}
+            }
             for sid in relevant {
                 if ty == sid || ty.strip_prefix(sid.as_str()) == Some("Action") {
                     out.insert(sid.clone());
                 }
             }
             if ty.contains("Combat") || ty.contains("Attack") || ty.contains("Slayer") {
-                for sid in relevant {
-                    if catalog.skills.get(sid).is_some_and(|s| s.is_combat) {
-                        out.insert(sid.clone());
-                    }
-                }
+                insert_combat(&mut out);
             }
         }
     }
@@ -2451,19 +2501,33 @@ pub(crate) fn screen_unlocks(
     // so delta screening ALWAYS probes the biggest time bottlenecks (e.g. Coal / Pure Essence)
     // instead of tiny 0.2h starter rocks!
     let mut chosen_by_skill: BTreeMap<String, Vec<(usize, f64)>> = BTreeMap::new();
+    let mut chosen_passive_by_skill: BTreeMap<String, BTreeMap<PassiveLane, Vec<(usize, f64)>>> =
+        BTreeMap::new();
     for &(col_idx, hours) in &sol.column_allocations {
         let col = &matrix.columns[col_idx];
-        if matches!(col.kind, ActivityKind::Active)
-            && let Some(sid) = &col.primary_skill_id
-        {
-            chosen_by_skill
-                .entry(sid.clone())
-                .or_default()
-                .push((col_idx, hours));
+        if let Some(sid) = &col.primary_skill_id {
+            if matches!(col.kind, ActivityKind::Active) {
+                chosen_by_skill
+                    .entry(sid.clone())
+                    .or_default()
+                    .push((col_idx, hours));
+            } else if let ActivityKind::Passive(lane) = col.kind {
+                chosen_passive_by_skill
+                    .entry(sid.clone())
+                    .or_default()
+                    .entry(lane)
+                    .or_default()
+                    .push((col_idx, hours));
+            }
         }
     }
     for list in chosen_by_skill.values_mut() {
         list.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
+    for lanes in chosen_passive_by_skill.values_mut() {
+        for list in lanes.values_mut() {
+            list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
     }
 
     let mut screened: Vec<ScreenedUnlock> = candidates
@@ -2709,6 +2773,130 @@ pub(crate) fn screen_unlocks(
                                         };
                                     saved_h += xp_gain.max(val_gain);
                                 }
+                            }
+                        }
+                    }
+                    // Also probe allocated passive columns grouped by lane (Farming, GrainMill,
+                    // Ranching) so modifier-only GrainMill upgrades are never crowded out behind
+                    // multiple Farming crop columns.
+                    for sid in &u.affected_skills {
+                        let Some(passive_by_lane) = chosen_passive_by_skill.get(sid) else {
+                            continue;
+                        };
+                        for (&lane, passive_list) in passive_by_lane {
+                            let limit = if lane == PassiveLane::GrainMill { 1 } else { 2 };
+                            for &(col_idx, slot_hours) in passive_list.iter().take(limit) {
+                                if slot_hours <= 0.01 {
+                                    continue;
+                                }
+                                let col = &matrix.columns[col_idx];
+                                let ColumnAction::Passive { target, .. } = &col.action else {
+                                    continue;
+                                };
+                                let slots_avail = col
+                                    .passive_bucket
+                                    .as_ref()
+                                    .and_then(|b| matrix.passive_bucket_slots.get(b).copied())
+                                    .or_else(|| {
+                                        if let ActivityKind::Passive(lane) = col.kind {
+                                            matrix.passive_lane_slots.get(&lane).copied()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(1.0)
+                                    .max(1.0);
+                                let wall_hours = slot_hours / slots_avail;
+                                let base_xp_hr = col.xp_per_unit.get(sid).copied().unwrap_or(0.0);
+                                let xp_shadow = sol.xp_shadow_for_column(
+                                    sid,
+                                    col.primary_skill_id.as_deref(),
+                                    col.epoch_idx,
+                                );
+                                let mut base_val_hr = base_xp_hr * xp_shadow;
+                                for (iid, &r) in &col.outputs_per_unit {
+                                    base_val_hr +=
+                                        r * sol.item_shadow_hours.get(iid).copied().unwrap_or(0.0);
+                                }
+                                for (iid, &r) in &col.inputs_per_unit {
+                                    base_val_hr -=
+                                        r * sol.item_shadow_hours.get(iid).copied().unwrap_or(0.0);
+                                }
+                                if base_xp_hr <= 0.0 && base_val_hr <= 0.0 {
+                                    continue;
+                                }
+                                let mut proj = upgraded.clone();
+                                if proj.skill_level(sid) < col.min_level_required {
+                                    proj.set_skill_progress(
+                                        sid,
+                                        col.min_level_required,
+                                        standard_xp_for_level(col.min_level_required),
+                                    );
+                                }
+                                let demand = crate::passive::PassiveDemand {
+                                    target: target.clone(),
+                                    duration_hours_cap: Some(1.0),
+                                    slot_override: Some(1),
+                                    ..crate::passive::PassiveDemand::farming("", 0)
+                                };
+                                let mut plan =
+                                    crate::passive::training_slots(catalog, &proj, demand);
+                                let Some(allocation) = plan.allocations.first() else {
+                                    continue;
+                                };
+                                if allocation.assigned_slots.is_empty() {
+                                    continue;
+                                }
+                                let slots_used = allocation.assigned_slots.len().max(1) as f64;
+                                let hours = crate::passive::passive_rate_horizon(
+                                    catalog, &proj, &plan, allocation, 1.0,
+                                );
+                                plan.allocations[0].demand.duration_hours_cap = Some(hours);
+                                let Some(trial) = crate::passive::simulate_passive_goal_at(
+                                    catalog,
+                                    &proj,
+                                    &plan,
+                                    &mut Xoshiro256PlusPlus::seed_from_u64(SCREEN_SEED),
+                                    token,
+                                    None,
+                                    0.0,
+                                ) else {
+                                    continue;
+                                };
+                                let denom = trial.passive_wall_hours * slots_used;
+                                if denom <= 1e-9 {
+                                    continue;
+                                }
+                                let new_xp_hr =
+                                    trial.xp_by_skill.get(sid).copied().unwrap_or(0.0) / denom;
+                                let mut new_val_hr = new_xp_hr * xp_shadow;
+                                for (iid, &q) in trial.products.iter().chain(&trial.byproducts) {
+                                    new_val_hr += (q as f64 / denom)
+                                        * sol.item_shadow_hours.get(iid).copied().unwrap_or(0.0);
+                                }
+                                for (iid, &q) in trial
+                                    .ingredients_consumed
+                                    .iter()
+                                    .chain(&trial.automation_items_consumed)
+                                    .chain(&trial.compost_consumed)
+                                    .chain(&trial.consumables_consumed)
+                                {
+                                    new_val_hr -= (q as f64 / denom)
+                                        * sol.item_shadow_hours.get(iid).copied().unwrap_or(0.0);
+                                }
+                                let xp_gain = if base_xp_hr > 0.0 && new_xp_hr > base_xp_hr * 1.001
+                                {
+                                    wall_hours * (1.0 - base_xp_hr / new_xp_hr)
+                                } else {
+                                    0.0
+                                };
+                                let val_gain =
+                                    if base_val_hr > 0.0 && new_val_hr > base_val_hr * 1.001 {
+                                        wall_hours * (1.0 - base_val_hr / new_val_hr)
+                                    } else {
+                                        0.0
+                                    };
+                                saved_h += xp_gain.max(val_gain);
                             }
                         }
                     }
@@ -3018,5 +3206,139 @@ mod tests {
                 .map(|u| (&u.id, &u.label))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn infer_modifier_skills_maps_live_stats_and_ignores_placeholder_entity() {
+        let mut catalog = GameCatalog::default();
+        for (id, is_combat) in [
+            ("MelvorBase:Attack", true),
+            ("MelvorBase:Magic", true),
+            ("MelvorBase:Fishing", false),
+            ("MelvorBase:Farming", false),
+            ("MelvorBase:Firemaking", false),
+            ("MelvorBase:Prayer", false),
+            ("MelvorBase:Woodcutting", false),
+        ] {
+            catalog.skills.insert(
+                id.into(),
+                Skill {
+                    id: id.into(),
+                    display_name: id.into(),
+                    icon: String::new(),
+                    category: None,
+                    is_combat,
+                    requirements: vec![],
+                },
+            );
+        }
+        let relevant: BTreeSet<String> = catalog.skills.keys().cloned().collect();
+        let make_bundle = |stats_type: &str, name: &str, ctx: Option<serde_json::Value>| {
+            mi2_data::ModifierBundle {
+                global: vec![],
+                component: vec![mi2_data::ComponentModifier {
+                    stat: mi2_data::StatKey {
+                        stats_type: stats_type.into(),
+                        name: name.into(),
+                    },
+                    value: 0.1,
+                    local_context: ctx,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                combat_effect: vec![],
+            }
+        };
+
+        let combat_expected = BTreeSet::from([
+            "MelvorBase:Attack".to_string(),
+            "MelvorBase:Magic".to_string(),
+        ]);
+        for ty in [
+            "MelvorBase:Character",
+            "MelvorBase:MagicSpell",
+            "MelvorBase:AmmoConsumption",
+            "MelvorBase:Prayer",
+            "MelvorBase:Target",
+        ] {
+            let got = infer_modifier_skills(
+                &catalog,
+                Some(&make_bundle(ty, "FlatDamage", None)),
+                &relevant,
+            );
+            let mut expected = combat_expected.clone();
+            if ty == "MelvorBase:Prayer" {
+                expected.insert("MelvorBase:Prayer".to_string());
+            }
+            assert_eq!(got, expected, "unexpected mapping for {ty}");
+        }
+        assert_eq!(
+            infer_modifier_skills(
+                &catalog,
+                Some(&make_bundle(
+                    "MelvorBase:FishingBait",
+                    "PreservationChance",
+                    None
+                )),
+                &relevant,
+            ),
+            BTreeSet::from(["MelvorBase:Fishing".to_string()])
+        );
+        for ty in ["MelvorBase:GrainMill", "MelvorBase:GrainMillInventory"] {
+            assert_eq!(
+                infer_modifier_skills(
+                    &catalog,
+                    Some(&make_bundle(ty, "ProductionSpeed", None)),
+                    &relevant,
+                ),
+                BTreeSet::from(["MelvorBase:Farming".to_string()])
+            );
+        }
+        assert_eq!(
+            infer_modifier_skills(
+                &catalog,
+                Some(&make_bundle(
+                    "MelvorBase:FiremakingBonfire",
+                    "PercentExperience",
+                    None,
+                )),
+                &relevant,
+            ),
+            BTreeSet::from(["MelvorBase:Firemaking".to_string()])
+        );
+        assert_eq!(
+            infer_modifier_skills(
+                &catalog,
+                Some(&make_bundle("MelvorBase:ItemBurying", "FlatCurrency", None)),
+                &relevant,
+            ),
+            BTreeSet::from(["MelvorBase:Prayer".to_string()])
+        );
+        assert_eq!(
+            infer_modifier_skills(
+                &catalog,
+                Some(&make_bundle(
+                    "MelvorBase:Experience",
+                    "PercentExperience",
+                    None
+                )),
+                &relevant,
+            ),
+            relevant
+        );
+        let placeholder = infer_modifier_skills(
+            &catalog,
+            Some(&make_bundle(
+                "MelvorBase:Experience",
+                "PercentExperience",
+                Some(serde_json::json!({
+                    "Component": { "Entity": "Placeholder:Placeholder" }
+                })),
+            )),
+            &relevant,
+        );
+        assert!(!placeholder.contains("Placeholder:Placeholder"));
+        assert_eq!(placeholder, relevant);
     }
 }

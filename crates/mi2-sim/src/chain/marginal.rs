@@ -75,6 +75,14 @@ impl DagOptimizer<'_> {
         let mut prices = Prices::default();
         let mut last_root = None;
         while let Ok(resolved) = infer_root_source_and_item(self.catalog, req, self) {
+            if self
+                .probes
+                .as_ref()
+                .and_then(probes::Scope::token)
+                .is_some_and(|t| t.is_cancelled())
+            {
+                break;
+            }
             let (item, currency, root, _, _, _) = &resolved;
             let cfg = find_override(req, item, item);
             let (demand, uses_bank) = root_node_finite_demand(req, item, *currency, cfg);

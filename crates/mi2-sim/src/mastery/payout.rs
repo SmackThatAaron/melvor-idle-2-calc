@@ -234,10 +234,11 @@ impl Payouts {
                     }
                 }
             } else {
-                probabilities[0] -= chance;
-                probabilities[count] += chance * (1. - drop.double);
+                let eff = chance.min(probabilities[0].max(0.0));
+                probabilities[0] -= eff;
+                probabilities[count] += eff * (1. - drop.double);
                 if drop.double > 0. {
-                    probabilities[count * 2] += chance * drop.double;
+                    probabilities[count * 2] += eff * drop.double;
                 }
             }
         }
@@ -403,5 +404,40 @@ mod tests {
         let large = 4_500_000.;
         let actions = large / rolls.output_rate(large, 0.);
         assert!((1_125_000. ..1_125_001.).contains(&actions), "{actions}");
+    }
+
+    #[test]
+    fn exclusive_finish_products_clamps_summed_chances_above_one() {
+        let mut rolls = Payouts::default();
+        // Sum of exclusive per-action chances = 0.7 + 0.6 = 1.3 > 1.0.
+        rolls.add("a", 70., 1., 0.);
+        rolls.add("b", 60., 1., 0.);
+        rolls.finish_products(100., false);
+        let Some(Products::Multiple {
+            actions_per_hour,
+            probabilities,
+            ..
+        }) = &rolls.products
+        else {
+            panic!("expected Multiple products");
+        };
+        assert!(
+            probabilities[0] >= 0.0,
+            "miss probability went negative: {probabilities:?}"
+        );
+        let total: f64 = probabilities.iter().sum();
+        assert!(
+            total <= 1.0 + 1e-12,
+            "probability mass exceeded 1.0: {total} ({probabilities:?})"
+        );
+        let actions = expected_actions(1, probabilities);
+        assert!(
+            actions >= 1.0 - 1e-12 && actions.is_finite(),
+            "expected_actions fell below 1.0: {actions}"
+        );
+        assert!(
+            rolls.output_rate(1., 0.) <= *actions_per_hour + 1e-9,
+            "output_rate exceeded 1 unit/action"
+        );
     }
 }

@@ -109,6 +109,13 @@ struct PassiveTemplate {
     inputs_per_slot_hr: BTreeMap<String, f64>,
 }
 
+#[derive(Debug)]
+enum PassiveChunkOutcome {
+    Completed(PassiveDirective),
+    SubCycleWait,
+    StarvedOrBlocked,
+}
+
 /// Stateful concurrent passive simulator running alongside the Active Lane.
 #[derive(Clone, Debug, Default)]
 pub struct PassiveLaneEngine {
@@ -405,8 +412,121 @@ impl PassiveLaneEngine {
         shortfall
     }
 
-    /// Execute one real passive simulation step on `Ledger` and return
-    /// `Some((directive, actual_wall_h, actual_slots))`.
+    fn has_stocked_inputs(
+        &self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        target: &PassiveTarget,
+        plan: &crate::passive::SlotPartitionPlan,
+    ) -> bool {
+        let can_afford_bundle = |costs: &mi2_data::CostBundle| -> bool {
+            costs.items.iter().all(|iq| {
+                iq.quantity <= 0
+                    || profile
+                        .owned_pool
+                        .bank_quantity(&iq.item_id)
+                        .max(profile.owned_pool.consumable_quantity(&iq.item_id))
+                        >= iq.quantity as u64
+            }) && costs.currencies.iter().all(|cq| {
+                cq.quantity <= 0
+                    || profile.owned_pool.currency(&cq.currency_id).max(0) as u64
+                        >= cq.quantity as u64
+            })
+        };
+        let slots = plan
+            .allocations
+            .first()
+            .map(|a| a.assigned_slots.as_slice())
+            .unwrap_or(&[]);
+        match target {
+            PassiveTarget::Farming { recipe_id } => {
+                let Some(recipe) = catalog.farming_recipes.get(recipe_id) else {
+                    return false;
+                };
+                let already_planted = slots.iter().any(|s| {
+                    matches!(
+                        &s.slot,
+                        crate::passive::PassiveSlotRef::FarmingPlot { plot_id, .. }
+                            if profile.farming.plot_assignments.get(plot_id).is_some_and(|a| {
+                                a.recipe_id.as_deref() == Some(recipe_id.as_str())
+                                    && a.crop.is_some()
+                            })
+                    )
+                });
+                already_planted || can_afford_bundle(&recipe.ingredients)
+            }
+            PassiveTarget::GrainMill { recipe_id } => catalog
+                .grain_mill_recipes
+                .get(recipe_id)
+                .is_some_and(|r| can_afford_bundle(&r.ingredients)),
+            PassiveTarget::Ranching { animal_id, .. } => {
+                let Some(animal) = catalog.ranching_animals.get(animal_id) else {
+                    return false;
+                };
+                if slots.is_empty() {
+                    return false;
+                }
+                slots.iter().any(|s| {
+                    let crate::passive::PassiveSlotRef::RanchingEnclosure {
+                        land_id,
+                        enclosure_id,
+                        animal_limit,
+                    } = &s.slot
+                    else {
+                        return false;
+                    };
+                    if crate::passive::ranching_has_housed_fed_animal(
+                        &self.ranching,
+                        profile,
+                        land_id,
+                        enclosure_id,
+                        animal_id,
+                    ) {
+                        return true;
+                    }
+                    let crate::passive::RanchingEffectiveCosts {
+                        eats_costs,
+                        purchase_item_costs: buy_items,
+                        purchase_currency_costs: buy_currs,
+                    } = crate::passive::ranching_effective_costs(
+                        catalog,
+                        profile,
+                        animal,
+                        land_id,
+                        *animal_limit,
+                        &plan.displaced_farming_plots,
+                        &plan.displaced_ranching_lands,
+                    );
+                    let already_housed = self.ranching.continues(land_id, animal_id, enclosure_id)
+                        || (!self.ranching.occupied().any(|l| l == land_id)
+                            && profile.ranching.enclosures.get(land_id).is_some_and(|e| {
+                                e.enclosure_id == *enclosure_id
+                                    && e.animals
+                                        .iter()
+                                        .any(|a| a.animal_id == *animal_id && a.count > 0)
+                            }));
+                    let has_qty = |item_id: &str, qty: u64| {
+                        qty == 0
+                            || profile
+                                .owned_pool
+                                .bank_quantity(item_id)
+                                .max(profile.owned_pool.consumable_quantity(item_id))
+                                >= qty
+                    };
+                    let can_buy = buy_items.iter().all(|(iid, q)| has_qty(iid, *q))
+                        && buy_currs.iter().all(|(cid, q)| {
+                            *q == 0 || profile.owned_pool.currency(cid).max(0) as u64 >= *q
+                        });
+                    let has_feed = eats_costs.iter().all(|(iid, q)| has_qty(iid, *q));
+                    (already_housed || can_buy) && has_feed
+                })
+            }
+        }
+    }
+
+    /// Execute one real passive simulation step on `Ledger` and return a tri-state
+    /// [`PassiveChunkOutcome`] distinguishing completed harvests, genuine sub-cycle waits,
+    /// and starved/blocked windows.
     #[allow(clippy::too_many_arguments)]
     fn run_passive_chunk(
         &mut self,
@@ -420,9 +540,9 @@ impl PassiveLaneEngine {
         total_wall_h: f64,
         rng: &mut Xoshiro256PlusPlus,
         token: &SimJobToken,
-    ) -> Option<(PassiveDirective, f64, usize)> {
-        if !passive_target_unlocked(catalog, &ledger.profile, target) {
-            return None;
+    ) -> PassiveChunkOutcome {
+        if token.is_cancelled() || !passive_target_unlocked(catalog, &ledger.profile, target) {
+            return PassiveChunkOutcome::StarvedOrBlocked;
         }
         let demand = PassiveDemand {
             target: target.clone(),
@@ -437,9 +557,10 @@ impl PassiveLaneEngine {
             .first()
             .map_or(0, |al| al.assigned_slots.len());
         if actual_slots == 0 {
-            return None;
+            return PassiveChunkOutcome::StarvedOrBlocked;
         }
-        let t = simulate_passive_goal_at(
+        let inputs_stocked = self.has_stocked_inputs(catalog, &ledger.profile, target, &plan);
+        let Some(t) = simulate_passive_goal_at(
             catalog,
             &ledger.profile,
             &plan,
@@ -447,9 +568,23 @@ impl PassiveLaneEngine {
             token,
             None,
             from_hours,
-        )?;
+        ) else {
+            return PassiveChunkOutcome::StarvedOrBlocked;
+        };
         if t.xp_by_skill.is_empty() && t.products.is_empty() && t.byproducts.is_empty() {
-            return None;
+            let starved_or_blocked = token.is_cancelled()
+                || !inputs_stocked
+                || t.passive_wall_hours <= 1e-9
+                || t.warnings.iter().any(|w| {
+                    w.contains("halted:")
+                        || w.contains("insufficient")
+                        || w.contains("0 harvestable")
+                });
+            return if starved_or_blocked {
+                PassiveChunkOutcome::StarvedOrBlocked
+            } else {
+                PassiveChunkOutcome::SubCycleWait
+            };
         }
 
         // Compute mastery task increments & pen updates before decomposing `t`.
@@ -504,7 +639,12 @@ impl PassiveLaneEngine {
                     .set_currency(cid, have.saturating_sub(qty) as i64);
             }
         }
-        if t.direct_gp_cost > 0 && !t.currencies_consumed.contains_key("MelvorBase:GoldPieces") {
+        if t.direct_gp_cost > 0
+            && !t
+                .currencies_consumed
+                .keys()
+                .any(|k| crate::chain::is_gp_currency(k))
+        {
             let have = ledger
                 .profile
                 .owned_pool
@@ -611,7 +751,7 @@ impl PassiveLaneEngine {
                 if actual_slots == 1 { "" } else { "s" }
             ),
         };
-        Some((dir, actual_wall_h, actual_slots))
+        PassiveChunkOutcome::Completed(dir)
     }
 
     /// Advance all concurrent passive buckets across `[from_hours, to_hours]` on the
@@ -675,7 +815,7 @@ impl PassiveLaneEngine {
                 let activity_id = self.assignments[idx].activity_id.clone();
                 let label = self.assignments[idx].label.clone();
 
-                if let Some((dir, actual_wall_h, actual_slots)) = self.run_passive_chunk(
+                match self.run_passive_chunk(
                     catalog,
                     ledger,
                     lane,
@@ -687,17 +827,25 @@ impl PassiveLaneEngine {
                     rng,
                     token,
                 ) {
-                    self.assignments[idx].pending_wall_hours = 0.0;
-                    let actual_slot_h = actual_wall_h * (actual_slots as f64);
-                    self.assignments[idx].remaining_slot_hours =
-                        (self.assignments[idx].remaining_slot_hours - actual_slot_h).max(0.0);
-                    bucket_budget_slot_h = (bucket_budget_slot_h - slot_h).max(0.0);
-                    directives.push(dir);
-                } else {
-                    // Window shorter than 1 growth/product cycle (or awaiting supplies):
-                    // carry time forward cleanly and reserve bucket slot-hours.
-                    self.assignments[idx].pending_wall_hours = total_wall_h;
-                    bucket_budget_slot_h = (bucket_budget_slot_h - slot_h).max(0.0);
+                    PassiveChunkOutcome::Completed(dir) => {
+                        self.assignments[idx].pending_wall_hours = 0.0;
+                        let actual_slot_h = dir.duration_hours * (dir.slots as f64);
+                        self.assignments[idx].remaining_slot_hours =
+                            (self.assignments[idx].remaining_slot_hours - actual_slot_h).max(0.0);
+                        bucket_budget_slot_h = (bucket_budget_slot_h - slot_h).max(0.0);
+                        directives.push(dir);
+                    }
+                    PassiveChunkOutcome::SubCycleWait => {
+                        // Window shorter than 1 growth/product cycle with stocked inputs:
+                        // carry time forward cleanly and reserve bucket slot-hours.
+                        self.assignments[idx].pending_wall_hours = total_wall_h;
+                        bucket_budget_slot_h = (bucket_budget_slot_h - slot_h).max(0.0);
+                    }
+                    PassiveChunkOutcome::StarvedOrBlocked => {
+                        // Missing supplies, locked, zero slots, or cancelled: never bank
+                        // starved time into a later window after inputs arrive.
+                        self.assignments[idx].pending_wall_hours = 0.0;
+                    }
                 }
             }
 
@@ -719,7 +867,7 @@ impl PassiveLaneEngine {
                     .copied()
                     .unwrap_or(0.0);
                 let total_wall_h = prev_pending + wall_h;
-                if let Some((dir, _actual_wall_h, _actual_slots)) = self.run_passive_chunk(
+                match self.run_passive_chunk(
                     catalog,
                     ledger,
                     lane,
@@ -731,11 +879,17 @@ impl PassiveLaneEngine {
                     rng,
                     token,
                 ) {
-                    self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
-                    directives.push(dir);
-                } else {
-                    self.fallback_pending_wall_h
-                        .insert(bucket.clone(), total_wall_h);
+                    PassiveChunkOutcome::Completed(dir) => {
+                        self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
+                        directives.push(dir);
+                    }
+                    PassiveChunkOutcome::SubCycleWait => {
+                        self.fallback_pending_wall_h
+                            .insert(bucket.clone(), total_wall_h);
+                    }
+                    PassiveChunkOutcome::StarvedOrBlocked => {
+                        self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
+                    }
                 }
             }
         }
@@ -965,9 +1119,10 @@ impl PassiveLaneEngine {
                 }
             }
             let mut ran = false;
+            let mut sub_cycle_wait = false;
             if let Some((win_idx, _)) = best_idx {
                 let tpl = &list[win_idx];
-                if let Some((dir, _, _)) = self.run_passive_chunk(
+                match self.run_passive_chunk(
                     catalog,
                     ledger,
                     lane,
@@ -979,9 +1134,15 @@ impl PassiveLaneEngine {
                     rng,
                     token,
                 ) {
-                    self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
-                    directives.push(dir);
-                    ran = true;
+                    PassiveChunkOutcome::Completed(dir) => {
+                        self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
+                        directives.push(dir);
+                        ran = true;
+                    }
+                    PassiveChunkOutcome::SubCycleWait => {
+                        sub_cycle_wait = true;
+                    }
+                    PassiveChunkOutcome::StarvedOrBlocked => {}
                 }
             }
             if !ran {
@@ -991,7 +1152,7 @@ impl PassiveLaneEngine {
                     {
                         continue;
                     }
-                    if let Some((dir, _, _)) = self.run_passive_chunk(
+                    match self.run_passive_chunk(
                         catalog,
                         ledger,
                         lane,
@@ -1003,18 +1164,497 @@ impl PassiveLaneEngine {
                         rng,
                         token,
                     ) {
-                        self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
-                        directives.push(dir);
-                        ran = true;
-                        break;
+                        PassiveChunkOutcome::Completed(dir) => {
+                            self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
+                            directives.push(dir);
+                            ran = true;
+                            break;
+                        }
+                        PassiveChunkOutcome::SubCycleWait => {
+                            sub_cycle_wait = true;
+                        }
+                        PassiveChunkOutcome::StarvedOrBlocked => {}
                     }
                 }
             }
             if !ran {
-                self.fallback_pending_wall_h
-                    .insert(bucket.clone(), total_wall_h);
+                self.fallback_pending_wall_h.insert(
+                    bucket.clone(),
+                    if sub_cycle_wait { total_wall_h } else { 0.0 },
+                );
             }
         }
         directives
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mi2_data::{
+        CostBundle, CurrencyQty, FarmingCategory, FarmingPlot, FarmingRecipe, Item,
+        ItemCapabilities, ItemQty, Skill,
+    };
+    use rand_core::SeedableRng;
+
+    fn test_farming_catalog() -> (GameCatalog, PlayerProfile) {
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Farming".into(),
+            Skill {
+                id: "MelvorBase:Farming".into(),
+                display_name: "Farming".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        for (id, name) in [("test:Seed", "Seed"), ("test:Crop", "Crop")] {
+            catalog.items.insert(
+                id.into(),
+                Item {
+                    id: id.into(),
+                    display_name: name.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 1,
+                    },
+                    capabilities: ItemCapabilities::default(),
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                },
+            );
+        }
+        catalog.farming_categories.insert(
+            "test:Cat".into(),
+            FarmingCategory {
+                id: "test:Cat".into(),
+                display_name: "Cat".into(),
+                icon: String::new(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                can_water: false,
+                can_compost: false,
+                attracts_disease: false,
+                attracts_pests: false,
+                watering_modifier_template: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_plots.insert(
+            "test:Plot1".into(),
+            FarmingPlot {
+                id: "test:Plot1".into(),
+                display_name: "Plot 1".into(),
+                category: "test:Cat".into(),
+                costs: CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        // 1-hour growth cycle (`3_600_000` ms) costing 1 seed.
+        catalog.farming_recipes.insert(
+            "test:Crop".into(),
+            FarmingRecipe {
+                id: "test:Crop".into(),
+                display_name: "Crop".into(),
+                icon: String::new(),
+                category: "test:Cat".into(),
+                base_experience: 100.0,
+                base_interval: 3_600_000.0,
+                product: ItemQty {
+                    item_id: "test:Crop".into(),
+                    quantity: 2,
+                },
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:Seed".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: CostBundle::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: None,
+                can_water: Some(false),
+                can_compost: Some(false),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Farming", 1);
+        profile.farming.unlocked_plots.insert("test:Plot1".into());
+        (catalog, profile)
+    }
+
+    #[test]
+    fn passive_lane_never_banks_starved_time_and_accumulates_stocked_sub_cycle_waits() {
+        let (catalog, profile) = test_farming_catalog();
+        let bucket = PassiveSlotBucket::FarmingCategory("test:Cat".into());
+        let target = PassiveTarget::Farming {
+            recipe_id: "test:Crop".into(),
+        };
+        let make_engine = || PassiveLaneEngine {
+            assignments: vec![LaneAssignment {
+                bucket: bucket.clone(),
+                skill_id: "MelvorBase:Farming".into(),
+                min_level_required: 1,
+                activity_id: "passive:test:Crop".into(),
+                label: "Crop".into(),
+                target: target.clone(),
+                remaining_slot_hours: 100.0,
+                pending_wall_hours: 0.0,
+                inputs_per_slot_hr: BTreeMap::new(),
+            }],
+            ..PassiveLaneEngine::default()
+        };
+        let token = SimJobToken::new();
+
+        // 1. Starved for 40h with 0 seeds -> StarvedOrBlocked, pending_wall_hours MUST remain 0.0.
+        let mut starved_engine = make_engine();
+        let mut starved_ledger =
+            Ledger::new(profile.clone(), mi2_data::profile::AfkSchedule::default());
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+        let d_starved = starved_engine.advance_window(
+            &catalog,
+            &mut starved_ledger,
+            0.0,
+            40.0,
+            &mut rng,
+            &token,
+        );
+        assert!(d_starved.is_empty(), "0 seeds must not harvest");
+        assert_eq!(
+            starved_engine.assignments[0].pending_wall_hours, 0.0,
+            "starved 40h window must NOT be banked into pending_wall_hours"
+        );
+        // Once seeds arrive for a 0.25h step, 40h must NOT replay instantaneously!
+        starved_ledger
+            .profile
+            .owned_pool
+            .set_bank_quantity("test:Seed", 50);
+        let d_after = starved_engine.advance_window(
+            &catalog,
+            &mut starved_ledger,
+            40.0,
+            40.25,
+            &mut rng,
+            &token,
+        );
+        assert!(
+            d_after.is_empty(),
+            "0.25h step after starvation must not replay 40 banked hours: {d_after:?}"
+        );
+        assert_eq!(
+            starved_ledger.profile.owned_pool.bank_quantity("test:Crop"),
+            0,
+            "no crops should harvest in 0.25h of a 1h cycle"
+        );
+
+        // 2. Stocked sub-cycle waits accumulate across short steps until completing a 1h cycle.
+        let mut stocked_engine = make_engine();
+        let mut stocked_ledger = Ledger::new(profile, mi2_data::profile::AfkSchedule::default());
+        stocked_ledger
+            .profile
+            .owned_pool
+            .set_bank_quantity("test:Seed", 5);
+        let mut rng2 = Xoshiro256PlusPlus::seed_from_u64(42);
+        let d1 = stocked_engine.advance_window(
+            &catalog,
+            &mut stocked_ledger,
+            0.0,
+            0.6,
+            &mut rng2,
+            &token,
+        );
+        assert!(d1.is_empty(), "0.6h is shorter than 1h growth cycle");
+        assert!(
+            (stocked_engine.assignments[0].pending_wall_hours - 0.6).abs() < 1e-6,
+            "stocked sub-cycle wait should bank 0.6h, got {}",
+            stocked_engine.assignments[0].pending_wall_hours
+        );
+        let d2 = stocked_engine.advance_window(
+            &catalog,
+            &mut stocked_ledger,
+            0.6,
+            1.2,
+            &mut rng2,
+            &token,
+        );
+        assert_eq!(
+            d2.len(),
+            1,
+            "cumulative 1.2h across stocked sub-cycle waits must complete 1 harvest"
+        );
+        assert_eq!(stocked_engine.assignments[0].pending_wall_hours, 0.0);
+        assert!(stocked_ledger.profile.owned_pool.bank_quantity("test:Crop") >= 2);
+    }
+
+    #[test]
+    fn ranching_has_stocked_inputs_honors_eats_modifiers_and_live_hunger() {
+        use mi2_data::profile::{
+            ConsumableSlotConfig, DepletionMode, RanchingAnimalSlot, RanchingAnimalSnapshot,
+            RanchingEnclosureAssignment, RanchingLandSnapshot, RanchingSnapshot, SkillLoadout,
+        };
+        use mi2_data::{
+            ComponentModifier, ModifierBundle, RanchingAnimal, RanchingEnclosure, RanchingLand,
+            StatKey, ToolbeltCapability, ToolbeltSlot, TypedData,
+        };
+        use serde_json::json;
+
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Ranching".into(),
+            Skill {
+                id: "MelvorBase:Ranching".into(),
+                display_name: "Ranching".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        for id in ["test:Leaf", "test:Honey", "test:Honeycomb"] {
+            catalog.items.insert(
+                id.into(),
+                Item {
+                    id: id.into(),
+                    display_name: id.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 1,
+                    },
+                    capabilities: ItemCapabilities::default(),
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                },
+            );
+        }
+        catalog.toolbelt_slots.insert(
+            "test:RanchUtil".into(),
+            ToolbeltSlot {
+                id: "test:RanchUtil".into(),
+                display_name: "Ranch Util".into(),
+                skill_id: Some("MelvorBase:Ranching".into()),
+                fits_type: "test:RanchUtil".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        catalog
+            .items
+            .get_mut("test:Honeycomb")
+            .unwrap()
+            .capabilities
+            .toolbelt = Some(ToolbeltCapability {
+            fits_in_slot: "test:RanchUtil".into(),
+            requirements: vec![],
+            bonuses: Some(ModifierBundle {
+                global: vec![],
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:RanchingAction".into(),
+                        name: "PercentEatsQuantity".into(),
+                    },
+                    value: -0.10,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" },
+                        "Animal": null,
+                        "Item": null
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                combat_effect: vec![],
+            }),
+            can_equip_quantity: true,
+            consumes_on: vec![TypedData {
+                kind: "MelvorBase:RanchingAnimalFed".into(),
+                data: json!({ "Chance": 1.0 }),
+            }],
+        });
+        catalog.ranching_lands.insert(
+            "test:Meadow".into(),
+            RanchingLand {
+                id: "test:Meadow".into(),
+                display_name: "Meadow".into(),
+                icon: String::new(),
+                costs: CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.ranching_enclosures.insert(
+            "test:Hive".into(),
+            RanchingEnclosure {
+                id: "test:Hive".into(),
+                display_name: "Hive".into(),
+                icon: String::new(),
+                category: None,
+                animals: vec!["test:Bee".into()],
+                animal_limit: 1,
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.ranching_animals.insert(
+            "test:Bee".into(),
+            RanchingAnimal {
+                id: "test:Bee".into(),
+                display_name: "Bee".into(),
+                display_name_plural: None,
+                icon: String::new(),
+                category: None,
+                base_experience: 10.0,
+                purchase_costs: CostBundle::default(),
+                base_variant_interval: 0.0,
+                lifespan_interval: 36_000_000.0,
+                product_interval: 3_600_000.0,
+                base_variant: None,
+                variants: vec![],
+                products: vec![ItemQty {
+                    item_id: "test:Honey".into(),
+                    quantity: 1,
+                }],
+                eats: vec![ItemQty {
+                    item_id: "test:Leaf".into(),
+                    quantity: 2,
+                }],
+                treats: vec![],
+                requires_pets: false,
+                pack_satisfaction_bonuses: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+
+        let target = PassiveTarget::Ranching {
+            animal_id: "test:Bee".into(),
+            target_item_id: Some("test:Honey".into()),
+        };
+        let base_profile = || {
+            let mut p = PlayerProfile::default();
+            p.set_skill_level("MelvorBase:Ranching", 10);
+            p.ranching.unlocked_lands.insert("test:Meadow".into());
+            p.ranching.enclosures.insert(
+                "test:Meadow".into(),
+                RanchingEnclosureAssignment {
+                    enclosure_id: "test:Hive".into(),
+                    auto_buy_animals: std::collections::BTreeSet::from(["test:Bee".into()]),
+                    ..Default::default()
+                },
+            );
+            p
+        };
+        let engine = PassiveLaneEngine::default();
+        let make_plan = |p: &PlayerProfile| {
+            training_slots(
+                &catalog,
+                p,
+                PassiveDemand {
+                    target: target.clone(),
+                    duration_hours_cap: Some(0.5),
+                    assume_infinite_inputs: false,
+                    ..PassiveDemand::farming("", 0)
+                },
+            )
+        };
+
+        // (a) -10% PercentEatsQuantity reduces Bee eats from 2 -> 1; 1 Leaf in bank must count as stocked.
+        let mut mod_profile = base_profile();
+        mod_profile.owned_pool.set_bank_quantity("test:Leaf", 1);
+        mod_profile
+            .owned_pool
+            .set_bank_quantity("test:Honeycomb", 1);
+        mod_profile.skill_loadouts.insert(
+            "MelvorBase:Ranching".into(),
+            SkillLoadout {
+                toolbelt: BTreeMap::from([("test:RanchUtil".into(), "test:Honeycomb".into())]),
+                extra_consumables: BTreeMap::from([(
+                    "test:RanchUtil".into(),
+                    ConsumableSlotConfig::new("test:Honeycomb", DepletionMode::SelfSustain),
+                )]),
+                ..Default::default()
+            },
+        );
+        let mod_plan = make_plan(&mod_profile);
+        assert!(
+            engine.has_stocked_inputs(&catalog, &mod_profile, &target, &mod_plan),
+            "R1-B-6: 1 Leaf with -10% PercentEatsQuantity (2 -> 1) must be considered stocked"
+        );
+        // Without Honeycomb, 1 Leaf is insufficient for base eats = 2.
+        let mut no_mod_profile = base_profile();
+        no_mod_profile.owned_pool.set_bank_quantity("test:Leaf", 1);
+        let no_mod_plan = make_plan(&no_mod_profile);
+        assert!(
+            !engine.has_stocked_inputs(&catalog, &no_mod_profile, &target, &no_mod_plan),
+            "R1-B-6: 1 Leaf without PercentEatsQuantity modifier must NOT satisfy base eats=2"
+        );
+
+        // (b) Already-housed animal with hunger > 0.0 and 0 feed returns true; hunger == 0.0 returns false.
+        let make_housed_profile = |hunger: f64| {
+            let mut p = base_profile();
+            p.ranching
+                .enclosures
+                .get_mut("test:Meadow")
+                .unwrap()
+                .animals = vec![RanchingAnimalSlot {
+                animal_id: "test:Bee".into(),
+                variant_id: None,
+                count: 1,
+            }];
+            p.ranching.snapshot = Some(RanchingSnapshot {
+                lands: BTreeMap::from([(
+                    "test:Meadow".into(),
+                    RanchingLandSnapshot {
+                        enclosure_id: "test:Hive".into(),
+                        maintenance: 1.0,
+                        custom_ticks: None,
+                        animals: vec![RanchingAnimalSnapshot {
+                            animal_id: "test:Bee".into(),
+                            hunger,
+                            lifespan_ticks: 600.0,
+                            ..Default::default()
+                        }],
+                    },
+                )]),
+                ..Default::default()
+            });
+            p
+        };
+        let fed_profile = make_housed_profile(0.5);
+        assert!(
+            engine.has_stocked_inputs(&catalog, &fed_profile, &target, &make_plan(&fed_profile)),
+            "R1-B-6: already-housed animal with hunger > 0.0 and 0 feed must advance sub-cycle windows"
+        );
+        let starving_profile = make_housed_profile(0.0);
+        assert!(
+            !engine.has_stocked_inputs(
+                &catalog,
+                &starving_profile,
+                &target,
+                &make_plan(&starving_profile)
+            ),
+            "R1-B-6: already-housed animal with hunger == 0.0 and 0 feed must report unstocked"
+        );
     }
 }

@@ -201,11 +201,29 @@ fn main() {
     let fail_fast = !args.iter().any(|a| a == "--no-fail-fast");
 
     let t0 = Instant::now();
-    let install = mi2_pck::steam::detect_melvor_install(None)
-        .expect("Local Melvor Idle 2 Steam install required for guide_fuzz");
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let bundle = mi2_pck::extract_game_bundle(&install, tmp.path()).expect("extract game bundle");
-    let catalog = Arc::new(mi2_data::load_catalog(&bundle).expect("load catalog"));
+    let catalog = if let Some(base_path) = std::env::var_os("MI2_BASE_JSON")
+        && std::path::Path::new(&base_path).is_file()
+    {
+        let path = std::path::PathBuf::from(base_path);
+        let json = std::fs::read_to_string(&path).expect("read MI2_BASE_JSON");
+        let po = path
+            .parent()
+            .map(|d| d.join("en_GB.po"))
+            .filter(|p| p.is_file())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        Arc::new(
+            mi2_data::load_catalog_from_str(&json, &po, Default::default())
+                .expect("load catalog from MI2_BASE_JSON"),
+        )
+    } else {
+        let install = mi2_pck::steam::detect_melvor_install(None)
+            .expect("Local Melvor Idle 2 Steam install or MI2_BASE_JSON required for guide_fuzz");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bundle =
+            mi2_pck::extract_game_bundle(&install, tmp.path()).expect("extract game bundle");
+        Arc::new(mi2_data::load_catalog(&bundle).expect("load catalog"))
+    };
     let base_save = save_path.as_deref().map(|p| {
         mi2_save::import_save_file(std::path::Path::new(p), &catalog)
             .expect("import --save")

@@ -1095,7 +1095,7 @@ fn populate_bracket(
     // Bound only the speculative cache work. A partial fight/clear cannot be
     // replayed as a completed encounter. Fall back to the actual finite trial.
     let max_probe_hours = if is_dungeon { 4.0 } else { 1.0 };
-    let budget = (cfg.max_duration_hours.max(0.01).min(max_probe_hours)
+    let budget = (super::sanitize_max_duration_hours(cfg.max_duration_hours).min(max_probe_hours)
         * crate::stats::TICKS_PER_SECOND
         * 3600.)
         .round() as u64;
@@ -1673,6 +1673,26 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
     if let Some(farm_loadout) = profile.skill_loadouts.get("MelvorBase:Farming") {
         1u8.hash(&mut h);
         hash_skill_loadout_fields(farm_loadout, &mut h);
+        let is_farming_consumable_active = |c: &ConsumableSlotConfig| -> bool {
+            if !c.enabled || c.quantity_override == Some(0) {
+                return false;
+            }
+            if c.depletion_mode == DepletionMode::Deplete {
+                let stock = c
+                    .quantity_override
+                    .unwrap_or_else(|| profile.owned_pool.consumable_quantity(&c.item_id));
+                stock > 0
+            } else {
+                true
+            }
+        };
+        if let Some(pot) = &farm_loadout.potion {
+            is_farming_consumable_active(pot).hash(&mut h);
+        }
+        for (slot_id, extra) in &farm_loadout.extra_consumables {
+            slot_id.hash(&mut h);
+            is_farming_consumable_active(extra).hash(&mut h);
+        }
     } else {
         0u8.hash(&mut h);
     }

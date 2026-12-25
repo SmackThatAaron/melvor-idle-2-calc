@@ -11,6 +11,9 @@ use mi2_sim::runner::{SimJobToken, SimRunner};
 use mi2_sim::skills::standard_xp_for_level;
 use serde_json::json;
 use std::sync::Arc;
+#[path = "support/real_catalog.rs"]
+mod real_catalog;
+
 const SMITHING: &str = "MelvorBase:Smithing";
 const CRAFTING: &str = "MelvorBase:Crafting";
 const SHOP: &str = "test:Scope";
@@ -327,10 +330,9 @@ fn optional_shop_materials_respect_cost_and_exclusions() {
 #[test]
 #[ignore = "local installed game catalog, no personal save"]
 fn installed_mill_and_super_potions_require_actual_purchases() {
-    let install = mi2_pck::steam::detect_melvor_install(None).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let bundle = mi2_pck::extract_game_bundle(&install, tmp.path()).unwrap();
-    let catalog = mi2_data::load_catalog(&bundle).unwrap();
+    let catalog = real_catalog::real_catalog()
+        .expect("installed game or MI2_BASE_JSON")
+        .clone();
     let mut profile = PlayerProfile::default();
     for id in catalog.skills.keys() {
         profile.set_skill_level(id, 99);

@@ -46,6 +46,14 @@ const GOLD: &str = "MelvorBase:GoldPieces";
 const COMBAT: &str = "MelvorBase:Combat";
 const SLAYER: &str = "MelvorBase:Slayer";
 
+fn canonical_currency_id(id: &str) -> String {
+    if crate::chain::is_gp_currency(id) {
+        GOLD.to_string()
+    } else {
+        id.to_string()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PassiveLane {
     Farming,
@@ -817,18 +825,16 @@ pub fn build_activity_matrix_for_skills(
 
     let mut starting_currencies = BTreeMap::new();
     for (id, &qty) in &profile.owned_pool.currencies {
-        let canonical = if id == "MelvorBase:GP" {
-            GOLD
-        } else {
-            id.as_str()
-        };
         *starting_currencies
-            .entry(canonical.to_string())
+            .entry(canonical_currency_id(id))
             .or_default() += qty.max(0) as f64;
     }
 
     let mut item_sell_prices_gp = BTreeMap::new();
     for id in catalog.items.keys() {
+        if profile.locked_bank_items.contains(id) || profile.keep_items.contains(id) {
+            continue;
+        }
         let gp = item_sell_price_gp(catalog, id);
         if gp > 0.0 {
             item_sell_prices_gp.insert(id.clone(), gp);
@@ -1059,12 +1065,16 @@ pub fn build_activity_matrix_for_skills(
             let mut currency_net_per_unit: BTreeMap<String, f64> = BTreeMap::new();
             for (cid, qty) in out.currency_gained {
                 if qty > 0 {
-                    *currency_net_per_unit.entry(cid).or_default() += qty as f64 / h;
+                    *currency_net_per_unit
+                        .entry(canonical_currency_id(&cid))
+                        .or_default() += qty as f64 / h;
                 }
             }
             for (cid, qty) in out.currency_spent {
                 if qty > 0 {
-                    *currency_net_per_unit.entry(cid).or_default() -= qty as f64 / h;
+                    *currency_net_per_unit
+                        .entry(canonical_currency_id(&cid))
+                        .or_default() -= qty as f64 / h;
                 }
             }
             if xp_per_unit.is_empty()
@@ -1184,7 +1194,9 @@ pub fn build_activity_matrix_for_skills(
                 let mut currency_net_per_unit: BTreeMap<String, f64> = BTreeMap::new();
                 for (cid, qty) in trial.currencies_consumed {
                     if qty > 0 {
-                        *currency_net_per_unit.entry(cid).or_default() -= qty as f64 / denom;
+                        *currency_net_per_unit
+                            .entry(canonical_currency_id(&cid))
+                            .or_default() -= qty as f64 / denom;
                     }
                 }
                 if xp_per_unit.is_empty() && outputs_per_unit.is_empty() {
@@ -2972,7 +2984,9 @@ fn probe_combat_columns(
                     let mut currency_net_per_unit: BTreeMap<String, f64> = BTreeMap::new();
                     for (c, q) in out.currency_looted {
                         if q > 0 {
-                            *currency_net_per_unit.entry(c).or_default() += q as f64 / h;
+                            *currency_net_per_unit
+                                .entry(canonical_currency_id(&c))
+                                .or_default() += q as f64 / h;
                         }
                     }
                     if out.prayer_points_consumed > 0 {
@@ -2986,7 +3000,7 @@ fn probe_combat_columns(
                         && !master.reward_currency.is_empty()
                     {
                         *currency_net_per_unit
-                            .entry(master.reward_currency.clone())
+                            .entry(canonical_currency_id(&master.reward_currency))
                             .or_default() -= fees as f64 / h;
                     }
                     Some(ActivityColumn {
@@ -3061,7 +3075,9 @@ fn probe_combat_columns(
                     let mut currency_net_per_unit: BTreeMap<String, f64> = BTreeMap::new();
                     for (c, q) in out.currency_looted {
                         if q > 0 {
-                            *currency_net_per_unit.entry(c).or_default() += q as f64 / h;
+                            *currency_net_per_unit
+                                .entry(canonical_currency_id(&c))
+                                .or_default() += q as f64 / h;
                         }
                     }
                     if out.prayer_points_consumed > 0 {
@@ -3137,14 +3153,14 @@ fn build_instant_columns(catalog: &GameCatalog, profile: &PlayerProfile) -> Vec<
         for cur in &shop.provides.currencies {
             if cur.quantity > 0 {
                 *currency_net_per_unit
-                    .entry(cur.currency_id.clone())
+                    .entry(canonical_currency_id(&cur.currency_id))
                     .or_default() += cur.quantity as f64;
             }
         }
         for cur in &shop.costs.currencies {
             if cur.quantity > 0 {
                 *currency_net_per_unit
-                    .entry(cur.currency_id.clone())
+                    .entry(canonical_currency_id(&cur.currency_id))
                     .or_default() -= cur.quantity as f64;
             }
         }
@@ -3271,7 +3287,7 @@ fn build_instant_columns(catalog: &GameCatalog, profile: &PlayerProfile) -> Vec<
         for cur in &upg.costs.currencies {
             if cur.quantity > 0 {
                 *currency_net_per_unit
-                    .entry(cur.currency_id.clone())
+                    .entry(canonical_currency_id(&cur.currency_id))
                     .or_default() -= cur.quantity as f64;
             }
         }

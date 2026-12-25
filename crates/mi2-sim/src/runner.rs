@@ -5656,6 +5656,7 @@ impl SimRunner {
             )
         });
         let bank_independent = no_bank_loadouts_unchanged
+            && plan.nodes.len() == 1
             && !use_schedule
             && matches!(req.mode, CalcMode::SteadyState)
             && !req.use_bank_for_submaterials

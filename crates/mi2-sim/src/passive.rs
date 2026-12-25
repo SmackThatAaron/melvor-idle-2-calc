@@ -510,6 +510,19 @@ fn passive_active_hours_at(
     }
 }
 
+fn sanitize_lag_hours(manual_lag_hours: f64) -> f64 {
+    if manual_lag_hours.is_finite() {
+        manual_lag_hours.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_duration_cap(cap: f64) -> f64 {
+    if cap.is_finite() { cap.max(0.0) } else { 0.0 }
+}
+
 /// Returns the earliest check-in timestamp `>= ready_hours` under `schedule` (or `ready_hours + manual_lag_hours`
 /// in `Continuous` mode).
 fn next_checkin_at_or_after(
@@ -521,11 +534,12 @@ fn next_checkin_at_or_after(
         return f64::INFINITY;
     }
     let ready = ready_hours.max(0.0);
+    let lag = sanitize_lag_hours(manual_lag_hours);
     match schedule {
-        AfkSchedule::Continuous => ready + manual_lag_hours.max(0.0),
+        AfkSchedule::Continuous => ready + lag,
         AfkSchedule::SingleWindow { hours, .. } => {
             if !hours.is_finite() || *hours <= 0.0 {
-                return ready + manual_lag_hours.max(0.0);
+                return ready + lag;
             }
             if ready <= TIME_EPS {
                 return 0.0;
@@ -540,7 +554,7 @@ fn next_checkin_at_or_after(
                 .filter(|b| b.is_finite() && *b > 0.0)
                 .sum();
             if cycle <= 0.0 {
-                return ready + manual_lag_hours.max(0.0);
+                return ready + lag;
             }
             if ready <= TIME_EPS {
                 return 0.0;
@@ -608,7 +622,7 @@ fn advance_passive_timer(
     schedule: &AfkSchedule,
     offline_cap: Option<f64>,
 ) -> f64 {
-    if duration_hours <= 0.0 {
+    if !start_hours.is_finite() || !duration_hours.is_finite() || duration_hours <= 0.0 {
         return start_hours;
     }
     let Some(cap) = offline_cap.filter(|c| c.is_finite() && *c > 0.0) else {
@@ -1254,18 +1268,19 @@ fn estimate_farming_demand_hours_memo(
     if slots.is_empty() {
         return f64::INFINITY;
     }
-    if let Some(cap) = demand.duration_hours_cap
-        && (demand.target_quantity == 0 || cap <= 0.0)
-    {
-        return cap.max(0.0);
+    if let Some(cap) = demand.duration_hours_cap {
+        let cap = sanitize_duration_cap(cap);
+        if demand.target_quantity == 0 || cap <= 0.0 {
+            return cap;
+        }
     }
     if demand.target_quantity == 0 {
-        return demand.duration_hours_cap.map(|c| c.max(0.0)).unwrap_or(0.0);
+        return 0.0;
     }
     if recipe.bonuses_when_grown.is_some() {
         return demand
             .duration_hours_cap
-            .map(|c| c.max(0.0))
+            .map(sanitize_duration_cap)
             .unwrap_or(f64::INFINITY);
     }
 
@@ -1275,7 +1290,7 @@ fn estimate_farming_demand_hours_memo(
         .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Farming"));
     strip_zero_stock_passive_consumables(catalog, profile, &mut loadout, None);
     let offline_cap = effective_offline_cap_hours(schedule, profile);
-    let lag = profile.farming.manual_checkin_lag_hours;
+    let lag = sanitize_lag_hours(profile.farming.manual_checkin_lag_hours);
 
     struct EstPlot {
         detail: PassiveSlotDetail,
@@ -1405,7 +1420,7 @@ fn estimate_farming_demand_hours_memo(
         if ev_t > MAX_PASSIVE_WALL_HOURS {
             return demand
                 .duration_hours_cap
-                .map(|c| c.max(0.0))
+                .map(sanitize_duration_cap)
                 .unwrap_or(f64::INFINITY);
         }
         steps += 1;
@@ -1459,12 +1474,12 @@ fn estimate_farming_demand_hours_memo(
     if produced + TIME_EPS < target {
         return demand
             .duration_hours_cap
-            .map(|c| c.max(0.0))
+            .map(sanitize_duration_cap)
             .unwrap_or(f64::INFINITY);
     }
 
     match demand.duration_hours_cap {
-        Some(cap) => last_t.min(cap.max(0.0)),
+        Some(cap) => last_t.min(sanitize_duration_cap(cap)),
         None => last_t,
     }
 }
@@ -1570,10 +1585,11 @@ fn estimate_grain_mill_demand_hours(
     displaced_farming_plots: &BTreeSet<String>,
     displaced_ranching_lands: &BTreeSet<String>,
 ) -> f64 {
-    if let Some(cap) = demand.duration_hours_cap
-        && demand.target_quantity == 0
-    {
-        return cap.max(0.0);
+    if let Some(cap) = demand.duration_hours_cap {
+        let cap = sanitize_duration_cap(cap);
+        if demand.target_quantity == 0 || cap <= 0.0 {
+            return cap;
+        }
     }
     if demand.target_quantity == 0 {
         return 0.0;
@@ -1597,7 +1613,7 @@ fn estimate_grain_mill_demand_hours(
         .ceil()
         .max(1.0) as u64;
     let offline_cap = effective_offline_cap_hours(schedule, profile);
-    let lag = profile.farming.manual_checkin_lag_hours;
+    let lag = sanitize_lag_hours(profile.farming.manual_checkin_lag_hours);
 
     // Max crafts per full hopper limited by `GrainMillInventory` max stack
     let crafts_per_batch = gm
@@ -1637,7 +1653,10 @@ fn estimate_grain_mill_demand_hours(
             && (schedule.is_continuous()
                 || (offline_cap.is_none() && (next_t - t - gm.interval_hours).abs() <= TIME_EPS));
         if can_fast_forward && rem > 1 && hopper_crafts > 1 && steps < MAX_PASSIVE_EVENTS {
-            let cap_t = demand.duration_hours_cap.unwrap_or(f64::INFINITY);
+            let cap_t = demand
+                .duration_hours_cap
+                .map(sanitize_duration_cap)
+                .unwrap_or(f64::INFINITY);
             let limit_t = next_checkin.min(cap_t);
             let time_k = if limit_t.is_finite() {
                 ((limit_t - TIME_EPS - t) / gm.interval_hours)
@@ -1672,7 +1691,7 @@ fn estimate_grain_mill_demand_hours(
         }
     }
     match demand.duration_hours_cap {
-        Some(cap) => t.min(cap.max(0.0)),
+        Some(cap) => t.min(sanitize_duration_cap(cap)),
         None => t,
     }
 }
@@ -1691,6 +1710,7 @@ struct ComputedRanchingVariantStats {
     doubling_chance: f64,
     flat_happiness: f64,
     products_base: Vec<(String, f64)>,
+    eats_costs: Vec<(String, u64)>,
     purchase_item_costs: Vec<(String, u64)>,
     purchase_currency_costs: Vec<(String, u64)>,
     xp_to_add: f64,
@@ -1808,6 +1828,30 @@ fn compute_ranching_variant_stats(
         })
         .collect();
 
+    let eats_costs = animal
+        .eats
+        .iter()
+        .filter(|food| food.quantity > 0)
+        .map(|food| {
+            let item_ctx = ctx.clone().with_item(&food.item_id);
+            let [flat_eats, pct_eats] = component_values(
+                catalog,
+                profile,
+                loadout,
+                &item_ctx,
+                "MelvorBase:RanchingAction",
+                ["FlatEatsQuantity", "PercentEatsQuantity"],
+            );
+            let raw = (food.quantity as f64 + flat_eats) * (1.0 + pct_eats);
+            let qty = if raw.is_finite() {
+                raw.trunc().max(1.0) as u64
+            } else {
+                food.quantity.max(1) as u64
+            };
+            (food.item_id.clone(), qty)
+        })
+        .collect();
+
     let pct_ing = stats.component_value("MelvorBase:RanchingAction", "PercentIngredientCost");
     let purchase_item_costs = animal
         .purchase_costs
@@ -1843,6 +1887,7 @@ fn compute_ranching_variant_stats(
         doubling_chance: stats.component_value("MelvorBase:RanchingAction", "DoublingChance"),
         flat_happiness: stats.component_value("MelvorBase:RanchingAction", "FlatHappiness"),
         products_base,
+        eats_costs,
         purchase_item_costs,
         purchase_currency_costs,
         xp_to_add: stats
@@ -2104,10 +2149,11 @@ fn estimate_ranching_demand_hours(
     if slots.is_empty() {
         return f64::INFINITY;
     }
-    if let Some(cap) = demand.duration_hours_cap
-        && demand.target_quantity == 0
-    {
-        return cap.max(0.0);
+    if let Some(cap) = demand.duration_hours_cap {
+        let cap = sanitize_duration_cap(cap);
+        if demand.target_quantity == 0 || cap <= 0.0 {
+            return cap;
+        }
     }
     if demand.target_quantity == 0 {
         return 0.0;
@@ -2133,7 +2179,7 @@ fn estimate_ranching_demand_hours(
     }
     let est = (demand.target_quantity as f64) / total_rate;
     match demand.duration_hours_cap {
-        Some(cap) => est.min(cap.max(0.0)),
+        Some(cap) => est.min(sanitize_duration_cap(cap)),
         None => est,
     }
 }
@@ -3050,9 +3096,9 @@ fn partition_slots(
                 let cur_t = if cur_cands.is_empty() {
                     f64::INFINITY
                 } else if let Some(cap) = demand.duration_hours_cap
-                    && demand.target_quantity == 0
+                    && (demand.target_quantity == 0 || sanitize_duration_cap(cap) <= 0.0)
                 {
-                    cap.max(0.0)
+                    sanitize_duration_cap(cap)
                 } else if demand.target_quantity == 0 {
                     0.0
                 } else {
@@ -3078,7 +3124,7 @@ fn partition_slots(
                     } else {
                         let est = (demand.target_quantity as f64) / total_rate;
                         match demand.duration_hours_cap {
-                            Some(cap) => est.min(cap.max(0.0)),
+                            Some(cap) => est.min(sanitize_duration_cap(cap)),
                             None => est,
                         }
                     }
@@ -3758,7 +3804,7 @@ fn simulate_passive_trial_inner(
                 alloc
                     .demand
                     .duration_hours_cap
-                    .map_or(remaining, |cap| cap.min(remaining)),
+                    .map_or(remaining, |cap| sanitize_duration_cap(cap).min(remaining)),
             );
             &clipped
         } else {
@@ -3977,89 +4023,226 @@ pub fn passive_rate_horizon(
 
 // ==================== Passive Toolbelt / Potion Consumable Tracker ====================
 
-/// Strips any disabled, `quantity_override == Some(0)`, or zero-stock `Deplete` potion,
+/// Evaluates passive `potion`, `extra_consumables`, and bare `toolbelt` slots per-slot:
+/// - Strips disabled, `quantity_override == Some(0)`, or zero-stock consuming `Deplete` entries
+///   from their own slots without blindly deleting unrelated `loadout.equipment` or `loadout.ammo`
+///   slots (protecting dual Equipment+Toolbelt items such as `MelvorBase:FarmersScythe`), while
+///   still stripping matched consuming equipment slots (such as `FarmLantern`).
+/// - Prevents a stripped `potion` from shadowing an enabled `extra_consumables` entry sharing the
+///   same `item_id`.
+/// - Keeps non-consuming `extra_consumables` behavior identical between estimators/Grain Mill and
+///   Farming/Ranching simulations.
+/// - Returns deduplicated active consuming toolbelt/potion tracker entries.
+fn prepare_passive_loadout_consumables(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &mut SkillLoadout,
+    stock_override: Option<&BTreeMap<String, u64>>,
+    check_slot_unlocks: bool,
+) -> Vec<PassiveConsumableEntry> {
+    let stock_of = |item_id: &str, qty_override: Option<u64>| -> u64 {
+        qty_override.unwrap_or_else(|| {
+            stock_override.map_or_else(
+                || profile.owned_pool.consumable_quantity(item_id),
+                |map| map.get(item_id).copied().unwrap_or(0),
+            )
+        })
+    };
+
+    let mut entries: Vec<PassiveConsumableEntry> = Vec::new();
+    let mut seen_entries: BTreeSet<String> = BTreeSet::new();
+    let mut active_backed_items: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Evaluate `loadout.potion`
+    let mut stripped_potion_item: Option<String> = None;
+    if let Some(pot) = loadout.potion.clone() {
+        let tb = catalog
+            .items
+            .get(&pot.item_id)
+            .and_then(|item| item.capabilities.toolbelt.as_ref());
+        let is_consuming = tb.is_some_and(|t| !t.consumes_on.is_empty());
+        let stock = stock_of(&pot.item_id, pot.quantity_override);
+        let strip = !pot.enabled
+            || pot.quantity_override == Some(0)
+            || (is_consuming && pot.depletion_mode == DepletionMode::Deplete && stock == 0);
+
+        if strip {
+            loadout.potion = None;
+            stripped_potion_item = Some(pot.item_id);
+        } else {
+            active_backed_items.insert(pot.item_id.clone());
+            // Matching-toolbelt-slot unlock check (mirroring `stats.rs` potion slot unlock logic)
+            let potion_slot_unlocked = !check_slot_unlocks
+                || tb.is_some_and(|tb| {
+                    let matching_slots: Vec<&mi2_data::ToolbeltSlot> = catalog
+                        .toolbelt_slots
+                        .iter()
+                        .filter(|(slot_id, slot_def)| {
+                            *slot_id == &tb.fits_in_slot || slot_def.fits_type == tb.fits_in_slot
+                        })
+                        .map(|(_, slot_def)| slot_def)
+                        .collect();
+                    matching_slots.is_empty()
+                        || matching_slots.iter().any(|slot_def| {
+                            slot_def.unlock_requirements.is_empty()
+                                || evaluate_requirements(
+                                    &slot_def.unlock_requirements,
+                                    profile,
+                                    catalog,
+                                )
+                                .is_unlocked()
+                        })
+                });
+            if potion_slot_unlocked
+                && is_consuming
+                && let Some(tb) = tb
+                && seen_entries.insert(pot.item_id.clone())
+            {
+                entries.push(PassiveConsumableEntry {
+                    item_id: pot.item_id.clone(),
+                    depletion_mode: pot.depletion_mode,
+                    remaining: (pot.depletion_mode == DepletionMode::Deplete).then_some(stock),
+                    has_qty_override: pot.quantity_override.is_some(),
+                    preservation_chance: 0.0,
+                    consumes_on: tb.consumes_on.clone(),
+                });
+            }
+        }
+    }
+
+    // 2. Evaluate `loadout.extra_consumables` per-slot
+    let mut stripped_extra_toolbelt: Vec<(String, String)> = Vec::new();
+    let extra_snapshot: Vec<(String, mi2_data::profile::ConsumableSlotConfig)> = loadout
+        .extra_consumables
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (slot_id, extra) in extra_snapshot {
+        let is_eq_slot = loadout
+            .equipment
+            .get(&slot_id)
+            .is_some_and(|eq_id| eq_id == &extra.item_id);
+        let item = catalog.items.get(&extra.item_id);
+        let eq_cap = item.and_then(|it| it.capabilities.equipment.as_ref());
+        let tb_cap = item.and_then(|it| it.capabilities.toolbelt.as_ref());
+        let is_consuming = if is_eq_slot {
+            eq_cap.is_some_and(|eq| !eq.consumes_on.is_empty())
+        } else {
+            tb_cap.is_some_and(|tb| !tb.consumes_on.is_empty())
+        };
+        let stock = stock_of(&extra.item_id, extra.quantity_override);
+        let strip = !extra.enabled
+            || extra.quantity_override == Some(0)
+            || (is_consuming && extra.depletion_mode == DepletionMode::Deplete && stock == 0);
+
+        if strip {
+            loadout.extra_consumables.remove(&slot_id);
+            if is_eq_slot {
+                loadout.equipment.remove(&slot_id);
+            } else {
+                stripped_extra_toolbelt.push((slot_id, extra.item_id));
+            }
+        } else {
+            active_backed_items.insert(extra.item_id.clone());
+            let slot_unlocked = !check_slot_unlocks
+                || catalog.toolbelt_slots.get(&slot_id).is_none_or(|slot_def| {
+                    slot_def.unlock_requirements.is_empty()
+                        || evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
+                            .is_unlocked()
+                });
+            if !is_eq_slot
+                && slot_unlocked
+                && is_consuming
+                && let Some(tb) = tb_cap
+                && seen_entries.insert(extra.item_id.clone())
+            {
+                entries.push(PassiveConsumableEntry {
+                    item_id: extra.item_id.clone(),
+                    depletion_mode: extra.depletion_mode,
+                    remaining: (extra.depletion_mode == DepletionMode::Deplete).then_some(stock),
+                    has_qty_override: extra.quantity_override.is_some(),
+                    preservation_chance: 0.0,
+                    consumes_on: tb.consumes_on.clone(),
+                });
+            }
+        }
+    }
+
+    if let Some(pot_id) = stripped_potion_item
+        && !active_backed_items.contains(&pot_id)
+    {
+        loadout.toolbelt.retain(|_, v| v != &pot_id);
+    }
+    for (slot_id, item_id) in stripped_extra_toolbelt {
+        if !active_backed_items.contains(&item_id) {
+            if loadout
+                .toolbelt
+                .get(&slot_id)
+                .is_some_and(|tb_id| tb_id == &item_id)
+            {
+                loadout.toolbelt.remove(&slot_id);
+            } else {
+                loadout.toolbelt.retain(|_, v| v != &item_id);
+            }
+        }
+    }
+
+    // 3. Evaluate bare `loadout.toolbelt` slots not backed by an active potion or `extra_consumables`
+    let mut toolbelt_to_remove: Vec<String> = Vec::new();
+    for (slot_id, item_id) in &loadout.toolbelt {
+        if active_backed_items.contains(item_id) {
+            continue;
+        }
+        let Some(tb) = catalog
+            .items
+            .get(item_id)
+            .and_then(|item| item.capabilities.toolbelt.as_ref())
+        else {
+            continue;
+        };
+        if tb.consumes_on.is_empty() {
+            continue;
+        }
+        let stock = stock_of(item_id, None);
+        if stock == 0 {
+            toolbelt_to_remove.push(slot_id.clone());
+            continue;
+        }
+        let slot_unlocked = !check_slot_unlocks
+            || catalog.toolbelt_slots.get(slot_id).is_none_or(|slot_def| {
+                slot_def.unlock_requirements.is_empty()
+                    || evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
+                        .is_unlocked()
+            });
+        if slot_unlocked && seen_entries.insert(item_id.clone()) {
+            entries.push(PassiveConsumableEntry {
+                item_id: item_id.clone(),
+                depletion_mode: DepletionMode::Deplete,
+                remaining: Some(stock),
+                has_qty_override: false,
+                preservation_chance: 0.0,
+                consumes_on: tb.consumes_on.clone(),
+            });
+        }
+    }
+    for slot_id in toolbelt_to_remove {
+        loadout.toolbelt.remove(&slot_id);
+    }
+
+    entries
+}
+
+/// Strips any disabled, `quantity_override == Some(0)`, or zero-stock `Deplete` consuming potion,
 /// `extra_consumables` entry, or bare consuming `toolbelt` slot (`!tb.consumes_on.is_empty()`)
-/// from `loadout`. Preserves `Infinite`/`SelfSustain`, non-consuming toolbelt items, and
-/// positive-stock consumables.
+/// from `loadout`. Preserves `Infinite`/`SelfSustain`, non-consuming items, dual-capability
+/// equipment slots, and positive-stock consumables.
 fn strip_zero_stock_passive_consumables(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     loadout: &mut SkillLoadout,
     stock_override: Option<&BTreeMap<String, u64>>,
 ) {
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut depleted: BTreeSet<String> = BTreeSet::new();
-
-    let mut inspect = |item_id: &str,
-                       mode: DepletionMode,
-                       qty_override: Option<u64>,
-                       enabled: bool,
-                       require_consuming: bool| {
-        if !seen.insert(item_id.to_string()) {
-            return;
-        }
-        if !enabled || qty_override == Some(0) {
-            depleted.insert(item_id.to_string());
-            return;
-        }
-        if require_consuming {
-            let is_consuming = catalog
-                .items
-                .get(item_id)
-                .and_then(|item| item.capabilities.toolbelt.as_ref())
-                .is_some_and(|tb| !tb.consumes_on.is_empty());
-            if !is_consuming {
-                return;
-            }
-        }
-        if mode == DepletionMode::Deplete {
-            let stock = qty_override.unwrap_or_else(|| {
-                stock_override.map_or_else(
-                    || profile.owned_pool.consumable_quantity(item_id),
-                    |map| map.get(item_id).copied().unwrap_or(0),
-                )
-            });
-            if stock == 0 {
-                depleted.insert(item_id.to_string());
-            }
-        }
-    };
-
-    if let Some(pot) = &loadout.potion {
-        inspect(
-            &pot.item_id,
-            pot.depletion_mode,
-            pot.quantity_override,
-            pot.enabled,
-            false,
-        );
-    }
-    for extra in loadout.extra_consumables.values() {
-        inspect(
-            &extra.item_id,
-            extra.depletion_mode,
-            extra.quantity_override,
-            extra.enabled,
-            false,
-        );
-    }
-    for (slot_id, item_id) in &loadout.toolbelt {
-        let extra_cfg = loadout.extra_consumables.get(slot_id).or_else(|| {
-            loadout
-                .extra_consumables
-                .values()
-                .find(|c| c.item_id == *item_id)
-        });
-        let (mode, qty_override, enabled, require_consuming) = extra_cfg
-            .map_or((DepletionMode::Deplete, None, true, true), |c| {
-                (c.depletion_mode, c.quantity_override, c.enabled, false)
-            });
-        inspect(item_id, mode, qty_override, enabled, require_consuming);
-    }
-
-    if !depleted.is_empty() {
-        PassiveConsumableTracker::strip_items(loadout, &depleted);
-    }
+    let _ = prepare_passive_loadout_consumables(catalog, profile, loadout, stock_override, false);
 }
 
 struct PassiveConsumableEntry {
@@ -4130,123 +4313,13 @@ impl PassiveConsumableTracker {
         shared_consumable_stocks: &BTreeMap<String, u64>,
     ) -> Self {
         let mut working_loadout = base_loadout.clone();
-        let mut entries: Vec<PassiveConsumableEntry> = Vec::new();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut depleted_now: BTreeSet<String> = BTreeSet::new();
-
-        let mut inspect_item =
-            |item_id: &str, mode: DepletionMode, qty_override: Option<u64>, enabled: bool| {
-                if !seen.insert(item_id.to_string()) {
-                    return;
-                }
-                if !enabled || qty_override == Some(0) {
-                    depleted_now.insert(item_id.to_string());
-                    return;
-                }
-                let Some(item) = catalog.items.get(item_id) else {
-                    return;
-                };
-                let Some(tb) = &item.capabilities.toolbelt else {
-                    return;
-                };
-                if tb.consumes_on.is_empty() {
-                    return;
-                }
-                let remaining = if mode == DepletionMode::Deplete {
-                    let stock = qty_override.unwrap_or_else(|| {
-                        shared_consumable_stocks.get(item_id).copied().unwrap_or(0)
-                    });
-                    if stock == 0 {
-                        depleted_now.insert(item_id.to_string());
-                        return;
-                    }
-                    Some(stock)
-                } else {
-                    None
-                };
-                entries.push(PassiveConsumableEntry {
-                    item_id: item_id.to_string(),
-                    depletion_mode: mode,
-                    remaining,
-                    has_qty_override: qty_override.is_some(),
-                    preservation_chance: 0.0,
-                    consumes_on: tb.consumes_on.clone(),
-                });
-            };
-
-        if let Some(pot) = &base_loadout.potion {
-            // Matching-toolbelt-slot unlock check (mirroring `stats.rs` potion slot unlock logic)
-            let potion_slot_unlocked = catalog
-                .items
-                .get(&pot.item_id)
-                .and_then(|it| it.capabilities.toolbelt.as_ref())
-                .is_some_and(|tb| {
-                    let matching_slots: Vec<&mi2_data::ToolbeltSlot> = catalog
-                        .toolbelt_slots
-                        .iter()
-                        .filter(|(slot_id, slot_def)| {
-                            *slot_id == &tb.fits_in_slot || slot_def.fits_type == tb.fits_in_slot
-                        })
-                        .map(|(_, slot_def)| slot_def)
-                        .collect();
-                    matching_slots.is_empty()
-                        || matching_slots.iter().any(|slot_def| {
-                            slot_def.unlock_requirements.is_empty()
-                                || evaluate_requirements(
-                                    &slot_def.unlock_requirements,
-                                    profile,
-                                    catalog,
-                                )
-                                .is_unlocked()
-                        })
-                });
-            if potion_slot_unlocked {
-                inspect_item(
-                    &pot.item_id,
-                    pot.depletion_mode,
-                    pot.quantity_override,
-                    pot.enabled,
-                );
-            }
-        }
-        for (slot_id, extra) in &base_loadout.extra_consumables {
-            if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id)
-                && !slot_def.unlock_requirements.is_empty()
-                && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
-                    .is_unlocked()
-            {
-                continue;
-            }
-            inspect_item(
-                &extra.item_id,
-                extra.depletion_mode,
-                extra.quantity_override,
-                extra.enabled,
-            );
-        }
-        for (slot_id, item_id) in &base_loadout.toolbelt {
-            if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id)
-                && !slot_def.unlock_requirements.is_empty()
-                && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
-                    .is_unlocked()
-            {
-                continue;
-            }
-            let extra_cfg = base_loadout.extra_consumables.get(slot_id).or_else(|| {
-                base_loadout
-                    .extra_consumables
-                    .values()
-                    .find(|c| c.item_id == *item_id)
-            });
-            let (mode, qty_ov, enabled) = extra_cfg
-                .map(|c| (c.depletion_mode, c.quantity_override, c.enabled))
-                .unwrap_or((DepletionMode::Deplete, None, true));
-            inspect_item(item_id, mode, qty_ov, enabled);
-        }
-
-        if !depleted_now.is_empty() {
-            Self::strip_items(&mut working_loadout, &depleted_now);
-        }
+        let entries = prepare_passive_loadout_consumables(
+            catalog,
+            profile,
+            &mut working_loadout,
+            Some(shared_consumable_stocks),
+            true,
+        );
 
         let mut tracker = Self {
             skill_id: skill_id.to_string(),
@@ -4305,14 +4378,6 @@ impl PassiveConsumableTracker {
         {
             loadout.potion = None;
         }
-        if loadout
-            .ammo
-            .as_ref()
-            .is_some_and(|a| depleted.contains(&a.item_id))
-        {
-            loadout.ammo = None;
-        }
-        loadout.equipment.retain(|_, v| !depleted.contains(v));
         loadout.toolbelt.retain(|_, v| !depleted.contains(v));
         loadout
             .extra_consumables
@@ -4561,7 +4626,7 @@ fn simulate_farming_allocation(
     let demand = &alloc.demand;
     let unlimited_extras = demand.assume_infinite_inputs && !stop.banked_extras;
     let offline_cap = effective_offline_cap_hours(&plan.schedule, profile);
-    let lag = profile.farming.manual_checkin_lag_hours;
+    let lag = sanitize_lag_hours(profile.farming.manual_checkin_lag_hours);
 
     let saved_stats = |plot_id: &str, loadout: &SkillLoadout| {
         let a = &profile.farming.plot_assignments[plot_id];
@@ -4665,11 +4730,19 @@ fn simulate_farming_allocation(
 
     let horizon_end = demand
         .duration_hours_cap
-        .map(|h| start_hours + h.max(0.0))
+        .map(|h| {
+            if h.is_finite() {
+                start_hours + h.max(0.0)
+            } else {
+                start_hours
+            }
+        })
         .unwrap_or(start_hours + MAX_PASSIVE_WALL_HOURS);
     let target_qty = demand.target_quantity;
     if (target_qty == 0 && demand.duration_hours_cap.is_none() && stop.goal.is_none())
-        || demand.duration_hours_cap.is_some_and(|h| h <= 0.0)
+        || demand
+            .duration_hours_cap
+            .is_some_and(|h| !h.is_finite() || h <= 0.0)
     {
         return start_hours;
     }
@@ -5707,15 +5780,23 @@ fn simulate_grain_mill_allocation(
         &plan.displaced_ranching_lands,
     );
     let offline_cap = effective_offline_cap_hours(&plan.schedule, profile);
-    let lag = profile.farming.manual_checkin_lag_hours;
+    let lag = sanitize_lag_hours(profile.farming.manual_checkin_lag_hours);
 
     let horizon_end = demand
         .duration_hours_cap
-        .map(|h| start_hours + h.max(0.0))
+        .map(|h| {
+            if h.is_finite() {
+                start_hours + h.max(0.0)
+            } else {
+                start_hours
+            }
+        })
         .unwrap_or(start_hours + MAX_PASSIVE_WALL_HOURS);
     let target_qty = demand.target_quantity;
     if (target_qty == 0 && demand.duration_hours_cap.is_none() && stop.goal.is_none())
-        || demand.duration_hours_cap.is_some_and(|h| h <= 0.0)
+        || demand
+            .duration_hours_cap
+            .is_some_and(|h| !h.is_finite() || h <= 0.0)
     {
         return start_hours;
     }
@@ -6143,6 +6224,67 @@ impl RanchContinuation {
     }
 }
 
+pub(crate) fn ranching_has_housed_fed_animal(
+    ranching: &RanchContinuation,
+    profile: &PlayerProfile,
+    land_id: &str,
+    enclosure_id: &str,
+    animal_id: &str,
+) -> bool {
+    if let Some(pen) = ranching.lands.get(land_id) {
+        pen.species == animal_id
+            && pen.enclosure == enclosure_id
+            && pen.animals.iter().any(|a| a.hunger > 0.0)
+    } else if let Some(imported) = snapshot::matching_land(profile, land_id, enclosure_id) {
+        imported
+            .animals
+            .iter()
+            .any(|a| a.animal_id == animal_id && a.hunger > 0.0)
+    } else {
+        profile.ranching.enclosures.get(land_id).is_some_and(|e| {
+            e.enclosure_id == enclosure_id
+                && e.animals
+                    .iter()
+                    .any(|a| a.animal_id == animal_id && a.count > 0)
+        })
+    }
+}
+
+pub(crate) struct RanchingEffectiveCosts {
+    pub(crate) eats_costs: Vec<(String, u64)>,
+    pub(crate) purchase_item_costs: Vec<(String, u64)>,
+    pub(crate) purchase_currency_costs: Vec<(String, u64)>,
+}
+
+pub(crate) fn ranching_effective_costs(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    animal: &RanchingAnimal,
+    land_id: &str,
+    animal_limit: u32,
+    displaced_farming_plots: &BTreeSet<String>,
+    displaced_ranching_lands: &BTreeSet<String>,
+) -> RanchingEffectiveCosts {
+    let mut loadout = profile.loadout_for_skill("MelvorBase:Ranching");
+    strip_zero_stock_passive_consumables(catalog, profile, &mut loadout, None);
+    let stats = compute_ranching_variant_stats(
+        catalog,
+        profile,
+        &loadout,
+        animal,
+        land_id,
+        None,
+        animal_limit,
+        displaced_farming_plots,
+        displaced_ranching_lands,
+    );
+    RanchingEffectiveCosts {
+        eats_costs: stats.eats_costs,
+        purchase_item_costs: stats.purchase_item_costs,
+        purchase_currency_costs: stats.purchase_currency_costs,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ActiveAnimalSim {
     variant_id: Option<String>,
@@ -6300,14 +6442,6 @@ fn simulate_ranching_allocation(
         return start_hours;
     };
 
-    // The in-game feeding transaction uses the animal recipe's Eats after the preservation roll.
-    let food_costs: Vec<_> = animal
-        .eats
-        .iter()
-        .filter(|food| food.quantity > 0)
-        .map(|food| (food.item_id.clone(), food.quantity as u64))
-        .collect();
-
     let demand = &alloc.demand;
     // ActiveRanchingAnimal.ConsumeTreats attempts each enabled treat at
     // purchase and on the shared cooldown. A missing item loses its bonus.
@@ -6335,15 +6469,23 @@ fn simulate_ranching_allocation(
         active
     };
     let offline_cap = effective_offline_cap_hours(&plan.schedule, profile);
-    let lag = profile.ranching.manual_checkin_lag_hours;
+    let lag = sanitize_lag_hours(profile.ranching.manual_checkin_lag_hours);
 
     let horizon_end = demand
         .duration_hours_cap
-        .map(|h| start_hours + h.max(0.0))
+        .map(|h| {
+            if h.is_finite() {
+                start_hours + h.max(0.0)
+            } else {
+                start_hours
+            }
+        })
         .unwrap_or(start_hours + MAX_PASSIVE_WALL_HOURS);
     let target_qty = demand.target_quantity;
     if (target_qty == 0 && demand.duration_hours_cap.is_none() && stop.goal.is_none())
-        || demand.duration_hours_cap.is_some_and(|h| h <= 0.0)
+        || demand
+            .duration_hours_cap
+            .is_some_and(|h| !h.is_finite() || h <= 0.0)
     {
         return start_hours;
     }
@@ -7223,6 +7365,26 @@ fn simulate_ranching_allocation(
             if enclosures[e_idx].next_food_time <= next_t + TIME_EPS {
                 let animal_len = enclosures[e_idx].animals.len();
                 for a_idx in 0..animal_len {
+                    {
+                        let enc = &mut enclosures[e_idx];
+                        let a = &mut enc.animals[a_idx];
+                        let vstats = &enc.variant_stats[variant_index(a.variant_id.as_deref())];
+                        if roll_chance(rng, vstats.food_preservation_chance) {
+                            // Preserved: hunger unchanged per DLL
+                        } else if try_consume_from_stock(
+                            demand.assume_infinite_inputs,
+                            stock,
+                            &vstats.eats_costs,
+                        ) {
+                            for (item_id, qty) in &vstats.eats_costs {
+                                add_u64(&mut outcome.ingredients_consumed, item_id, *qty);
+                            }
+                            a.hunger = 1.0;
+                        } else {
+                            a.hunger = (a.hunger - 0.1).max(0.0);
+                        }
+                    }
+
                     // Per DLL `ActiveRanchingAnimal.UpdateHunger()`: `AnimalFed` (`GiantHoneycomb`)
                     // fires UNCONDITIONALLY on every food timer tick for every active animal —
                     // even grazing animals with empty `Eats` and even when food consumption fails!
@@ -7239,24 +7401,6 @@ fn simulate_ranching_allocation(
                         rng,
                     ) {
                         rebuild_ranching_stats(&mut enclosures, consumables);
-                    }
-
-                    let enc = &mut enclosures[e_idx];
-                    let a = &mut enc.animals[a_idx];
-                    let vstats = &enc.variant_stats[variant_index(a.variant_id.as_deref())];
-                    if roll_chance(rng, vstats.food_preservation_chance) {
-                        // Preserved: hunger unchanged per DLL
-                    } else if try_consume_from_stock(
-                        demand.assume_infinite_inputs,
-                        stock,
-                        &food_costs,
-                    ) {
-                        for (item_id, qty) in &food_costs {
-                            add_u64(&mut outcome.ingredients_consumed, item_id, *qty);
-                        }
-                        a.hunger = 1.0;
-                    } else {
-                        a.hunger = (a.hunger - 0.1).max(0.0);
                     }
                 }
                 let food_interval = enclosures[e_idx].enclosure_stats.food_interval_hours;
@@ -7679,7 +7823,10 @@ fn simulate_ranching_allocation(
                     return true;
                 }
                 enc.animals.iter().any(|a| a.hunger > 0.0)
-                    || (!enc.animals.is_empty() && can_afford_items(false, stock, &food_costs))
+                    || enc.animals.iter().any(|a| {
+                        let vstats = &enc.variant_stats[variant_index(a.variant_id.as_deref())];
+                        can_afford_items(false, stock, &vstats.eats_costs)
+                    })
             });
             if !any_possible_future_output {
                 outcome.warnings.push(format!(
@@ -8983,6 +9130,40 @@ mod phase_and_terminal_tests {
                 .copied()
                 .unwrap_or(0),
             120
+        );
+    }
+
+    #[test]
+    fn non_finite_lag_and_duration_timers_stay_finite() {
+        let schedules = [
+            AfkSchedule::Continuous,
+            AfkSchedule::SingleWindow {
+                hours: 8.0,
+                offline_cap_hours: Some(4.0),
+            },
+            AfkSchedule::Repeating(vec![6.0, 10.0]),
+        ];
+        for schedule in &schedules {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let t = next_checkin_at_or_after(2.5, schedule, bad);
+                assert!(
+                    t.is_finite() && t >= 2.5 - TIME_EPS,
+                    "next_checkin_at_or_after must stay finite for bad lag {bad:?} under {schedule:?}, got {t}"
+                );
+                let adv = advance_passive_timer(3.0, bad, schedule, Some(4.0));
+                assert_eq!(
+                    adv, 3.0,
+                    "advance_passive_timer must return start_hours for non-finite duration {bad:?}"
+                );
+            }
+        }
+        assert_eq!(
+            next_checkin_at_or_after(2.5, &AfkSchedule::Continuous, f64::NAN),
+            2.5
+        );
+        assert_eq!(
+            next_checkin_at_or_after(2.5, &AfkSchedule::Continuous, f64::INFINITY),
+            2.5
         );
     }
 }

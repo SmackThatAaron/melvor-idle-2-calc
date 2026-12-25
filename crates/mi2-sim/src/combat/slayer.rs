@@ -486,11 +486,10 @@ pub(crate) fn run_slayer_with_debits(
 
     let mut slayer_coins_balance = profile.owned_pool.currency(&master.reward_currency);
     let max_ticks_cap =
-        (cfg.max_duration_hours.max(0.01) * TICKS_PER_SECOND * 3600.0).round() as u64;
+        (super::sanitize_max_duration_hours(cfg.max_duration_hours) * TICKS_PER_SECOND * 3600.0)
+            .round() as u64;
     let duration_target_ticks = match &stop {
-        SlayerStopCondition::DurationHours(h) => {
-            Some(((*h).max(0.0) * TICKS_PER_SECOND * 3600.0).round() as u64)
-        }
+        SlayerStopCondition::DurationHours(h) => Some(super::duration_hours_to_ticks(*h)),
         _ => None,
     };
 
@@ -1495,7 +1494,7 @@ fn check_slayer_stop(
     }
     match stop {
         SlayerStopCondition::DurationHours(h) => {
-            let target_ticks = ((*h).max(0.0) * TICKS_PER_SECOND * 3600.0).round() as u64;
+            let target_ticks = super::duration_hours_to_ticks(*h);
             if out.elapsed_ticks >= target_ticks {
                 Some(CombatStopReason::DurationReached)
             } else {

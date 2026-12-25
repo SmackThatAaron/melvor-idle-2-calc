@@ -9,6 +9,8 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "support/real_catalog.rs"]
+mod real_catalog;
 #[path = "planner_live/reopen.rs"]
 mod reopen;
 
@@ -27,10 +29,9 @@ fn benchmark_row(label: &str, mode: &str, elapsed: Duration, result: &impl serde
 #[test]
 #[ignore = "uses a local Steam install and the latest local nonbackup save, read only"]
 fn local_planner() {
-    let install = mi2_pck::steam::detect_melvor_install(None).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let bundle = mi2_pck::extract_game_bundle(&install, tmp.path()).unwrap();
-    let catalog = mi2_data::load_catalog(&bundle).unwrap();
+    let catalog = real_catalog::real_catalog()
+        .expect("installed game or MI2_BASE_JSON")
+        .clone();
     // In a paired benchmark both binaries must see the very same save.
     // The live game can update the file between invocations.
     let benchmark = std::env::var("MI2_BENCHMARK_STDIN").ok();

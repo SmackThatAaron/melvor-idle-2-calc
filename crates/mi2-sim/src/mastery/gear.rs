@@ -354,11 +354,19 @@ pub(super) fn alternatives(
                             })
                     })
                     .max_by(|a, b| {
-                        a.stats
+                        let ha = a
                             .stats
-                            .get("MelvorBase:MagicBaseMaxHit")
-                            .partial_cmp(&b.stats.stats.get("MelvorBase:MagicBaseMaxHit"))
-                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .stats
+                            .get("MelvorBase:SpellMaxHit")
+                            .copied()
+                            .unwrap_or(0.0);
+                        let hb = b
+                            .stats
+                            .stats
+                            .get("MelvorBase:SpellMaxHit")
+                            .copied()
+                            .unwrap_or(0.0);
+                        ha.total_cmp(&hb).then_with(|| a.id.cmp(&b.id))
                     })
                 else {
                     continue;
@@ -1248,7 +1256,7 @@ mod tests {
                     element: "MelvorBase:Air".into(),
                     stats: mi2_data::CombatStatsBlock {
                         stats: std::collections::BTreeMap::from([(
-                            "MelvorBase:MagicBaseMaxHit".into(),
+                            "MelvorBase:SpellMaxHit".into(),
                             max_hit,
                         )]),
                         ..Default::default()

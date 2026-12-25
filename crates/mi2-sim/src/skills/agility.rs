@@ -1074,6 +1074,7 @@ fn complete_agility_path(
     rt.emit_trigger(
         &TriggerEvent {
             kind: "MelvorBase:AgilityCourseCompleted",
+            global_action_sub: Some(false),
             course_id: Some(&course.id),
             path_id: Some(&path.id),
             location_id: Some(&course.location),

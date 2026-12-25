@@ -5,13 +5,17 @@ use mi2_sim::runner::{SimJobToken, SimRunner};
 use mi2_sim::skills::standard_xp_for_level;
 use std::sync::Arc;
 
+#[path = "support/real_catalog.rs"]
+mod real_catalog;
+
 #[test]
 #[ignore = "requires an installed game catalog, never opens a player save"]
 fn next_step_catalog() {
-    let install = mi2_pck::steam::detect_melvor_install(None).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let bundle = mi2_pck::extract_game_bundle(&install, tmp.path()).unwrap();
-    let catalog = Arc::new(mi2_data::load_catalog(&bundle).unwrap());
+    let catalog = Arc::new(
+        real_catalog::real_catalog()
+            .expect("installed game or MI2_BASE_JSON")
+            .clone(),
+    );
     let runner = SimRunner::new(catalog.clone(), PlayerProfile::default());
     let filter = std::env::var("NEXT_CASE").unwrap_or_default();
     for (case, level) in [

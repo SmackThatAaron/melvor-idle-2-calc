@@ -1562,11 +1562,12 @@ impl ActiveConsumableMask {
                 let mode = loadout
                     .extra_consumables
                     .get(slot_id)
+                    .filter(|c| c.enabled)
                     .or_else(|| {
                         loadout
                             .extra_consumables
                             .values()
-                            .find(|c| c.item_id == *item_id)
+                            .find(|c| c.enabled && c.item_id == *item_id)
                     })
                     .map(|c| c.depletion_mode)
                     .unwrap_or(DepletionMode::Deplete);
@@ -1586,11 +1587,12 @@ impl ActiveConsumableMask {
                 let mode = loadout
                     .extra_consumables
                     .get(slot_id)
+                    .filter(|c| c.enabled)
                     .or_else(|| {
                         loadout
                             .extra_consumables
                             .values()
-                            .find(|c| c.item_id == *item_id)
+                            .find(|c| c.enabled && c.item_id == *item_id)
                     })
                     .map(|c| c.depletion_mode)
                     .unwrap_or(DepletionMode::Deplete);
@@ -2547,11 +2549,12 @@ pub fn build_fight_snapshot(
                 let mode = loadout
                     .extra_consumables
                     .get(slot_id)
+                    .filter(|c| c.enabled)
                     .or_else(|| {
                         loadout
                             .extra_consumables
                             .values()
-                            .find(|c| c.item_id == *item_id)
+                            .find(|c| c.enabled && c.item_id == *item_id)
                     })
                     .map(|c| c.depletion_mode)
                     .unwrap_or(DepletionMode::Deplete);
@@ -2620,7 +2623,7 @@ pub fn build_fight_snapshot(
             let mode = loadout
                 .extra_consumables
                 .values()
-                .find(|c| c.item_id == *item_id)
+                .find(|c| c.enabled && c.item_id == *item_id)
                 .map(|c| c.depletion_mode)
                 .unwrap_or(DepletionMode::Deplete);
             player_consumable_triggers.push(ConsumableTriggerItem {
@@ -8357,6 +8360,8 @@ fn finish_turn_and_transition(
     timer.start_with_interval(interval_ms);
 }
 
+const MAX_EFFECT_EVENT_RECURSION_DEPTH: u8 = 8;
+
 #[allow(clippy::too_many_arguments)]
 fn process_effect_events(
     catalog: &GameCatalog,
@@ -8383,6 +8388,63 @@ fn process_effect_events(
     sample: &mut EncounterSample,
     snapshot_dirty: &mut bool,
     rng: &mut Xoshiro256PlusPlus,
+) {
+    process_effect_events_with_depth(
+        catalog,
+        session,
+        snap,
+        events,
+        p_stats,
+        e_stats,
+        enemy_hp,
+        player_ward,
+        enemy_ward,
+        player_armour_broken,
+        enemy_armour_broken,
+        player_last_dmg_dealt,
+        enemy_last_dmg_dealt,
+        player_is_dying,
+        enemy_is_dying,
+        lethal_oneshot_death,
+        food_exhaustion_death,
+        player_turn,
+        player_turn_timer,
+        enemy_turn,
+        enemy_turn_timer,
+        sample,
+        snapshot_dirty,
+        rng,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_effect_events_with_depth(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    snap: &mut FightStaticSnapshot,
+    events: Vec<EffectTickEvent>,
+    p_stats: &LiveCombatantStats,
+    e_stats: &LiveCombatantStats,
+    enemy_hp: &mut i64,
+    player_ward: i64,
+    enemy_ward: i64,
+    player_armour_broken: bool,
+    enemy_armour_broken: bool,
+    player_last_dmg_dealt: i64,
+    enemy_last_dmg_dealt: i64,
+    player_is_dying: &mut bool,
+    enemy_is_dying: &mut bool,
+    lethal_oneshot_death: &mut bool,
+    food_exhaustion_death: &mut bool,
+    player_turn: &mut TurnActionState,
+    player_turn_timer: &mut CombatTickTimer,
+    enemy_turn: &mut TurnActionState,
+    enemy_turn_timer: &mut CombatTickTimer,
+    sample: &mut EncounterSample,
+    snapshot_dirty: &mut bool,
+    rng: &mut Xoshiro256PlusPlus,
+    depth: u8,
 ) {
     for ev in events {
         match ev {
@@ -8623,6 +8685,66 @@ fn process_effect_events(
                 );
                 if let Some(unbuf_side) = side_eff.unbuffer_side {
                     unbuffer_after_attack_turn(session, snap, unbuf_side, snapshot_dirty);
+                }
+                if let Some(ended_side) = side_eff.fire_turn_ended_side
+                    && depth < MAX_EFFECT_EVENT_RECURSION_DEPTH
+                {
+                    let p_roll = FormulaRollInput {
+                        min_hit: p_stats.min_hit,
+                        max_hit: p_stats.max_hit,
+                        current_hp: session.auto_eat.current_hp as i64,
+                        max_hp: p_stats.max_hitpoints,
+                        last_attack_damage_dealt: player_last_dmg_dealt,
+                    };
+                    let e_roll = FormulaRollInput {
+                        min_hit: e_stats.min_hit,
+                        max_hit: e_stats.max_hit,
+                        current_hp: *enemy_hp,
+                        max_hp: e_stats.max_hitpoints,
+                        last_attack_damage_dealt: enemy_last_dmg_dealt,
+                    };
+                    let turn_events = session
+                        .player_effects
+                        .on_turn_ended(ended_side, p_roll, e_roll, rng);
+                    process_effect_events_with_depth(
+                        catalog,
+                        session,
+                        snap,
+                        turn_events,
+                        p_stats,
+                        e_stats,
+                        enemy_hp,
+                        player_ward,
+                        enemy_ward,
+                        player_armour_broken,
+                        enemy_armour_broken,
+                        player_last_dmg_dealt,
+                        enemy_last_dmg_dealt,
+                        player_is_dying,
+                        enemy_is_dying,
+                        lethal_oneshot_death,
+                        food_exhaustion_death,
+                        player_turn,
+                        player_turn_timer,
+                        enemy_turn,
+                        enemy_turn_timer,
+                        sample,
+                        snapshot_dirty,
+                        rng,
+                        depth + 1,
+                    );
+                    if ended_side == CombatSide::Player {
+                        *snapshot_dirty |= consume_triggers_for_event(
+                            catalog,
+                            session,
+                            snap,
+                            "MelvorBase:CharacterTurnEnded",
+                            p_stats.base_max_ward,
+                            e_stats.base_max_ward,
+                            sample,
+                            rng,
+                        );
+                    }
                 }
             }
         }
@@ -10098,7 +10220,7 @@ pub fn check_stop_condition(
     match stop {
         CombatStopCondition::MasteryTasks(_) => None,
         CombatStopCondition::DurationHours(h) => {
-            let target_ticks = ((*h).max(0.0) * TICKS_PER_SECOND * 3600.0).round() as u64;
+            let target_ticks = super::duration_hours_to_ticks(*h);
             if out.elapsed_ticks >= target_ticks {
                 Some(CombatStopReason::DurationReached)
             } else {
@@ -10145,5 +10267,305 @@ pub fn invalid_outcome(target: &CombatTarget) -> CombatTrialOutcome {
         target: target.clone(),
         stop_reason: CombatStopReason::InvalidTarget,
         ..CombatTrialOutcome::default()
+    }
+}
+
+#[cfg(test)]
+mod h2_chained_effect_tests {
+    use super::*;
+    use crate::combat::effects::{ActiveEffectState, ConfiguredEffectSpec, EffectKind};
+    use mi2_data::{
+        Attack, AttackChance, CombatEffectDef, CombatStatsBlock, CurrencyQty, Enemy, Item,
+        ItemCapabilities, Shared, ToolbeltCapability, TypedData,
+    };
+    use rand_core::SeedableRng;
+    use serde_json::json;
+
+    #[test]
+    fn chained_stun_during_executing_turn_fires_turn_ended_and_respects_depth_cap() {
+        let mut catalog = GameCatalog::default();
+        catalog.stun_effects.insert(
+            "test:ChainedStun".to_string(),
+            CombatEffectDef {
+                id: "test:ChainedStun".to_string(),
+                display_name: "Chained Stun".to_string(),
+                icon: String::new(),
+                is_positive: false,
+                modifiers: Shared::from(Vec::new()),
+                default_turns: Some(1),
+                default_attacks: None,
+                removal_effect: None,
+                proc_interval: None,
+                proc_count: None,
+                damage_per_proc: None,
+                percent_damage_dealt_per_proc: None,
+                damage_per_turn: None,
+                healing_per_turn: None,
+                max_stacks: None,
+                default_stacks_to_add: None,
+                stacks_required: None,
+                remove_on_miss: None,
+                should_interrupt_turn: None,
+                default_min_stacks: None,
+                default_max_stacks: None,
+            },
+        );
+        catalog.end_of_turn_healing_effects.insert(
+            "test:EndTurnHeal".to_string(),
+            CombatEffectDef {
+                id: "test:EndTurnHeal".to_string(),
+                display_name: "End Turn Heal".to_string(),
+                icon: String::new(),
+                is_positive: true,
+                modifiers: Shared::from(Vec::new()),
+                default_turns: None,
+                default_attacks: None,
+                removal_effect: None,
+                proc_interval: None,
+                proc_count: None,
+                damage_per_proc: None,
+                percent_damage_dealt_per_proc: None,
+                damage_per_turn: None,
+                healing_per_turn: Some(json!({
+                    "Character": "Target",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 15 } }
+                })),
+                max_stacks: None,
+                default_stacks_to_add: None,
+                stacks_required: None,
+                remove_on_miss: None,
+                should_interrupt_turn: None,
+                default_min_stacks: None,
+                default_max_stacks: None,
+            },
+        );
+        catalog.items.insert(
+            "test:TurnCharm".to_string(),
+            Item {
+                id: "test:TurnCharm".to_string(),
+                display_name: "Turn Charm".to_string(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".to_string(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities {
+                    toolbelt: Some(ToolbeltCapability {
+                        fits_in_slot: "MelvorBase:CombatUtility".to_string(),
+                        requirements: Vec::new(),
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        consumes_on: vec![TypedData {
+                            kind: "MelvorBase:CharacterTurnEnded".to_string(),
+                            data: json!({ "Chance": 1.0 }),
+                        }],
+                    }),
+                    ..ItemCapabilities::default()
+                },
+                bank_tags: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+        catalog.attacks.insert(
+            "test:Basic".to_string(),
+            Attack {
+                id: "test:Basic".to_string(),
+                display_name: "Basic".to_string(),
+                damage_type: None,
+                hits: vec![json!({
+                    "Count": 1,
+                    "Interval": 100,
+                    "Damage": [{
+                        "Character": "Attacker",
+                        "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 5 } }
+                    }]
+                })],
+                is_avoidable: false,
+                pre_hit_effects: Vec::new(),
+                on_hit_effects: Vec::new(),
+            },
+        );
+        let enemy = Enemy {
+            id: "test:Dummy".to_string(),
+            display_name: "Dummy".to_string(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 200)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 2000.0)]),
+                ..CombatStatsBlock::default()
+            },
+            damage_type: None,
+            element: None,
+            stances: Vec::new(),
+            drops: Default::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:Basic".to_string(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        };
+        catalog.enemies.insert(enemy.id.clone(), enemy.clone());
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_progress("MelvorBase:Hitpoints", 50, 0.0);
+        profile
+            .owned_pool
+            .set_consumable_quantity("test:TurnCharm", 5);
+        let mut loadout = SkillLoadout::default();
+        loadout.toolbelt.insert(
+            "MelvorBase:CombatUtility1".to_string(),
+            "test:TurnCharm".to_string(),
+        );
+
+        let cfg = CombatSimConfig::default();
+        let mask = ActiveConsumableMask::initial(&catalog, &profile, &loadout, &cfg);
+        let mut snap = build_fight_snapshot(
+            &catalog, &profile, &loadout, &mask, &enemy, "", None, false, &cfg,
+        );
+        let mut session = CombatSessionState::new(&catalog, &profile, &loadout, 500, &cfg);
+        session.auto_eat.current_hp = 10.0;
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+        let zero_roll = FormulaRollInput {
+            min_hit: 1,
+            max_hit: 5,
+            current_hp: 100,
+            max_hp: 200,
+            last_attack_damage_dealt: 0,
+        };
+        session.player_effects.apply_effect(
+            &catalog,
+            &ConfiguredEffectSpec {
+                kind: EffectKind::EndOfTurnHealing,
+                effect_id: "test:EndTurnHeal".to_string(),
+                turns: None,
+                attacks: None,
+                stacks_to_add: None,
+                min_stacks: None,
+                max_stacks: None,
+            },
+            CombatSide::Player,
+            CombatSide::Player,
+            0,
+            false,
+            0.0,
+            zero_roll,
+            zero_roll,
+            "MelvorBase:Normal",
+            false,
+            false,
+            false,
+            &mut rng,
+        );
+
+        let p_stats = (*snap.base_player_live).clone();
+        let e_stats = (*snap.base_enemy_live).clone();
+        let mut enemy_hp = e_stats.max_hitpoints;
+        let mut player_is_dying = false;
+        let mut enemy_is_dying = false;
+        let mut lethal_oneshot_death = false;
+        let mut food_exhaustion_death = false;
+        let mut snapshot_dirty = false;
+        let mut sample = EncounterSample::default();
+
+        let mut player_turn = TurnActionState::Attack {
+            attack: snap.player_attacks[0].attack.clone(),
+            turn_id: 1,
+            is_executing: true,
+            is_started: true,
+            hit_timer: CombatTickTimer::default(),
+            current_hit_index: 0,
+            current_hit_count: 0,
+            total_attack_count: 0,
+            total_hit_count: 0,
+        };
+        let mut enemy_turn = TurnActionState::Attack {
+            attack: snap.enemy_attacks[0].attack.clone(),
+            turn_id: 1,
+            is_executing: false,
+            is_started: false,
+            hit_timer: CombatTickTimer::default(),
+            current_hit_index: 0,
+            current_hit_count: 0,
+            total_attack_count: 0,
+            total_hit_count: 0,
+        };
+        let mut player_turn_timer = CombatTickTimer::default();
+        let mut enemy_turn_timer = CombatTickTimer::default();
+
+        process_effect_events(
+            &catalog,
+            &mut session,
+            &mut snap,
+            vec![EffectTickEvent::ApplyChainedEffect {
+                source: CombatSide::Enemy,
+                target: CombatSide::Player,
+                spec: ConfiguredEffectSpec {
+                    kind: EffectKind::Stun,
+                    effect_id: "test:ChainedStun".to_string(),
+                    turns: Some(1),
+                    attacks: None,
+                    stacks_to_add: None,
+                    min_stacks: None,
+                    max_stacks: None,
+                },
+            }],
+            &p_stats,
+            &e_stats,
+            &mut enemy_hp,
+            0,
+            0,
+            false,
+            false,
+            0,
+            0,
+            &mut player_is_dying,
+            &mut enemy_is_dying,
+            &mut lethal_oneshot_death,
+            &mut food_exhaustion_death,
+            &mut player_turn,
+            &mut player_turn_timer,
+            &mut enemy_turn,
+            &mut enemy_turn_timer,
+            &mut sample,
+            &mut snapshot_dirty,
+            &mut rng,
+        );
+
+        assert!(
+            matches!(player_turn, TurnActionState::Stunned { turns_left: 1, .. }),
+            "Chained StunEffect must transition player turn to Stunned"
+        );
+        assert_eq!(
+            sample.total_effect_healing, 15,
+            "H2-COMB-3: Chained StunEffect interrupting an executing turn must fire on_turn_ended (EndOfTurnHealing)"
+        );
+        let stun_applied_during_turn = session
+            .player_effects
+            .list(CombatSide::Player)
+            .iter()
+            .find(|e| e.effect_id == "test:ChainedStun")
+            .and_then(|e| match e.state {
+                ActiveEffectState::Stun {
+                    applied_during_turn,
+                    ..
+                } => Some(applied_during_turn),
+                _ => None,
+            });
+        assert_eq!(
+            stun_applied_during_turn,
+            Some(false),
+            "H2-COMB-3: on_turn_ended must flip Stun applied_during_turn from true to false"
+        );
+        assert_eq!(
+            sample.consumables_consumed.get("test:TurnCharm").copied(),
+            Some(1),
+            "H2-COMB-3: Chained StunEffect interrupting Player turn must fire CharacterTurnEnded triggers"
+        );
     }
 }

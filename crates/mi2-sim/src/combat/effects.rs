@@ -1856,6 +1856,9 @@ pub(crate) fn matches_char_context(
     element: &str,
     damage_type: Option<&str>,
 ) -> bool {
+    if local_ctx_str(m, "Effect").is_some() {
+        return false;
+    }
     if let Some(req_style) = local_ctx_str(m, "CombatStyle")
         && req_style != style
     {

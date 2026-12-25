@@ -117,6 +117,7 @@ impl ProductionRun<'_> {
         trials: usize,
         token: &SimJobToken,
     ) -> Result<Ledgers, SimError> {
+        let trials = trials.max(1);
         let mut passive = self
             .plan
             .nodes
@@ -367,5 +368,152 @@ impl ProductionRun<'_> {
         };
         state.passive.deliveries = credits.into();
         state.passive.cursor = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::{CalcMode, ChainTarget, resolve_dag_plan};
+    use crate::passive::PassiveTarget;
+    use mi2_data::acquisition::AcquisitionIndex;
+    use mi2_data::{
+        CostBundle, CurrencyQty, FarmingCategory, FarmingPlot, FarmingRecipe, Item,
+        ItemCapabilities, ItemQty, Skill,
+    };
+
+    #[test]
+    fn production_run_prepare_clamps_zero_trials() {
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Farming".into(),
+            Skill {
+                id: "MelvorBase:Farming".into(),
+                display_name: "Farming".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        for (id, name) in [("test:Seed", "Seed"), ("test:Herb", "Herb")] {
+            catalog.items.insert(
+                id.into(),
+                Item {
+                    id: id.into(),
+                    display_name: name.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 1,
+                    },
+                    capabilities: ItemCapabilities::default(),
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                },
+            );
+        }
+        catalog.farming_categories.insert(
+            "test:Cat".into(),
+            FarmingCategory {
+                id: "test:Cat".into(),
+                display_name: "Cat".into(),
+                icon: String::new(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                can_water: false,
+                can_compost: false,
+                attracts_disease: false,
+                attracts_pests: false,
+                watering_modifier_template: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_plots.insert(
+            "test:Plot1".into(),
+            FarmingPlot {
+                id: "test:Plot1".into(),
+                display_name: "Plot 1".into(),
+                category: "test:Cat".into(),
+                costs: CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_recipes.insert(
+            "test:Herb".into(),
+            FarmingRecipe {
+                id: "test:Herb".into(),
+                display_name: "Herb".into(),
+                icon: String::new(),
+                category: "test:Cat".into(),
+                base_experience: 10.0,
+                base_interval: 3_600_000.0,
+                product: ItemQty {
+                    item_id: "test:Herb".into(),
+                    quantity: 1,
+                },
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:Seed".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: CostBundle::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: None,
+                can_water: Some(false),
+                can_compost: Some(false),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Farming", 1);
+        profile.farming.unlocked_plots.insert("test:Plot1".into());
+        profile.owned_pool.set_bank_quantity("test:Seed", 5);
+
+        let target = ChainTarget::Item {
+            item_id: "test:Herb".into(),
+        };
+        let mut req = ChainRequest::new(profile.clone(), target);
+        req.mode = CalcMode::TargetQuantity(1);
+        let plan = resolve_dag_plan(&catalog, &req, None).expect("resolve farming plan");
+        assert!(
+            plan.nodes.iter().any(|n| matches!(
+                source_kind_to_passive_target(&n.source_kind, Some(&n.item_id)),
+                Some(PassiveTarget::Farming { .. })
+            )),
+            "plan must include a non-GrainMill Farming passive node"
+        );
+        let schedule = AfkSchedule::default();
+        let offers = Offers::new(&catalog, &plan, &req);
+        let run = ProductionRun {
+            catalog: &catalog,
+            req: &req,
+            plan: &plan,
+            schedule: &schedule,
+            offers: &offers,
+            profiles: &[],
+        };
+        let base = CycleState::new(&catalog, &profile, &[], false);
+        let ledgers = run
+            .prepare(base, 0.0, 0, &SimJobToken::new())
+            .expect("trials=0 must not fail or panic");
+        assert_eq!(ledgers.lane.len(), 1);
     }
 }

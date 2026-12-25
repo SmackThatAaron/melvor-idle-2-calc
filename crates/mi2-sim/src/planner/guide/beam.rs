@@ -949,11 +949,11 @@ fn order_active_allocations_inner(
         let Some(sa) = ca.primary_skill_id.as_deref() else {
             continue;
         };
-        for b in 0..n {
+        for (b, item_b) in items.iter().enumerate().take(n) {
             if a == b {
                 continue;
             }
-            let cb = &matrix.columns[items[b].0];
+            let cb = &matrix.columns[item_b.0];
             if cb.primary_skill_id.as_deref() == Some(sa)
                 && (ca.epoch_idx, ca.min_level_required) < (cb.epoch_idx, cb.min_level_required)
             {
@@ -970,11 +970,11 @@ fn order_active_allocations_inner(
             if in_rate <= 0.0 {
                 continue;
             }
-            for u in 0..n {
+            for (u, item_u) in items.iter().enumerate().take(n) {
                 if u == v {
                     continue;
                 }
-                let cu = &matrix.columns[items[u].0];
+                let cu = &matrix.columns[item_u.0];
                 if cu.outputs_per_unit.get(iid).copied().unwrap_or(0.0) > 0.0
                     && (cu.primary_skill_id != cv.primary_skill_id || cu.epoch_idx <= cv.epoch_idx)
                 {
@@ -994,8 +994,8 @@ fn order_active_allocations_inner(
                 continue;
             }
             let mut matched_below_gate = false;
-            for u in 0..n {
-                let cu = &matrix.columns[items[u].0];
+            for (u, item_u) in items.iter().enumerate().take(n) {
+                let cu = &matrix.columns[item_u.0];
                 if cu.primary_skill_id.as_deref() == Some(req_sid.as_str())
                     && cu.min_level_required < req_lvl
                 {
@@ -1004,8 +1004,8 @@ fn order_active_allocations_inner(
                 }
             }
             if !matched_below_gate {
-                for u in 0..n {
-                    let cu = &matrix.columns[items[u].0];
+                for (u, item_u) in items.iter().enumerate().take(n) {
+                    let cu = &matrix.columns[item_u.0];
                     if cu.primary_skill_id.as_deref() == Some(req_sid.as_str()) {
                         add_edge(u, v);
                     }

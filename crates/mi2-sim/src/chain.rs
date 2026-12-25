@@ -5497,6 +5497,9 @@ struct DagOptimizer<'a> {
     item_memo: rustc_hash::FxHashMap<String, MemoUnitResult>,
     /// Memoized unconstrained optimal `(source_id, UnitEstimate, subtree footprint)` for currencies at ANY depth.
     curr_memo: rustc_hash::FxHashMap<String, MemoUnitResult>,
+    /// Depth-layered memos for `self.hunting.depth > 0` so nested Hunting evaluations never collide with depth-0 entries.
+    nested_item_memo: rustc_hash::FxHashMap<(String, u8), MemoUnitResult>,
+    nested_curr_memo: rustc_hash::FxHashMap<(String, u8), MemoUnitResult>,
     /// Bounded finite-demand memo keyed by `item_id -> (demand_units, bank_drawn, hunting_depth)`.
     finite_item_memo: FiniteMemoMap,
     /// Bounded finite-demand memo keyed by `currency_id -> (demand_units, bank_drawn, hunting_depth)`.
@@ -5524,77 +5527,147 @@ struct DagOptimizer<'a> {
 #[derive(Default)]
 struct HuntingSupplies {
     depth: u8,
+    pricing_supplies: bool,
     requested: BTreeSet<String>,
-    quotes: rustc_hash::FxHashMap<String, MemoUnitResult>,
+    priced: BTreeSet<String>,
+    /// Tier `t` (`0..MAX_HUNTING_FINITE_DEPTH`) holds `(quote, pricing_depth)` priced at
+    /// `depth = MAX_HUNTING_FINITE_DEPTH - t`, meaning tier 0 uses 0 nested trapped Hunting hops
+    /// and tier 1 uses at most 1 nested trapped Hunting hop.
+    quotes_by_tier:
+        [rustc_hash::FxHashMap<String, (MemoUnitResult, u8)>; MAX_HUNTING_FINITE_DEPTH as usize],
     contexts: contexts::Contexts,
 }
 
 impl DagOptimizer<'_> {
-    fn price_hunting_supplies(&mut self, choices: &[(String, SkillLoadout)]) {
-        let mut new = false;
+    fn hunting_tier_quote(&self, dep_id: &str) -> Option<(&MemoUnitResult, u8)> {
+        if self.hunting.depth >= MAX_HUNTING_FINITE_DEPTH {
+            return None;
+        }
+        let tier = (MAX_HUNTING_FINITE_DEPTH - 1 - self.hunting.depth) as usize;
+        self.hunting.quotes_by_tier[tier]
+            .get(dep_id)
+            .map(|(q, d)| (q, *d))
+    }
+
+    fn price_hunting_supplies(&mut self, choices: &[(String, SkillLoadout)], allow_at_cap: bool) {
+        let max_depth = if allow_at_cap {
+            MAX_HUNTING_FINITE_DEPTH
+        } else {
+            MAX_HUNTING_FINITE_DEPTH.saturating_sub(1)
+        };
+        if !self.hunting.pricing_supplies && self.hunting.depth > max_depth {
+            return;
+        }
+        let mut needs_pricing = false;
         for (_, kit) in choices {
             for slot in [&kit.trap, &kit.bait].into_iter().flatten() {
-                if !self.hunting.requested.contains(&slot.item_id) {
-                    self.hunting.requested.insert(slot.item_id.clone());
-                    new = true;
+                self.hunting.requested.insert(slot.item_id.clone());
+                if !self.hunting.priced.contains(&slot.item_id) {
+                    needs_pricing = true;
                 }
             }
         }
-        if !new || self.hunting.depth >= MAX_HUNTING_FINITE_DEPTH {
+        if !needs_pricing || self.hunting.pricing_supplies {
             return;
         }
 
         // A partial solution must never poison the ordinary branch memo.
         let items = std::mem::take(&mut self.item_memo);
         let currencies = std::mem::take(&mut self.curr_memo);
+        let nested_items = std::mem::take(&mut self.nested_item_memo);
+        let nested_currencies = std::mem::take(&mut self.nested_curr_memo);
         let finite_items = std::mem::take(&mut self.finite_item_memo);
         let finite_currencies = std::mem::take(&mut self.finite_curr_memo);
         let finite_items_len = std::mem::take(&mut self.finite_item_memo_len);
         let finite_currencies_len = std::mem::take(&mut self.finite_curr_memo_len);
         let prev_depth = self.hunting.depth;
-        self.hunting.depth = MAX_HUNTING_FINITE_DEPTH;
-        let mut round = 0;
-        loop {
-            let ids = self.hunting.requested.clone();
-            self.hunting.contexts.clear();
-            self.item_memo.clear();
-            self.curr_memo.clear();
-            let mut better = Vec::new();
-            for id in &ids {
-                let (estimate, used_items, used_sources, _, _) =
-                    self.best_unit_for_item(id, None, &mut vec![], &mut vec![], None);
-                if !estimate.feasible() {
-                    continue;
+        self.hunting.pricing_supplies = true;
+
+        'outer: for _outer in 0..4 {
+            let pass_ids: Vec<String> = self.hunting.requested.iter().cloned().collect();
+            let prev_req_len = pass_ids.len();
+            self.hunting.quotes_by_tier = Default::default();
+            for tier in 0..MAX_HUNTING_FINITE_DEPTH {
+                let tier_depth = MAX_HUNTING_FINITE_DEPTH - tier;
+                self.hunting.depth = tier_depth;
+                self.hunting.contexts.clear();
+                self.item_memo.clear();
+                self.curr_memo.clear();
+                self.nested_item_memo.clear();
+                self.nested_curr_memo.clear();
+                let mut tier_quotes = if tier == 0 {
+                    Default::default()
+                } else {
+                    self.hunting.quotes_by_tier[(tier - 1) as usize].clone()
+                };
+                let mut cancelled = false;
+                for id in &pass_ids {
+                    if self
+                        .probes
+                        .as_ref()
+                        .and_then(probes::Scope::token)
+                        .is_some_and(|t| t.is_cancelled())
+                    {
+                        cancelled = true;
+                        break;
+                    }
+                    let (estimate, used_items, used_sources, _, _) =
+                        self.best_unit_for_item(id, None, &mut vec![], &mut vec![], None);
+                    if !estimate.feasible() {
+                        continue;
+                    }
+                    if let Some((prev, _)) = tier_quotes.get(id) {
+                        let new_score = self.score_unit(id, &estimate, false);
+                        let prev_score = self.score_unit(id, &prev.estimate, false);
+                        let t_new = denominator_hours(
+                            estimate.active_hours,
+                            estimate.passive_hours,
+                            self.req.denominator,
+                        );
+                        let t_prev = denominator_hours(
+                            prev.estimate.active_hours,
+                            prev.estimate.passive_hours,
+                            self.req.denominator,
+                        );
+                        if !(new_score > prev_score + 1e-9
+                            && (self.req.objective == ObjectiveMetric::FastestTime
+                                || t_new < t_prev - 1e-9))
+                        {
+                            continue;
+                        }
+                    }
+                    tier_quotes.insert(
+                        id.clone(),
+                        (
+                            MemoUnitResult {
+                                source_id: used_sources.first().cloned().unwrap_or_default(),
+                                estimate,
+                                used_items,
+                                used_sources,
+                                quantity_invariant: false,
+                            },
+                            tier_depth,
+                        ),
+                    );
                 }
-                if let Some(prev) = self.hunting.quotes.get(id)
-                    && self.score_unit(id, &estimate, false)
-                        <= self.score_unit(id, &prev.estimate, false) + 1e-9
-                {
-                    continue;
+                if cancelled {
+                    break 'outer;
                 }
-                better.push((
-                    id.clone(),
-                    MemoUnitResult {
-                        source_id: used_sources.first().cloned().unwrap_or_default(),
-                        estimate,
-                        used_items,
-                        used_sources,
-                        quantity_invariant: false,
-                    },
-                ));
+                self.hunting.quotes_by_tier[tier as usize] = tier_quotes;
             }
-            round += 1;
-            if (better.is_empty() && ids.len() == self.hunting.requested.len())
-                || round > self.hunting.requested.len() + 1
-            {
+            self.hunting.priced = pass_ids.into_iter().collect();
+            if self.hunting.requested.len() == prev_req_len {
                 break;
             }
-            self.hunting.quotes.extend(better);
         }
+
+        self.hunting.pricing_supplies = false;
         self.hunting.depth = prev_depth;
         self.hunting.contexts.clear();
         self.item_memo = items;
         self.curr_memo = currencies;
+        self.nested_item_memo = nested_items;
+        self.nested_curr_memo = nested_currencies;
         self.finite_item_memo = finite_items;
         self.finite_curr_memo = finite_currencies;
         self.finite_item_memo_len = finite_items_len;
@@ -5633,6 +5706,8 @@ impl<'a> DagOptimizer<'a> {
             has_path_overrides,
             item_memo: rustc_hash::FxHashMap::default(),
             curr_memo: rustc_hash::FxHashMap::default(),
+            nested_item_memo: rustc_hash::FxHashMap::default(),
+            nested_curr_memo: rustc_hash::FxHashMap::default(),
             finite_item_memo: rustc_hash::FxHashMap::default(),
             finite_curr_memo: rustc_hash::FxHashMap::default(),
             finite_item_memo_len: 0,
@@ -5649,6 +5724,8 @@ impl<'a> DagOptimizer<'a> {
         self.hunting = HuntingSupplies::default();
         self.item_memo.clear();
         self.curr_memo.clear();
+        self.nested_item_memo.clear();
+        self.nested_curr_memo.clear();
         self.finite_item_memo.clear();
         self.finite_curr_memo.clear();
         self.finite_item_memo_len = 0;
@@ -5994,8 +6071,9 @@ impl<'a> DagOptimizer<'a> {
             // Do not choose a trap by its sale price. A high-tier recipe can
             // itself need the hide/string being collected on this branch.
             let track = proper_anc_items_len > 0
-                && self.hunting.depth >= MAX_HUNTING_FINITE_DEPTH
+                && (self.hunting.pricing_supplies || self.hunting.depth >= 1)
                 && finite_demand.is_none()
+                && time_bound.is_none()
                 && !self.pinned_branch(item_id, path_key);
             if track
                 && let Some(price) = self.hunting.contexts.enter(
@@ -6081,7 +6159,7 @@ impl<'a> DagOptimizer<'a> {
                 }
             }
             if !self.optimistic_hunts {
-                self.price_hunting_supplies(&setups);
+                self.price_hunting_supplies(&setups, finite_demand.is_some());
             }
             for (_, kit) in setups.iter() {
                 let adjusted;
@@ -6581,7 +6659,9 @@ impl<'a> DagOptimizer<'a> {
                     && self.hunting.depth >= MAX_HUNTING_FINITE_DEPTH
                     && !self.pinned_branch(&dep_id, child_path.as_deref())
                 {
-                    let quote = self.hunting.quotes.get(&dep_id);
+                    let quote = (self.hunting.depth == MAX_HUNTING_FINITE_DEPTH)
+                        .then(|| self.hunting.quotes_by_tier[0].get(&dep_id).map(|(q, _)| q))
+                        .flatten();
                     if let Some(quote) = quote
                         && memo_compatible(quote, ancestor_items, ancestor_sources)
                         && self.hunting_quote_fits_finite(quote, &dep_id, shortfall_u64)
@@ -6683,7 +6763,14 @@ impl<'a> DagOptimizer<'a> {
             // solution from the previous round. A different active ancestor
             // can invalidate a quote. Re-solve that one branch with its pins.
             let retry = if hunting_input {
-                let quote = self.hunting.quotes.get(&dep_id);
+                let quote = (self.hunting.depth < MAX_HUNTING_FINITE_DEPTH)
+                    .then(|| {
+                        let tier = (MAX_HUNTING_FINITE_DEPTH - 1 - self.hunting.depth) as usize;
+                        self.hunting.quotes_by_tier[tier]
+                            .get(&dep_id)
+                            .map(|(q, _)| q)
+                    })
+                    .flatten();
                 // Pathless quotes cannot price a pin at or below this trap.
                 // Follow only that path past the normal search depth. Cycle
                 // guards still apply and its unpinned siblings stay bounded.
@@ -6720,7 +6807,7 @@ impl<'a> DagOptimizer<'a> {
                 }
                 hit_external_cycle = true;
                 let prev = self.hunting.depth;
-                self.hunting.depth = MAX_HUNTING_FINITE_DEPTH;
+                self.hunting.depth = (prev + 1).min(MAX_HUNTING_FINITE_DEPTH);
                 Some(prev)
             } else {
                 None
@@ -7119,6 +7206,7 @@ impl<'a> DagOptimizer<'a> {
             && !self.seeding_currency
             && !self.has_path_overrides
             && !ancestor_items.is_empty()
+            && self.hunting.depth == 0
             && !self.curr_memo.contains_key(currency_id)
         {
             let saved = self.hunting.contexts.pause_tracking();
@@ -7185,13 +7273,26 @@ impl<'a> DagOptimizer<'a> {
         if self.has_path_overrides {
             return None;
         }
-        let steady_map = if is_currency {
-            &self.curr_memo
+        let steady_hit = if self.hunting.depth == 0 {
+            if is_currency {
+                self.curr_memo.get(item_id)
+            } else {
+                self.item_memo.get(item_id)
+            }
         } else {
-            &self.item_memo
+            let nested_map = if is_currency {
+                &self.nested_curr_memo
+            } else {
+                &self.nested_item_memo
+            };
+            if nested_map.is_empty() {
+                None
+            } else {
+                nested_map.get(&(item_id.to_string(), self.hunting.depth))
+            }
         };
         if let Some(fd) = finite_demand {
-            if let Some(cached) = steady_map.get(item_id)
+            if let Some(cached) = steady_hit
                 && cached.quantity_invariant
                 && memo_compatible(cached, proper_anc_items, ancestor_sources)
             {
@@ -7213,7 +7314,7 @@ impl<'a> DagOptimizer<'a> {
                 return Some((cached, true));
             }
             None
-        } else if let Some(cached) = steady_map.get(item_id)
+        } else if let Some(cached) = steady_hit
             && self.hunting.contexts.tracking().map_or_else(
                 || memo_compatible(cached, proper_anc_items, ancestor_sources),
                 |t| t.compatible(cached, proper_anc_items, ancestor_sources),
@@ -7236,10 +7337,18 @@ impl<'a> DagOptimizer<'a> {
         if let Some(fd) = finite_demand {
             if !sub_qty_sensitive {
                 entry.quantity_invariant = true;
-                if is_currency {
-                    self.curr_memo.insert(item_id.to_string(), entry);
+                if self.hunting.depth == 0 {
+                    if is_currency {
+                        self.curr_memo.insert(item_id.to_string(), entry);
+                    } else {
+                        self.item_memo.insert(item_id.to_string(), entry);
+                    }
+                } else if is_currency {
+                    self.nested_curr_memo
+                        .insert((item_id.to_string(), self.hunting.depth), entry);
                 } else {
-                    self.item_memo.insert(item_id.to_string(), entry);
+                    self.nested_item_memo
+                        .insert((item_id.to_string(), self.hunting.depth), entry);
                 }
             } else {
                 entry.quantity_invariant = false;
@@ -7266,10 +7375,18 @@ impl<'a> DagOptimizer<'a> {
             }
         } else {
             entry.quantity_invariant = false;
-            if is_currency {
-                self.curr_memo.insert(item_id.to_string(), entry);
+            if self.hunting.depth == 0 {
+                if is_currency {
+                    self.curr_memo.insert(item_id.to_string(), entry);
+                } else {
+                    self.item_memo.insert(item_id.to_string(), entry);
+                }
+            } else if is_currency {
+                self.nested_curr_memo
+                    .insert((item_id.to_string(), self.hunting.depth), entry);
             } else {
-                self.item_memo.insert(item_id.to_string(), entry);
+                self.nested_item_memo
+                    .insert((item_id.to_string(), self.hunting.depth), entry);
             }
         }
     }
@@ -9568,6 +9685,10 @@ fn expand_dag_node(
     }
 
     // 2. Expand SelfSustain consumable child nodes (cycle-checked against ancestor_items!)
+    let is_hunting_node = matches!(
+        &nodes[idx].source_kind,
+        SourceKind::Gathering { skill_id, .. } if skill_id == "MelvorBase:Hunting"
+    );
     for cons_item in ss_items {
         // A bird catcher can cost feathers, also the product of this
         // hunt. The activity is the goal. It can use banked feathers or
@@ -9585,6 +9706,47 @@ fn expand_dag_node(
                 .trap
                 .as_ref()
                 .is_some_and(|t| t.item_id == cons_item);
+        let is_hunt_supply = is_hunting_node
+            && (nodes[idx]
+                .loadout
+                .trap
+                .as_ref()
+                .is_some_and(|t| t.item_id == cons_item)
+                || nodes[idx]
+                    .loadout
+                    .bait
+                    .as_ref()
+                    .is_some_and(|b| b.item_id == cons_item));
+        let child_demand = item_child_demand(&cons_item);
+        let prev_hunt_depth = optimizer.hunting.depth;
+        if is_hunt_supply {
+            let mut child_path_vec = path.clone();
+            child_path_vec.push(format!("consumable:{cons_item}"));
+            let child_path_key = node_path_key(&child_path_vec);
+            let pinned = optimizer.pinned_branch(&cons_item, Some(&child_path_key));
+            let effective_anc = if preparing_trap {
+                &[][..]
+            } else {
+                ancestor_items.as_slice()
+            };
+            optimizer.hunting.depth = if child_demand.is_some() {
+                if prev_hunt_depth >= MAX_HUNTING_FINITE_DEPTH && !pinned {
+                    MAX_HUNTING_FINITE_DEPTH + 1
+                } else {
+                    (prev_hunt_depth + 1).min(MAX_HUNTING_FINITE_DEPTH)
+                }
+            } else {
+                let min_next = (prev_hunt_depth + 1).min(MAX_HUNTING_FINITE_DEPTH);
+                if !pinned
+                    && let Some((quote, quote_depth)) = optimizer.hunting_tier_quote(&cons_item)
+                    && memo_compatible(quote, effective_anc, ancestor_sources)
+                {
+                    quote_depth.max(min_next)
+                } else {
+                    min_next
+                }
+            };
+        }
         let child_idx = expand_dag_node(
             catalog,
             req,
@@ -9596,7 +9758,7 @@ fn expand_dag_node(
             false,
             true,
             None,
-            item_child_demand(&cons_item),
+            child_demand,
             if preparing_trap {
                 &mut setup_items
             } else {
@@ -9604,6 +9766,7 @@ fn expand_dag_node(
             },
             ancestor_sources,
         );
+        optimizer.hunting.depth = prev_hunt_depth;
         nodes[idx].children.push(child_idx);
         nodes[idx].child_for_consumable.insert(cons_item, child_idx);
     }
@@ -10191,7 +10354,7 @@ pub(crate) fn simulate_chain_trial_presanitized(
     // start a crop in a completely different window. Replay the same rolls
     // at the actual starts until all dependent jobs agree with the clock.
     let mut seen = Vec::new();
-    for _ in 0..8 + 2 * plan.nodes.len() {
+    for _ in 0..(8 + 2 * plan.nodes.len()).min(32) {
         if plan.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
             return sample;
         }
@@ -10216,7 +10379,13 @@ pub(crate) fn simulate_chain_trial_presanitized(
         }) {
             return sample;
         }
-        if seen.contains(&starts) {
+        if seen.iter().any(|prev: &BTreeMap<usize, f64>| {
+            prev.len() == starts.len()
+                && prev
+                    .iter()
+                    .zip(&starts)
+                    .all(|((k1, v1), (k2, v2))| k1 == k2 && (v1 - v2).abs() <= 1e-9)
+        }) {
             break;
         }
         seen.push(starts);

@@ -10,6 +10,22 @@ pub fn real_catalog() -> Option<&'static GameCatalog> {
     static CATALOG: OnceLock<Option<GameCatalog>> = OnceLock::new();
     CATALOG
         .get_or_init(|| {
+            if let Some(base_path) = std::env::var_os("MI2_BASE_JSON") {
+                let path = std::path::PathBuf::from(base_path);
+                if path.is_file() {
+                    let json = std::fs::read_to_string(&path).expect("read MI2_BASE_JSON");
+                    let po = path
+                        .parent()
+                        .map(|d| d.join("en_GB.po"))
+                        .filter(|p| p.is_file())
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .unwrap_or_default();
+                    return Some(
+                        load_catalog_from_str(&json, &po, Default::default())
+                            .expect("load catalog from MI2_BASE_JSON"),
+                    );
+                }
+            }
             let install = detect_melvor_install(None).ok()?;
             let archive = PckArchive::open(&install.binary_path).expect("read installed game");
             let read = |path| {
