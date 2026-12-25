@@ -457,7 +457,13 @@ where
             fresh
         };
         if max_upgrades == 0 {
-            candidates.retain(|u| u.unblocks_deficit || u.direct_setup_hours <= 0.0);
+            candidates.retain(|u| {
+                u.unblocks_deficit
+                    || (u.direct_setup_hours <= 0.0
+                        && u.item_costs.is_empty()
+                        && u.currency_costs.is_empty()
+                        && u.prereq_levels.is_empty())
+            });
         }
         if setup_hours_budget.is_finite() {
             let spent = current.overlay.fixed_setup_hours;

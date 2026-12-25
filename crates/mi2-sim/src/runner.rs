@@ -1936,23 +1936,46 @@ impl SimRunner {
                     ChainTarget::Combat(
                         CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. },
                     ) => req.profile.loadout_for_enemy(eid),
-                    _ => root_skill
-                        .as_deref()
-                        .map(|s| req.profile.loadout_for_skill(s))
-                        .unwrap_or_default(),
+                    _ => match &baseline.root.source_kind {
+                        SourceKind::CombatDrop { enemy_id, .. } => {
+                            req.profile.loadout_for_enemy(enemy_id)
+                        }
+                        _ => root_skill
+                            .as_deref()
+                            .map(|s| req.profile.loadout_for_skill(s))
+                            .unwrap_or_default(),
+                    },
                 });
+
+        let is_combat_root = matches!(req.target, ChainTarget::Combat(_))
+            || matches!(
+                baseline.root.source_kind,
+                SourceKind::CombatDrop { .. }
+                    | SourceKind::DungeonReward { .. }
+                    | SourceKind::CombatAreaReward { .. }
+                    | SourceKind::SlayerMaster { .. }
+            )
+            || root_skill
+                .as_deref()
+                .is_some_and(crate::stats::is_combat_skill);
 
         // Build a fast stat-probe ModifierContext matching the root activity so we can eliminate
         // unrelated upgrades in microseconds before running full Monte Carlo.
         let mut probe_ctx = match &req.target {
             ChainTarget::Combat(_) => ModifierContext::for_combat(),
-            _ => root_skill
-                .as_deref()
-                .map(ModifierContext::for_skill)
-                .unwrap_or_default(),
+            _ => match &baseline.root.source_kind {
+                SourceKind::CombatDrop { .. }
+                | SourceKind::DungeonReward { .. }
+                | SourceKind::CombatAreaReward { .. }
+                | SourceKind::SlayerMaster { .. } => ModifierContext::for_combat(),
+                _ => root_skill
+                    .as_deref()
+                    .map(ModifierContext::for_skill)
+                    .unwrap_or_default(),
+            },
         };
-        if let ChainTarget::SkillAction(st) = &req.target {
-            match st {
+        match &req.target {
+            ChainTarget::SkillAction(st) => match st {
                 SkillActionTarget::Woodcutting { recipe_id }
                 | SkillActionTarget::Mining { recipe_id }
                 | SkillActionTarget::Fishing { recipe_id, .. }
@@ -1963,45 +1986,150 @@ impl SimRunner {
                     probe_ctx = probe_ctx.with_recipe(recipe_id);
                 }
                 SkillActionTarget::Thieving { recipe_id } => {
-                    probe_ctx = probe_ctx.with_recipe(recipe_id);
-                    if let Some(tr) = self.catalog.thieving_recipes.get(recipe_id) {
-                        probe_ctx = probe_ctx
-                            .with_category(&tr.category)
-                            .with_location(&tr.category);
-                        if let Some(rt) = &tr.recipe_type {
-                            probe_ctx.recipe_type = Some(rt.clone());
-                        }
-                    }
+                    enrich_roi_probe_from_recipe(
+                        &self.catalog,
+                        &mut probe_ctx,
+                        "MelvorBase:Thieving",
+                        recipe_id,
+                    );
                 }
                 SkillActionTarget::Hunting { animal_id } => {
                     probe_ctx = probe_ctx.with_hunting_animal(animal_id);
                 }
                 SkillActionTarget::Astrology { constellation_id } => {
                     probe_ctx = probe_ctx.with_recipe(constellation_id);
+                    probe_ctx.astrology_constellation_id = Some(constellation_id.clone());
                 }
-                SkillActionTarget::Agility { course_id, .. } => {
+                SkillActionTarget::Agility { course_id, path_id } => {
                     probe_ctx = probe_ctx.with_recipe(course_id);
+                    probe_ctx.agility_course_id = Some(course_id.clone());
+                    probe_ctx.agility_path_id = Some(path_id.clone());
                 }
-            }
-        } else if let ChainTarget::Combat(ct) = &req.target {
-            match ct {
+            },
+            ChainTarget::Passive(pt) => match pt {
+                PassiveTarget::Farming { recipe_id } | PassiveTarget::GrainMill { recipe_id } => {
+                    probe_ctx = probe_ctx.with_recipe(recipe_id);
+                }
+                PassiveTarget::Ranching {
+                    animal_id,
+                    target_item_id,
+                } => {
+                    probe_ctx = probe_ctx.with_recipe(animal_id);
+                    probe_ctx.ranching_animal_id = Some(animal_id.clone());
+                    if let Some(tid) = target_item_id {
+                        probe_ctx = probe_ctx.with_item(tid);
+                    }
+                }
+            },
+            ChainTarget::Combat(ct) => match ct {
                 CombatTarget::Enemy(eid) => {
+                    probe_ctx.enemy_id = Some(eid.clone());
                     if let Some(aid) = find_enemy_area(&self.catalog, eid) {
                         probe_ctx = probe_ctx.with_combat_area(aid);
                     }
                 }
-                CombatTarget::EnemyInArea { area_id, .. } => {
+                CombatTarget::EnemyInArea { enemy_id, area_id } => {
+                    probe_ctx.enemy_id = Some(enemy_id.clone());
                     probe_ctx = probe_ctx.with_combat_area(area_id);
                 }
                 CombatTarget::Dungeon(did) => {
                     probe_ctx = probe_ctx.with_combat_area(did);
                 }
-                CombatTarget::SlayerMaster(_) => {
+                CombatTarget::SlayerMaster(mid) => {
                     probe_ctx = probe_ctx.with_fighting_slayer_task(true);
+                    probe_ctx.slayer_master_id = Some(mid.clone());
                 }
+            },
+            ChainTarget::Item { item_id } => {
+                probe_ctx = probe_ctx.with_item(item_id);
+            }
+            ChainTarget::Currency { currency_id } => {
+                probe_ctx.currency_id = Some(currency_id.clone());
             }
         }
+        // Populate any remaining activity context from the resolved root `source_kind`
+        // (essential for `ChainTarget::Item`, `ChainTarget::Currency`, and `ChainTarget::Passive`).
+        match &baseline.root.source_kind {
+            SourceKind::Gathering {
+                skill_id,
+                recipe_id,
+            }
+            | SourceKind::Recipe {
+                skill_id,
+                recipe_id,
+            }
+            | SourceKind::Passive {
+                skill_id,
+                recipe_id,
+            } => {
+                if probe_ctx.recipe_id.is_none() && probe_ctx.hunting_animal_id.is_none() {
+                    enrich_roi_probe_from_recipe(
+                        &self.catalog,
+                        &mut probe_ctx,
+                        skill_id,
+                        recipe_id,
+                    );
+                }
+            }
+            SourceKind::CombatDrop { enemy_id, area_ids } => {
+                if probe_ctx.enemy_id.is_none() {
+                    probe_ctx.enemy_id = Some(enemy_id.clone());
+                }
+                if probe_ctx.combat_area_id.is_none()
+                    && let Some(aid) = area_ids
+                        .first()
+                        .map(String::as_str)
+                        .or_else(|| find_enemy_area(&self.catalog, enemy_id))
+                {
+                    probe_ctx = probe_ctx.with_combat_area(aid);
+                }
+            }
+            SourceKind::DungeonReward { dungeon_id } => {
+                if probe_ctx.combat_area_id.is_none() {
+                    probe_ctx = probe_ctx.with_combat_area(dungeon_id);
+                }
+            }
+            SourceKind::CombatAreaReward { area_id } => {
+                if probe_ctx.combat_area_id.is_none() {
+                    probe_ctx = probe_ctx.with_combat_area(area_id);
+                }
+            }
+            SourceKind::AgilityReward { course_id, path_id } => {
+                if probe_ctx.recipe_id.is_none() {
+                    probe_ctx = probe_ctx.with_recipe(course_id);
+                }
+                if probe_ctx.agility_course_id.is_none() {
+                    probe_ctx.agility_course_id = Some(course_id.clone());
+                }
+                if probe_ctx.agility_path_id.is_none() {
+                    probe_ctx.agility_path_id.clone_from(path_id);
+                }
+            }
+            SourceKind::SlayerMaster { master_id } => {
+                probe_ctx = probe_ctx.with_fighting_slayer_task(true);
+                if probe_ctx.slayer_master_id.is_none() {
+                    probe_ctx.slayer_master_id = Some(master_id.clone());
+                }
+            }
+            SourceKind::BuryItem { item_id } | SourceKind::SellItem { item_id, .. } => {
+                if probe_ctx.item_id.is_none() {
+                    probe_ctx = probe_ctx.with_item(item_id);
+                }
+            }
+            SourceKind::RewardMode { skill_id, .. } if probe_ctx.skill_id.is_none() => {
+                probe_ctx.skill_id = Some(skill_id.clone());
+            }
+            _ => {}
+        }
         let base_stats = aggregate_stats(&self.catalog, &req.profile, &root_loadout, &probe_ctx);
+        let roi_relevance = RoiRelevanceCtx {
+            catalog: &self.catalog,
+            is_combat_root,
+            root_skill: root_skill.as_deref(),
+            root_loadout: &root_loadout,
+            probe_ctx: &probe_ctx,
+            root_item_id: &baseline.root.item_id,
+        };
 
         let stats_differ = |a: &AggregatedStats, b: &AggregatedStats| -> bool {
             if a.global_stats.len() != b.global_stats.len()
@@ -2140,16 +2268,19 @@ impl SimRunner {
 
         // 1. Unlockable Shop Purchases with stat bonuses not yet maxed
         for sp in self.catalog.shop_purchases.values() {
-            if sp.provides.bonuses.is_none() {
-                continue;
+            if token.is_cancelled() {
+                return Err(SimError::Cancelled);
             }
+            let Some(bonuses) = sp.provides.bonuses.as_ref() else {
+                continue;
+            };
             let Some((prev, cost_gp, cost_label, affordable)) =
                 probe_shop_purchase(sp, &mut scratch)
             else {
                 continue;
             };
             let up_stats = aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
-            if !stats_differ(&base_stats, &up_stats) {
+            if !stats_differ(&base_stats, &up_stats) && !roi_relevance.is_relevant(bonuses) {
                 restore_shop_purchase(&sp.id, prev, &mut scratch);
                 continue;
             }
@@ -2175,6 +2306,9 @@ impl SimRunner {
 
         // 2. Unlockable Astrology Minor & Major Nodes not yet unlocked
         for c in self.catalog.astrology_constellations.values() {
+            if token.is_cancelled() {
+                return Err(SimError::Cancelled);
+            }
             let creqs = self
                 .catalog
                 .effective_astrology_constellation_requirements(c);
@@ -2194,9 +2328,15 @@ impl SimRunner {
                 .get(unlocked_minors)
                 .copied()
                 .unwrap_or(0);
+            let major_slots = unlocked_minors
+                .checked_div(c.minor_nodes_per_major_node as usize)
+                .unwrap_or(0);
 
             for (is_major, node_ids) in [(false, &c.minor_nodes), (true, &c.major_nodes)] {
                 for nid in node_ids {
+                    if token.is_cancelled() {
+                        return Err(SimError::Cancelled);
+                    }
                     let already = if is_major {
                         cstate.unlocked_major_nodes.contains(nid)
                     } else {
@@ -2218,7 +2358,7 @@ impl SimRunner {
                         continue;
                     }
                     let affordable = if is_major {
-                        true
+                        cstate.unlocked_major_nodes.len() < major_slots
                     } else {
                         cstate.knowledge + 1e-6 >= next_minor_knowledge as f64
                     };
@@ -2238,7 +2378,15 @@ impl SimRunner {
                     let up_stats =
                         aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
                     let differs = stats_differ(&base_stats, &up_stats);
-                    let up = differs.then(|| scratch.clone());
+                    let relevant = node
+                        .bonuses
+                        .as_ref()
+                        .is_some_and(|b| roi_relevance.is_relevant(b))
+                        || (!is_major
+                            && c.per_minor_node_bonuses
+                                .as_ref()
+                                .is_some_and(|b| roi_relevance.is_relevant(b)));
+                    let up = (differs || relevant).then(|| scratch.clone());
                     if had_constellation {
                         let entry = scratch.astrology_constellations.get_mut(&c.id).unwrap();
                         if is_major {
@@ -2478,9 +2626,12 @@ impl SimRunner {
         // 5. Mastery Guild Bonuses not yet unlocked that boost this target
         if req.include_unaffordable {
             for bonus in self.catalog.mastery_guild_bonuses.values() {
-                if bonus.rewards.bonuses.is_none() {
-                    continue;
+                if token.is_cancelled() {
+                    return Err(SimError::Cancelled);
                 }
+                let Some(bonuses) = bonus.rewards.bonuses.as_ref() else {
+                    continue;
+                };
                 let already = req.profile.mastery_guild_bonuses.contains(&bonus.id)
                     || (!bonus.requirements.is_empty()
                         && evaluate_requirements_with_lookup(
@@ -2495,7 +2646,7 @@ impl SimRunner {
                 scratch.mastery_guild_bonuses.insert(bonus.id.clone());
                 let up_stats = aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
                 let differs = stats_differ(&base_stats, &up_stats);
-                let up = differs.then(|| scratch.clone());
+                let up = (differs || roi_relevance.is_relevant(bonuses)).then(|| scratch.clone());
                 scratch.mastery_guild_bonuses.remove(&bonus.id);
                 let Some(up) = up else {
                     continue;
@@ -2531,13 +2682,19 @@ impl SimRunner {
 
             // 6. Unowned Pets whose passive bonuses boost this target
             for pet in self.catalog.pets.values() {
-                if pet.bonuses.is_none() || req.profile.owned_pets.contains(&pet.id) {
+                if token.is_cancelled() {
+                    return Err(SimError::Cancelled);
+                }
+                let Some(bonuses) = pet.bonuses.as_ref() else {
+                    continue;
+                };
+                if req.profile.owned_pets.contains(&pet.id) {
                     continue;
                 }
                 scratch.owned_pets.insert(pet.id.clone());
                 let up_stats = aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
                 let differs = stats_differ(&base_stats, &up_stats);
-                let up = differs.then(|| scratch.clone());
+                let up = (differs || roi_relevance.is_relevant(bonuses)).then(|| scratch.clone());
                 scratch.owned_pets.remove(&pet.id);
                 let Some(up) = up else {
                     continue;
@@ -2568,14 +2725,14 @@ impl SimRunner {
 
         // 7. Unowned unlockable Equipment & Toolbelt upgrades obtainable from Thieving, Agility,
         //    Shop, Crafting/Smithing, Combat, Quests, or Mastery Guild!
-        let loadout_slot_key = if matches!(req.target, ChainTarget::Combat(_)) {
+        let loadout_slot_key = if is_combat_root {
             "MelvorBase:Combat".to_string()
         } else {
             root_skill
                 .clone()
                 .unwrap_or_else(|| "MelvorBase:Combat".to_string())
         };
-        let is_combat_target = matches!(req.target, ChainTarget::Combat(_));
+        let is_combat_target = is_combat_root;
         struct EquipCandidateMeta {
             priority: f64,
             upgrade_id: String,
@@ -2593,6 +2750,9 @@ impl SimRunner {
         let mut equip_candidates: Vec<EquipCandidateMeta> = all_items
             .par_iter()
             .filter_map(|&item| {
+                if token.is_cancelled() {
+                    return None;
+                }
                 if req.profile.owned_pool.owned_items.contains(&item.id)
                     || req.profile.owned_pool.bank_quantity(&item.id) > 0
                     || root_loadout.equipment.values().any(|id| id == &item.id)
@@ -2604,6 +2764,7 @@ impl SimRunner {
                 // Build candidate upgraded loadout placing this item into its valid equipment/toolbelt slot
                 let mut up_loadout = root_loadout.clone();
                 let mut placed = false;
+                let mut placed_bonuses: Option<&mi2_data::ModifierBundle> = None;
                 if let Some(tb) = &item.capabilities.toolbelt {
                     // Only permanent toolbelt gear (skip single-use consumables like potions/traps/bait)
                     if !tb.can_equip_quantity
@@ -2655,6 +2816,7 @@ impl SimRunner {
                                 &root_loadout,
                             );
                             placed = true;
+                            placed_bonuses = tb.bonuses.as_ref();
                         }
                     }
                 }
@@ -2713,6 +2875,7 @@ impl SimRunner {
                             &root_loadout,
                         );
                         placed = true;
+                        placed_bonuses = eq.bonuses.as_ref();
                     }
                 }
                 if !placed {
@@ -2720,11 +2883,12 @@ impl SimRunner {
                 }
 
                 // Fast stat-probe check before checking acquisition sources; keep standard Combat
-                // weapons/armour/shields that act through `eq.stats` or `weapon` capability.
+                // weapons/armour/shields and any item with a target-relevant modifier/CombatEffect.
                 let up_stats =
                     aggregate_stats(&self.catalog, &req.profile, &up_loadout, &probe_ctx);
                 let has_mod_diff = stats_differ(&base_stats, &up_stats);
-                if !has_mod_diff && combat_stat_score <= 0.0 {
+                let has_relevant_mod = placed_bonuses.is_some_and(|b| roi_relevance.is_relevant(b));
+                if !has_mod_diff && !has_relevant_mod && combat_stat_score <= 0.0 {
                     return None;
                 }
 
@@ -2828,6 +2992,8 @@ impl SimRunner {
                             .map_or(0.0, |b| b.final_value);
                         priority += (v.final_value - base_v).abs();
                     }
+                } else if has_relevant_mod {
+                    priority += 50.0;
                 }
                 Some(EquipCandidateMeta {
                     priority,
@@ -2844,6 +3010,9 @@ impl SimRunner {
                 })
             })
             .collect();
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled);
+        }
         equip_candidates.sort_by(|a, b| {
             b.priority
                 .total_cmp(&a.priority)
@@ -2870,6 +3039,10 @@ impl SimRunner {
                 up.slayer_preferences
                     .enemy_loadouts
                     .insert(eid.clone(), meta.up_loadout.clone());
+            } else if let SourceKind::CombatDrop { enemy_id, .. } = &baseline.root.source_kind {
+                up.slayer_preferences
+                    .enemy_loadouts
+                    .insert(enemy_id.clone(), meta.up_loadout.clone());
             }
             up.skill_loadouts
                 .insert(loadout_slot_key.clone(), meta.up_loadout);
@@ -7059,6 +7232,323 @@ fn preview_sort_score(p: &AlternativePreview, objective: ObjectiveMetric) -> f64
     }
 }
 
+fn enrich_roi_probe_from_recipe(
+    catalog: &GameCatalog,
+    probe_ctx: &mut ModifierContext,
+    skill_id: &str,
+    recipe_id: &str,
+) {
+    if probe_ctx.skill_id.is_none() {
+        probe_ctx.skill_id = Some(skill_id.to_owned());
+    }
+    match skill_id {
+        "MelvorBase:Hunting" => {
+            probe_ctx.hunting_animal_id = Some(recipe_id.to_owned());
+            probe_ctx.recipe_id = Some(recipe_id.to_owned());
+        }
+        "MelvorBase:Astrology" => {
+            probe_ctx.recipe_id = Some(recipe_id.to_owned());
+            probe_ctx.astrology_constellation_id = Some(recipe_id.to_owned());
+        }
+        "MelvorBase:Ranching" => {
+            probe_ctx.recipe_id = Some(recipe_id.to_owned());
+            probe_ctx.ranching_animal_id = Some(recipe_id.to_owned());
+        }
+        "MelvorBase:Thieving" => {
+            probe_ctx.recipe_id = Some(recipe_id.to_owned());
+            if let Some(tr) = catalog.thieving_recipes.get(recipe_id) {
+                probe_ctx.category_id = Some(tr.category.clone());
+                probe_ctx.location_id = Some(tr.category.clone());
+                if let Some(rt) = &tr.recipe_type {
+                    probe_ctx.recipe_type = Some(rt.clone());
+                }
+            }
+        }
+        _ => {
+            probe_ctx.recipe_id = Some(recipe_id.to_owned());
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RoiRelevanceCtx<'a> {
+    catalog: &'a GameCatalog,
+    is_combat_root: bool,
+    root_skill: Option<&'a str>,
+    root_loadout: &'a SkillLoadout,
+    probe_ctx: &'a ModifierContext,
+    root_item_id: &'a str,
+}
+
+impl RoiRelevanceCtx<'_> {
+    fn context_field<'v>(val: &'v serde_json::Value, key: &str) -> Option<&'v str> {
+        val.get(key)
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                val.get("Data")
+                    .and_then(|d| d.get(key))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .filter(|s| *s != "Placeholder:Placeholder")
+    }
+
+    fn context_entity(val: &serde_json::Value) -> Option<&str> {
+        val.get("Component")
+            .or_else(|| val.get("Data").and_then(|d| d.get("Component")))
+            .and_then(|c| c.get("Entity"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| *s != "Placeholder:Placeholder")
+    }
+
+    fn entity_matches_root(&self, entity: &str) -> bool {
+        if self.is_combat_root {
+            crate::stats::is_combat_skill(entity)
+                || matches!(
+                    entity,
+                    "MelvorBase:Character"
+                        | "MelvorBase:CombatStat"
+                        | "MelvorBase:CombatLevel"
+                        | "MelvorBase:SlayerCoins"
+                )
+        } else {
+            self.root_skill == Some(entity) || entity == "MelvorBase:Character"
+        }
+    }
+
+    fn item_matches_root(&self, item_id: &str) -> bool {
+        if self.probe_ctx.item_id.as_deref() == Some(item_id)
+            || (!self.root_item_id.is_empty() && self.root_item_id == item_id)
+        {
+            return true;
+        }
+        if self.root_loadout.equipment.values().any(|id| id == item_id)
+            || self.root_loadout.toolbelt.values().any(|id| id == item_id)
+            || self
+                .root_loadout
+                .food
+                .as_ref()
+                .is_some_and(|c| c.item_id == item_id)
+            || self
+                .root_loadout
+                .potion
+                .as_ref()
+                .is_some_and(|c| c.item_id == item_id)
+            || self
+                .root_loadout
+                .bait
+                .as_ref()
+                .is_some_and(|c| c.item_id == item_id)
+            || self
+                .root_loadout
+                .trap
+                .as_ref()
+                .is_some_and(|c| c.item_id == item_id)
+            || self
+                .root_loadout
+                .ammo
+                .as_ref()
+                .is_some_and(|c| c.item_id == item_id)
+            || self
+                .root_loadout
+                .extra_consumables
+                .values()
+                .any(|c| c.item_id == item_id)
+        {
+            return true;
+        }
+        let Some(item) = self.catalog.items.get(item_id) else {
+            return false;
+        };
+        if let Some(tb) = &item.capabilities.toolbelt {
+            if self.catalog.toolbelt_slots.is_empty() {
+                return true;
+            }
+            if self.catalog.toolbelt_slots.iter().any(|(sid, sd)| {
+                (sid == &tb.fits_in_slot || sd.fits_type == tb.fits_in_slot)
+                    && match sd.skill_id.as_deref() {
+                        Some(sk) => {
+                            if self.is_combat_root {
+                                crate::stats::is_combat_skill(sk)
+                            } else {
+                                self.root_skill == Some(sk)
+                            }
+                        }
+                        None => self.is_combat_root || self.root_skill.is_some(),
+                    }
+            }) {
+                return true;
+            }
+        }
+        if self.is_combat_root && item.capabilities.equipment.is_some() {
+            return true;
+        }
+        if item.capabilities.food.is_some()
+            && (self.is_combat_root
+                || matches!(
+                    self.root_skill,
+                    Some("MelvorBase:Thieving" | "MelvorBase:Agility")
+                ))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn is_relevant(&self, bundle: &mi2_data::ModifierBundle) -> bool {
+        if !bundle.combat_effect.is_empty() && self.is_combat_root {
+            return true;
+        }
+        for g in &bundle.global {
+            let relevant = match g.stat_group.as_str() {
+                "GlobalFlatAutoEatThreshold"
+                | "GlobalFlatAutoEatLimit"
+                | "GlobalFlatAutoEatEfficiency" => {
+                    self.is_combat_root
+                        || matches!(
+                            self.root_skill,
+                            Some("MelvorBase:Thieving" | "MelvorBase:Agility")
+                        )
+                }
+                "GlobalFlatActionInterval" | "GlobalPercentActionInterval" => {
+                    !self.is_combat_root && self.root_skill.is_some()
+                }
+                "GlobalFlatXpGained" | "GlobalPercentXpGained" => {
+                    self.is_combat_root || self.root_skill.is_some()
+                }
+                _ => true,
+            };
+            if relevant {
+                return true;
+            }
+        }
+        for m in &bundle.component {
+            let local_entity = m.local_context.as_ref().and_then(Self::context_entity);
+            let from_entity = m.from_context.as_ref().and_then(Self::context_entity);
+            let item_ctx = m
+                .local_context
+                .as_ref()
+                .and_then(|v| Self::context_field(v, "Item"))
+                .or_else(|| {
+                    m.from_context
+                        .as_ref()
+                        .and_then(|v| Self::context_field(v, "Item"))
+                });
+            let currency_ctx = m
+                .local_context
+                .as_ref()
+                .and_then(|v| Self::context_field(v, "Currency"))
+                .or_else(|| {
+                    m.from_context
+                        .as_ref()
+                        .and_then(|v| Self::context_field(v, "Currency"))
+                });
+
+            let relevant = match m.stat.stats_type.as_str() {
+                "MelvorBase:Character" => {
+                    self.is_combat_root
+                        || (matches!(
+                            self.root_skill,
+                            Some("MelvorBase:Thieving" | "MelvorBase:Agility")
+                        ) && matches!(
+                            m.stat.name.as_str(),
+                            "FlatMaxHitpoints" | "PercentMaxHitpoints" | "PercentDamageTaken"
+                        ))
+                }
+                "MelvorBase:CombatAction"
+                | "MelvorBase:CombatAreas"
+                | "MelvorBase:CombatEffect"
+                | "MelvorBase:CombatLoot"
+                | "MelvorBase:Target"
+                | "MelvorBase:AmmoConsumption"
+                | "MelvorBase:MagicSpell"
+                | "MelvorBase:Prayer"
+                | "MelvorBase:SlayerTasks" => {
+                    self.is_combat_root
+                        || (currency_ctx == Some("MelvorBase:SlayerCoins")
+                            && self.probe_ctx.currency_id.as_deref()
+                                == Some("MelvorBase:SlayerCoins"))
+                }
+                "MelvorBase:Equipment" => {
+                    self.is_combat_root
+                        || (currency_ctx == Some("MelvorBase:SlayerCoins")
+                            && self.probe_ctx.currency_id.as_deref()
+                                == Some("MelvorBase:SlayerCoins"))
+                        || item_ctx.is_some_and(|iid| self.item_matches_root(iid))
+                }
+                "MelvorBase:CombatFood" => {
+                    self.is_combat_root
+                        || matches!(
+                            self.root_skill,
+                            Some("MelvorBase:Thieving" | "MelvorBase:Agility")
+                        )
+                }
+                "MelvorBase:WoodcuttingAction" => self.root_skill == Some("MelvorBase:Woodcutting"),
+                "MelvorBase:MiningAction" => self.root_skill == Some("MelvorBase:Mining"),
+                "MelvorBase:FishingAction" | "MelvorBase:FishingBait" => {
+                    self.root_skill == Some("MelvorBase:Fishing")
+                }
+                "MelvorBase:CookingAction" => self.root_skill == Some("MelvorBase:Cooking"),
+                "MelvorBase:FiremakingAction" | "MelvorBase:FiremakingBonfire" => {
+                    self.root_skill == Some("MelvorBase:Firemaking")
+                }
+                "MelvorBase:HerbloreAction" => self.root_skill == Some("MelvorBase:Herblore"),
+                "MelvorBase:HuntingAction" => self.root_skill == Some("MelvorBase:Hunting"),
+                "MelvorBase:ThievingAction" => self.root_skill == Some("MelvorBase:Thieving"),
+                "MelvorBase:Agility" => self.root_skill == Some("MelvorBase:Agility"),
+                "MelvorBase:AstrologyAction" | "MelvorBase:AstrologyBonusesEvent" => {
+                    self.root_skill == Some("MelvorBase:Astrology")
+                }
+                "MelvorBase:FarmingAction"
+                | "MelvorBase:GrainMill"
+                | "MelvorBase:GrainMillInventory" => self.root_skill == Some("MelvorBase:Farming"),
+                "MelvorBase:RanchingAction" => self.root_skill == Some("MelvorBase:Ranching"),
+                "MelvorBase:ArtisanAction" => match local_entity.or(from_entity) {
+                    Some(ent) => self.root_skill == Some(ent),
+                    None => matches!(
+                        self.root_skill,
+                        Some(
+                            "MelvorBase:Smithing"
+                                | "MelvorBase:Fletching"
+                                | "MelvorBase:Crafting"
+                                | "MelvorBase:Runecrafting"
+                                | "MelvorBase:Beastcrafting"
+                        )
+                    ),
+                },
+                "MelvorBase:Experience" => match local_entity.or(from_entity) {
+                    Some(ent) => self.entity_matches_root(ent),
+                    None => self.is_combat_root || self.root_skill.is_some(),
+                },
+                "MelvorBase:Toolbelt" => {
+                    if let Some(ent) = local_entity.or(from_entity) {
+                        self.entity_matches_root(ent)
+                    } else if let Some(iid) = item_ctx {
+                        self.item_matches_root(iid)
+                    } else {
+                        self.is_combat_root || self.root_skill.is_some()
+                    }
+                }
+                "MelvorBase:ItemSale" => match item_ctx {
+                    Some(iid) => self.item_matches_root(iid),
+                    None => true,
+                },
+                "MelvorBase:ItemBurying" => {
+                    self.is_combat_root || self.root_skill == Some("MelvorBase:Prayer")
+                }
+                "MelvorBase:BankInventory" | "MelvorBase:OfflineProgress" => false,
+                _ => match local_entity.or(from_entity) {
+                    Some(ent) => self.entity_matches_root(ent),
+                    None => true,
+                },
+            };
+            if relevant {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 fn format_compact_int(v: i64) -> String {
     let a = v.abs();
     let sign = if v < 0 { "-" } else { "" };
@@ -8289,5 +8779,56 @@ mod food_budget_tests {
             let rank = food_budget_index(n) + 1;
             assert!(100 * rank >= 95 * n && rank <= n);
         }
+    }
+}
+
+#[cfg(test)]
+mod roi_relevance_tests {
+    use super::RoiRelevanceCtx;
+    use crate::stats::ModifierContext;
+    use mi2_data::profile::SkillLoadout;
+    use mi2_data::{ComponentModifier, GameCatalog, ModifierBundle, StatKey};
+    use serde_json::json;
+
+    #[test]
+    fn roi_relevance_retains_non_combat_item_scoped_equipment_modifier() {
+        let catalog = GameCatalog::default();
+        let mut root_loadout = SkillLoadout::default();
+        root_loadout
+            .equipment
+            .insert("MelvorBase:Offhand".into(), "test:WcLantern".into());
+        let probe_ctx = ModifierContext::for_skill("MelvorBase:Woodcutting");
+        let roi_ctx = RoiRelevanceCtx {
+            catalog: &catalog,
+            is_combat_root: false,
+            root_skill: Some("MelvorBase:Woodcutting"),
+            root_item_id: "test:OakLog",
+            root_loadout: &root_loadout,
+            probe_ctx: &probe_ctx,
+        };
+        let make_bundle = |item_id: &str| ModifierBundle {
+            global: Vec::new(),
+            component: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:Equipment".into(),
+                    name: "PreservationChance".into(),
+                },
+                value: 0.5,
+                local_context: Some(json!({ "Item": item_id })),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            combat_effect: Vec::new(),
+        };
+
+        assert!(
+            roi_ctx.is_relevant(&make_bundle("test:WcLantern")),
+            "item-scoped MelvorBase:Equipment PreservationChance for equipped Offhand item must be retained on non-combat root"
+        );
+        assert!(
+            !roi_ctx.is_relevant(&make_bundle("test:OtherItem")),
+            "item-scoped MelvorBase:Equipment PreservationChance for unrelated unequipped item must be pruned on non-combat root"
+        );
     }
 }

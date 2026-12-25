@@ -487,13 +487,47 @@ pub(crate) fn equip_item_safely(
 
     // Keep `loadout.ammo` strictly synchronized when `"MelvorBase:Ammo"` or a self-ammo thrown weapon changes
     if slot_id == "MelvorBase:Ammo" {
-        let prev_mode = loadout
+        let prev_cfg = loadout
             .ammo
             .as_ref()
-            .filter(|a| a.item_id == item_id)
-            .or_else(|| base_loadout.ammo.as_ref().filter(|a| a.item_id == item_id))
-            .map_or(DepletionMode::Deplete, |a| a.depletion_mode);
-        loadout.ammo = Some(ConsumableSlotConfig::new(item_id.to_string(), prev_mode));
+            .filter(|a| a.item_id == item_id && a.enabled)
+            .or_else(|| {
+                base_loadout
+                    .ammo
+                    .as_ref()
+                    .filter(|a| a.item_id == item_id && a.enabled)
+            })
+            .or_else(|| {
+                loadout
+                    .extra_consumables
+                    .get(slot_id)
+                    .filter(|c| c.item_id == item_id && c.enabled)
+            })
+            .or_else(|| {
+                base_loadout
+                    .extra_consumables
+                    .get(slot_id)
+                    .filter(|c| c.item_id == item_id && c.enabled)
+            })
+            .or_else(|| {
+                base_loadout
+                    .extra_consumables
+                    .values()
+                    .find(|c| c.item_id == item_id && c.enabled)
+            });
+        let mut cfg = ConsumableSlotConfig::new(
+            item_id.to_string(),
+            prev_cfg.map_or(DepletionMode::Deplete, |a| a.depletion_mode),
+        );
+        cfg.quantity_override = prev_cfg.and_then(|a| a.quantity_override);
+        if let Some(prev_id) = prev_item.as_deref()
+            && prev_id != item_id
+        {
+            loadout
+                .extra_consumables
+                .retain(|k, c| k != slot_id && c.item_id != prev_id);
+        }
+        loadout.ammo = Some(cfg);
     } else {
         // Sync stackable consumable equipment (non-ammo) with `extra_consumables`
         if let Some(prev_id) = prev_item
@@ -504,59 +538,66 @@ pub(crate) fn equip_item_safely(
                 .retain(|k, c| k != slot_id && c.item_id != prev_id);
         }
         if is_self_ammo_thrown {
-            let prev_mode = loadout
+            let prev_cfg = loadout
                 .ammo
                 .as_ref()
-                .filter(|a| a.item_id == item_id)
-                .or_else(|| base_loadout.ammo.as_ref().filter(|a| a.item_id == item_id))
+                .filter(|a| a.item_id == item_id && a.enabled)
+                .or_else(|| {
+                    base_loadout
+                        .ammo
+                        .as_ref()
+                        .filter(|a| a.item_id == item_id && a.enabled)
+                })
                 .or_else(|| {
                     loadout
                         .extra_consumables
                         .get(slot_id)
-                        .filter(|c| c.item_id == item_id)
+                        .filter(|c| c.item_id == item_id && c.enabled)
                 })
                 .or_else(|| {
                     base_loadout
                         .extra_consumables
                         .get(slot_id)
-                        .filter(|c| c.item_id == item_id)
+                        .filter(|c| c.item_id == item_id && c.enabled)
                 })
                 .or_else(|| {
                     base_loadout
                         .extra_consumables
                         .values()
-                        .find(|c| c.item_id == item_id)
-                })
-                .map_or(DepletionMode::Deplete, |c| c.depletion_mode);
-            loadout.ammo = Some(ConsumableSlotConfig::new(item_id.to_string(), prev_mode));
-            loadout.extra_consumables.insert(
-                slot_id.to_string(),
-                ConsumableSlotConfig::new(item_id.to_string(), prev_mode),
+                        .find(|c| c.item_id == item_id && c.enabled)
+                });
+            let mut cfg = ConsumableSlotConfig::new(
+                item_id.to_string(),
+                prev_cfg.map_or(DepletionMode::Deplete, |c| c.depletion_mode),
             );
+            cfg.quantity_override = prev_cfg.and_then(|c| c.quantity_override);
+            loadout.ammo = Some(cfg.clone());
+            loadout.extra_consumables.insert(slot_id.to_string(), cfg);
         } else if let Some(item) = catalog.items.get(item_id)
             && is_consumable_equipment(item)
         {
-            let prev_mode = loadout
+            let prev_cfg = loadout
                 .extra_consumables
                 .get(slot_id)
-                .filter(|c| c.item_id == item_id)
+                .filter(|c| c.item_id == item_id && c.enabled)
                 .or_else(|| {
                     base_loadout
                         .extra_consumables
                         .get(slot_id)
-                        .filter(|c| c.item_id == item_id)
+                        .filter(|c| c.item_id == item_id && c.enabled)
                 })
                 .or_else(|| {
                     base_loadout
                         .extra_consumables
                         .values()
-                        .find(|c| c.item_id == item_id)
-                })
-                .map_or(DepletionMode::Deplete, |c| c.depletion_mode);
-            loadout.extra_consumables.insert(
-                slot_id.to_string(),
-                ConsumableSlotConfig::new(item_id.to_string(), prev_mode),
+                        .find(|c| c.item_id == item_id && c.enabled)
+                });
+            let mut cfg = ConsumableSlotConfig::new(
+                item_id.to_string(),
+                prev_cfg.map_or(DepletionMode::Deplete, |c| c.depletion_mode),
             );
+            cfg.quantity_override = prev_cfg.and_then(|c| c.quantity_override);
+            loadout.extra_consumables.insert(slot_id.to_string(), cfg);
         }
     }
 }
@@ -3541,7 +3582,7 @@ pub fn auto_equip_best_owned_with_token(
 /// Precomputed player-owned Combat loadout preset for fast Stage-1 combat screening across all
 /// enemies and dungeons (respecting Melee / Ranged / Magic Combat Triangle & Auto-Eat safety).
 #[derive(Debug, Clone)]
-pub(crate) struct OwnedCombatPreset {
+pub struct OwnedCombatPreset {
     pub style_label: &'static str,
     pub is_equipped_baseline: bool,
     pub loadout: SkillLoadout,
@@ -3661,7 +3702,7 @@ pub(crate) fn has_refill(catalog: &GameCatalog, profile: &PlayerProfile, id: &st
 /// Builds up to 7 player-owned Combat presets ONCE per Rankings scan (`< 5ms`):
 /// Equipped Baseline + Best Owned Melee / Ranged / Magic (both DPS and Safe/Tanky variants),
 /// strictly using items, weapons, ammo, spells, and food the player actually owns & has unlocked.
-pub(crate) fn precompute_owned_combat_presets(
+pub fn precompute_owned_combat_presets(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
 ) -> Vec<OwnedCombatPreset> {
@@ -3675,6 +3716,8 @@ pub(crate) struct CombatPresetInventory<'a> {
     base_loadout: SkillLoadout,
     owned_by_slot: BTreeMap<String, Vec<&'a Item>>,
     best_food: Option<String>,
+    base_food_usable: bool,
+    stale_consumable_slots: Vec<String>,
     spells: Vec<&'a mi2_data::MagicSpell>,
 }
 
@@ -3703,6 +3746,7 @@ impl<'a> CombatPresetInventory<'a> {
                 .push(slot_id.as_str());
         }
         let mut owned_by_slot: BTreeMap<String, Vec<&'a Item>> = BTreeMap::new();
+        let mut stale_consumable_slots: Vec<String> = Vec::new();
         let mut best_food_entry: Option<(String, i64)> = None;
         for item in catalog.items.values() {
             let cons_qty = profile.owned_pool.consumable_quantity(&item.id);
@@ -3721,7 +3765,47 @@ impl<'a> CombatPresetInventory<'a> {
                     if !is_owned && !already_eq && !refillable {
                         continue;
                     }
-                    if is_cons && cons_qty == 0 && !refillable && !already_eq {
+                    let (explicitly_disabled_or_zero, equipped_cons_usable) = if already_eq {
+                        let extra_cfg = base_loadout
+                            .extra_consumables
+                            .get(slot_id)
+                            .filter(|c| c.item_id == item.id);
+                        let slot_cfg = if slot_id == "MelvorBase:Ammo"
+                            || (slot_id == "MelvorBase:Weapon" && is_self_ammo_thrown_weapon(item))
+                        {
+                            let ammo_cfg =
+                                base_loadout.ammo.as_ref().filter(|c| c.item_id == item.id);
+                            ammo_cfg
+                                .filter(|c| c.enabled)
+                                .or_else(|| extra_cfg.filter(|c| c.enabled))
+                                .or(ammo_cfg)
+                                .or(extra_cfg)
+                        } else {
+                            extra_cfg
+                        };
+                        let disabled_or_zero = slot_cfg.is_some_and(|c| {
+                            !c.enabled
+                                || (c.depletion_mode == DepletionMode::Deplete
+                                    && c.quantity_override == Some(0))
+                        });
+                        let usable = slot_cfg.is_some_and(|c| {
+                            c.enabled
+                                && (matches!(
+                                    c.depletion_mode,
+                                    DepletionMode::Infinite | DepletionMode::SelfSustain
+                                ) || c.quantity_override.unwrap_or(cons_qty) > 0)
+                        });
+                        (disabled_or_zero, usable)
+                    } else {
+                        (false, false)
+                    };
+                    if is_cons
+                        && (explicitly_disabled_or_zero
+                            || (cons_qty == 0 && !refillable && !equipped_cons_usable))
+                    {
+                        if already_eq {
+                            stale_consumable_slots.push(slot_id.to_owned());
+                        }
                         continue;
                     }
                     let ok = *req_ok.get_or_insert_with(|| {
@@ -3749,6 +3833,18 @@ impl<'a> CombatPresetInventory<'a> {
             }
         }
         let best_food: Option<String> = best_food_entry.map(|(id, _)| id);
+        let base_food_usable = base_loadout.food.as_ref().is_some_and(|f| {
+            f.enabled
+                && catalog
+                    .items
+                    .get(&f.item_id)
+                    .and_then(|it| it.capabilities.food.as_ref())
+                    .is_some()
+                && (f.depletion_mode != DepletionMode::Deplete
+                    || f.quantity_override
+                        .unwrap_or_else(|| profile.owned_pool.consumable_quantity(&f.item_id))
+                        > 0)
+        });
 
         let mut spells: Vec<&'a mi2_data::MagicSpell> = catalog
             .magic_spells
@@ -3788,6 +3884,8 @@ impl<'a> CombatPresetInventory<'a> {
             base_loadout,
             owned_by_slot,
             best_food,
+            base_food_usable,
+            stale_consumable_slots,
             spells,
         }
     }
@@ -3886,6 +3984,17 @@ impl<'a> CombatPresetInventory<'a> {
 
             for tanky in [false, true] {
                 let mut lo = base_loadout.clone();
+                for slot_id in &self.stale_consumable_slots {
+                    if let Some(evicted) = lo.equipment.remove(slot_id) {
+                        lo.extra_consumables
+                            .retain(|k, c| k != slot_id && c.item_id != evicted);
+                        if slot_id == "MelvorBase:Ammo"
+                            || lo.ammo.as_ref().is_some_and(|a| a.item_id == evicted)
+                        {
+                            lo.ammo = None;
+                        }
+                    }
+                }
                 let weapon_score =
                     |weapon: &Item| style_offense_score(weapon, style, stance_for_weapon(weapon));
                 let best_w = style_weapons.iter().copied().max_by(|a, b| {
@@ -4011,24 +4120,28 @@ impl<'a> CombatPresetInventory<'a> {
                     lo.equipment.remove("MelvorBase:Ammo");
                     lo.extra_consumables.remove("MelvorBase:Ammo");
                     if lo.ammo.as_ref().is_none_or(|a| a.item_id != chosen_w.id) {
-                        let prev_mode = base_loadout
+                        let prev_cfg = base_loadout
                             .ammo
                             .as_ref()
-                            .filter(|a| a.item_id == chosen_w.id)
+                            .filter(|a| a.item_id == chosen_w.id && a.enabled)
                             .or_else(|| {
                                 base_loadout
                                     .extra_consumables
                                     .get("MelvorBase:Weapon")
-                                    .filter(|c| c.item_id == chosen_w.id)
+                                    .filter(|c| c.item_id == chosen_w.id && c.enabled)
                             })
                             .or_else(|| {
                                 base_loadout
                                     .extra_consumables
                                     .values()
-                                    .find(|c| c.item_id == chosen_w.id)
-                            })
-                            .map_or(DepletionMode::Deplete, |c| c.depletion_mode);
-                        lo.ammo = Some(ConsumableSlotConfig::new(&chosen_w.id, prev_mode));
+                                    .find(|c| c.item_id == chosen_w.id && c.enabled)
+                            });
+                        let mut cfg = ConsumableSlotConfig::new(
+                            &chosen_w.id,
+                            prev_cfg.map_or(DepletionMode::Deplete, |c| c.depletion_mode),
+                        );
+                        cfg.quantity_override = prev_cfg.and_then(|c| c.quantity_override);
+                        lo.ammo = Some(cfg);
                     }
                 } else if let Some(prev_w) = base_loadout.equipment.get("MelvorBase:Weapon")
                     && prev_w != &chosen_w.id
@@ -4041,7 +4154,7 @@ impl<'a> CombatPresetInventory<'a> {
                 if style == "Magic" {
                     lo.magic_spell = spell_for(chosen_w).map(|sp| sp.id.clone());
                 }
-                if lo.food.is_none()
+                if !self.base_food_usable
                     && let Some(fid) = best_food
                 {
                     lo.food = Some(ConsumableSlotConfig::new(

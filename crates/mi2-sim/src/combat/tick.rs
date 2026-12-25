@@ -840,6 +840,7 @@ pub struct LiveCombatantStats {
     pub power_ratings: BTreeMap<String, i64>,
     pub protection_ratings: BTreeMap<String, i64>,
     pub lifesteal: f64,
+    pub disable_lifesteal: bool,
     pub crit_chance: f64,
     pub crit_multiplier: f64,
     pub percent_damage_dealt: f64,
@@ -1245,6 +1246,7 @@ pub fn compute_live_stats(
         power_ratings,
         protection_ratings,
         lifesteal,
+        disable_lifesteal: disable_ls > 0.0,
         crit_chance,
         crit_multiplier,
         percent_damage_dealt: s_mods.percent_damage_dealt + d_mods.percent_damage_dealt,
@@ -8538,12 +8540,12 @@ fn process_effect_events(
                     }
                 }
 
-                // Effect Lifesteal (`Stats.EffectLifesteal`)
+                // Effect Lifesteal (`Stats.EffectLifesteal`) when `source != target` and lifesteal is enabled
                 let eff_ls = src_static_eff_ls
                     + session
                         .player_effects
                         .dynamic_effect_lifesteal(source, &effect_id);
-                if actual > 0 && eff_ls > 0.0 {
+                if source != target && actual > 0 && eff_ls > 0.0 && !src_stats.disable_lifesteal {
                     let heal = (((actual as f64) * eff_ls) as i64).max(1);
                     match source {
                         CombatSide::Player => {

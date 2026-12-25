@@ -11,7 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mi2_data::profile::{DepletionMode, PlayerProfile, SkillLoadout};
-use mi2_data::requirements::{Requirement, RequirementKind, evaluate_requirements_with_lookup};
+use mi2_data::requirements::{
+    Requirement, RequirementKind, evaluate_requirements, evaluate_requirements_with_lookup,
+};
 use mi2_data::{DropPool, GameCatalog};
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -609,16 +611,114 @@ fn evaluate_skill_candidate(
         time_weather: Some(probe_profile.time_weather.clone()),
         ..SkillSimConfig::default()
     };
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5EED_F1AD_0001_u64);
-    let res = simulate_skill_trial(catalog, &probe_profile, &probe_loadout, sa, &cfg, &mut rng);
-    // Analytical rates can exist even when the trial rejected the target at entry.
-    if res.elapsed_hours <= 0.0 {
-        return HashMap::new();
+    let run_probe = |cand_loadout: &SkillLoadout| -> HashMap<String, (f64, Option<String>)> {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5EED_F1AD_0001_u64);
+        let res = simulate_skill_trial(catalog, &probe_profile, cand_loadout, sa, &cfg, &mut rng);
+        // Analytical rates can exist even when the trial rejected the target at entry.
+        if res.elapsed_hours <= 0.0 {
+            return HashMap::new();
+        }
+        let h = res.elapsed_hours;
+        let (items_per_hr, _, _, _) =
+            compute_analytical_skill_rates(catalog, &probe_profile, cand_loadout, sa, &res, h, 1.0);
+        project_items_to_seeds(&items_per_hr, target_set, openable_map)
+    };
+
+    if let SkillActionTarget::Hunting { animal_id } = sa {
+        let Some(animal) = catalog.hunting_animals.get(animal_id) else {
+            return HashMap::new();
+        };
+        let trapless_unlocked = animal.enable_trapless
+            && (preview_locked
+                || animal.trapless_requirements.is_empty()
+                || evaluate_requirements(&animal.trapless_requirements, &probe_profile, catalog)
+                    .is_unlocked());
+        let trap_matches_animal = |trap_id: &str| {
+            animal.trap_type.as_deref().is_some_and(|req_tt| {
+                catalog
+                    .items
+                    .get(trap_id)
+                    .and_then(|item| item.capabilities.hunting_trap.as_ref())
+                    .is_some_and(|ht| ht.trap_type == req_tt)
+            })
+        };
+        let current_trapless_ok =
+            animal.trap_type.is_none() || (probe_loadout.trapless_enabled && trapless_unlocked);
+        let current_trap_ok = probe_loadout.trap.as_ref().is_some_and(|t| {
+            t.enabled
+                && trap_matches_animal(&t.item_id)
+                && (t.depletion_mode != DepletionMode::Deplete
+                    || t.quantity_override.unwrap_or_else(|| {
+                        probe_profile.owned_pool.consumable_quantity(&t.item_id)
+                    }) > 0)
+        });
+        if !(current_trapless_ok || current_trap_ok) {
+            let setups = crate::mastery::supplies::hunting_setups(catalog, &probe_profile, animal);
+            let bait_usable = |b: &mi2_data::profile::ConsumableSlotConfig| {
+                b.enabled && probe_profile.owned_pool.consumable_quantity(&b.item_id) > 0
+            };
+            let mut candidates: Vec<SkillLoadout> = setups
+                .iter()
+                .filter_map(|(_, lo)| {
+                    let trap_ok = match &lo.trap {
+                        None => animal.trap_type.is_none() || trapless_unlocked,
+                        Some(t) => {
+                            t.enabled
+                                && trap_matches_animal(&t.item_id)
+                                && probe_profile.owned_pool.consumable_quantity(&t.item_id) > 0
+                        }
+                    };
+                    let bait_ok = lo.bait.as_ref().is_none_or(bait_usable);
+                    (trap_ok && bait_ok).then(|| lo.clone())
+                })
+                .collect();
+            if candidates.is_empty() && preview_locked {
+                candidates = setups
+                    .into_iter()
+                    .filter_map(|(_, lo)| {
+                        let trap_ok = match &lo.trap {
+                            None => animal.trap_type.is_none() || trapless_unlocked,
+                            Some(t) => t.enabled && trap_matches_animal(&t.item_id),
+                        };
+                        let bait_ok = lo.bait.as_ref().is_none_or(bait_usable);
+                        (trap_ok && bait_ok).then_some(lo)
+                    })
+                    .collect();
+                if candidates.is_empty() && animal.enable_trapless {
+                    let mut lo = probe_loadout.clone();
+                    lo.trapless_enabled = true;
+                    lo.trap = None;
+                    lo.bait = None;
+                    candidates.push(lo);
+                }
+            }
+            let mut best_rates = HashMap::new();
+            let mut best_total = 0.0_f64;
+            for setup in candidates {
+                let mut cand_loadout = probe_loadout.clone();
+                cand_loadout.trapless_enabled = setup.trapless_enabled;
+                cand_loadout.trap = setup.trap.map(|mut t| {
+                    t.depletion_mode = DepletionMode::Infinite;
+                    t.quantity_override = None;
+                    t
+                });
+                cand_loadout.bait = setup.bait.map(|mut b| {
+                    b.depletion_mode = DepletionMode::Infinite;
+                    b.quantity_override = None;
+                    b
+                });
+                let rates = run_probe(&cand_loadout);
+                let total: f64 = rates.values().map(|(r, _)| *r).sum();
+                if total > best_total {
+                    best_total = total;
+                    best_rates = rates;
+                }
+            }
+            return best_rates;
+        }
     }
-    let h = res.elapsed_hours;
-    let (items_per_hr, _, _, _) =
-        compute_analytical_skill_rates(catalog, &probe_profile, &probe_loadout, sa, &res, h, 1.0);
-    project_items_to_seeds(&items_per_hr, target_set, openable_map)
+
+    run_probe(&probe_loadout)
 }
 
 fn skill_display_name(catalog: &GameCatalog, skill_id: &str) -> String {

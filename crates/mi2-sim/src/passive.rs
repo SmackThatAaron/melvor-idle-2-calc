@@ -749,7 +749,8 @@ pub(crate) fn detect_farming_plot_global_buff(
             .then(|| assignment.compost_item_id.clone())
             .flatten();
         plot_ctx.suppress_profile_compost = !can_compost;
-        let loadout = profile.loadout_for_skill("MelvorBase:Farming");
+        let mut loadout = profile.loadout_for_skill("MelvorBase:Farming");
+        strip_zero_stock_passive_consumables(catalog, profile, &mut loadout, None);
         let [bonus] = component_values(
             catalog,
             profile,
@@ -1268,10 +1269,11 @@ fn estimate_farming_demand_hours_memo(
             .unwrap_or(f64::INFINITY);
     }
 
-    let loadout = demand
+    let mut loadout = demand
         .loadout_override
         .clone()
         .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Farming"));
+    strip_zero_stock_passive_consumables(catalog, profile, &mut loadout, None);
     let offline_cap = effective_offline_cap_hours(schedule, profile);
     let lag = profile.farming.manual_checkin_lag_hours;
 
@@ -1576,10 +1578,11 @@ fn estimate_grain_mill_demand_hours(
     if demand.target_quantity == 0 {
         return 0.0;
     }
-    let loadout = demand
+    let mut loadout = demand
         .loadout_override
         .clone()
         .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Farming"));
+    strip_zero_stock_passive_consumables(catalog, profile, &mut loadout, None);
     let gm = compute_grain_mill_stats(
         catalog,
         profile,
@@ -1916,10 +1919,11 @@ fn estimate_ranching_enclosure_rate_per_hour(
         return 0.0;
     };
     let count = (*animal_limit).max(1);
-    let loadout = demand
+    let mut loadout = demand
         .loadout_override
         .clone()
         .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Ranching"));
+    strip_zero_stock_passive_consumables(catalog, profile, &mut loadout, None);
 
     let active_treats: BTreeSet<String> = if demand.use_treats {
         animal
@@ -3881,7 +3885,7 @@ fn simulate_passive_trial_inner(
 }
 
 /// Extends a rate probe to cover one full lifecycle for every assigned slot.
-pub(crate) fn passive_rate_horizon(
+pub fn passive_rate_horizon(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     plan: &SlotPartitionPlan,
@@ -3889,6 +3893,12 @@ pub(crate) fn passive_rate_horizon(
     minimum_hours: f64,
 ) -> f64 {
     let offline_cap = effective_offline_cap_hours(&plan.schedule, profile);
+    let mut loadout = allocation
+        .demand
+        .loadout_override
+        .clone()
+        .unwrap_or_else(|| profile.loadout_for_skill(allocation.demand.target.skill_id()));
+    strip_zero_stock_passive_consumables(catalog, profile, &mut loadout, None);
     let mut horizon = minimum_hours;
     for slot in &allocation.assigned_slots {
         let cycle_end = match (&allocation.demand.target, &slot.slot) {
@@ -3897,7 +3907,7 @@ pub(crate) fn passive_rate_horizon(
                 let stats = compute_farming_plot_stats(
                     catalog,
                     profile,
-                    &profile.loadout_for_skill("MelvorBase:Farming"),
+                    &loadout,
                     recipe,
                     &catalog.farming_categories[&recipe.category],
                     plot_id,
@@ -3936,7 +3946,7 @@ pub(crate) fn passive_rate_horizon(
                 let stats = compute_ranching_variant_stats(
                     catalog,
                     profile,
-                    &profile.loadout_for_skill("MelvorBase:Ranching"),
+                    &loadout,
                     animal,
                     land_id,
                     animal.base_variant.as_deref(),
@@ -3966,6 +3976,91 @@ pub(crate) fn passive_rate_horizon(
 }
 
 // ==================== Passive Toolbelt / Potion Consumable Tracker ====================
+
+/// Strips any disabled, `quantity_override == Some(0)`, or zero-stock `Deplete` potion,
+/// `extra_consumables` entry, or bare consuming `toolbelt` slot (`!tb.consumes_on.is_empty()`)
+/// from `loadout`. Preserves `Infinite`/`SelfSustain`, non-consuming toolbelt items, and
+/// positive-stock consumables.
+fn strip_zero_stock_passive_consumables(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &mut SkillLoadout,
+    stock_override: Option<&BTreeMap<String, u64>>,
+) {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut depleted: BTreeSet<String> = BTreeSet::new();
+
+    let mut inspect = |item_id: &str,
+                       mode: DepletionMode,
+                       qty_override: Option<u64>,
+                       enabled: bool,
+                       require_consuming: bool| {
+        if !seen.insert(item_id.to_string()) {
+            return;
+        }
+        if !enabled || qty_override == Some(0) {
+            depleted.insert(item_id.to_string());
+            return;
+        }
+        if require_consuming {
+            let is_consuming = catalog
+                .items
+                .get(item_id)
+                .and_then(|item| item.capabilities.toolbelt.as_ref())
+                .is_some_and(|tb| !tb.consumes_on.is_empty());
+            if !is_consuming {
+                return;
+            }
+        }
+        if mode == DepletionMode::Deplete {
+            let stock = qty_override.unwrap_or_else(|| {
+                stock_override.map_or_else(
+                    || profile.owned_pool.consumable_quantity(item_id),
+                    |map| map.get(item_id).copied().unwrap_or(0),
+                )
+            });
+            if stock == 0 {
+                depleted.insert(item_id.to_string());
+            }
+        }
+    };
+
+    if let Some(pot) = &loadout.potion {
+        inspect(
+            &pot.item_id,
+            pot.depletion_mode,
+            pot.quantity_override,
+            pot.enabled,
+            false,
+        );
+    }
+    for extra in loadout.extra_consumables.values() {
+        inspect(
+            &extra.item_id,
+            extra.depletion_mode,
+            extra.quantity_override,
+            extra.enabled,
+            false,
+        );
+    }
+    for (slot_id, item_id) in &loadout.toolbelt {
+        let extra_cfg = loadout.extra_consumables.get(slot_id).or_else(|| {
+            loadout
+                .extra_consumables
+                .values()
+                .find(|c| c.item_id == *item_id)
+        });
+        let (mode, qty_override, enabled, require_consuming) = extra_cfg
+            .map_or((DepletionMode::Deplete, None, true, true), |c| {
+                (c.depletion_mode, c.quantity_override, c.enabled, false)
+            });
+        inspect(item_id, mode, qty_override, enabled, require_consuming);
+    }
+
+    if !depleted.is_empty() {
+        PassiveConsumableTracker::strip_items(loadout, &depleted);
+    }
+}
 
 struct PassiveConsumableEntry {
     item_id: String,
@@ -4210,6 +4305,14 @@ impl PassiveConsumableTracker {
         {
             loadout.potion = None;
         }
+        if loadout
+            .ammo
+            .as_ref()
+            .is_some_and(|a| depleted.contains(&a.item_id))
+        {
+            loadout.ammo = None;
+        }
+        loadout.equipment.retain(|_, v| !depleted.contains(v));
         loadout.toolbelt.retain(|_, v| !depleted.contains(v));
         loadout
             .extra_consumables
@@ -5590,10 +5693,11 @@ fn simulate_grain_mill_allocation(
         return start_hours;
     };
     let demand = &alloc.demand;
-    let loadout = demand
+    let mut loadout = demand
         .loadout_override
         .clone()
         .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Farming"));
+    strip_zero_stock_passive_consumables(catalog, profile, &mut loadout, Some(bank_stock));
     let gm = compute_grain_mill_stats(
         catalog,
         profile,

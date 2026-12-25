@@ -964,7 +964,7 @@ fn default_true_guide() -> bool {
 /// lethal/death hazards. `step0_profile` must be the exact step-0 baseline profile before
 /// any `ledger.steps` ran so `refresh_found` / `refresh_statistics` never double-count prior
 /// step outputs. Never mutates the caller's `Ledger` on error or unsafe steps.
-pub(crate) fn run_mastery_on_ledger(
+pub fn run_mastery_on_ledger(
     runner: &SimRunner,
     step0_profile: &PlayerProfile,
     ledger: &Ledger,
@@ -972,7 +972,7 @@ pub(crate) fn run_mastery_on_ledger(
     rank_id: &str,
     excluded_skills: &BTreeSet<String>,
     token: &SimJobToken,
-) -> Result<Ledger> {
+) -> std::result::Result<Ledger, SimError> {
     if upgrades::excludes_training(runner.catalog(), excluded_skills, skill_id) {
         return Err(invalid(format!(
             "Skill {skill_id} is excluded from training"
@@ -1046,6 +1046,8 @@ pub(crate) fn run_mastery_on_ledger(
                         if r.point_percent_required <= max_pct
                             && (r.unlocked || report.earned_points >= r.required_points)
                         {
+                            let already_unlocked =
+                                out.ledger.profile.has_mastery_guild_rank(skill_id, &r.id);
                             out.ledger
                                 .profile
                                 .unlock_mastery_guild_rank(skill_id, &r.id);
@@ -1069,6 +1071,7 @@ pub(crate) fn run_mastery_on_ledger(
                                         .profile
                                         .mastery_guild_bonuses
                                         .insert(bonus.id.clone())
+                                    && !already_unlocked
                                 {
                                     for it in &bonus.rewards.items {
                                         let pool = &mut out.ledger.profile.owned_pool;

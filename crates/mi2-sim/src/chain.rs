@@ -14576,14 +14576,25 @@ fn run_stock_trial(
                 refunds.push((id, bank_return, crafted_surplus, child));
             }
         }
+        let mut fill_sources: BTreeMap<usize, Vec<(usize, u64)>> = BTreeMap::new();
+        let mut side_fills: BTreeMap<usize, Vec<(usize, u64)>> = BTreeMap::new();
         if !gaps.is_empty() {
             for &child in plan.suppliers(idx) {
                 let Some(gap) = gaps.remove(&child) else {
                     continue;
                 };
                 let source = &plan.nodes[child];
+                let credit_start = ledger.byproduct_credits.len();
                 let side = ledger.credit_from_byproducts(plan, source, gap);
                 samples[child].qty_from_side_drops += side as f64;
+                if side > 0 {
+                    let entry = side_fills.entry(child).or_default();
+                    for credit in &ledger.byproduct_credits[credit_start..] {
+                        if credit.quantity > 0 {
+                            entry.push((credit.producer, credit.quantity));
+                        }
+                    }
+                }
                 let mut missing = gap - side;
                 // The primary owns the bank draw. Split only the unpaid part
                 // across additional recipes, retaining each one's actual work,
@@ -14630,6 +14641,7 @@ fn run_stock_trial(
                         samples[idx].input_demands.insert(extra, used);
                         samples[child].qty_demanded -= used as f64;
                         samples[extra].qty_demanded += used as f64;
+                        fill_sources.entry(child).or_default().push((extra, used));
                         missing -= used;
                     }
                 }
@@ -14654,6 +14666,10 @@ fn run_stock_trial(
                     if surplus > 0 {
                         ledger.release_surplus(source, &mut samples[child], surplus);
                     }
+                    fill_sources
+                        .entry(child)
+                        .or_default()
+                        .push((child, missing));
                 }
             }
             if !gaps.is_empty() {
@@ -14669,8 +14685,62 @@ fn run_stock_trial(
             }
             if crafted_surplus > 0 {
                 if let Some(child_idx) = child {
-                    let source = &plan.nodes[child_idx];
-                    ledger.release_surplus(source, &mut samples[child_idx], crafted_surplus);
+                    let mut rem = crafted_surplus;
+                    if let Some(sources) = fill_sources.get_mut(&child_idx) {
+                        for (producer_idx, filled) in sources.iter_mut().rev() {
+                            if rem == 0 {
+                                break;
+                            }
+                            let avail = (samples[*producer_idx].qty_produced
+                                - samples[*producer_idx].qty_released)
+                                .max(0.0) as u64;
+                            let take = rem.min(*filled).min(avail);
+                            if take > 0 {
+                                ledger.release_surplus(
+                                    &plan.nodes[*producer_idx],
+                                    &mut samples[*producer_idx],
+                                    take,
+                                );
+                                *filled -= take;
+                                rem -= take;
+                            }
+                        }
+                    }
+                    if rem > 0
+                        && let Some(sides) = side_fills.get_mut(&child_idx)
+                    {
+                        for (producer_idx, credited) in sides.iter_mut().rev() {
+                            if rem == 0 {
+                                break;
+                            }
+                            let take = rem.min(*credited);
+                            if take > 0 {
+                                ledger.deposit_byproduct(*producer_idx, &id, take);
+                                samples[child_idx].qty_from_side_drops =
+                                    (samples[child_idx].qty_from_side_drops - take as f64).max(0.0);
+                                let mut trim = take;
+                                for credit in ledger.byproduct_credits.iter_mut().rev() {
+                                    if trim == 0 {
+                                        break;
+                                    }
+                                    if credit.producer == *producer_idx
+                                        && credit.recipient == child_idx
+                                        && credit.quantity > 0
+                                    {
+                                        let dec = trim.min(credit.quantity);
+                                        credit.quantity -= dec;
+                                        trim -= dec;
+                                    }
+                                }
+                                *credited -= take;
+                                rem -= take;
+                            }
+                        }
+                        ledger.byproduct_credits.retain(|c| c.quantity > 0);
+                    }
+                    if rem > 0 {
+                        ledger.credit_item(&id, rem);
+                    }
                 } else {
                     ledger.credit_item(&id, crafted_surplus);
                 }
@@ -17551,6 +17621,251 @@ mod tests {
                 .iter()
                 .any(|s| s == "gather:MelvorBase:Woodcutting:SlowTree"),
             "expected Woodcutting SlowTree fallback, got {used_sources:?}"
+        );
+    }
+
+    #[test]
+    fn stock_trial_preservation_surplus_credits_stock_supplement_not_idle_primary() {
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Smithing".into(),
+            mi2_data::Skill {
+                id: "MelvorBase:Smithing".into(),
+                display_name: "Smithing".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        for (id, gp) in [
+            ("test:OreA", 5),
+            ("test:OreB", 5),
+            ("test:Bar", 100),
+            ("test:Sword", 500),
+        ] {
+            catalog.items.insert(
+                id.into(),
+                mi2_data::Item {
+                    id: id.into(),
+                    display_name: id.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: mi2_data::CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: gp,
+                    },
+                    capabilities: mi2_data::ItemCapabilities::default(),
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                },
+            );
+        }
+        // 100% Smithing preservation shop upgrade so need (2) > paid (0) on Sword craft!
+        catalog.shop_purchases.insert(
+            "test:FullPres".into(),
+            mi2_data::ShopPurchase {
+                id: "test:FullPres".into(),
+                display_name: "Full Pres".into(),
+                icon: String::new(),
+                description: None,
+                subcategory: String::new(),
+                costs: mi2_data::CostBundle::default(),
+                provides: mi2_data::ShopProvides {
+                    bonuses: Some(mi2_data::ModifierBundle {
+                        component: vec![mi2_data::ComponentModifier {
+                            stat: mi2_data::StatKey {
+                                stats_type: "MelvorBase:ArtisanAction".into(),
+                                name: "PreservationChance".into(),
+                            },
+                            value: 1.0,
+                            local_context: Some(serde_json::json!({
+                                "Component": {
+                                    "Entity": "MelvorBase:Smithing",
+                                    "Component": "Action"
+                                },
+                                "Recipe": "test:CraftSword"
+                            })),
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                allow_bulk_purchase: false,
+                default_buy_limit: 1,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        // Primary recipe for Bar (faster, chosen as primary_child): 1 OreA -> 1 Bar
+        catalog.artisan_recipes.insert(
+            "test:BarPrimary".into(),
+            mi2_data::ArtisanRecipe {
+                id: "test:BarPrimary".into(),
+                skill_id: "MelvorBase:Smithing".into(),
+                display_name: "Bar Primary".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1000.0,
+                steps: 1,
+                ingredients: mi2_data::CostBundle {
+                    items: vec![mi2_data::ItemQty {
+                        item_id: "test:OreA".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![mi2_data::ChanceItemQty {
+                    item_id: "test:Bar".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        // Supplement recipe for Bar (slower, attached as StockSupplement): 1 OreB -> 1 Bar
+        catalog.artisan_recipes.insert(
+            "test:BarSupplement".into(),
+            mi2_data::ArtisanRecipe {
+                id: "test:BarSupplement".into(),
+                skill_id: "MelvorBase:Smithing".into(),
+                display_name: "Bar Supplement".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 5000.0,
+                steps: 1,
+                ingredients: mi2_data::CostBundle {
+                    items: vec![mi2_data::ItemQty {
+                        item_id: "test:OreB".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![mi2_data::ChanceItemQty {
+                    item_id: "test:Bar".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        // Root recipe: 2 Bar -> 1 Sword
+        catalog.artisan_recipes.insert(
+            "test:CraftSword".into(),
+            mi2_data::ArtisanRecipe {
+                id: "test:CraftSword".into(),
+                skill_id: "MelvorBase:Smithing".into(),
+                display_name: "Craft Sword".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 20.0,
+                base_interval: 1000.0,
+                steps: 1,
+                ingredients: mi2_data::CostBundle {
+                    items: vec![mi2_data::ItemQty {
+                        item_id: "test:Bar".into(),
+                        quantity: 2,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![mi2_data::ChanceItemQty {
+                    item_id: "test:Sword".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Smithing", 50);
+        profile.set_shop_purchase("test:FullPres", 1);
+        // Bank has 3 OreA (primary_child has higher stock capacity & faster time -> chosen as primary),
+        // 0 Bar (bank < need=2), and 2 OreB (attached as StockSupplement, fills the full gap=2 first).
+        profile.owned_pool.set_bank_quantity("test:OreA", 3);
+        profile.owned_pool.set_bank_quantity("test:OreB", 2);
+
+        let mut req = ChainRequest::new(
+            profile,
+            ChainTarget::Item {
+                item_id: "test:Sword".into(),
+            },
+        );
+        req.mode = CalcMode::TargetQuantity(1);
+        req.use_bank_for_submaterials = true;
+        req.objective = ObjectiveMetric::FastestTime;
+
+        let mut stock_req = req.clone();
+        stock_req.mode = CalcMode::MaxFromStock;
+        let base_plan = resolve_dag_plan(&catalog, &stock_req, None).unwrap();
+        let plan = with_stock_supplements(
+            &catalog,
+            &stock_req,
+            &probes::ProbeBook::default(),
+            &base_plan,
+        )
+        .expect("StockSupplement plan must attach test:BarSupplement");
+        let primary_idx = plan
+            .nodes
+            .iter()
+            .position(|n| {
+                n.item_id == "test:Bar"
+                    && n.selection_reason != SourceSelectionReason::StockSupplement
+            })
+            .expect("primary Bar node");
+        let supp_idx = plan
+            .nodes
+            .iter()
+            .position(|n| {
+                n.item_id == "test:Bar"
+                    && n.selection_reason == SourceSelectionReason::StockSupplement
+            })
+            .expect("StockSupplement Bar node");
+
+        let sample = simulate_chain_trial(&catalog, &req, &plan, None, 42, false);
+        assert_eq!(sample.output_quantity, 1.0);
+        assert_eq!(
+            sample.node_samples[primary_idx].qty_farmed, 0.0,
+            "primary Bar node must stay idle"
+        );
+        assert_eq!(
+            sample.node_samples[primary_idx].qty_released, 0.0,
+            "idle primary_child must have qty_released == 0"
+        );
+        assert_eq!(
+            sample.node_samples[primary_idx].surplus_gp, 0.0,
+            "idle primary_child must have surplus_gp == 0"
+        );
+        assert_eq!(
+            sample.node_samples[supp_idx].qty_farmed, 2.0,
+            "StockSupplement must craft 2 Bars"
+        );
+        assert_eq!(
+            sample.node_samples[supp_idx].qty_released, 2.0,
+            "StockSupplement must receive preserved crafted_surplus qty_released == 2"
+        );
+        assert!(
+            sample.node_samples[supp_idx].surplus_gp > 0.0,
+            "StockSupplement must receive surplus_gp for preserved bars"
         );
     }
 }

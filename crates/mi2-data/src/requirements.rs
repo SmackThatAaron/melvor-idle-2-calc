@@ -1622,21 +1622,6 @@ fn resolve_active_combat_style<'a>(
     profile: &'a PlayerProfile,
     lookup: &'a RequirementLookup,
 ) -> &'a str {
-    let deterministic_equipped_style = || {
-        profile
-            .equipped_items
-            .iter()
-            .filter(|&(_, &qty)| qty > 0)
-            .filter_map(|(item_id, _)| {
-                lookup
-                    .weapon_item_styles
-                    .get(item_id)
-                    .map(|style| (item_id.as_str(), style.as_str()))
-            })
-            .min_by_key(|&(item_id, _)| item_id)
-            .map(|(_, style)| style)
-    };
-
     if let Some(loadout) = profile.skill_loadouts.get("MelvorBase:Combat") {
         if let Some(weapon_id) = loadout.equipment.get("MelvorBase:Weapon") {
             return lookup
@@ -1656,9 +1641,6 @@ fn resolve_active_combat_style<'a>(
         if !loadout.equipment.is_empty() {
             return "MelvorBase:Melee";
         }
-        if let Some(style) = deterministic_equipped_style() {
-            return style;
-        }
         if let Some(stance_id) = loadout.attack_stance.as_deref()
             && let Some(style) = lookup.attack_stance_styles.get(stance_id)
         {
@@ -1667,7 +1649,18 @@ fn resolve_active_combat_style<'a>(
         return "MelvorBase:Melee";
     }
 
-    deterministic_equipped_style().unwrap_or("MelvorBase:Melee")
+    profile
+        .equipped_items
+        .iter()
+        .filter(|&(_, &qty)| qty > 0)
+        .filter_map(|(item_id, _)| {
+            lookup
+                .weapon_item_styles
+                .get(item_id)
+                .map(|style| (item_id.as_str(), style.as_str()))
+        })
+        .min_by_key(|&(item_id, _)| item_id)
+        .map_or("MelvorBase:Melee", |(_, style)| style)
 }
 
 fn is_mastery_rank_met(

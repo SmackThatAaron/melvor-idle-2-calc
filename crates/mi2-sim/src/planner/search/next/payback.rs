@@ -92,17 +92,7 @@ struct Tier {
 type Curves = BTreeMap<String, Vec<Tier>>;
 
 fn required_toolbelt_items(catalog: &GameCatalog) -> std::collections::BTreeSet<String> {
-    catalog
-        .thieving_recipes
-        .values()
-        .flat_map(|r| r.requirements.iter())
-        .filter_map(|req| match &req.kind {
-            mi2_data::requirements::RequirementKind::ToolbeltItemEquipped { item_id, .. } => {
-                Some(item_id.clone())
-            }
-            _ => None,
-        })
-        .collect()
+    crate::planner::guide::matrix::required_toolbelt_access_items(catalog, None)
 }
 
 // Temporary events and optional stacks must not last to 99. They remain on

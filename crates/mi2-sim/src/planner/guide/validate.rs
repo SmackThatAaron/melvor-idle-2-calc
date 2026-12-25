@@ -989,10 +989,6 @@ fn ensure_prayer_points(
     if have_pts >= (min_pts / 3).max(5_000) || token.is_cancelled() {
         return;
     }
-    let general_styles = super::matrix::allowed_general_combat_styles(catalog, excluded_skills);
-    let Some(&farm_style) = general_styles.first() else {
-        return;
-    };
     let bone_pp: BTreeMap<String, u64> = catalog
         .items
         .values()
@@ -1008,6 +1004,15 @@ fn ensure_prayer_points(
 
     let mut prep_lo =
         sanitize_loadout_for_ledger(catalog, &ledger.profile, COMBAT, excluded_skills, None);
+    let farm_style = super::matrix::infer_general_combat_style(
+        catalog,
+        &ledger.profile,
+        &prep_lo,
+        excluded_skills,
+    );
+    if farm_style.is_empty() {
+        return;
+    }
     prep_lo.prayers.clear();
     if farm_style != MAGIC {
         prep_lo.magic_spell = None;
@@ -2541,11 +2546,6 @@ fn replay_unlock_prep(
                 }
             }
             // Replay every required combat kill safely (unlocked target, stocked food, 0% death).
-            let general_style =
-                super::matrix::allowed_general_combat_styles(catalog, excluded_skills)
-                    .into_iter()
-                    .next()
-                    .unwrap_or("");
             for (i, (enemy_id, kills)) in required_kills.iter().enumerate() {
                 if *kills == 0 {
                     continue;
@@ -2586,6 +2586,12 @@ fn replay_unlock_prep(
                     COMBAT,
                     excluded_skills,
                     Some(&loadout),
+                );
+                let general_style = super::matrix::infer_general_combat_style(
+                    catalog,
+                    &ledger.profile,
+                    &loadout,
+                    excluded_skills,
                 );
                 if !super::matrix::ensure_legal_combat_stance(
                     catalog,
@@ -3689,10 +3695,12 @@ fn run_campaign_trial(
                     stance_skill.as_str(),
                     SLAYER | PRAYER | "MelvorBase:Hitpoints"
                 ) {
-                    super::matrix::allowed_general_combat_styles(catalog, excluded_skills)
-                        .into_iter()
-                        .next()
-                        .unwrap_or("")
+                    super::matrix::infer_general_combat_style(
+                        catalog,
+                        &ledger.profile,
+                        &effective_combat_lo,
+                        excluded_skills,
+                    )
                 } else {
                     stance_skill.as_str()
                 };
@@ -5291,10 +5299,16 @@ fn complete_unfinished_targets(
                 excluded_skills,
                 None,
             );
-            // For Hitpoints, Slayer, and Prayer, pick the first NON-EXCLUDED combat style
-            // (Attack/Strength/Defence/Ranged/Magic), strictly honoring `excluded_skills`!
+            // For Hitpoints, Slayer, and Prayer, infer the combat style from the sanitized
+            // combat loadout's weapon/stance first (provided it is not excluded), falling back
+            // to the highest-level non-excluded general combat style.
             let supply_style = if matches!(sid.as_str(), SLAYER | PRAYER | "MelvorBase:Hitpoints") {
-                general_styles.first().copied().unwrap_or("")
+                super::matrix::infer_general_combat_style(
+                    catalog,
+                    &ledger.profile,
+                    &base_lo,
+                    excluded_skills,
+                )
             } else {
                 sid.as_str()
             };
@@ -5523,12 +5537,27 @@ fn complete_unfinished_targets(
             } else if sid != SLAYER {
                 // Hitpoints & Prayer XP come from combat damage on ANY non-excluded combat stance
                 // (Attack/Strength/Defence/Ranged/Magic), strictly honoring `excluded_skills`!
+                let mut chosen_style = supply_style;
                 let mut raw_opts = if matches!(sid.as_str(), PRAYER | "MelvorBase:Hitpoints") {
-                    let mut v = Vec::new();
-                    for &cand_style in &general_styles {
-                        v = upgrades::combat_training_options(catalog, &ledger.profile, cand_style);
-                        if !v.is_empty() {
-                            break;
+                    let mut v = if !supply_style.is_empty() {
+                        upgrades::combat_training_options(catalog, &ledger.profile, supply_style)
+                    } else {
+                        Vec::new()
+                    };
+                    if v.is_empty() {
+                        for &cand_style in &general_styles {
+                            if cand_style == supply_style {
+                                continue;
+                            }
+                            v = upgrades::combat_training_options(
+                                catalog,
+                                &ledger.profile,
+                                cand_style,
+                            );
+                            if !v.is_empty() {
+                                chosen_style = cand_style;
+                                break;
+                            }
                         }
                     }
                     v
@@ -5551,7 +5580,7 @@ fn complete_unfinished_targets(
                 };
                 let mut ranked_opts: Vec<(CombatTarget, SkillLoadout, String, f64)> = Vec::new();
                 for mut opt in raw_opts {
-                    if sid == MAGIC || supply_style == MAGIC {
+                    if sid == MAGIC || chosen_style == MAGIC {
                         // Prefer the spell whose runes `ensure_combat_style_supplies` already stocked!
                         if let Some(ref sp_id) = base_lo.magic_spell {
                             opt.loadout.magic_spell = Some(sp_id.clone());
@@ -5584,7 +5613,7 @@ fn complete_unfinished_targets(
                     if !super::matrix::ensure_legal_combat_stance(
                         catalog,
                         excluded_skills,
-                        supply_style,
+                        chosen_style,
                         &mut lo,
                     ) {
                         continue;

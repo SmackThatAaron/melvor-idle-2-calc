@@ -343,43 +343,61 @@ fn build_skill_epochs(
     };
 
     for r in catalog.woodcutting_recipes.values() {
-        add_reqs(&r.requirements);
+        add_reqs(&catalog.effective_woodcutting_recipe_requirements(r));
     }
     for r in catalog.mining_recipes.values() {
-        add_reqs(&r.requirements);
+        add_reqs(&catalog.effective_mining_recipe_requirements(r));
     }
     for r in catalog.fishing_recipes.values() {
-        add_reqs(&r.requirements);
+        add_reqs(&catalog.effective_fishing_recipe_requirements(r));
     }
     for r in catalog.artisan_recipes.values() {
-        add_reqs(&r.requirements);
+        add_reqs(&catalog.effective_artisan_recipe_requirements(r));
     }
     for r in catalog.cooking_recipes.values() {
-        add_reqs(&r.requirements);
+        add_reqs(&catalog.effective_cooking_recipe_requirements(r));
     }
     for r in catalog.herblore_recipes.values() {
-        add_reqs(&r.requirements);
+        add_reqs(&catalog.effective_herblore_recipe_requirements(r));
     }
     for r in catalog.firemaking_recipes.values() {
-        add_reqs(&r.requirements);
+        add_reqs(&catalog.effective_firemaking_recipe_requirements(r));
     }
     for r in catalog.thieving_recipes.values() {
-        add_reqs(&r.requirements);
+        add_reqs(&catalog.effective_thieving_recipe_requirements(r));
     }
-    for r in catalog.hunting_animals.values() {
-        add_reqs(&r.requirements);
+    for a in catalog.hunting_animals.values() {
+        add_reqs(&catalog.effective_hunting_animal_requirements(a));
     }
-    for r in catalog.agility_courses.values() {
-        add_reqs(&r.requirements);
+    for c in catalog.agility_courses.values() {
+        add_reqs(&catalog.effective_agility_course_requirements(c));
     }
-    for r in catalog.astrology_constellations.values() {
-        add_reqs(&r.requirements);
+    for c in catalog.astrology_constellations.values() {
+        add_reqs(&catalog.effective_astrology_constellation_requirements(c));
     }
     for r in catalog.farming_recipes.values() {
-        add_reqs(&r.requirements);
+        add_reqs(&catalog.effective_farming_recipe_requirements(r));
     }
-    for r in catalog.ranching_animals.values() {
-        add_reqs(&r.requirements);
+    for a in catalog.ranching_animals.values() {
+        add_reqs(&catalog.effective_ranching_animal_requirements(a));
+    }
+    for p in catalog.prayers.values() {
+        add_reqs(&p.unlock_requirements);
+    }
+    for s in catalog.prayer_slots.values() {
+        add_reqs(&s.unlock_requirements);
+    }
+    for s in catalog.magic_spells.values() {
+        add_reqs(&catalog.effective_magic_spell_requirements(s));
+    }
+    for m in catalog.slayer_masters.values() {
+        add_reqs(&m.unlock_requirements);
+    }
+    for a in catalog.combat_areas.values() {
+        add_reqs(&catalog.effective_combat_area_requirements(a));
+    }
+    for d in catalog.dungeons.values() {
+        add_reqs(&catalog.effective_dungeon_requirements(d));
     }
     for item in catalog.items.values() {
         if let Some(eq) = &item.capabilities.equipment {
@@ -2280,6 +2298,100 @@ pub(crate) fn allowed_general_combat_styles(
     .collect()
 }
 
+/// Infer the combat style to use for `Hitpoints`, `Prayer`, or `Slayer`:
+/// 1. Prefer the style of the current combat loadout's equipped weapon / active stance
+///    (provided that style is non-excluded and has a legal non-excluded stance).
+/// 2. Fall back to the highest-level non-excluded style in [`allowed_general_combat_styles`]
+///    (preserving canonical order on ties).
+pub(crate) fn infer_general_combat_style(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    lo: &SkillLoadout,
+    excluded_skills: &BTreeSet<String>,
+) -> &'static str {
+    let allowed = allowed_general_combat_styles(catalog, excluded_skills);
+    if allowed.is_empty() {
+        return "";
+    }
+
+    let style_from_stance = |stance_id: &str| -> Option<&'static str> {
+        if stance_trains_excluded_skill(catalog, excluded_skills, stance_id) {
+            return None;
+        }
+        let st = catalog.attack_stances.get(stance_id)?;
+        let trains = |sid: &str| {
+            st.experience_gain
+                .iter()
+                .any(|g| g.skill_id == sid && g.experience_per_damage > 0.0)
+        };
+        for primary in [RANGED, MAGIC] {
+            if allowed.contains(&primary) && trains(primary) {
+                return Some(primary);
+            }
+        }
+        let mut best: Option<(&'static str, u32)> = None;
+        for &cand in &allowed {
+            if matches!(cand, RANGED | MAGIC) || !trains(cand) {
+                continue;
+            }
+            let lvl = profile.skill_level(cand);
+            if best.is_none_or(|(_, bl)| lvl > bl) {
+                best = Some((cand, lvl));
+            }
+        }
+        best.map(|(s, _)| s)
+    };
+
+    let weapon_stances: Option<&[String]> = lo
+        .equipment
+        .get(WEAPON_SLOT)
+        .and_then(|wid| catalog.items.get(wid))
+        .and_then(|it| it.capabilities.weapon.as_ref())
+        .and_then(|w| catalog.weapon_types.get(&w.weapon_type))
+        .map(|wt| wt.stances.as_slice())
+        .filter(|s| !s.is_empty());
+
+    if let Some(cur_stance) = lo.attack_stance.as_deref()
+        && weapon_stances.is_none_or(|ws| ws.iter().any(|s| s == cur_stance))
+        && let Some(style) = style_from_stance(cur_stance)
+    {
+        return style;
+    }
+
+    if let Some(ws) = weapon_stances {
+        for primary in [RANGED, MAGIC] {
+            if allowed.contains(&primary)
+                && ws.iter().any(|st| style_from_stance(st) == Some(primary))
+            {
+                return primary;
+            }
+        }
+        let mut best_melee: Option<(&'static str, u32)> = None;
+        for st in ws {
+            if let Some(style) = style_from_stance(st) {
+                let lvl = profile.skill_level(style);
+                if best_melee.is_none_or(|(_, bl)| lvl > bl) {
+                    best_melee = Some((style, lvl));
+                }
+            }
+        }
+        if let Some((style, _)) = best_melee {
+            return style;
+        }
+    }
+
+    let mut best_style = allowed[0];
+    let mut best_lvl = profile.skill_level(best_style);
+    for &style in &allowed[1..] {
+        let lvl = profile.skill_level(style);
+        if lvl > best_lvl {
+            best_lvl = lvl;
+            best_style = style;
+        }
+    }
+    best_style
+}
+
 /// Prepare a projected profile for combat rate probing so Ranged (ammo), Magic (spell + runes),
 /// Prayer (prayers + prayer points), and Food all have preview stock during the 0.25h rate
 /// measurement while keeping `DepletionMode::Deplete` so exact consumption rates are captured
@@ -2321,10 +2433,7 @@ fn prepare_combat_probe_profile(
     // 1b. Determine the effective weapon style, strictly honoring `excluded_skills`!
     let effective_style = match skill_id {
         "MelvorBase:Hitpoints" | PRAYER | SLAYER => {
-            allowed_general_combat_styles(catalog, excluded_skills)
-                .into_iter()
-                .next()
-                .unwrap_or("")
+            infer_general_combat_style(catalog, projected, &lo, excluded_skills)
         }
         other => other,
     };
@@ -2703,12 +2812,30 @@ fn probe_combat_columns(
             } else {
                 // Hitpoints & Prayer XP come from combat damage on ANY non-excluded combat stance
                 // (Attack/Strength/Defence/Ranged/Magic), strictly honoring `excluded_skills`!
+                let preferred_style =
+                    if matches!(skill_id.as_str(), PRAYER | "MelvorBase:Hitpoints") {
+                        let cur_lo = projected.loadout_for_skill(COMBAT);
+                        infer_general_combat_style(catalog, &projected, &cur_lo, excluded_skills)
+                    } else {
+                        skill_id.as_str()
+                    };
+                let mut chosen_style = preferred_style;
                 let mut opts = if matches!(skill_id.as_str(), PRAYER | "MelvorBase:Hitpoints") {
-                    let mut v = Vec::new();
-                    for cand_style in allowed_general_combat_styles(catalog, excluded_skills) {
-                        v = upgrades::combat_training_options(catalog, &projected, cand_style);
-                        if !v.is_empty() {
-                            break;
+                    let mut v = if !preferred_style.is_empty() {
+                        upgrades::combat_training_options(catalog, &projected, preferred_style)
+                    } else {
+                        Vec::new()
+                    };
+                    if v.is_empty() {
+                        for cand_style in allowed_general_combat_styles(catalog, excluded_skills) {
+                            if cand_style == preferred_style {
+                                continue;
+                            }
+                            v = upgrades::combat_training_options(catalog, &projected, cand_style);
+                            if !v.is_empty() {
+                                chosen_style = cand_style;
+                                break;
+                            }
                         }
                     }
                     v
@@ -2724,7 +2851,7 @@ fn probe_combat_columns(
                     if prayer_excluded {
                         opt.loadout.prayers.clear();
                     }
-                    if skill_id == MAGIC
+                    if (skill_id == MAGIC || chosen_style == MAGIC)
                         && let Some((spell_id, _)) =
                             pick_best_unlocked_spell(catalog, &projected, &opt.loadout)
                     {

@@ -806,11 +806,25 @@ fn skill_action_has_quest_step_req(catalog: &GameCatalog, sa: &SkillActionTarget
     }
 }
 
+fn chain_target_skill_id(target: &ChainTarget) -> Option<&str> {
+    match target {
+        ChainTarget::SkillAction(sa) => Some(sa.skill_id()),
+        ChainTarget::Passive(p) => Some(p.skill_id()),
+        ChainTarget::Combat(_) => Some("MelvorBase:Combat"),
+        _ => None,
+    }
+}
+
+type SkillTargetMap<'a> =
+    rustc_hash::FxHashMap<&'a str, rustc_hash::FxHashMap<String, ChainTarget>>;
+
 struct QuestPlanCache<'a> {
     best_weapon_by_style: rustc_hash::FxHashMap<&'static str, &'a str>,
     item_best_target: rustc_hash::FxHashMap<&'a str, ChainTarget>,
+    item_targets_by_skill: SkillTargetMap<'a>,
     step_scoped_targets:
         rustc_hash::FxHashMap<(String, u32), rustc_hash::FxHashMap<&'a str, ChainTarget>>,
+    step_scoped_targets_by_skill: rustc_hash::FxHashMap<(String, u32), SkillTargetMap<'a>>,
     eta_cache: std::sync::Mutex<EtaCacheMap>,
 }
 
@@ -846,9 +860,14 @@ impl<'a> QuestPlanCache<'a> {
 
         let mut item_best_target: rustc_hash::FxHashMap<&'a str, ChainTarget> =
             rustc_hash::FxHashMap::default();
+        let mut item_targets_by_skill: SkillTargetMap<'a> = rustc_hash::FxHashMap::default();
         let mut step_scoped_targets: rustc_hash::FxHashMap<
             (String, u32),
             rustc_hash::FxHashMap<&'a str, ChainTarget>,
+        > = rustc_hash::FxHashMap::default();
+        let mut step_scoped_targets_by_skill: rustc_hash::FxHashMap<
+            (String, u32),
+            SkillTargetMap<'a>,
         > = rustc_hash::FxHashMap::default();
 
         let mut register_source = |reqs: &[mi2_data::requirements::Requirement],
@@ -857,11 +876,19 @@ impl<'a> QuestPlanCache<'a> {
             if items.is_empty() {
                 return;
             }
+            let target_skill = chain_target_skill_id(target).map(str::to_owned);
             if evaluate_requirements(reqs, profile, catalog).is_unlocked() {
                 for &iid in items {
                     item_best_target
                         .entry(iid)
                         .or_insert_with(|| target.clone());
+                    if let Some(ref sid) = target_skill {
+                        item_targets_by_skill
+                            .entry(iid)
+                            .or_default()
+                            .entry(sid.clone())
+                            .or_insert_with(|| target.clone());
+                    }
                 }
                 return;
             }
@@ -871,9 +898,17 @@ impl<'a> QuestPlanCache<'a> {
                 step_profile.active_quest_steps.insert(qid.clone(), step);
                 step_profile.active_quest_step_progress.remove(&qid);
                 if evaluate_requirements(reqs, &step_profile, catalog).is_unlocked() {
-                    let map = step_scoped_targets.entry((qid, step)).or_default();
+                    let map = step_scoped_targets.entry((qid.clone(), step)).or_default();
+                    let skill_map = step_scoped_targets_by_skill.entry((qid, step)).or_default();
                     for &iid in items {
                         map.entry(iid).or_insert_with(|| target.clone());
+                        if let Some(ref sid) = target_skill {
+                            skill_map
+                                .entry(iid)
+                                .or_default()
+                                .entry(sid.clone())
+                                .or_insert_with(|| target.clone());
+                        }
                     }
                 }
             }
@@ -1097,7 +1132,9 @@ impl<'a> QuestPlanCache<'a> {
         Self {
             best_weapon_by_style,
             item_best_target,
+            item_targets_by_skill,
             step_scoped_targets,
+            step_scoped_targets_by_skill,
             eta_cache: std::sync::Mutex::new(rustc_hash::FxHashMap::default()),
         }
     }
@@ -1107,7 +1144,28 @@ impl<'a> QuestPlanCache<'a> {
         item_id: &str,
         quest_id: &str,
         step_idx: u32,
+        required_skill: Option<&str>,
     ) -> ChainTarget {
+        if let Some(req_skill) = required_skill {
+            if let Some(t) = self
+                .item_targets_by_skill
+                .get(item_id)
+                .and_then(|by_skill| by_skill.get(req_skill))
+            {
+                return t.clone();
+            }
+            if let Some(t) = self
+                .step_scoped_targets_by_skill
+                .get(&(quest_id.to_string(), step_idx))
+                .and_then(|m| m.get(item_id))
+                .and_then(|by_skill| by_skill.get(req_skill))
+            {
+                return t.clone();
+            }
+            return ChainTarget::Item {
+                item_id: item_id.to_string(),
+            };
+        }
         if let Some(t) = self.item_best_target.get(item_id) {
             return t.clone();
         }
@@ -1972,6 +2030,7 @@ pub fn plan_quest_progression(
                             &ci.item_id,
                             &q.id,
                             step_u32,
+                            None,
                         );
                         let covered_entry = task_covered_items
                             .entry(ci.item_id.as_str())
@@ -2334,8 +2393,27 @@ pub fn plan_quest_progression(
                                 if let Some(iid) = d_str("Item") {
                                     let (iname, icon) = item_name_and_icon(catalog, iid);
                                     let bank = profile.owned_pool.consumable_quantity(iid);
-                                    let target = plan_cache
-                                        .resolve_item_target_for_step(iid, &q.id, step_u32);
+                                    let comp_entity_id = data
+                                        .and_then(|d| d.get("Component"))
+                                        .and_then(|c| c.get("Entity"))
+                                        .and_then(serde_json::Value::as_str)
+                                        .filter(|s| {
+                                            !matches!(
+                                                *s,
+                                                "" | "Placeholder:Placeholder"
+                                                    | "MelvorBase:EventBus"
+                                                    | "MelvorBase:Bank"
+                                            )
+                                        });
+                                    let comp_entity = comp_entity_id
+                                        .map(short_id)
+                                        .unwrap_or("Skill");
+                                    let target = plan_cache.resolve_item_target_for_step(
+                                        iid,
+                                        &q.id,
+                                        step_u32,
+                                        comp_entity_id,
+                                    );
                                     let eta_opt = if step_done {
                                         Some(0.0)
                                     } else {
@@ -2350,12 +2428,6 @@ pub fn plan_quest_progression(
                                     };
                                     let eta = eta_opt.unwrap_or(0.0);
                                     step_h += eta;
-                                    let comp_entity = data
-                                        .and_then(|d| d.get("Component"))
-                                        .and_then(|c| c.get("Entity"))
-                                        .and_then(serde_json::Value::as_str)
-                                        .map(short_id)
-                                        .unwrap_or("Skill");
                                     objectives.push(QuestObjectivePlan {
                                         kind: comp_entity.to_string(),
                                         title: format!("Obtain {max_p}× {iname} ({comp_entity})"),

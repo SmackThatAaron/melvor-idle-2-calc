@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use mi2_data::profile::{PlayerProfile, SkillLoadout, TimeWeatherConfig};
 use mi2_data::requirements::evaluate_requirements;
@@ -457,13 +457,14 @@ pub fn evaluate_thieving_advisory(
 
     // Food & Auto-Eat safety evaluation
     let max_hitpoints = compute_player_max_hp(catalog, profile, &eff_loadout);
-    let has_usable_food = loadout.food.as_ref().is_some_and(|f| {
-        f.enabled
-            && (f.depletion_mode != mi2_data::profile::DepletionMode::Deplete
-                || f.quantity_override
-                    .unwrap_or_else(|| profile.owned_pool.consumable_quantity(&f.item_id))
+    let consumable_active = |c: &mi2_data::profile::ConsumableSlotConfig| -> bool {
+        c.enabled
+            && (c.depletion_mode != mi2_data::profile::DepletionMode::Deplete
+                || c.quantity_override
+                    .unwrap_or_else(|| profile.owned_pool.consumable_quantity(&c.item_id))
                     > 0)
-    });
+    };
+    let has_usable_food = eff_loadout.food.as_ref().is_some_and(consumable_active);
     let mut effective_loadout = loadout.clone();
     if !has_usable_food {
         effective_loadout.food = None;
@@ -512,42 +513,178 @@ pub fn evaluate_thieving_advisory(
     let mut suggestions: Vec<ThievingStealthSuggestion> = Vec::new();
     if stealth_needed_for_100 > 0 || needs_food {
         let mut equipped_ids: HashSet<&str> = HashSet::new();
-        for id in loadout.equipment.values() {
-            equipped_ids.insert(id.as_str());
+        let mut active_equipment: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut active_toolbelt: BTreeMap<&str, &str> = BTreeMap::new();
+
+        for (slot_id, item_id) in &eff_loadout.equipment {
+            if eff_loadout
+                .ammo
+                .as_ref()
+                .is_some_and(|a| a.item_id == *item_id && !consumable_active(a))
+            {
+                continue;
+            }
+            if eff_loadout
+                .extra_consumables
+                .get(slot_id)
+                .or_else(|| {
+                    eff_loadout
+                        .extra_consumables
+                        .values()
+                        .find(|c| c.item_id == *item_id)
+                })
+                .is_some_and(|ec| !consumable_active(ec))
+            {
+                continue;
+            }
+            active_equipment.insert(slot_id.as_str(), item_id.as_str());
+            equipped_ids.insert(item_id.as_str());
         }
-        for tb in loadout.toolbelt.values() {
-            equipped_ids.insert(tb.as_str());
+        for (slot_id, item_id) in &eff_loadout.toolbelt {
+            if eff_loadout
+                .potion
+                .as_ref()
+                .is_some_and(|p| p.item_id == *item_id && !consumable_active(p))
+            {
+                continue;
+            }
+            if eff_loadout
+                .extra_consumables
+                .get(slot_id)
+                .or_else(|| {
+                    eff_loadout
+                        .extra_consumables
+                        .values()
+                        .find(|c| c.item_id == *item_id)
+                })
+                .is_some_and(|ec| !consumable_active(ec))
+            {
+                continue;
+            }
+            active_toolbelt.insert(slot_id.as_str(), item_id.as_str());
+            equipped_ids.insert(item_id.as_str());
         }
-        if let Some(p) = loadout.potion.as_ref().filter(|p| p.enabled) {
-            equipped_ids.insert(p.item_id.as_str());
+        let active_potion = eff_loadout
+            .potion
+            .as_ref()
+            .filter(|p| consumable_active(p))
+            .map(|p| p.item_id.as_str());
+        if let Some(pid) = active_potion {
+            equipped_ids.insert(pid);
         }
-        if let Some(f) = loadout.food.as_ref().filter(|f| f.enabled) {
-            equipped_ids.insert(f.item_id.as_str());
+        let active_food = if has_usable_food {
+            eff_loadout.food.as_ref().map(|f| f.item_id.as_str())
+        } else {
+            None
+        };
+        if let Some(fid) = active_food {
+            equipped_ids.insert(fid);
+        }
+        for (slot_id, extra_cfg) in &eff_loadout.extra_consumables {
+            if !consumable_active(extra_cfg) {
+                continue;
+            }
+            let iid = extra_cfg.item_id.as_str();
+            equipped_ids.insert(iid);
+            let is_tb = catalog.toolbelt_slots.contains_key(slot_id)
+                || catalog
+                    .items
+                    .get(iid)
+                    .is_some_and(|it| it.capabilities.toolbelt.is_some());
+            if is_tb {
+                if !active_toolbelt.contains_key(slot_id.as_str())
+                    && !active_toolbelt.values().any(|&v| v == iid)
+                {
+                    active_toolbelt.insert(slot_id.as_str(), iid);
+                }
+            } else {
+                let is_eq = catalog.equipment_slots.contains_key(slot_id)
+                    || catalog
+                        .items
+                        .get(iid)
+                        .is_some_and(|it| it.capabilities.equipment.is_some());
+                if is_eq
+                    && !active_equipment.contains_key(slot_id.as_str())
+                    && !active_equipment.values().any(|&v| v == iid)
+                {
+                    active_equipment.insert(slot_id.as_str(), iid);
+                }
+            }
         }
 
-        for item in catalog.items.values() {
-            let mut mods: Vec<&ComponentModifier> = Vec::new();
+        let item_thieving_mods = |item: &mi2_data::Item| -> (f64, f64, f64, f64, f64, f64) {
+            let mut mods: Vec<ComponentModifier> = Vec::new();
             if let Some(tb) = &item.capabilities.toolbelt
                 && let Some(b) = &tb.bonuses
             {
-                mods.extend(b.component.iter());
+                mods.extend(b.component.iter().cloned());
             }
             if let Some(eq) = &item.capabilities.equipment
                 && let Some(b) = &eq.bonuses
             {
-                mods.extend(b.component.iter());
+                mods.extend(b.component.iter().cloned());
             }
             if let Some(fd) = &item.capabilities.food
                 && let Some(b) = &fd.bonuses
             {
-                mods.extend(b.component.iter());
+                mods.extend(b.component.iter().cloned());
             }
             if mods.is_empty() {
-                continue;
+                return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
             }
-            let owned_mods: Vec<ComponentModifier> = mods.into_iter().cloned().collect();
-            let (fs, ps, fp, pp, da, sa) =
-                extract_thieving_mods(catalog, profile, &eff_loadout, &owned_mods, recipe, false);
+            extract_thieving_mods(catalog, profile, &eff_loadout, &mods, recipe, false)
+        };
+
+        let sum_incumbent_mods = |incumbents: &HashSet<&str>| -> (f64, f64, f64, f64, f64, f64) {
+            let mut total = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            for &inc_id in incumbents {
+                if let Some(inc_item) = catalog.items.get(inc_id) {
+                    let m = item_thieving_mods(inc_item);
+                    total.0 += m.0;
+                    total.1 += m.1;
+                    total.2 += m.2;
+                    total.3 += m.3;
+                    total.4 += m.4;
+                    total.5 += m.5;
+                }
+            }
+            total
+        };
+
+        let eval_slot_delta = |cand: (f64, f64, f64, f64, f64, f64),
+                               inc: (f64, f64, f64, f64, f64, f64)|
+         -> Option<(f64, f64, f64, f64, f64)> {
+            let d_fs = cand.0 - inc.0;
+            let d_ps = cand.1 - inc.1;
+            let d_fp = cand.2 - inc.2;
+            let d_pp = cand.3 - inc.3;
+            let d_da = cand.4 - inc.4;
+            let d_sa = cand.5 - inc.5;
+
+            let new_stealth = combine_group_a(
+                f64::from(thieving_lvl),
+                flat_stealth + d_fs,
+                pct_stealth + d_ps,
+            )
+            .floor()
+            .max(0.0);
+            let new_perc = combine_group_a(recipe.perception, flat_perc + d_fp, pct_perc + d_pp)
+                .floor()
+                .max(0.0);
+            let net_gain = (new_stealth - stealth) + (perception - new_perc);
+            let new_da = (damage_avoidance_chance + d_da).clamp(0.0, 1.0);
+            let new_sa = (stun_avoidance_chance + d_sa).clamp(0.0, 1.0);
+            let eff_da_gain = new_da - damage_avoidance_chance;
+            let eff_sa_gain = new_sa - stun_avoidance_chance;
+            if net_gain < 0.0 || (net_gain <= 0.0 && eff_da_gain <= 0.0 && eff_sa_gain <= 0.0) {
+                return None;
+            }
+            Some((d_fs, d_ps, eff_da_gain, eff_sa_gain, net_gain.max(0.0)))
+        };
+
+        for item in catalog.items.values() {
+            let cand_mods = item_thieving_mods(item);
+            let (fs, ps, fp, pp, da, sa) = cand_mods;
             if fs <= 0.0 && ps <= 0.0 && fp >= 0.0 && pp >= 0.0 && da <= 0.0 && sa <= 0.0 {
                 continue;
             }
@@ -555,21 +692,6 @@ pub fn evaluate_thieving_advisory(
             if currently_equipped {
                 continue;
             }
-
-            let new_stealth =
-                combine_group_a(f64::from(thieving_lvl), flat_stealth + fs, pct_stealth + ps)
-                    .floor()
-                    .max(0.0);
-            let new_perc = combine_group_a(recipe.perception, flat_perc + fp, pct_perc + pp)
-                .floor()
-                .max(0.0);
-            let net_gain = (new_stealth - stealth) + (perception - new_perc);
-            if net_gain <= 0.0 && da <= 0.0 && sa <= 0.0 {
-                continue;
-            }
-            let est_gain = net_gain.max(0.0);
-            let bank_qty = profile.owned_pool.consumable_quantity(&item.id);
-            let owned = profile.owned_pool.is_owned(&item.id) || bank_qty > 0;
 
             let kind =
                 if item.capabilities.food.is_some() {
@@ -581,6 +703,151 @@ pub fn evaluate_thieving_advisory(
                 } else {
                     "Gear"
                 };
+
+            // Resolve candidate target slot(s) and collect active incumbent(s) displaced in each.
+            let mut incumbent_sets: Vec<HashSet<&str>> = Vec::new();
+            if kind == "Food" {
+                let mut set = HashSet::new();
+                if let Some(fid) = active_food {
+                    set.insert(fid);
+                }
+                incumbent_sets.push(set);
+            } else if kind == "Potion" {
+                let mut set = HashSet::new();
+                if let Some(pid) = active_potion {
+                    set.insert(pid);
+                }
+                if let Some(tb) = &item.capabilities.toolbelt {
+                    for (&slot_id, &inc_id) in &active_toolbelt {
+                        let slot_matches = slot_id == tb.fits_in_slot
+                            || slot_id.contains("Potion")
+                            || catalog
+                                .toolbelt_slots
+                                .get(slot_id)
+                                .is_some_and(|sd| sd.fits_type == tb.fits_in_slot);
+                        if slot_matches {
+                            set.insert(inc_id);
+                        }
+                    }
+                }
+                incumbent_sets.push(set);
+            } else if let Some(tb) = &item.capabilities.toolbelt {
+                let mut has_catalog_slot_def = false;
+                for (slot_id, slot_def) in &catalog.toolbelt_slots {
+                    if slot_id.as_str() != tb.fits_in_slot && slot_def.fits_type != tb.fits_in_slot
+                    {
+                        continue;
+                    }
+                    has_catalog_slot_def = true;
+                    if mi2_data::availability::DISABLED_EQUIPMENT_SLOTS.contains(&slot_id.as_str())
+                        || slot_def
+                            .skill_id
+                            .as_deref()
+                            .is_some_and(|sk| sk != "MelvorBase:Thieving")
+                        || !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
+                            .is_unlocked()
+                    {
+                        continue;
+                    }
+                    let mut set = HashSet::new();
+                    if let Some(&inc_id) = active_toolbelt.get(slot_id.as_str()) {
+                        set.insert(inc_id);
+                    }
+                    incumbent_sets.push(set);
+                }
+                if !has_catalog_slot_def {
+                    let mut set = HashSet::new();
+                    if let Some(&inc_id) = active_toolbelt.get(tb.fits_in_slot.as_str()) {
+                        set.insert(inc_id);
+                    }
+                    for &inc_id in active_toolbelt.values() {
+                        if catalog
+                            .items
+                            .get(inc_id)
+                            .and_then(|it| it.capabilities.toolbelt.as_ref())
+                            .is_some_and(|itb| itb.fits_in_slot == tb.fits_in_slot)
+                        {
+                            set.insert(inc_id);
+                        }
+                    }
+                    incumbent_sets.push(set);
+                }
+            } else if let Some(eq) = &item.capabilities.equipment {
+                let mut has_catalog_slot_def = false;
+                for slot_def in catalog.equipment_slots.values() {
+                    if slot_def.fits_type != eq.equipment_type {
+                        continue;
+                    }
+                    has_catalog_slot_def = true;
+                    if mi2_data::availability::DISABLED_EQUIPMENT_SLOTS
+                        .contains(&slot_def.id.as_str())
+                        || !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
+                            .is_unlocked()
+                    {
+                        continue;
+                    }
+                    let mut set = HashSet::new();
+                    if let Some(&inc_id) = active_equipment.get(slot_def.id.as_str()) {
+                        set.insert(inc_id);
+                    }
+                    for occ in &eq.occupies_slots {
+                        if let Some(&inc_id) = active_equipment.get(occ.as_str()) {
+                            set.insert(inc_id);
+                        }
+                    }
+                    for &inc_id in active_equipment.values() {
+                        if catalog
+                            .items
+                            .get(inc_id)
+                            .and_then(|it| it.capabilities.equipment.as_ref())
+                            .is_some_and(|ieq| ieq.occupies_slots.iter().any(|o| o == &slot_def.id))
+                        {
+                            set.insert(inc_id);
+                        }
+                    }
+                    incumbent_sets.push(set);
+                }
+                if !has_catalog_slot_def {
+                    let mut set = HashSet::new();
+                    if let Some(&inc_id) = active_equipment.get(eq.equipment_type.as_str()) {
+                        set.insert(inc_id);
+                    }
+                    for occ in &eq.occupies_slots {
+                        if let Some(&inc_id) = active_equipment.get(occ.as_str()) {
+                            set.insert(inc_id);
+                        }
+                    }
+                    for (&other_slot, &inc_id) in &active_equipment {
+                        if let Some(ieq) = catalog
+                            .items
+                            .get(inc_id)
+                            .and_then(|it| it.capabilities.equipment.as_ref())
+                            && (ieq.equipment_type == eq.equipment_type
+                                || ieq.occupies_slots.iter().any(|o| o == &eq.equipment_type)
+                                || eq.occupies_slots.iter().any(|o| o == other_slot))
+                        {
+                            set.insert(inc_id);
+                        }
+                    }
+                    incumbent_sets.push(set);
+                }
+            } else {
+                incumbent_sets.push(HashSet::new());
+            }
+
+            let best_delta = incumbent_sets
+                .iter()
+                .filter_map(|inc_set| eval_slot_delta(cand_mods, sum_incumbent_mods(inc_set)))
+                .max_by(|a, b| {
+                    a.4.total_cmp(&b.4)
+                        .then_with(|| a.2.total_cmp(&b.2))
+                        .then_with(|| a.3.total_cmp(&b.3))
+                });
+            let Some((d_fs, d_ps, eff_da_gain, eff_sa_gain, est_gain)) = best_delta else {
+                continue;
+            };
+            let bank_qty = profile.owned_pool.consumable_quantity(&item.id);
+            let owned = profile.owned_pool.is_owned(&item.id) || bank_qty > 0;
 
             let req_ok = item.capabilities.toolbelt.as_ref().is_none_or(|tb| {
                 evaluate_requirements(&tb.requirements, profile, catalog).is_unlocked()
@@ -611,10 +878,10 @@ pub fn evaluate_thieving_advisory(
                 id: item.id.clone(),
                 display_name: item.display_name.clone(),
                 icon: Some(item.icon.clone()),
-                flat_stealth: fs,
-                percent_stealth: ps,
-                damage_avoidance: da,
-                stun_avoidance: sa,
+                flat_stealth: d_fs,
+                percent_stealth: d_ps,
+                damage_avoidance: eff_da_gain,
+                stun_avoidance: eff_sa_gain,
                 estimated_stealth_gain: est_gain,
                 owned,
                 bank_quantity: bank_qty,
