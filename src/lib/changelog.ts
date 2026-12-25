@@ -15,6 +15,17 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.18",
+    date: "2026-12-25",
+    title: "Codebase hardening sweep: parser/symlink security, hunting DAG & passive accuracy, startup panic recovery & race fixes",
+    highlights: [
+      "Desktop startup, save-reimport & UI race hardening: persisted startup Steam sync panics atomically into app state, prevented stale bootstrap profile switches and mid-discovery profile changes from overwriting profiles on disk, guarded non-finite death probability and kills/hr badges, cleaned up prewarm promise rejections, and enforced foreground simulation slot arbitration and cancellation across Auto-Equip and alternative previews.",
+      "Simulator accuracy & boundedness: eliminated the Firemaking No-Bank Self-Sustain DAG explosion, fixed Hunting context-stack leaks and 1e9 cache poisoning under time-bounded pruning, fixed unpriced-trap poisoning in deep or outer-loop-capped Hunting supply pricing, restored tier-1 ancestor-conflict and 3-hop finite-demand Hunting chains, kept Grain Mill passive unlock screening independent of Farming crops, sanitized non-finite passive duration caps, and made Ranching stocked-input checks honor consumption modifiers and live hunger.",
+      "PCK, Save, Data, CSP & OTA security hardening: added symlink checks for bundle_manifest.json and the icons directory, bounded binary parser reads and checked integer arithmetic with panic-free decoders, clamped drop chances and skipped non-positive/NaN Astrology and Hunting rare-species weights, aligned Mastery Guild rank threshold checks across save decode and requirements, tightened Tauri CSP directives, and made publish-ota.sh Bash 3.2-compatible with strict URL validation and macOS updater architecture checks.",
+      "Updated simCache to v42 so cached results from earlier simulator builds are invalidated cleanly on upgrade.",
+    ],
+  },
+  {
     version: "0.1.17",
     date: "2026-12-25",
     title: "Wave 3 & Cycle 2 audit fixes across sim accuracy, Thieving advisory, planner, caching & UI reliability",
