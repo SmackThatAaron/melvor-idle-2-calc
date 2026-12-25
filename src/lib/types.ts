@@ -201,6 +201,12 @@ export interface HuntingAnimalProgress {
   journal_xp: number;
 }
 
+export interface HuntingAnimalConfig {
+  selected_trap?: string | null;
+  use_bait: boolean;
+  trapless_enabled: boolean;
+}
+
 export interface AgilityTechniqueProgress {
   level: number;
   xp: number;
@@ -417,6 +423,8 @@ export interface PlayerProfile {
   hunting_unique_rare_species_found?: number;
   hunting_unique_collectables_found?: number;
   hunting_journal: Record<string, HuntingAnimalProgress>;
+  hunting_selected_animal?: string | null;
+  hunting_animal_configs?: Record<string, HuntingAnimalConfig>;
   agility_techniques: Record<string, AgilityTechniqueProgress>;
   agility_shortcuts: string[];
   active_agility_course?: string | null;
@@ -436,6 +444,7 @@ export interface PlayerProfile {
   owned_pool: OwnedPool;
   skill_loadouts: Record<string, SkillLoadout>;
   slayer_preferences: SlayerPreferences;
+  slayer_current_task_extended?: string[];
   farming: FarmingProfileState;
   ranching: RanchingProfileState;
   afk_schedule: AfkSchedule;
@@ -2676,7 +2685,7 @@ function readNestedStat(
   return map?.[statId]?.[targetId] ?? 0;
 }
 
-function resolveCombatStyleLocal(
+export function resolveCombatStyleLocal(
   profile: PlayerProfile,
   catalog?: CatalogIndexDto | null,
   activeLoadoutOverride?: SkillLoadout | null,
@@ -2720,8 +2729,6 @@ function resolveCombatStyleLocal(
   if (eqKeys.length > 0) {
     return "MelvorBase:Melee";
   }
-  const equippedFallback = deterministicEquippedStyle();
-  if (equippedFallback) return equippedFallback;
   if (combatLo.attack_stance) {
     const st = catalog.attack_stances.find((s) => s.id === combatLo.attack_stance);
     if (st) return st.combat_style;

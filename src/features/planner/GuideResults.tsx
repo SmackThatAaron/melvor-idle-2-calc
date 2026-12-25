@@ -11,7 +11,7 @@ import {
 import { GameIcon } from "../../components/GameIcon";
 import { ItemStats } from "../../components/ItemStats";
 import { formatHours, formatNumber, shortEntityId } from "../../lib/format";
-import { syncGuideWithProfile } from "../../lib/guideSync";
+import { isMasteryRankSatisfied, syncGuideWithProfile } from "../../lib/guideSync";
 import type {
   GuidePhase,
   GuideReport,
@@ -401,7 +401,12 @@ export function GuideResults({
                 {
                   Object.entries(guide.mastery_targets ?? {}).filter(
                     ([sid, rid]) =>
-                      (strategy.final_mastery_ranks?.[sid] ?? []).includes(rid),
+                      isMasteryRankSatisfied(
+                        strategy.final_mastery_ranks ?? {},
+                        sid,
+                        rid,
+                        catalog.mastery_guild_ranks,
+                      ),
                   ).length
                 }
                 /{Object.keys(guide.mastery_targets ?? {}).length} reached

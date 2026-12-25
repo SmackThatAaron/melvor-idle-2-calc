@@ -135,6 +135,11 @@ export interface CombatBlockSample {
   average_kills: number;
   average_clears: number;
   average_xp_by_skill: Stock;
+  average_items_looted?: Stock;
+  average_currency_looted?: Stock;
+  average_currency_consumed?: Stock;
+  average_items_consumed?: Stock;
+  average_prayer_points?: number;
   lethal_hit_warning: boolean;
 }
 interface CombatStock {

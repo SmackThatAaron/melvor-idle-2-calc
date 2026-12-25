@@ -1311,6 +1311,13 @@ export function SkillMethodsWidget({
                                   <ShieldAlert className="h-2.5 w-2.5" aria-hidden="true" />
                                   {simRow.active_hours === 0 ? "Hit risk · unsimulated" : "Hit risk"}
                                 </span>
+                              ) : !Number.isFinite(simRow.death_probability) ? (
+                                <span
+                                  className="inline-flex items-center gap-0.5 rounded border border-slate-500/40 bg-slate-500/15 px-1.5 py-0.2 text-[9.5px] font-semibold text-slate-300"
+                                  title="Simulated death probability unavailable"
+                                >
+                                  —
+                                </span>
                               ) : simRow.death_probability > 0.0001 ? (
                                 <span className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.2 text-[9.5px] font-semibold text-amber-200">
                                   {Math.round(simRow.death_probability * 100)}% death
@@ -1366,7 +1373,7 @@ export function SkillMethodsWidget({
 
                     <td className="mi2-mono border-b border-[var(--mi2-border)] px-3 py-2 text-right text-[11.5px] text-[var(--mi2-text)]">
                       {isCombatOrSlayer ? (
-                        simRow?.kills_per_hr != null ? (
+                        simRow?.kills_per_hr != null && Number.isFinite(simRow.kills_per_hr) ? (
                           <span>
                             {simRow.kills_per_hr >= 10
                               ? formatNumber(Math.round(simRow.kills_per_hr))

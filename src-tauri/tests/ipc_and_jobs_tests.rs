@@ -2349,3 +2349,243 @@ fn worker_stack_size_is_8mib_and_bg_pool_handles_deep_stack() {
     let expected = (0u8..=48u8).fold(0u8, u8::wrapping_add);
     assert_eq!(checksum, expected);
 }
+
+#[test]
+fn test_icon_protocol_adversarial_uri_edge_cases() {
+    let tmp = TempDir::new().unwrap();
+    let icons_dir = tmp.path().join("icons");
+    fs::create_dir_all(&icons_dir).unwrap();
+
+    let outside_secret = tmp.path().join("secret.webp");
+    fs::write(&outside_secret, b"SECRET_OUTSIDE_DATA").unwrap();
+
+    let valid_name = "a1b2c3d4e5f60123456789abcdef0123.webp";
+    let valid_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00validicon".to_vec();
+    fs::write(icons_dir.join(valid_name), &valid_bytes).unwrap();
+
+    // Boundary check: exact 160-byte filename succeeds; 161-byte and 512-byte names are rejected.
+    let max_len_name = format!("{}.webp", "a".repeat(155));
+    assert_eq!(max_len_name.len(), 160);
+    fs::write(icons_dir.join(&max_len_name), &valid_bytes).unwrap();
+    let max_len_uri = format_icon_url(&max_len_name);
+    assert_eq!(resolve_icon_response(&icons_dir, &max_len_uri).status, 200);
+    let max_len_req = tauri::http::Request::builder()
+        .method("GET")
+        .uri(&max_len_uri)
+        .body(Vec::new())
+        .unwrap();
+    assert_eq!(
+        handle_tauri_icon_request(&icons_dir, max_len_req).status(),
+        200
+    );
+
+    let overlong_161 = format_icon_url(&format!("{}.webp", "a".repeat(156)));
+    let overlong_512 = format_icon_url(&format!("{}.webp", "b".repeat(512)));
+
+    // Directory matching an image extension must be rejected (must be a regular file).
+    fs::create_dir_all(icons_dir.join("dir_entry.webp")).unwrap();
+
+    // Raw null bytes, raw backslashes, and malformed percent escapes
+    // (tested directly against resolve_icon_response).
+    for raw_bad in [
+        "mi2icon://localhost/icon\0.webp",
+        "mi2icon://localhost/a1b2c3d4e5f60123456789abcdef0123.webp\0.png",
+        "mi2icon://localhost/..\\secret.webp",
+        "mi2icon://localhost/sub\\icon.webp",
+        "mi2icon://localhost/abc%2.webp",
+        "mi2icon://localhost/abc%ZZ.webp",
+    ] {
+        let resp = resolve_icon_response(&icons_dir, raw_bad);
+        assert_eq!(
+            resp.status, 403,
+            "Adversarial raw URI `{raw_bad:?}` must return 403, got {}",
+            resp.status
+        );
+        assert_ne!(resp.body, b"SECRET_OUTSIDE_DATA");
+    }
+
+    // Valid HTTP URI adversarial payloads: encoded null bytes, %2e%2e traversal, encoded
+    // backslashes, overlong filenames, drive letters, and directories.
+    let adversarial_http_uris = [
+        "mi2icon://localhost/icon%00.webp".to_string(),
+        format!("mi2icon://localhost/{valid_name}%00"),
+        "mi2icon://localhost/%2e%2e/secret.webp".to_string(),
+        "mi2icon://localhost/%2E%2E%2Fsecret.webp".to_string(),
+        "mi2icon://localhost/%2e%2e%5csecret.webp".to_string(),
+        "mi2icon://localhost/..%2fsecret.webp".to_string(),
+        "mi2icon://localhost/%252e%252e/secret.webp".to_string(),
+        "MI2ICON://LOCALHOST/%2e%2e/secret.webp".to_string(),
+        "https://mi2icon.localhost/%2e%2e/secret.webp".to_string(),
+        "mi2icon://localhost/foo..bar.webp".to_string(),
+        "mi2icon://localhost/sub%5cicon.webp".to_string(),
+        "mi2icon://localhost/..%5Csecret.webp".to_string(),
+        "mi2icon://localhost/%5csecret.webp".to_string(),
+        "mi2icon://localhost/C:secret.webp".to_string(),
+        "mi2icon://localhost/dir_entry.webp".to_string(),
+        overlong_161,
+        overlong_512,
+    ];
+
+    for bad_uri in &adversarial_http_uris {
+        let direct = resolve_icon_response(&icons_dir, bad_uri);
+        assert_eq!(
+            direct.status, 403,
+            "Adversarial URI `{bad_uri}` must return 403 from resolve_icon_response, got {}",
+            direct.status
+        );
+        assert_ne!(direct.body, b"SECRET_OUTSIDE_DATA");
+
+        let req = tauri::http::Request::builder()
+            .method("GET")
+            .uri(bad_uri)
+            .body(Vec::new())
+            .unwrap();
+        let http_resp = handle_tauri_icon_request(&icons_dir, req);
+        assert_eq!(
+            http_resp.status(),
+            403,
+            "Adversarial URI `{bad_uri}` must return 403 from handle_tauri_icon_request, got {}",
+            http_resp.status()
+        );
+        assert_ne!(http_resp.body().as_slice(), b"SECRET_OUTSIDE_DATA");
+    }
+
+    // Both escaping and in-directory symlinks must be rejected by the icon protocol handler.
+    #[cfg(unix)]
+    {
+        let escape_link = icons_dir.join("escape_adv_link.webp");
+        std::os::unix::fs::symlink(&outside_secret, &escape_link).unwrap();
+
+        let internal_link = icons_dir.join("internal_adv_link.webp");
+        std::os::unix::fs::symlink(icons_dir.join(valid_name), &internal_link).unwrap();
+
+        for link_uri in [
+            "mi2icon://localhost/escape_adv_link.webp",
+            "mi2icon://localhost/internal_adv_link.webp",
+        ] {
+            let direct = resolve_icon_response(&icons_dir, link_uri);
+            assert_eq!(
+                direct.status, 403,
+                "Symlink URI `{link_uri}` must be rejected with 403, got {}",
+                direct.status
+            );
+            assert_ne!(direct.body, b"SECRET_OUTSIDE_DATA");
+
+            let req = tauri::http::Request::builder()
+                .method("GET")
+                .uri(link_uri)
+                .body(Vec::new())
+                .unwrap();
+            let http_resp = handle_tauri_icon_request(&icons_dir, req);
+            assert_eq!(
+                http_resp.status(),
+                403,
+                "Symlink URI `{link_uri}` must return 403 from HTTP handler, got {}",
+                http_resp.status()
+            );
+            assert_ne!(http_resp.body().as_slice(), b"SECRET_OUTSIDE_DATA");
+        }
+    }
+
+    // Sanity check: valid cached icon with query/fragment still resolves cleanly with 200.
+    let ok_query_uri = format!("mi2icon://localhost/{valid_name}?v=1#hash");
+    let ok_direct = resolve_icon_response(&icons_dir, &ok_query_uri);
+    assert_eq!(ok_direct.status, 200);
+    assert_eq!(ok_direct.content_type, "image/webp");
+    assert_eq!(ok_direct.body, valid_bytes);
+}
+
+#[test]
+fn test_run_startup_sync_contained_panic_and_passthrough() {
+    let tmp = TempDir::new().unwrap();
+    let unloaded_state = AppState::new(temp_app_paths(&tmp));
+    assert!(unloaded_state.catalog_snapshot().is_none());
+
+    // 1. Panicking init_fn (&str payload) is contained and persisted when catalog is unloaded.
+    let str_panic = mi2_tauri::run_startup_sync_contained(&unloaded_state, |_| {
+        panic!("simulated pck decode crash");
+    });
+    assert!(!str_panic.synced);
+    assert!(!str_panic.patch_updated);
+    assert!(
+        str_panic
+            .message
+            .contains("Startup Steam sync failed unexpectedly: simulated pck decode crash"),
+        "Unexpected panic message: {}",
+        str_panic.message
+    );
+    assert_eq!(unloaded_state.get_sync_status_core(), str_panic);
+
+    // 2. Panicking init_fn (owned String payload) surfaces and persists formatted reason cleanly.
+    let string_panic = mi2_tauri::run_startup_sync_contained(&unloaded_state, |_| {
+        panic!("corrupt entry {}", 42);
+    });
+    assert!(!string_panic.synced);
+    assert!(!string_panic.patch_updated);
+    assert!(
+        string_panic
+            .message
+            .contains("Startup Steam sync failed unexpectedly: corrupt entry 42"),
+        "Unexpected String panic message: {}",
+        string_panic.message
+    );
+    assert_eq!(unloaded_state.get_sync_status_core(), string_panic);
+
+    // 3. Panicking init_fn (non-string payload) falls back to generic panic message and persists.
+    let any_panic = mi2_tauri::run_startup_sync_contained(&unloaded_state, |_| {
+        std::panic::panic_any(99u32);
+    });
+    assert!(!any_panic.synced);
+    assert!(!any_panic.patch_updated);
+    assert!(
+        any_panic
+            .message
+            .contains("Startup Steam sync failed unexpectedly: unexpected panic"),
+        "Unexpected non-string panic message: {}",
+        any_panic.message
+    );
+    assert_eq!(unloaded_state.get_sync_status_core(), any_panic);
+
+    // 4. Non-panicking init_fn on a fresh unloaded state passes through without injecting panic text.
+    let fresh_tmp = TempDir::new().unwrap();
+    let fresh_unloaded_state = AppState::new(temp_app_paths(&fresh_tmp));
+    let mut unloaded_ran = false;
+    let idle = mi2_tauri::run_startup_sync_contained(&fresh_unloaded_state, |s| {
+        unloaded_ran = true;
+        s.get_sync_status_core()
+    });
+    assert!(unloaded_ran);
+    assert!(!idle.synced);
+    assert!(
+        !idle
+            .message
+            .contains("Startup Steam sync failed unexpectedly"),
+        "Non-panicking startup sync must not emit panic message: {}",
+        idle.message
+    );
+
+    // 5. Non-panicking init_fn with loaded catalog passes through synced status cleanly.
+    let loaded_tmp = TempDir::new().unwrap();
+    let loaded_paths = temp_app_paths(&loaded_tmp);
+    let catalog = Arc::new(make_synthetic_catalog(Some(&loaded_paths.icons_dir())));
+    let loaded_state = AppState::with_catalog(loaded_paths, catalog);
+    let mut loaded_ran = false;
+    let synced = mi2_tauri::run_startup_sync_contained(&loaded_state, |s| {
+        loaded_ran = true;
+        s.get_sync_status_core()
+    });
+    assert!(loaded_ran);
+    assert!(synced.synced);
+    assert!(!synced.patch_updated);
+    assert_eq!(synced.message, "Loaded in-memory catalog");
+    assert!(synced.item_count > 0);
+
+    // 6. Panicking init_fn with an already-loaded catalog preserves the synced status atomically.
+    let preserved = mi2_tauri::run_startup_sync_contained(&loaded_state, |_| {
+        panic!("late startup panic after manual sync");
+    });
+    assert!(preserved.synced);
+    assert_eq!(preserved.message, "Loaded in-memory catalog");
+    assert!(loaded_state.get_sync_status_core().synced);
+    assert_eq!(loaded_state.get_sync_status_core(), preserved);
+}

@@ -15,6 +15,7 @@ import { GameIcon } from "../../components/GameIcon";
 import { formatCompact, formatHours, formatNumber, formatSignedDelta } from "../../lib/format";
 import { getSourceIconUrl } from "../../lib/gameIcons";
 import { cancelSim, previewAlternatives } from "../../lib/ipc";
+import { acquireForegroundSim, type ForegroundReleaseFn } from "../../lib/simScheduler";
 import type {
   AlternativePreview,
   CatalogIndexDto,
@@ -98,7 +99,13 @@ export function SourceDropdown({
   const isMountedRef = useRef(true);
   const loadingRef = useRef(false);
   const previewSeqRef = useRef(0);
+  const foregroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const panelId = useId();
+
+  const releaseForegroundSlot = useCallback(() => {
+    foregroundReleaseRef.current?.();
+    foregroundReleaseRef.current = null;
+  }, []);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -107,15 +114,20 @@ export function SourceDropdown({
       isMountedRef.current = false;
       loadingRef.current = false;
       previewSeqRef.current += 1;
+      releaseForegroundSlot();
       if (wasLoading) {
         void cancelSim("alternatives").catch(() => {});
       }
     };
-  }, []);
+  }, [releaseForegroundSlot]);
 
   const loadAlternatives = useCallback(async () => {
     const seq = ++previewSeqRef.current;
     loadingRef.current = true;
+    const prevRelease = foregroundReleaseRef.current;
+    const releaseFg = acquireForegroundSim();
+    foregroundReleaseRef.current = releaseFg;
+    prevRelease?.();
     setLoading(true);
     setError(null);
     try {
@@ -131,6 +143,11 @@ export function SourceDropdown({
       const msg = err instanceof Error ? err.message : String(err);
       if (/cancel/i.test(msg)) return;
       setError(msg);
+    } finally {
+      releaseFg();
+      if (foregroundReleaseRef.current === releaseFg) {
+        foregroundReleaseRef.current = null;
+      }
     }
   }, [chainRequest, node.node_path]);
 
@@ -139,6 +156,7 @@ export function SourceDropdown({
     const wasLoading = loadingRef.current;
     previewSeqRef.current += 1;
     loadingRef.current = false;
+    releaseForegroundSlot();
     setAlternatives(null);
     setLoading(false);
     setError(null);
@@ -146,7 +164,7 @@ export function SourceDropdown({
     if (wasLoading) {
       void cancelSim("alternatives").catch(() => {});
     }
-  }, [node.node_path_key, chainRequest]);
+  }, [node.node_path_key, chainRequest, releaseForegroundSlot]);
 
   // Reset transient state cleanly when closed & keep portaled panel viewport-aware
   useEffect(() => {
@@ -154,6 +172,7 @@ export function SourceDropdown({
       const wasLoading = loadingRef.current;
       previewSeqRef.current += 1;
       loadingRef.current = false;
+      releaseForegroundSlot();
       setAlternatives(null);
       setLoading(false);
       setError(null);
@@ -257,7 +276,7 @@ export function SourceDropdown({
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
-  }, [open]);
+  }, [open, releaseForegroundSlot]);
 
   const handleToggle = () => {
     if (open) {

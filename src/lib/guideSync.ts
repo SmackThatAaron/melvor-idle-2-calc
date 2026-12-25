@@ -44,7 +44,10 @@ function hasItem(profile: PlayerProfile, itemId: string): boolean {
       loadout.potion?.item_id === itemId ||
       loadout.bait?.item_id === itemId ||
       loadout.trap?.item_id === itemId ||
-      loadout.ammo?.item_id === itemId,
+      loadout.ammo?.item_id === itemId ||
+      Object.values(loadout.extra_consumables ?? {}).some(
+        (c) => c?.item_id === itemId,
+      ),
   );
 }
 
@@ -144,18 +147,26 @@ function enclosureSatisfiesTarget(
   return false;
 }
 
-function isMasteryRankSatisfied(
-  profile: PlayerProfile,
+export function isMasteryRankSatisfied(
+  ranksSource: Pick<PlayerProfile, "mastery_guild_ranks"> | Record<string, string[]>,
   skillId: string | null,
   rankId: string,
   masteryRanks?: CatalogIndexDto["mastery_guild_ranks"],
 ): boolean {
+  const rankMap: Record<string, string[]> =
+    "mastery_guild_ranks" in ranksSource &&
+    ranksSource.mastery_guild_ranks != null &&
+    typeof ranksSource.mastery_guild_ranks === "object" &&
+    !Array.isArray(ranksSource.mastery_guild_ranks)
+      ? ranksSource.mastery_guild_ranks
+      : (ranksSource as Record<string, string[]>);
+
   const targetRank = masteryRanks?.find((r) => r.id === rankId);
   const resolvedSkillId = skillId ?? targetRank?.skill_id ?? null;
 
   const owned = resolvedSkillId
-    ? (profile.mastery_guild_ranks[resolvedSkillId] ?? [])
-    : Object.values(profile.mastery_guild_ranks).flat();
+    ? (rankMap[resolvedSkillId] ?? [])
+    : Object.values(rankMap).flat();
 
   if (owned.includes(rankId)) return true;
   if (!masteryRanks || !targetRank || !resolvedSkillId) return false;

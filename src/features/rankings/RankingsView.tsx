@@ -1381,6 +1381,14 @@ export function RankingsView({
   const priorRowsVisible = rows.length > 0 && rowsKey !== requestKey;
 
   const [visibleLimit, setVisibleLimit] = useState(RANKINGS_PAGE_SIZE);
+  const prevProfileIdRef = useRef(profile.id);
+  useEffect(() => {
+    if (prevProfileIdRef.current === profile.id) return;
+    prevProfileIdRef.current = profile.id;
+    setExpandedRowKeys(new Set());
+    setVisibleLimit(RANKINGS_PAGE_SIZE);
+    setShowRoiDrawer(false);
+  }, [profile.id]);
   useEffect(() => {
     setVisibleLimit(RANKINGS_PAGE_SIZE);
   }, [

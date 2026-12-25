@@ -230,10 +230,11 @@ export function sourceKindToAutoEquipTarget(
 
 export function ranchingInputLabel(parent: NodeReport | undefined, itemId: string, catalog: CatalogIndexDto | null) {
   const kind = parent?.source_kind;
-  if (typeof kind !== "object" || !("Passive" in kind) || kind.Passive.skill_id !== "MelvorBase:Ranching") return;
+  if (typeof kind !== "object" || !("Passive" in kind) || kind.Passive.skill_id !== "MelvorBase:Ranching") return undefined;
   const animal = catalog?.ranching_animals.find((a) => a.id === kind.Passive.recipe_id);
   if (animal?.eats?.some((i) => i.item_id === itemId)) return "Required feed";
   if (animal?.treats?.some((i) => i.item_id === itemId)) return "Optional treat";
+  return undefined;
 }
 
 export function coveredByStock(node: NodeReport) {

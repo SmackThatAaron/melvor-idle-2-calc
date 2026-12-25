@@ -1156,7 +1156,9 @@ export function MasteryRushPanel({
               <div className="flex items-center justify-between text-[11px] text-[var(--mi2-text-dim)]">
                 <span className="font-semibold uppercase tracking-wide">Mastery Progress</span>
                 <span className="mi2-mono text-[var(--mi2-gold)]">
-                  {report.earned_percent.toFixed(1)}%
+                  {Number.isFinite(report.earned_percent)
+                    ? `${report.earned_percent.toFixed(1)}%`
+                    : "—"}
                 </span>
               </div>
               <div className="mt-1.5 flex items-baseline gap-2">
@@ -1359,7 +1361,8 @@ export function MasteryRushPanel({
                               </span>
                               <span className="mi2-mono text-[10.5px]">
                                 {formatNumber(Math.floor(step.current_progress))} /{" "}
-                                {formatNumber(Math.ceil(step.target_progress))} ({pct.toFixed(0)}%)
+                                {formatNumber(Math.ceil(step.target_progress))} (
+                                {Number.isFinite(pct) ? `${pct.toFixed(0)}%` : "—"})
                               </span>
                             </div>
                             {step.thieving_advisory && (
@@ -1538,7 +1541,8 @@ export function MasteryRushPanel({
                                   <span>{step.detail}</span>
                                   <span className="mi2-mono">
                                     {formatNumber(Math.floor(step.current_progress))} /{" "}
-                                    {formatNumber(Math.ceil(step.target_progress))} ({pct.toFixed(0)}%)
+                                    {formatNumber(Math.ceil(step.target_progress))} (
+                                    {Number.isFinite(pct) ? `${pct.toFixed(0)}%` : "—"})
                                   </span>
                                 </div>
                               </div>
@@ -1706,7 +1710,9 @@ export function MasteryRushPanel({
                         {row.estimated_hours >= 0 ? formatHours(row.estimated_hours) : "—"}
                       </td>
                       <td className="mi2-mono px-3 py-2 text-right text-[var(--mi2-text-muted)]">
-                        {row.points_per_hour > 0 ? row.points_per_hour.toFixed(2) : "—"}
+                        {Number.isFinite(row.points_per_hour) && row.points_per_hour > 0
+                          ? row.points_per_hour.toFixed(2)
+                          : "—"}
                       </td>
                     </tr>
                   ))}

@@ -352,9 +352,13 @@ export function App() {
       targetCatalog: CatalogIndexDto | null,
       opts?: { deferProfileCommit?: boolean },
     ): Promise<SaveImportDto | null> => {
+      const startSeq = profileLoadSeqRef.current;
       try {
         const saves = await discoverLocalSaves();
         if (!isMountedRef.current || !Array.isArray(saves) || saves.length === 0) {
+          return null;
+        }
+        if (startSeq !== profileLoadSeqRef.current || isProfileDirtyRef.current) {
           return null;
         }
         const preferred =
@@ -372,6 +376,13 @@ export function App() {
           ? mergeMissingCatalogSkills(imported.profile, targetCatalog)
           : imported.profile;
         if (!opts?.deferProfileCommit) {
+          if (
+            !isMountedRef.current ||
+            startSeq !== profileLoadSeqRef.current ||
+            isProfileDirtyRef.current
+          ) {
+            return null;
+          }
           profileLoadSeqRef.current += 1;
           profileRevisionRef.current += 1;
           activeProfileRef.current = mergedProfile;
@@ -513,6 +524,7 @@ export function App() {
           active &&
           isMountedRef.current &&
           syncedCatalog &&
+          loadSeq === profileLoadSeqRef.current &&
           !isProfileDirtyRef.current &&
           !startupAutoReimportedRef.current
         ) {
@@ -532,6 +544,8 @@ export function App() {
           } finally {
             startupAutoReimportInFlightRef.current = false;
           }
+        } else if (active && isMountedRef.current && loadSeq !== profileLoadSeqRef.current) {
+          startupAutoReimportedRef.current = true;
         }
 
         if (active && isMountedRef.current) {
@@ -1187,27 +1201,32 @@ export function App() {
             prewarmRunningRef.current = Boolean(status?.running);
             setGlobalPrewarmStatus(status);
           },
-        }).then((res) => {
-          if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
-          prewarmRunningRef.current = false;
-          if (prewarmActiveSeqRef.current === seq) {
-            prewarmActiveSeqRef.current = null;
-          }
-          setGlobalPrewarmStatus(null);
-          if (forceRefresh && res.populated > 0) {
-            setStatusNotice({
-              kind: "info",
-              text: `All simulations refreshed and cached for "${targetProfile.name}".`,
-            });
-          }
-        });
+        })
+          .then((res) => {
+            if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
+            if (forceRefresh && res.populated > 0) {
+              setStatusNotice({
+                kind: "info",
+                text: `All simulations refreshed and cached for "${targetProfile.name}".`,
+              });
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
+            prewarmRunningRef.current = false;
+            if (prewarmActiveSeqRef.current === seq) {
+              prewarmActiveSeqRef.current = null;
+            }
+            setGlobalPrewarmStatus(null);
+          });
       };
 
       const pendingCancel = hadRunning
         ? requestCancelPrewarm("prewarm")
         : prewarmCancelPromiseRef.current;
       if (pendingCancel) {
-        void pendingCancel.then(startPrewarm);
+        void pendingCancel.then(startPrewarm).catch(() => {});
       } else {
         startPrewarm();
       }
@@ -1509,7 +1528,9 @@ export function App() {
       }
       if (isMountedRef.current) setUpdateState(result);
     } catch (error) {
-      setUpdateState({status: "error", phase: "save", version, currentVersion, message: String(error)});
+      if (isMountedRef.current) {
+        setUpdateState({status: "error", phase: "save", version, currentVersion, message: String(error)});
+      }
     } finally {
       updateBusy.current = false;
       if (isMountedRef.current) setPreparingUpdate(false);
@@ -1519,27 +1540,29 @@ export function App() {
   // Offer cumulative notes once and keep startup checks out of the working area.
   useEffect(() => {
     let active = true;
-    void getInstalledAppVersion().then(async (v) => {
-      if (!active) return;
-      setUpdateState((prev) => prev.status === "idle" ? { ...prev, currentVersion: v } : prev);
-      const lastSeen = getLastSeenAppVersion();
-      if (!lastSeen) {
-        markAppVersionSeen(v);
-      } else if (compareSemver(v, lastSeen) > 0) {
-        const remote = await fetchRemoteChangelog();
+    void getInstalledAppVersion()
+      .then(async (v) => {
         if (!active) return;
-        const entries = getReleaseNotesSince(lastSeen, v, remote);
-        if (entries.length > 0) {
-          setWhatsNewModal({
-            open: false,
-            fromVersion: lastSeen,
-            toVersion: v,
-            entries,
-          });
+        setUpdateState((prev) => prev.status === "idle" ? { ...prev, currentVersion: v } : prev);
+        const lastSeen = getLastSeenAppVersion();
+        if (!lastSeen) {
+          markAppVersionSeen(v);
+        } else if (compareSemver(v, lastSeen) > 0) {
+          const remote = await fetchRemoteChangelog();
+          if (!active) return;
+          const entries = getReleaseNotesSince(lastSeen, v, remote);
+          if (entries.length > 0) {
+            setWhatsNewModal({
+              open: false,
+              fromVersion: lastSeen,
+              toVersion: v,
+              entries,
+            });
+          }
+          markAppVersionSeen(v);
         }
-        markAppVersionSeen(v);
-      }
-    });
+      })
+      .catch(() => {});
     if (
       typeof window === "undefined" ||
       !("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
@@ -1912,7 +1935,7 @@ export function App() {
             aria-labelledby="workspace-tab-quests"
           >
             <QuestsView
-              key={profileResetGen}
+              key={`${activeProfile.id}:${profileResetGen}`}
               catalog={catalog}
               profile={activeProfile}
               onOpenTargetInCalculator={(target, quantity) => {
@@ -1934,7 +1957,7 @@ export function App() {
             aria-labelledby="workspace-tab-seeds"
           >
             <SeedFinderView
-              key={profileResetGen}
+              key={`${activeProfile.id}:${profileResetGen}`}
               catalog={catalog}
               profile={activeProfile}
               onOpenTargetInCalculator={(target) => handleNavigateCalculator(target)}
@@ -1953,7 +1976,7 @@ export function App() {
             aria-labelledby="workspace-tab-combat"
           >
             <CombatLabView
-              key={profileResetGen}
+              key={`${activeProfile.id}:${profileResetGen}`}
               catalog={catalog}
               profile={activeProfile}
               syncStatus={syncStatus}

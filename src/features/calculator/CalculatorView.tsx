@@ -407,6 +407,8 @@ export function CalculatorView({
   const eventBufferRef = useRef<Map<number, BufferedSimEvent[]>>(new Map());
   const launchSeqRef = useRef(0);
   const autoEquipSeqRef = useRef(0);
+  const autoEquipRunningRef = useRef(false);
+  const autoEquipForegroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const foregroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const prevCancelGenRef = useRef(cancelGeneration);
 
@@ -414,6 +416,22 @@ export function CalculatorView({
     foregroundReleaseRef.current?.();
     foregroundReleaseRef.current = null;
   }, []);
+
+  const releaseAutoEquipForeground = useCallback(() => {
+    autoEquipForegroundReleaseRef.current?.();
+    autoEquipForegroundReleaseRef.current = null;
+  }, []);
+
+  const cancelActiveAutoEquip = useCallback(() => {
+    const wasRunning = autoEquipRunningRef.current;
+    autoEquipSeqRef.current += 1;
+    autoEquipRunningRef.current = false;
+    releaseAutoEquipForeground();
+    setAutoEquippingPathKey(null);
+    if (wasRunning) {
+      void cancelSim("auto_equip").catch(() => {});
+    }
+  }, [releaseAutoEquipForeground]);
   const onSimProgressChangeRef = useRef(onSimProgressChange);
   const onSimCancelledRef = useRef(onSimCancelled);
   const subTabRefs = useRef<Partial<Record<CalculatorSubTab, HTMLButtonElement | null>>>({});
@@ -436,11 +454,10 @@ export function CalculatorView({
   }
 
   useLayoutEffect(() => {
-    autoEquipSeqRef.current += 1;
-    setAutoEquippingPathKey(null);
+    cancelActiveAutoEquip();
     setAutoEquipBanner(null);
     setSavingAutoEquip(false);
-  }, [currentTargetKey, loadoutFingerprint]);
+  }, [currentTargetKey, loadoutFingerprint, cancelActiveAutoEquip]);
 
   const applySimEvent = useCallback(
     (
@@ -563,8 +580,11 @@ export function CalculatorView({
       activeLaunchReqRef.current = null;
       eventBufferRef.current.clear();
       launchSeqRef.current += 1;
+      const wasAutoEquipRunning = autoEquipRunningRef.current;
+      autoEquipRunningRef.current = false;
       autoEquipSeqRef.current += 1;
       releaseForegroundSlot();
+      releaseAutoEquipForeground();
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -573,8 +593,11 @@ export function CalculatorView({
         onSimCancelledRef.current?.();
         void cancelSim("chain").catch(() => {});
       }
+      if (wasAutoEquipRunning) {
+        void cancelSim("auto_equip").catch(() => {});
+      }
     };
-  }, [applySimEvent, releaseForegroundSlot]);
+  }, [applySimEvent, releaseForegroundSlot, releaseAutoEquipForeground]);
 
   const chainRequest = useMemo<ChainRequest | null>(() => {
     if (!selectedTarget) return null;
@@ -849,13 +872,15 @@ export function CalculatorView({
     if (cancelGeneration === prevCancelGenRef.current) return;
     prevCancelGenRef.current = cancelGeneration;
     stopLocalSimState();
-  }, [cancelGeneration, stopLocalSimState]);
+    cancelActiveAutoEquip();
+  }, [cancelGeneration, stopLocalSimState, cancelActiveAutoEquip]);
 
   const handleCancelActiveSim = useCallback(() => {
     stopLocalSimState();
+    cancelActiveAutoEquip();
     onSimCancelledRef.current?.();
     void cancelSim("chain").catch(() => {});
-  }, [stopLocalSimState]);
+  }, [stopLocalSimState, cancelActiveAutoEquip]);
 
   const updateNodeOverride = useCallback(
     (pathKey: string, updater: (prev: PlanNodeOverride) => PlanNodeOverride) => {
@@ -1223,6 +1248,11 @@ export function CalculatorView({
       const target = sourceKindToAutoEquipTarget(node, catalog);
       if (!target) return;
       const seq = ++autoEquipSeqRef.current;
+      autoEquipRunningRef.current = true;
+      const prevRelease = autoEquipForegroundReleaseRef.current;
+      const releaseFg = acquireForegroundSim();
+      autoEquipForegroundReleaseRef.current = releaseFg;
+      prevRelease?.();
       setSavingAutoEquip(false);
       const reqTargetKey = chainTargetKey(chainRequest.target);
       const combatTarget = sourceKindToCombatTarget(node.source_kind, catalog);
@@ -1283,6 +1313,14 @@ export function CalculatorView({
           targetKey: reqTargetKey,
           message: msg,
         });
+      } finally {
+        releaseFg();
+        if (autoEquipForegroundReleaseRef.current === releaseFg) {
+          autoEquipForegroundReleaseRef.current = null;
+        }
+        if (seq === autoEquipSeqRef.current) {
+          autoEquipRunningRef.current = false;
+        }
       }
     },
     [chainRequest, catalog, objective, profile, updateNodeOverride],

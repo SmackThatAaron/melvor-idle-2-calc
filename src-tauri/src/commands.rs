@@ -521,6 +521,19 @@ impl AppState {
         }
     }
 
+    /// Atomically persists a startup panic failure into `synced_state` when no catalog is loaded.
+    /// If a concurrent manual sync already populated `catalog`, leaves `sync_status` intact.
+    pub fn record_startup_sync_panic(&self, reason: &str) -> SyncStatusDto {
+        let mut guard = self.synced_state.write().unwrap_or_else(|e| e.into_inner());
+        if guard.catalog.is_some() {
+            return guard.sync_status.clone();
+        }
+        guard.sync_status.synced = false;
+        guard.sync_status.patch_updated = false;
+        guard.sync_status.message = format!("Startup Steam sync failed unexpectedly: {reason}");
+        guard.sync_status.clone()
+    }
+
     pub fn get_catalog_index_core(&self) -> Result<CatalogIndexDto, String> {
         let (catalog, fingerprint) = {
             let guard = self.synced_state.read().unwrap_or_else(|e| e.into_inner());

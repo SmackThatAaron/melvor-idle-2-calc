@@ -7,9 +7,29 @@ use std::sync::Arc;
 
 use tauri::Emitter;
 
-use crate::commands::{AppPaths, AppState};
+use crate::commands::{AppPaths, AppState, SyncStatusDto};
 
 pub const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Runs startup initialization inside `catch_unwind` so an unexpected panic during
+/// Steam discovery, PCK extraction, or catalog decoding never terminates the startup
+/// sync thread silently without emitting a terminal `sync:status` event.
+pub fn run_startup_sync_contained<F>(state: &AppState, init_fn: F) -> SyncStatusDto
+where
+    F: FnOnce(&AppState) -> SyncStatusDto,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| init_fn(state))) {
+        Ok(_) => state.get_sync_status_core(),
+        Err(payload) => {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unexpected panic");
+            state.record_startup_sync_panic(reason)
+        }
+    }
+}
 
 pub fn run() {
     // Reserve one logical core for WebView/UI/compositor responsiveness on 4+ core machines.
@@ -43,8 +63,7 @@ pub fn run() {
                 .name("mi2-startup-sync".to_string())
                 .stack_size(WORKER_STACK_SIZE)
                 .spawn(move || {
-                    let _ = state.initialize_on_startup();
-                    let latest = state.get_sync_status_core();
+                    let latest = run_startup_sync_contained(&state, |s| s.initialize_on_startup());
                     let _ = handle.emit(jobs::EVENT_SYNC_STATUS, &latest);
                 });
             Ok(())
