@@ -464,7 +464,56 @@ fn solve_internal(
         }
     }
 
-    // 5. Material conservation & no-bank-liquidation constraints.
+    // 5. Material conservation & no-bank-liquidation constraints (O(nnz) inverted assembly,
+    // preserving exact `col_vars` term ordering and `item_ids` / `currency_ids` constraint order).
+    let mut item_net_terms: BTreeMap<&str, Vec<(Variable, f64)>> = BTreeMap::new();
+    let mut item_prod_terms: BTreeMap<&str, Vec<(Variable, f64)>> = BTreeMap::new();
+    let mut curr_net_terms: BTreeMap<&str, Vec<(Variable, f64)>> = BTreeMap::new();
+    for &(col_idx, var, col_scale) in &col_vars {
+        let col = &matrix.columns[col_idx];
+        for (id, &out_r) in &col.outputs_per_unit {
+            if let Some(&scale) = item_scales.get(id) {
+                let in_r = col.inputs_per_unit.get(id).copied().unwrap_or(0.0);
+                let net = (out_r - in_r) * col_scale / scale;
+                if net.abs() > 1e-12 {
+                    item_net_terms
+                        .entry(id.as_str())
+                        .or_default()
+                        .push((var, net));
+                }
+                if out_r > 0.0 {
+                    item_prod_terms
+                        .entry(id.as_str())
+                        .or_default()
+                        .push((var, out_r * col_scale / scale));
+                }
+            }
+        }
+        for (id, &in_r) in &col.inputs_per_unit {
+            if !col.outputs_per_unit.contains_key(id)
+                && let Some(&scale) = item_scales.get(id)
+            {
+                let net = (0.0 - in_r) * col_scale / scale;
+                if net.abs() > 1e-12 {
+                    item_net_terms
+                        .entry(id.as_str())
+                        .or_default()
+                        .push((var, net));
+                }
+            }
+        }
+        for (id, &net) in &col.currency_net_per_unit {
+            if net.abs() > 1e-12
+                && let Some(&scale) = curr_scales.get(id)
+            {
+                curr_net_terms
+                    .entry(id.as_str())
+                    .or_default()
+                    .push((var, (net * col_scale) / scale));
+            }
+        }
+    }
+
     let mut item_constraints: BTreeMap<String, (Constraint, f64)> = BTreeMap::new();
     for id in &item_ids {
         let scale = item_scales[id];
@@ -475,20 +524,10 @@ fn solve_internal(
         };
         let fixed_cost = overlay.extra_item_costs.get(id).copied().unwrap_or(0.0);
 
-        let mut net_expr: Vec<(Variable, f64)> = Vec::new();
-        let mut prod_expr: Vec<(Variable, f64)> = Vec::new();
-        for &(col_idx, var, col_scale) in &col_vars {
-            let col = &matrix.columns[col_idx];
-            let out_r = col.outputs_per_unit.get(id).copied().unwrap_or(0.0);
-            let in_r = col.inputs_per_unit.get(id).copied().unwrap_or(0.0);
-            let net = (out_r - in_r) * col_scale / scale;
-            if net.abs() > 1e-12 {
-                net_expr.push((var, net));
-            }
-            if out_r > 0.0 {
-                prod_expr.push((var, out_r * col_scale / scale));
-            }
-        }
+        let mut net_expr: Vec<(Variable, f64)> =
+            item_net_terms.remove(id.as_str()).unwrap_or_default();
+        let mut prod_expr: Vec<(Variable, f64)> =
+            item_prod_terms.remove(id.as_str()).unwrap_or_default();
         if let Some(&(sell_var, _)) = sell_vars.get(id) {
             net_expr.push((sell_var, -1.0));
             // No-bank-liquidation guard: sold_i <= newly_produced_i
@@ -511,14 +550,7 @@ fn solve_internal(
         let scale = curr_scales[id];
         let bank = matrix.starting_currencies.get(id).copied().unwrap_or(0.0);
         let fixed_cost = overlay.extra_currency_costs.get(id).copied().unwrap_or(0.0);
-        let mut expr: Vec<(Variable, f64)> = Vec::new();
-        for &(col_idx, var, col_scale) in &col_vars {
-            let col = &matrix.columns[col_idx];
-            let net = col.currency_net_per_unit.get(id).copied().unwrap_or(0.0);
-            if net.abs() > 1e-12 {
-                expr.push((var, (net * col_scale) / scale));
-            }
-        }
+        let mut expr: Vec<(Variable, f64)> = curr_net_terms.remove(id.as_str()).unwrap_or_default();
         if id == GOLD && matrix.allow_sell_surplus {
             for (item_id, &(sell_var, item_scale)) in &sell_vars {
                 let price = matrix

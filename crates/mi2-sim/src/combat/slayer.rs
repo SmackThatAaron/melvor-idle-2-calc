@@ -423,6 +423,7 @@ pub(crate) fn run_slayer_with_debits(
             .food
             .as_ref()
             .map_or(0, |f| session.stock_of(&f.item_id));
+        session.flush_profile_stocks();
         session.mask = ActiveConsumableMask::initial_from_stocks(
             catalog,
             &session.profile,
@@ -524,6 +525,7 @@ pub(crate) fn run_slayer_with_debits(
             break;
         }
 
+        session.flush_profile_stocks();
         let default_profile = super::tick::profile_with_combat_loadout(
             &session.profile,
             &default_combat_loadout,
@@ -688,6 +690,7 @@ pub(crate) fn run_slayer_with_debits(
         {
             stats.clone()
         } else {
+            session.flush_profile_stocks();
             let stats = compute_slayer_kill_reward_stats(
                 catalog,
                 &session.profile,
@@ -767,7 +770,7 @@ pub(crate) fn run_slayer_with_debits(
                 && let Some(c) = cache
                 && let Some(entry) = c.get_or_populate(
                     catalog,
-                    &session,
+                    &mut session,
                     &assigned_enemy_id,
                     Some(&assigned_area_id),
                     false,
@@ -1029,6 +1032,7 @@ pub(crate) fn run_slayer_with_debits(
                     || session.active_rare_bonus_event != last_sl_rare
                     || cur_sl_level != last_sl_level
                 {
+                    session.flush_profile_stocks();
                     kill_sl_stats = compute_slayer_kill_reward_stats(
                         catalog,
                         &session.profile,
@@ -1298,6 +1302,7 @@ pub(crate) fn run_slayer_with_debits(
                 || session.active_rare_bonus_event != last_sl_rare
                 || cur_sl_level != last_sl_level
             {
+                session.flush_profile_stocks();
                 kill_sl_stats = compute_slayer_kill_reward_stats(
                     catalog,
                     &session.profile,
@@ -1465,6 +1470,7 @@ fn switch_session_loadout(
         .food
         .as_ref()
         .map_or(0, |f| session.stock_of(&f.item_id));
+    session.flush_profile_stocks();
     session.mask = ActiveConsumableMask::initial_from_stocks(
         catalog,
         &session.profile,

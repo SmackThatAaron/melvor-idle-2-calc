@@ -1152,6 +1152,7 @@ fn ensure_prayer_points(
         max_duration_hours: 0.15,
         time_weather: Some(ledger.profile.time_weather.clone()),
         populate_bracket_cache: false,
+        collect_stat_provenance: false,
         ..CombatSimConfig::default()
     };
     let mut safe_bone_farms: Vec<(CombatTarget, SkillLoadout, String, f64)> = Vec::new();
@@ -1202,6 +1203,7 @@ fn ensure_prayer_points(
                 max_duration_hours: dur_h,
                 time_weather: Some(ledger.profile.time_weather.clone()),
                 populate_bracket_cache: false,
+                collect_stat_provenance: false,
                 ..CombatSimConfig::default()
             };
             let out = simulate_combat_trial_with_config(
@@ -2611,6 +2613,7 @@ fn replay_unlock_prep(
                     stop_on_death: true,
                     time_weather: Some(ledger.profile.time_weather.clone()),
                     cancel_token: Some(token.clone()),
+                    collect_stat_provenance: false,
                     ..Default::default()
                 };
                 let out = simulate_combat_trial_with_config(
@@ -3857,6 +3860,7 @@ fn run_campaign_trial(
                     max_duration_hours: planned_hours.max(1.0) * 1.1,
                     time_weather: Some(ledger.profile.time_weather.clone()),
                     populate_bracket_cache: false,
+                    collect_stat_provenance: false,
                     ..CombatSimConfig::default()
                 };
                 match target {
@@ -5474,6 +5478,7 @@ fn complete_unfinished_targets(
                     max_duration_hours: 0.35,
                     time_weather: Some(ledger.profile.time_weather.clone()),
                     populate_bracket_cache: false,
+                    collect_stat_provenance: false,
                     ..CombatSimConfig::default()
                 };
                 let mut masters: Vec<(String, String, f64)> = Vec::new();
@@ -5523,6 +5528,7 @@ fn complete_unfinished_targets(
                             max_duration_hours: dur_cap,
                             time_weather: Some(ledger.profile.time_weather.clone()),
                             populate_bracket_cache: false,
+                            collect_stat_provenance: false,
                             ..CombatSimConfig::default()
                         };
                         let out = simulate_slayer_master_trial_with_config(
@@ -5645,6 +5651,7 @@ fn complete_unfinished_targets(
                     max_duration_hours: 0.25,
                     time_weather: Some(ledger.profile.time_weather.clone()),
                     populate_bracket_cache: false,
+                    collect_stat_provenance: false,
                     ..CombatSimConfig::default()
                 };
                 let mut ranked_opts: Vec<(CombatTarget, SkillLoadout, String, f64)> = Vec::new();
@@ -5730,6 +5737,7 @@ fn complete_unfinished_targets(
                             max_duration_hours: dur_cap,
                             time_weather: Some(ledger.profile.time_weather.clone()),
                             populate_bracket_cache: false,
+                            collect_stat_provenance: false,
                             ..CombatSimConfig::default()
                         };
                         let out = simulate_combat_trial_with_config(

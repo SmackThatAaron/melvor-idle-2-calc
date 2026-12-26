@@ -2727,6 +2727,8 @@ pub(crate) fn screen_unlocks(
                                     progression_mode: ProgressionMode::FrozenSnapshot,
                                     time_weather: Some(proj.time_weather.clone()),
                                     max_duration_hours: 2.0,
+                                    evaluate_mastery_hints: false,
+                                    collect_stat_provenance: false,
                                     ..Default::default()
                                 };
                                 let out = simulate_skill_trial(

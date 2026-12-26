@@ -958,6 +958,7 @@ fn simulate_single_block(
                     max_duration_hours: effective_cap + 0.5,
                     time_weather: Some(state.profile.time_weather.clone()),
                     ignore_unlock_requirements: preview_locked,
+                    collect_stat_provenance: false,
                     ..CombatSimConfig::default()
                 };
                 for state in &mut ledgers.states {
@@ -1359,6 +1360,7 @@ fn simulate_single_block(
                 max_duration_hours: effective_cap + 0.5,
                 time_weather: Some(block_profile.time_weather.clone()),
                 ignore_unlock_requirements: preview_locked,
+                collect_stat_provenance: false,
                 ..CombatSimConfig::default()
             };
             let cfg_unbounded = CombatSimConfig {
@@ -1368,6 +1370,7 @@ fn simulate_single_block(
                 max_duration_hours: effective_cap + 0.5,
                 time_weather: Some(block_profile.time_weather.clone()),
                 ignore_unlock_requirements: preview_locked,
+                collect_stat_provenance: false,
                 ..CombatSimConfig::default()
             };
 
@@ -1971,6 +1974,7 @@ fn profile_step_fast(
                 max_duration_hours: 1.5,
                 time_weather: Some(base_profile.time_weather.clone()),
                 ignore_unlock_requirements: preview_locked,
+                collect_stat_provenance: false,
                 ..CombatSimConfig::default()
             };
             let draw = fight::Draw::run(

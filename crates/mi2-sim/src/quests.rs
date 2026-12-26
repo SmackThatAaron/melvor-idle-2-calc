@@ -1434,7 +1434,7 @@ fn hunting_rare_species_prob(
                     > 0)
     });
     crate::stats::populate_profile_bonus_events(&mut ctx, profile, Some("MelvorBase:Hunting"));
-    let stats = crate::stats::aggregate_stats(catalog, profile, &eff_lo, &ctx);
+    let stats = crate::stats::aggregate_stats_numeric(catalog, profile, &eff_lo, &ctx);
     let rare_species_chance = crate::stats::combine_group_c(
         animal.base_rare_species_chance,
         stats.component_value("MelvorBase:HuntingAction", "FlatRareSpeciesChance"),
@@ -1579,6 +1579,7 @@ fn quick_target_eta_hours_opt(
                 .unwrap_or("MelvorBase:Stab");
             let cfg = CombatSimConfig {
                 time_weather: Some(profile.time_weather.clone()),
+                collect_stat_provenance: false,
                 ..CombatSimConfig::default()
             };
             let mask = crate::combat::tick::ActiveConsumableMask::initial(

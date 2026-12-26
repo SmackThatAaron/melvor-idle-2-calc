@@ -177,6 +177,11 @@ impl SimJobToken {
     pub fn is_cancelled(&self) -> bool {
         self.counter.load(Ordering::Acquire) != self.expected_generation
     }
+
+    #[inline]
+    pub fn is_cancelled_relaxed(&self) -> bool {
+        self.counter.load(Ordering::Relaxed) != self.expected_generation
+    }
 }
 
 // ==================== Public Progress, Preview, Ranking & Combat Lab DTOs ====================
@@ -2119,7 +2124,12 @@ impl SimRunner {
             }
             _ => {}
         }
-        let base_stats = aggregate_stats(&self.catalog, &req.profile, &root_loadout, &probe_ctx);
+        let base_stats = crate::stats::aggregate_stats_numeric(
+            &self.catalog,
+            &req.profile,
+            &root_loadout,
+            &probe_ctx,
+        );
         let roi_relevance = RoiRelevanceCtx {
             catalog: &self.catalog,
             is_combat_root,
@@ -2276,7 +2286,12 @@ impl SimRunner {
             else {
                 continue;
             };
-            let up_stats = aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
+            let up_stats = crate::stats::aggregate_stats_numeric(
+                &self.catalog,
+                &scratch,
+                &root_loadout,
+                &probe_ctx,
+            );
             if !stats_differ(&base_stats, &up_stats) && !roi_relevance.is_relevant(bonuses) {
                 restore_shop_purchase(&sp.id, prev, &mut scratch);
                 continue;
@@ -2372,8 +2387,12 @@ impl SimRunner {
                     } else {
                         entry.unlocked_minor_nodes.insert(nid.clone());
                     }
-                    let up_stats =
-                        aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
+                    let up_stats = crate::stats::aggregate_stats_numeric(
+                        &self.catalog,
+                        &scratch,
+                        &root_loadout,
+                        &probe_ctx,
+                    );
                     let differs = stats_differ(&base_stats, &up_stats);
                     let relevant = node
                         .bonuses
@@ -2548,8 +2567,12 @@ impl SimRunner {
                         continue;
                     }
                     let cost_label = format!("Thieving · {label}");
-                    let up_stats =
-                        aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
+                    let up_stats = crate::stats::aggregate_stats_numeric(
+                        &self.catalog,
+                        &scratch,
+                        &root_loadout,
+                        &probe_ctx,
+                    );
                     let differs = stats_differ(&base_stats, &up_stats);
                     let up = differs.then(|| scratch.clone());
                     restore_shop_purchase(&sp.id, prev, &mut scratch);
@@ -2593,8 +2616,12 @@ impl SimRunner {
                         continue;
                     }
                     scratch.thieving_heist_bonuses.insert(heist.id.clone());
-                    let up_stats =
-                        aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
+                    let up_stats = crate::stats::aggregate_stats_numeric(
+                        &self.catalog,
+                        &scratch,
+                        &root_loadout,
+                        &probe_ctx,
+                    );
                     let differs = stats_differ(&base_stats, &up_stats);
                     let up = differs.then(|| scratch.clone());
                     scratch.thieving_heist_bonuses.remove(&heist.id);
@@ -2641,7 +2668,12 @@ impl SimRunner {
                     continue;
                 }
                 scratch.mastery_guild_bonuses.insert(bonus.id.clone());
-                let up_stats = aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
+                let up_stats = crate::stats::aggregate_stats_numeric(
+                    &self.catalog,
+                    &scratch,
+                    &root_loadout,
+                    &probe_ctx,
+                );
                 let differs = stats_differ(&base_stats, &up_stats);
                 let up = (differs || roi_relevance.is_relevant(bonuses)).then(|| scratch.clone());
                 scratch.mastery_guild_bonuses.remove(&bonus.id);
@@ -2689,7 +2721,12 @@ impl SimRunner {
                     continue;
                 }
                 scratch.owned_pets.insert(pet.id.clone());
-                let up_stats = aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
+                let up_stats = crate::stats::aggregate_stats_numeric(
+                    &self.catalog,
+                    &scratch,
+                    &root_loadout,
+                    &probe_ctx,
+                );
                 let differs = stats_differ(&base_stats, &up_stats);
                 let up = (differs || roi_relevance.is_relevant(bonuses)).then(|| scratch.clone());
                 scratch.owned_pets.remove(&pet.id);
@@ -2881,8 +2918,12 @@ impl SimRunner {
 
                 // Fast stat-probe check before checking acquisition sources; keep standard Combat
                 // weapons/armour/shields and any item with a target-relevant modifier/CombatEffect.
-                let up_stats =
-                    aggregate_stats(&self.catalog, &req.profile, &up_loadout, &probe_ctx);
+                let up_stats = crate::stats::aggregate_stats_numeric(
+                    &self.catalog,
+                    &req.profile,
+                    &up_loadout,
+                    &probe_ctx,
+                );
                 let has_mod_diff = stats_differ(&base_stats, &up_stats);
                 let has_relevant_mod = placed_bonuses.is_some_and(|b| roi_relevance.is_relevant(b));
                 if !has_mod_diff && !has_relevant_mod && combat_stat_score <= 0.0 {
@@ -3693,6 +3734,15 @@ impl SimRunner {
             };
             let check_food =
                 window.food_starting_quantity.is_some() && !stocked_pre_lethal && trials >= 20;
+            let actual_batch = crate::combat::CombatBatch::new(
+                &self.catalog,
+                &req.profile,
+                &loadout,
+                &req.target,
+                &cfg,
+            );
+            let stocked_batch: std::sync::OnceLock<Option<crate::combat::CombatBatch<'_>>> =
+                std::sync::OnceLock::new();
             let mut stocked_lethal_warning = stocked_pre_lethal;
             let mut demand = Vec::with_capacity(trials.min(256));
             let mut cursor = 0;
@@ -3710,19 +3760,22 @@ impl SimRunner {
                         let seed = req
                             .seed
                             .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                        let simulate = |gear: &SkillLoadout| {
+                        let stop = CombatStopCondition::DurationHours(duration_h);
+                        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+                        let actual = if let Some(b) = actual_batch.as_ref() {
+                            b.draw(stop.clone(), &mut rng)
+                        } else {
                             simulate_combat_trial_with_config(
                                 &self.catalog,
                                 &req.profile,
-                                gear,
+                                &loadout,
                                 &req.target,
-                                CombatStopCondition::DurationHours(duration_h),
+                                stop.clone(),
                                 None,
                                 &cfg,
-                                &mut Xoshiro256PlusPlus::seed_from_u64(seed),
+                                &mut rng,
                             )
                         };
-                        let actual = simulate(&loadout);
                         let (budget, replay_lethal) = if check_food && idx < 256 {
                             if token.is_cancelled() {
                                 return Err(SimError::Cancelled);
@@ -3733,7 +3786,30 @@ impl SimRunner {
                                     .food_starting_quantity
                                     .is_some_and(|held| held == 0 || held < actual.food_required)
                             {
-                                replay = simulate(&stocked);
+                                let mut srng = Xoshiro256PlusPlus::seed_from_u64(seed);
+                                let sb = stocked_batch.get_or_init(|| {
+                                    crate::combat::CombatBatch::new(
+                                        &self.catalog,
+                                        &req.profile,
+                                        &stocked,
+                                        &req.target,
+                                        &cfg,
+                                    )
+                                });
+                                replay = if let Some(b) = sb.as_ref() {
+                                    b.draw(stop, &mut srng)
+                                } else {
+                                    simulate_combat_trial_with_config(
+                                        &self.catalog,
+                                        &req.profile,
+                                        &stocked,
+                                        &req.target,
+                                        stop,
+                                        None,
+                                        &cfg,
+                                        &mut srng,
+                                    )
+                                };
                                 &replay
                             } else {
                                 &actual
@@ -5535,6 +5611,7 @@ impl SimRunner {
                 sreq.stage1_trials = 8;
                 sreq.fund_gp = use_bank_stock;
                 if !use_bank_stock {
+                    plan.invalidate_skill_caches();
                     // The AFK optimizer starts from the profile's inventory, independently
                     // of the chain's acquisition policy. Exclude unbanked supply nodes here
                     // while retaining owned equipment and unrelated configured consumables.
@@ -5772,6 +5849,7 @@ impl SimRunner {
             },
             time_weather: Some(profile.time_weather.clone()),
             populate_bracket_cache: false,
+            collect_stat_provenance: false,
             ..CombatSimConfig::default()
         };
 
@@ -6346,7 +6424,12 @@ impl SimRunner {
             profile,
             loadout,
         );
-        let loot_stats = aggregate_stats(&self.catalog, profile, &eff_loot_loadout, &loot_ctx);
+        let loot_stats = crate::stats::aggregate_stats_numeric(
+            &self.catalog,
+            profile,
+            &eff_loot_loadout,
+            &loot_ctx,
+        );
         let loot_mults = (
             1.0 + loot_stats
                 .component_value("MelvorBase:CombatLoot", "ItemDoublingChance")

@@ -1295,6 +1295,7 @@ impl Search {
                                     max_duration_hours: 0.5,
                                     time_weather: Some(profile.time_weather.clone()),
                                     populate_bracket_cache: false,
+                                    collect_stat_provenance: false,
                                     ..crate::combat::CombatSimConfig::default()
                                 },
                                 &mut Xoshiro256PlusPlus::seed_from_u64(SEED),

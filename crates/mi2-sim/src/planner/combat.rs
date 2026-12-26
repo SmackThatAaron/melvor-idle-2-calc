@@ -187,6 +187,7 @@ pub(super) fn plan_until(
         },
         stop_on_death: true,
         populate_bracket_cache: false,
+        collect_stat_provenance: false,
         ..CombatSimConfig::default()
     };
     let simulation = BlockSim {
@@ -470,6 +471,7 @@ fn draw_goal(
             CombatTarget::SlayerMaster(id) => Some(id.clone()),
             _ => None,
         },
+        collect_stat_provenance: false,
         ..Default::default()
     };
     let sim = BlockSim {

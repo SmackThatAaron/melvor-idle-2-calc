@@ -1842,6 +1842,514 @@ pub(crate) fn local_ctx_str<'a>(m: &'a ComponentModifier, key: &str) -> Option<&
     m.local_context.as_ref()?.as_object()?.get(key)?.as_str()
 }
 
+/// Zero-dependency inline-backed sorted float map (0 heap allocations for <= 4 distinct keys).
+#[derive(Debug, Clone, Default)]
+pub(crate) enum FastFloatMap<'a> {
+    #[default]
+    Empty,
+    Inline {
+        len: usize,
+        entries: [(&'a str, f64); 4],
+    },
+    Heap(Vec<(&'a str, f64)>),
+}
+
+impl<'a> FastFloatMap<'a> {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    pub(crate) fn add(&mut self, key: &'a str, val: f64) {
+        match self {
+            Self::Empty => {
+                *self = Self::Inline {
+                    len: 1,
+                    entries: [(key, val), ("", 0.0), ("", 0.0), ("", 0.0)],
+                };
+            }
+            Self::Inline { len, entries } => {
+                for (k, v) in entries.iter_mut().take(*len) {
+                    if *k == key {
+                        *v += val;
+                        return;
+                    }
+                }
+                if *len < 4 {
+                    let mut pos = *len;
+                    while pos > 0 && entries[pos - 1].0 > key {
+                        entries[pos] = entries[pos - 1];
+                        pos -= 1;
+                    }
+                    entries[pos] = (key, val);
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(8);
+                    vec.extend_from_slice(&entries[..*len]);
+                    let idx = vec
+                        .binary_search_by(|(k, _)| (*k).cmp(key))
+                        .unwrap_or_else(|p| p);
+                    vec.insert(idx, (key, val));
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => match vec.binary_search_by(|(k, _)| (*k).cmp(key)) {
+                Ok(idx) => vec[idx].1 += val,
+                Err(idx) => vec.insert(idx, (key, val)),
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[(&'a str, f64)] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { len, entries } => &entries[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, owned: &[(String, f64)]) -> bool {
+        let s = self.as_slice();
+        if s.len() != owned.len() {
+            return false;
+        }
+        s.iter()
+            .zip(owned.iter())
+            .all(|((k1, v1), (k2, v2))| *k1 == k2.as_str() && *v1 == *v2)
+    }
+
+    pub(crate) fn to_owned_vec(&self) -> Vec<(String, f64)> {
+        self.as_slice()
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), *v))
+            .collect()
+    }
+
+    pub(crate) fn to_btree(&self) -> BTreeMap<String, f64> {
+        self.as_slice()
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), *v))
+            .collect()
+    }
+}
+
+/// Zero-allocation stack representation of `DynamicCharMods` for `LiveStatsCache` hit checks.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FastDynamicCharModsRef<'a> {
+    pub flat_max_hit: f64,
+    pub percent_max_hit: f64,
+    pub flat_min_hit: f64,
+    pub min_hit_based_on_max_hit: f64,
+    pub percent_accuracy_rating: f64,
+    pub flat_evasion_rating: f64,
+    pub percent_evasion_rating: f64,
+    pub flat_attack_interval: f64,
+    pub percent_attack_interval: f64,
+    pub flat_max_hitpoints: f64,
+    pub percent_max_hitpoints: f64,
+    pub disable_lifesteal: f64,
+    pub percent_damage_taken: f64,
+    pub percent_damage_dealt: f64,
+    pub attack_damage_negation_chance: f64,
+    pub double_ward_damage_chance: f64,
+    pub flat_crit_chance: f64,
+    pub flat_crit_multiplier: f64,
+    pub percent_attack_reflect: f64,
+    pub flat_power_ratings: FastFloatMap<'a>,
+    pub percent_power_ratings: FastFloatMap<'a>,
+    pub flat_protection_ratings: FastFloatMap<'a>,
+    pub percent_protection_ratings: FastFloatMap<'a>,
+    pub flat_hit_chance: f64,
+    pub flat_resistances: FastFloatMap<'a>,
+    pub percent_resistances: FastFloatMap<'a>,
+    pub percent_damage_taken_from: f64,
+    pub percent_damage_taken_from_attacks: f64,
+    pub immunity_from: f64,
+    pub flat_combat_stats: FastFloatMap<'a>,
+    pub percent_combat_stats: FastFloatMap<'a>,
+    pub flat_combat_levels: FastFloatMap<'a>,
+}
+
+/// Owned cache key stored inside `LiveStatsCache` (only allocated on cache miss).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CachedDynamicCharMods {
+    pub flat_max_hit: f64,
+    pub percent_max_hit: f64,
+    pub flat_min_hit: f64,
+    pub min_hit_based_on_max_hit: f64,
+    pub percent_accuracy_rating: f64,
+    pub flat_evasion_rating: f64,
+    pub percent_evasion_rating: f64,
+    pub flat_attack_interval: f64,
+    pub percent_attack_interval: f64,
+    pub flat_max_hitpoints: f64,
+    pub percent_max_hitpoints: f64,
+    pub disable_lifesteal: f64,
+    pub percent_damage_taken: f64,
+    pub percent_damage_dealt: f64,
+    pub attack_damage_negation_chance: f64,
+    pub double_ward_damage_chance: f64,
+    pub flat_crit_chance: f64,
+    pub flat_crit_multiplier: f64,
+    pub percent_attack_reflect: f64,
+    pub flat_power_ratings: Vec<(String, f64)>,
+    pub percent_power_ratings: Vec<(String, f64)>,
+    pub flat_protection_ratings: Vec<(String, f64)>,
+    pub percent_protection_ratings: Vec<(String, f64)>,
+    pub flat_hit_chance: f64,
+    pub flat_resistances: Vec<(String, f64)>,
+    pub percent_resistances: Vec<(String, f64)>,
+    pub percent_damage_taken_from: f64,
+    pub percent_damage_taken_from_attacks: f64,
+    pub immunity_from: f64,
+    pub flat_combat_stats: Vec<(String, f64)>,
+    pub percent_combat_stats: Vec<(String, f64)>,
+    pub flat_combat_levels: Vec<(String, f64)>,
+}
+
+impl FastDynamicCharModsRef<'_> {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.flat_max_hit == 0.0
+            && self.percent_max_hit == 0.0
+            && self.flat_min_hit == 0.0
+            && self.min_hit_based_on_max_hit == 0.0
+            && self.percent_accuracy_rating == 0.0
+            && self.flat_evasion_rating == 0.0
+            && self.percent_evasion_rating == 0.0
+            && self.flat_attack_interval == 0.0
+            && self.percent_attack_interval == 0.0
+            && self.flat_max_hitpoints == 0.0
+            && self.percent_max_hitpoints == 0.0
+            && self.disable_lifesteal == 0.0
+            && self.percent_damage_taken == 0.0
+            && self.percent_damage_dealt == 0.0
+            && self.attack_damage_negation_chance == 0.0
+            && self.double_ward_damage_chance == 0.0
+            && self.flat_crit_chance == 0.0
+            && self.flat_crit_multiplier == 0.0
+            && self.percent_attack_reflect == 0.0
+            && self.flat_hit_chance == 0.0
+            && self.percent_damage_taken_from == 0.0
+            && self.percent_damage_taken_from_attacks == 0.0
+            && self.immunity_from == 0.0
+            && self.flat_power_ratings.is_empty()
+            && self.percent_power_ratings.is_empty()
+            && self.flat_protection_ratings.is_empty()
+            && self.percent_protection_ratings.is_empty()
+            && self.flat_resistances.is_empty()
+            && self.percent_resistances.is_empty()
+            && self.flat_combat_stats.is_empty()
+            && self.percent_combat_stats.is_empty()
+            && self.flat_combat_levels.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, other: &CachedDynamicCharMods) -> bool {
+        self.flat_max_hit == other.flat_max_hit
+            && self.percent_max_hit == other.percent_max_hit
+            && self.flat_min_hit == other.flat_min_hit
+            && self.min_hit_based_on_max_hit == other.min_hit_based_on_max_hit
+            && self.percent_accuracy_rating == other.percent_accuracy_rating
+            && self.flat_evasion_rating == other.flat_evasion_rating
+            && self.percent_evasion_rating == other.percent_evasion_rating
+            && self.flat_attack_interval == other.flat_attack_interval
+            && self.percent_attack_interval == other.percent_attack_interval
+            && self.flat_max_hitpoints == other.flat_max_hitpoints
+            && self.percent_max_hitpoints == other.percent_max_hitpoints
+            && self.disable_lifesteal == other.disable_lifesteal
+            && self.percent_damage_taken == other.percent_damage_taken
+            && self.percent_damage_dealt == other.percent_damage_dealt
+            && self.attack_damage_negation_chance == other.attack_damage_negation_chance
+            && self.double_ward_damage_chance == other.double_ward_damage_chance
+            && self.flat_crit_chance == other.flat_crit_chance
+            && self.flat_crit_multiplier == other.flat_crit_multiplier
+            && self.percent_attack_reflect == other.percent_attack_reflect
+            && self.flat_hit_chance == other.flat_hit_chance
+            && self.percent_damage_taken_from == other.percent_damage_taken_from
+            && self.percent_damage_taken_from_attacks == other.percent_damage_taken_from_attacks
+            && self.immunity_from == other.immunity_from
+            && self.flat_power_ratings.matches(&other.flat_power_ratings)
+            && self
+                .percent_power_ratings
+                .matches(&other.percent_power_ratings)
+            && self
+                .flat_protection_ratings
+                .matches(&other.flat_protection_ratings)
+            && self
+                .percent_protection_ratings
+                .matches(&other.percent_protection_ratings)
+            && self.flat_resistances.matches(&other.flat_resistances)
+            && self.percent_resistances.matches(&other.percent_resistances)
+            && self.flat_combat_stats.matches(&other.flat_combat_stats)
+            && self
+                .percent_combat_stats
+                .matches(&other.percent_combat_stats)
+            && self.flat_combat_levels.matches(&other.flat_combat_levels)
+    }
+
+    pub(crate) fn to_owned_cached(&self) -> CachedDynamicCharMods {
+        CachedDynamicCharMods {
+            flat_max_hit: self.flat_max_hit,
+            percent_max_hit: self.percent_max_hit,
+            flat_min_hit: self.flat_min_hit,
+            min_hit_based_on_max_hit: self.min_hit_based_on_max_hit,
+            percent_accuracy_rating: self.percent_accuracy_rating,
+            flat_evasion_rating: self.flat_evasion_rating,
+            percent_evasion_rating: self.percent_evasion_rating,
+            flat_attack_interval: self.flat_attack_interval,
+            percent_attack_interval: self.percent_attack_interval,
+            flat_max_hitpoints: self.flat_max_hitpoints,
+            percent_max_hitpoints: self.percent_max_hitpoints,
+            disable_lifesteal: self.disable_lifesteal,
+            percent_damage_taken: self.percent_damage_taken,
+            percent_damage_dealt: self.percent_damage_dealt,
+            attack_damage_negation_chance: self.attack_damage_negation_chance,
+            double_ward_damage_chance: self.double_ward_damage_chance,
+            flat_crit_chance: self.flat_crit_chance,
+            flat_crit_multiplier: self.flat_crit_multiplier,
+            percent_attack_reflect: self.percent_attack_reflect,
+            flat_power_ratings: self.flat_power_ratings.to_owned_vec(),
+            percent_power_ratings: self.percent_power_ratings.to_owned_vec(),
+            flat_protection_ratings: self.flat_protection_ratings.to_owned_vec(),
+            percent_protection_ratings: self.percent_protection_ratings.to_owned_vec(),
+            flat_hit_chance: self.flat_hit_chance,
+            flat_resistances: self.flat_resistances.to_owned_vec(),
+            percent_resistances: self.percent_resistances.to_owned_vec(),
+            percent_damage_taken_from: self.percent_damage_taken_from,
+            percent_damage_taken_from_attacks: self.percent_damage_taken_from_attacks,
+            immunity_from: self.immunity_from,
+            flat_combat_stats: self.flat_combat_stats.to_owned_vec(),
+            percent_combat_stats: self.percent_combat_stats.to_owned_vec(),
+            flat_combat_levels: self.flat_combat_levels.to_owned_vec(),
+        }
+    }
+
+    pub(crate) fn to_dynamic_char_mods(&self) -> DynamicCharMods {
+        DynamicCharMods {
+            flat_max_hit: self.flat_max_hit,
+            percent_max_hit: self.percent_max_hit,
+            flat_min_hit: self.flat_min_hit,
+            min_hit_based_on_max_hit: self.min_hit_based_on_max_hit,
+            percent_accuracy_rating: self.percent_accuracy_rating,
+            flat_evasion_rating: self.flat_evasion_rating,
+            percent_evasion_rating: self.percent_evasion_rating,
+            flat_attack_interval: self.flat_attack_interval,
+            percent_attack_interval: self.percent_attack_interval,
+            flat_max_hitpoints: self.flat_max_hitpoints,
+            percent_max_hitpoints: self.percent_max_hitpoints,
+            disable_lifesteal: self.disable_lifesteal,
+            percent_damage_taken: self.percent_damage_taken,
+            percent_damage_dealt: self.percent_damage_dealt,
+            attack_damage_negation_chance: self.attack_damage_negation_chance,
+            double_ward_damage_chance: self.double_ward_damage_chance,
+            flat_crit_chance: self.flat_crit_chance,
+            flat_crit_multiplier: self.flat_crit_multiplier,
+            percent_attack_reflect: self.percent_attack_reflect,
+            flat_power_ratings: self.flat_power_ratings.to_btree(),
+            percent_power_ratings: self.percent_power_ratings.to_btree(),
+            flat_protection_ratings: self.flat_protection_ratings.to_btree(),
+            percent_protection_ratings: self.percent_protection_ratings.to_btree(),
+            flat_hit_chance: self.flat_hit_chance,
+            flat_resistances: self.flat_resistances.to_btree(),
+            percent_resistances: self.percent_resistances.to_btree(),
+            percent_damage_taken_from: self.percent_damage_taken_from,
+            percent_damage_taken_from_attacks: self.percent_damage_taken_from_attacks,
+            immunity_from: self.immunity_from,
+            flat_combat_stats: self.flat_combat_stats.to_btree(),
+            percent_combat_stats: self.percent_combat_stats.to_btree(),
+            flat_combat_levels: self.flat_combat_levels.to_btree(),
+        }
+    }
+}
+
+/// Zero-allocation variant of `compute_dynamic_char_mods` borrowing string keys from `store` & `damage_types`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_dynamic_char_mods_fast<'a>(
+    store: &'a CombatEffectsStore,
+    side: CombatSide,
+    self_style: &str,
+    self_stance: &str,
+    self_element: &str,
+    damage_types: &'a [String],
+    opp_style: &str,
+    opp_stance: &str,
+    opp_element: &str,
+) -> FastDynamicCharModsRef<'a> {
+    let mut out = FastDynamicCharModsRef::default();
+    for active in store.list(side) {
+        let mult = active.modifier_multiplier();
+        if mult == 0.0 {
+            continue;
+        }
+        for m in active.modifiers.iter() {
+            let val = m.value * mult;
+            match m.stat.stats_type.as_str() {
+                "MelvorBase:Character" => match m.stat.name.as_str() {
+                    "FlatEvasionRating" => {
+                        if matches_char_context(m, opp_style, opp_stance, self_element, None) {
+                            out.flat_evasion_rating += val;
+                        }
+                    }
+                    "PercentEvasionRating" => {
+                        if matches_char_context(m, opp_style, opp_stance, self_element, None) {
+                            out.percent_evasion_rating += val;
+                        }
+                    }
+                    "FlatPowerRating" => {
+                        for dt in damage_types {
+                            if matches_char_context(
+                                m,
+                                self_style,
+                                self_stance,
+                                self_element,
+                                Some(dt),
+                            ) {
+                                out.flat_power_ratings.add(dt.as_str(), val);
+                            }
+                        }
+                    }
+                    "PercentPowerRating" => {
+                        for dt in damage_types {
+                            if matches_char_context(
+                                m,
+                                self_style,
+                                self_stance,
+                                self_element,
+                                Some(dt),
+                            ) {
+                                out.percent_power_ratings.add(dt.as_str(), val);
+                            }
+                        }
+                    }
+                    "FlatProtectionRating" => {
+                        for dt in damage_types {
+                            if matches_char_context(
+                                m,
+                                self_style,
+                                self_stance,
+                                self_element,
+                                Some(dt),
+                            ) {
+                                out.flat_protection_ratings.add(dt.as_str(), val);
+                            }
+                        }
+                    }
+                    "PercentProtectionRating" => {
+                        for dt in damage_types {
+                            if matches_char_context(
+                                m,
+                                self_style,
+                                self_stance,
+                                self_element,
+                                Some(dt),
+                            ) {
+                                out.percent_protection_ratings.add(dt.as_str(), val);
+                            }
+                        }
+                    }
+                    other => {
+                        if !matches_char_context(m, self_style, self_stance, self_element, None) {
+                            continue;
+                        }
+                        match other {
+                            "FlatMaxHit" => out.flat_max_hit += val,
+                            "PercentMaxHit" => out.percent_max_hit += val,
+                            "FlatMinHit" => out.flat_min_hit += val,
+                            "MinHitBasedOnMaxHit" => out.min_hit_based_on_max_hit += val,
+                            "PercentAccuracyRating" => out.percent_accuracy_rating += val,
+                            "FlatAttackInterval" => out.flat_attack_interval += val,
+                            "PercentAttackInterval" => out.percent_attack_interval += val,
+                            "FlatMaxHitpoints" => out.flat_max_hitpoints += val,
+                            "PercentMaxHitpoints" => out.percent_max_hitpoints += val,
+                            "DisableLifesteal" => out.disable_lifesteal += val,
+                            "PercentDamageTaken" => out.percent_damage_taken += val,
+                            "PercentDamageDealt" => out.percent_damage_dealt += val,
+                            "AttackDamageNegationChance" => {
+                                out.attack_damage_negation_chance += val
+                            }
+                            "DoubleWardDamageChance" => out.double_ward_damage_chance += val,
+                            "FlatCriticalHitChance" => out.flat_crit_chance += val,
+                            "FlatCriticalHitMultiplier" => out.flat_crit_multiplier += val,
+                            "PercentAttackReflect" => out.percent_attack_reflect += val,
+                            "FlatCombatStatValue" => {
+                                if let Some(stat_id) = local_ctx_str(m, "CombatStat") {
+                                    out.flat_combat_stats.add(stat_id, val);
+                                }
+                            }
+                            "PercentCombatStatValue" => {
+                                if let Some(stat_id) = local_ctx_str(m, "CombatStat") {
+                                    out.percent_combat_stats.add(stat_id, val);
+                                }
+                            }
+                            "FlatCombatLevel" => {
+                                if let Some(lvl_id) = local_ctx_str(m, "CombatLevel") {
+                                    out.flat_combat_levels.add(lvl_id, val);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                },
+                "MelvorBase:Target" => match m.stat.name.as_str() {
+                    "FlatHitChance" => {
+                        if matches_char_context(m, self_style, self_stance, self_element, None) {
+                            out.flat_hit_chance += val;
+                        }
+                    }
+                    "FlatResistance" => {
+                        for dt in damage_types {
+                            if matches_char_context(
+                                m,
+                                self_style,
+                                self_stance,
+                                self_element,
+                                Some(dt),
+                            ) {
+                                out.flat_resistances.add(dt.as_str(), val);
+                            }
+                        }
+                    }
+                    "PercentResistance" => {
+                        for dt in damage_types {
+                            if matches_char_context(
+                                m,
+                                self_style,
+                                self_stance,
+                                self_element,
+                                Some(dt),
+                            ) {
+                                out.percent_resistances.add(dt.as_str(), val);
+                            }
+                        }
+                    }
+                    "PercentDamageTakenFrom" => {
+                        if matches_char_context(m, opp_style, opp_stance, opp_element, None) {
+                            out.percent_damage_taken_from += val;
+                        }
+                    }
+                    "PercentDamageTakenFromAttacks" => {
+                        if matches_char_context(m, opp_style, opp_stance, opp_element, None) {
+                            out.percent_damage_taken_from_attacks += val;
+                        }
+                    }
+                    "ImmunityFrom"
+                        if matches_char_context(m, opp_style, opp_stance, opp_element, None) =>
+                    {
+                        out.immunity_from += val;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 fn matches_effect_filter(m: &ComponentModifier, effect_id: &str) -> bool {
     match local_ctx_str(m, "Effect") {
         None => true,
@@ -2079,5 +2587,81 @@ mod tests {
             }))),
             0.0
         );
+    }
+
+    #[test]
+    fn fast_dynamic_char_mods_matches_btree_variant_across_inline_and_heap() {
+        let mut store = CombatEffectsStore::default();
+        let dts: Vec<String> = (0..6).map(|i| format!("test:DT{i}")).collect();
+        let mut mods = vec![ComponentModifier {
+            stat: mi2_data::StatKey {
+                stats_type: "MelvorBase:Character".into(),
+                name: "FlatMaxHit".into(),
+            },
+            value: 7.5,
+            local_context: None,
+            from_context: None,
+            condition: None,
+            scaling: None,
+        }];
+        mods.push(ComponentModifier {
+            stat: mi2_data::StatKey {
+                stats_type: "MelvorBase:Character".into(),
+                name: "FlatPowerRating".into(),
+            },
+            value: 3.25,
+            local_context: None,
+            from_context: None,
+            condition: None,
+            scaling: None,
+        });
+        mods.push(ComponentModifier {
+            stat: mi2_data::StatKey {
+                stats_type: "MelvorBase:Target".into(),
+                name: "FlatResistance".into(),
+            },
+            value: 0.05,
+            local_context: None,
+            from_context: None,
+            condition: None,
+            scaling: None,
+        });
+        store.player.push(ActiveEffect {
+            effect_id: "test:Eff".into(),
+            kind: EffectKind::EndOfTurnDamage,
+            is_positive: true,
+            source: CombatSide::Player,
+            target: CombatSide::Player,
+            modifiers: mi2_data::Shared::new(mods),
+            state: ActiveEffectState::Stacking {
+                stacks: 2,
+                max_stacks: 3,
+                default_stacks_to_add: 1,
+            },
+        });
+        let slow = compute_dynamic_char_mods(
+            &store,
+            CombatSide::Player,
+            "MelvorBase:Melee",
+            "MelvorBase:Stab",
+            "MelvorBase:Normal",
+            &dts,
+            "MelvorBase:Melee",
+            "MelvorBase:Stab",
+            "MelvorBase:Normal",
+        );
+        let fast = compute_dynamic_char_mods_fast(
+            &store,
+            CombatSide::Player,
+            "MelvorBase:Melee",
+            "MelvorBase:Stab",
+            "MelvorBase:Normal",
+            &dts,
+            "MelvorBase:Melee",
+            "MelvorBase:Stab",
+            "MelvorBase:Normal",
+        );
+        assert_eq!(fast.to_dynamic_char_mods(), slow);
+        assert!(fast.matches(&fast.to_owned_cached()));
     }
 }

@@ -5,9 +5,7 @@ use mi2_data::requirements::evaluate_requirements;
 use mi2_data::{ComponentModifier, GameCatalog, ThievingRecipe, TypedData};
 use serde::{Deserialize, Serialize};
 
-use crate::stats::{
-    ModifierContext, TICK_INTERVAL_MS, aggregate_stats, combine_group_a, ms_to_ticks, ticks_to_ms,
-};
+use crate::stats::{ModifierContext, TICK_INTERVAL_MS, combine_group_a, ms_to_ticks, ticks_to_ms};
 
 const BASE_STUN_INTERVAL_MS: f64 = 2000.0;
 
@@ -410,7 +408,7 @@ pub fn evaluate_thieving_advisory(
     let eff_loadout = crate::skills::thieving::strip_zero_stock_bare_toolbelt_consumables(
         catalog, profile, loadout,
     );
-    let stats = aggregate_stats(catalog, profile, &eff_loadout, &ctx);
+    let stats = crate::stats::aggregate_stats_numeric(catalog, profile, &eff_loadout, &ctx);
 
     let flat_int = stats.component_value("MelvorBase:ThievingAction", "FlatInterval");
     let pct_int = stats.component_value("MelvorBase:ThievingAction", "PercentInterval");

@@ -4,12 +4,85 @@ use mi2_data::profile::{
 };
 use mi2_data::requirements::{RequirementKind, evaluate_requirements};
 use rand_xoshiro::Xoshiro256PlusPlus;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::skills::{
-    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, TriggerEvent,
-    next_double, next_inclusive_i64, roll_chance, roll_weighted,
+    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopCondition, StopReason,
+    TriggerEvent, accumulate, next_double, next_inclusive_i64, roll_chance, roll_weighted,
 };
+
+#[derive(Default)]
+struct CostBuffer {
+    paid: u64,
+    preserved: u64,
+    peak_at_paid: Option<u64>,
+}
+
+impl CostBuffer {
+    #[inline]
+    fn record_peak(&mut self) {
+        self.peak_at_paid = Some(self.paid);
+    }
+
+    #[inline]
+    fn record_preserved(&mut self) {
+        self.preserved += 1;
+        self.peak_at_paid = Some(self.paid);
+    }
+
+    #[inline]
+    fn record_paid(&mut self) {
+        self.paid += 1;
+    }
+
+    fn flush(
+        &mut self,
+        rt: &mut SimRuntime<'_>,
+        item_costs: &[(String, u64)],
+        currency_costs: &[(String, u64)],
+    ) {
+        if self.paid == 0 && self.preserved == 0 && self.peak_at_paid.is_none() {
+            return;
+        }
+        rt.flush_cost_buffer(
+            item_costs,
+            currency_costs,
+            self.paid,
+            self.preserved,
+            self.peak_at_paid,
+        );
+        *self = Self::default();
+    }
+}
+
+fn compute_stop_mask(products: &[ArtisanProductSpec], stop_item: Option<&str>) -> Option<u64> {
+    if products.len() > 64 {
+        return None;
+    }
+    let mut mask = 0u64;
+    if let Some(target) = stop_item {
+        for (idx, prod) in products.iter().enumerate() {
+            if prod.item_id == target {
+                mask |= 1u64 << idx;
+            }
+        }
+    }
+    Some(mask)
+}
+
+fn flush_buffered_products(
+    buf: &mut [u64],
+    products: &[ArtisanProductSpec],
+    dst: &mut BTreeMap<String, u64>,
+) {
+    for (qty, prod) in buf.iter_mut().zip(products) {
+        if *qty > 0 {
+            accumulate(dst, &prod.item_id, *qty);
+            *qty = 0;
+        }
+    }
+}
 use crate::stats::{
     AggregatedStats, TICK_INTERVAL_MS, combine_group_a, combine_group_b, combine_group_c,
     ms_to_ticks, ticks_to_ms,
@@ -170,8 +243,7 @@ fn apply_sacrificial_anvil_rewards(
         }
     }
 
-    let skill_id = rt.skill_id.clone();
-    rt.add_skill_xp(&skill_id, cache.xp_per_craft * xp_mult, rng);
+    rt.add_active_skill_xp(cache.xp_per_craft * xp_mult, rng);
 }
 
 fn apply_astral_offerings_rewards(
@@ -188,8 +260,7 @@ fn apply_astral_offerings_rewards(
             rt.record_byproduct(&reward.item_id, reward.quantity.max(1) as u64, rng);
         }
     }
-    let skill_id = rt.skill_id.clone();
-    rt.add_skill_xp(&skill_id, cache.xp_per_craft, rng);
+    rt.add_active_skill_xp(cache.xp_per_craft, rng);
 }
 
 pub(crate) fn reward_recipe_level(recipe: &mi2_data::ArtisanRecipe) -> u32 {
@@ -279,11 +350,34 @@ pub(crate) fn simulate_artisan(
         None => std::sync::Arc::new(build_artisan_cache(&rt, recipe)),
     };
     rt.clear_stats_dirty();
+    let fast_costs =
+        !rt.enforce_ingredients && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_));
+    let mut stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
+    let mut fast_products = !rt.has_triggers()
+        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+        && stop_mask.is_some();
+    let mut cost_buf = CostBuffer::default();
+    let mut buffered_products = vec![
+        0u64;
+        if fast_products {
+            cache.products.len()
+        } else {
+            0
+        }
+    ];
     let mut health = cache.steps;
     let mut need_reset = false;
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
+            cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+            if !buffered_products.is_empty() {
+                flush_buffered_products(
+                    &mut buffered_products,
+                    &cache.products,
+                    &mut rt.items_produced,
+                );
+            }
             if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
                 rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
                 break;
@@ -291,6 +385,18 @@ pub(crate) fn simulate_artisan(
             let old_steps = cache.steps;
             cache = std::sync::Arc::new(build_artisan_cache(&rt, recipe));
             rt.clear_stats_dirty();
+            stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
+            fast_products = !rt.has_triggers()
+                && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+                && stop_mask.is_some();
+            buffered_products.resize(
+                if fast_products {
+                    cache.products.len()
+                } else {
+                    0
+                },
+                0,
+            );
             if !need_reset && cache.steps != old_steps {
                 health = health.min(cache.steps).max(1);
             }
@@ -321,24 +427,11 @@ pub(crate) fn simulate_artisan(
 
         // `ArtisanPerformStep` + `EventBus.ActionPerformed` (`IsSubAction: false`) fire on every step
         access.snapshot_before(&rt);
-        rt.emit_trigger(
-            &TriggerEvent {
-                kind: "MelvorBase:ArtisanPerformStep",
-                global_action_sub: Some(false),
-                recipe_id: Some(&recipe.id),
-                category_id: recipe.category.as_deref(),
-                subcategory_id: recipe.subcategory.as_deref(),
-                recipe_steps: Some(cache.steps),
-                ..Default::default()
-            },
-            rng,
-        );
-        access.record_after(&mut rt);
-        if skipped_step {
-            access.snapshot_before(&rt);
+        if rt.has_triggers() {
             rt.emit_trigger(
                 &TriggerEvent {
-                    kind: "MelvorBase:ArtisanSkipStep",
+                    kind: "MelvorBase:ArtisanPerformStep",
+                    global_action_sub: Some(false),
                     recipe_id: Some(&recipe.id),
                     category_id: recipe.category.as_deref(),
                     subcategory_id: recipe.subcategory.as_deref(),
@@ -347,13 +440,34 @@ pub(crate) fn simulate_artisan(
                 },
                 rng,
             );
+        }
+        access.record_after(&mut rt);
+        if skipped_step {
+            access.snapshot_before(&rt);
+            if rt.has_triggers() {
+                rt.emit_trigger(
+                    &TriggerEvent {
+                        kind: "MelvorBase:ArtisanSkipStep",
+                        recipe_id: Some(&recipe.id),
+                        category_id: recipe.category.as_deref(),
+                        subcategory_id: recipe.subcategory.as_deref(),
+                        recipe_steps: Some(cache.steps),
+                        ..Default::default()
+                    },
+                    rng,
+                );
+            }
             access.record_after(&mut rt);
         }
 
         if health > 0 {
             // A guild or time stop can end here. The full modified cost
             // had to be present, even though no payment or preserve rolled.
-            rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+            if fast_costs {
+                cost_buf.record_peak();
+            } else {
+                rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+            }
         } else {
             need_reset = true;
             rt.actions_completed += 1;
@@ -361,7 +475,13 @@ pub(crate) fn simulate_artisan(
 
             if roll_chance(rng, cache.preservation_chance) {
                 rt.preservation_procs += 1;
-                rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
+                if fast_costs {
+                    cost_buf.record_preserved();
+                } else {
+                    rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
+                }
+            } else if fast_costs {
+                cost_buf.record_paid();
             } else {
                 rt.pay_costs(&cache.item_costs, &cache.currency_costs);
             }
@@ -373,33 +493,63 @@ pub(crate) fn simulate_artisan(
             {
                 apply_astral_offerings_rewards(mode, recipe, &cache, &mut rt, rng);
             } else {
-                for prod in &cache.products {
-                    if next_double(rng) <= prod.chance {
-                        let mut qty = prod.quantity;
-                        if roll_chance(rng, cache.doubling_chance) {
-                            qty *= 2;
-                            rt.doubling_procs += 1;
+                if fast_products {
+                    let mask = stop_mask.unwrap_or(0);
+                    for (idx, prod) in cache.products.iter().enumerate() {
+                        if next_double(rng) <= prod.chance {
+                            let mut qty = prod.quantity;
+                            if roll_chance(rng, cache.doubling_chance) {
+                                qty *= 2;
+                                rt.doubling_procs += 1;
+                            }
+                            if qty > 0 {
+                                buffered_products[idx] += qty;
+                                if (mask & (1u64 << idx)) != 0 {
+                                    rt.stop_target_produced += qty;
+                                }
+                            }
                         }
-                        rt.record_primary_item(&prod.item_id, qty, rng);
+                    }
+                } else {
+                    for prod in &cache.products {
+                        if next_double(rng) <= prod.chance {
+                            let mut qty = prod.quantity;
+                            if roll_chance(rng, cache.doubling_chance) {
+                                qty *= 2;
+                                rt.doubling_procs += 1;
+                            }
+                            rt.record_primary_item(&prod.item_id, qty, rng);
+                        }
                     }
                 }
-                rt.add_skill_xp(skill_id, cache.xp_per_craft, rng);
+                rt.add_active_skill_xp(cache.xp_per_craft, rng);
             }
 
             access.snapshot_before(&rt);
-            rt.emit_trigger(
-                &TriggerEvent {
-                    kind: "MelvorBase:ArtisanCreateRecipe",
-                    recipe_id: Some(&recipe.id),
-                    category_id: recipe.category.as_deref(),
-                    subcategory_id: recipe.subcategory.as_deref(),
-                    was_successful: Some(true),
-                    ..Default::default()
-                },
-                rng,
-            );
+            if rt.has_triggers() {
+                rt.emit_trigger(
+                    &TriggerEvent {
+                        kind: "MelvorBase:ArtisanCreateRecipe",
+                        recipe_id: Some(&recipe.id),
+                        category_id: recipe.category.as_deref(),
+                        subcategory_id: recipe.subcategory.as_deref(),
+                        was_successful: Some(true),
+                        ..Default::default()
+                    },
+                    rng,
+                );
+            }
             access.record_after(&mut rt);
         }
+    }
+
+    cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+    if !buffered_products.is_empty() {
+        flush_buffered_products(
+            &mut buffered_products,
+            &cache.products,
+            &mut rt.items_produced,
+        );
     }
 
     if rt.is_stats_dirty() {
@@ -600,15 +750,50 @@ pub(crate) fn simulate_cooking(
         None => rates(&rt),
     };
     rt.clear_stats_dirty();
+    let fast_costs =
+        !rt.enforce_ingredients && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_));
+    let mut stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
+    let mut fast_products = !rt.has_triggers()
+        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+        && stop_mask.is_some();
+    let mut cost_buf = CostBuffer::default();
+    let mut buffered_products = vec![
+        0u64;
+        if fast_products {
+            cache.products.len()
+        } else {
+            0
+        }
+    ];
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
+            cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+            if !buffered_products.is_empty() {
+                flush_buffered_products(
+                    &mut buffered_products,
+                    &cache.products,
+                    &mut rt.items_produced,
+                );
+            }
             if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
                 rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
                 break;
             }
             cache = rates(&rt);
             rt.clear_stats_dirty();
+            stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
+            fast_products = !rt.has_triggers()
+                && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+                && stop_mask.is_some();
+            buffered_products.resize(
+                if fast_products {
+                    cache.products.len()
+                } else {
+                    0
+                },
+                0,
+            );
         }
 
         if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
@@ -627,7 +812,13 @@ pub(crate) fn simulate_cooking(
             || (!success && roll_chance(rng, cache.preservation_on_fail_chance));
         if preserved {
             rt.preservation_procs += 1;
-            rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
+            if fast_costs {
+                cost_buf.record_preserved();
+            } else {
+                rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
+            }
+        } else if fast_costs {
+            cost_buf.record_paid();
         } else {
             rt.pay_costs(&cache.item_costs, &cache.currency_costs);
         }
@@ -637,37 +828,69 @@ pub(crate) fn simulate_cooking(
             // Cumulative roll breaking on first match (`CookingActionComponent.AddPrimaryProductReward`)
             let r = next_double(rng);
             let mut acc = 0.0;
-            for prod in &cache.products {
-                acc += prod.chance;
-                if r <= acc {
-                    let mut qty = prod.quantity;
-                    if roll_chance(rng, cache.doubling_chance) {
-                        qty *= 2;
-                        rt.doubling_procs += 1;
+            if fast_products {
+                let mask = stop_mask.unwrap_or(0);
+                for (idx, prod) in cache.products.iter().enumerate() {
+                    acc += prod.chance;
+                    if r <= acc {
+                        let mut qty = prod.quantity;
+                        if roll_chance(rng, cache.doubling_chance) {
+                            qty *= 2;
+                            rt.doubling_procs += 1;
+                        }
+                        if qty > 0 {
+                            buffered_products[idx] += qty;
+                            if (mask & (1u64 << idx)) != 0 {
+                                rt.stop_target_produced += qty;
+                            }
+                        }
+                        break;
                     }
-                    rt.record_primary_item(&prod.item_id, qty, rng);
-                    break;
+                }
+            } else {
+                for prod in &cache.products {
+                    acc += prod.chance;
+                    if r <= acc {
+                        let mut qty = prod.quantity;
+                        if roll_chance(rng, cache.doubling_chance) {
+                            qty *= 2;
+                            rt.doubling_procs += 1;
+                        }
+                        rt.record_primary_item(&prod.item_id, qty, rng);
+                        break;
+                    }
                 }
             }
-            rt.add_skill_xp("MelvorBase:Cooking", cache.xp_per_success, rng);
+            rt.add_active_skill_xp(cache.xp_per_success, rng);
         } else {
             rt.failures += 1;
         }
 
         access.snapshot_before(&rt);
-        rt.emit_trigger(
-            &TriggerEvent {
-                kind: "MelvorBase:CookRecipe",
-                global_action_sub: Some(false),
-                recipe_id: Some(&recipe.id),
-                category_id: recipe.category.as_deref(),
-                subcategory_id: recipe.subcategory.as_deref(),
-                was_successful: Some(success),
-                ..Default::default()
-            },
-            rng,
-        );
+        if rt.has_triggers() {
+            rt.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:CookRecipe",
+                    global_action_sub: Some(false),
+                    recipe_id: Some(&recipe.id),
+                    category_id: recipe.category.as_deref(),
+                    subcategory_id: recipe.subcategory.as_deref(),
+                    was_successful: Some(success),
+                    ..Default::default()
+                },
+                rng,
+            );
+        }
         access.record_after(&mut rt);
+    }
+
+    cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+    if !buffered_products.is_empty() {
+        flush_buffered_products(
+            &mut buffered_products,
+            &cache.products,
+            &mut rt.items_produced,
+        );
     }
 
     if rt.is_stats_dirty() {
@@ -834,18 +1057,53 @@ pub(crate) fn simulate_herblore(
         None => std::sync::Arc::new(build_herblore_cache(&rt, recipe)),
     };
     rt.clear_stats_dirty();
+    let fast_costs =
+        !rt.enforce_ingredients && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_));
+    let mut stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
+    let mut fast_products = !rt.has_triggers()
+        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+        && stop_mask.is_some();
+    let mut cost_buf = CostBuffer::default();
+    let mut buffered_products = vec![
+        0u64;
+        if fast_products {
+            cache.products.len()
+        } else {
+            0
+        }
+    ];
 
     let mut phase = HerblorePhase::Preparing;
     let mut bottles_remaining = HERBLORE_MAX_BOTTLED_COUNT;
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
+            cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+            if !buffered_products.is_empty() {
+                flush_buffered_products(
+                    &mut buffered_products,
+                    &cache.products,
+                    &mut rt.items_produced,
+                );
+            }
             if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
                 rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
                 break;
             }
             cache = std::sync::Arc::new(build_herblore_cache(&rt, recipe));
             rt.clear_stats_dirty();
+            stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
+            fast_products = !rt.has_triggers()
+                && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+                && stop_mask.is_some();
+            buffered_products.resize(
+                if fast_products {
+                    cache.products.len()
+                } else {
+                    0
+                },
+                0,
+            );
         }
 
         if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
@@ -867,53 +1125,71 @@ pub(crate) fn simulate_herblore(
 
         match phase {
             HerblorePhase::Preparing => {
-                rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+                if fast_costs {
+                    cost_buf.record_peak();
+                } else {
+                    rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+                }
                 access.snapshot_before(&rt);
-                rt.emit_trigger(
-                    &TriggerEvent {
-                        kind: "MelvorBase:GlobalActionPerformed",
-                        global_action_sub: Some(true),
-                        recipe_id: Some(&recipe.id),
-                        category_id: recipe.category.as_deref(),
-                        subcategory_id: recipe.subcategory.as_deref(),
-                        ..Default::default()
-                    },
-                    rng,
-                );
+                if rt.has_triggers() {
+                    rt.emit_trigger(
+                        &TriggerEvent {
+                            kind: "MelvorBase:GlobalActionPerformed",
+                            global_action_sub: Some(true),
+                            recipe_id: Some(&recipe.id),
+                            category_id: recipe.category.as_deref(),
+                            subcategory_id: recipe.subcategory.as_deref(),
+                            ..Default::default()
+                        },
+                        rng,
+                    );
+                }
                 access.record_after(&mut rt);
                 phase = HerblorePhase::Heating;
             }
             HerblorePhase::Heating => {
-                rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+                if fast_costs {
+                    cost_buf.record_peak();
+                } else {
+                    rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+                }
                 access.snapshot_before(&rt);
-                rt.emit_trigger(
-                    &TriggerEvent {
-                        kind: "MelvorBase:GlobalActionPerformed",
-                        global_action_sub: Some(true),
-                        recipe_id: Some(&recipe.id),
-                        category_id: recipe.category.as_deref(),
-                        subcategory_id: recipe.subcategory.as_deref(),
-                        ..Default::default()
-                    },
-                    rng,
-                );
+                if rt.has_triggers() {
+                    rt.emit_trigger(
+                        &TriggerEvent {
+                            kind: "MelvorBase:GlobalActionPerformed",
+                            global_action_sub: Some(true),
+                            recipe_id: Some(&recipe.id),
+                            category_id: recipe.category.as_deref(),
+                            subcategory_id: recipe.subcategory.as_deref(),
+                            ..Default::default()
+                        },
+                        rng,
+                    );
+                }
                 access.record_after(&mut rt);
                 phase = HerblorePhase::Stirring;
             }
             HerblorePhase::Stirring => {
-                rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+                if fast_costs {
+                    cost_buf.record_peak();
+                } else {
+                    rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+                }
                 access.snapshot_before(&rt);
-                rt.emit_trigger(
-                    &TriggerEvent {
-                        kind: "MelvorBase:GlobalActionPerformed",
-                        global_action_sub: Some(true),
-                        recipe_id: Some(&recipe.id),
-                        category_id: recipe.category.as_deref(),
-                        subcategory_id: recipe.subcategory.as_deref(),
-                        ..Default::default()
-                    },
-                    rng,
-                );
+                if rt.has_triggers() {
+                    rt.emit_trigger(
+                        &TriggerEvent {
+                            kind: "MelvorBase:GlobalActionPerformed",
+                            global_action_sub: Some(true),
+                            recipe_id: Some(&recipe.id),
+                            category_id: recipe.category.as_deref(),
+                            subcategory_id: recipe.subcategory.as_deref(),
+                            ..Default::default()
+                        },
+                        rng,
+                    );
+                }
                 access.record_after(&mut rt);
                 phase = HerblorePhase::Bottling;
                 bottles_remaining = HERBLORE_MAX_BOTTLED_COUNT;
@@ -923,7 +1199,13 @@ pub(crate) fn simulate_herblore(
                 rt.successful_actions += 1;
                 if roll_chance(rng, cache.preservation_chance) {
                     rt.preservation_procs += 1;
-                    rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
+                    if fast_costs {
+                        cost_buf.record_preserved();
+                    } else {
+                        rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
+                    }
+                } else if fast_costs {
+                    cost_buf.record_paid();
                 } else {
                     rt.pay_costs(&cache.item_costs, &cache.currency_costs);
                 }
@@ -931,31 +1213,54 @@ pub(crate) fn simulate_herblore(
                 // Cumulative roll breaking on first match (`HerbloreActionComponent.AddPrimaryProductReward`)
                 let r = next_double(rng);
                 let mut acc = 0.0;
-                for prod in &cache.products {
-                    acc += prod.chance;
-                    if r <= acc {
-                        let mut qty = prod.quantity;
-                        if roll_chance(rng, cache.doubling_chance) {
-                            qty *= 2;
-                            rt.doubling_procs += 1;
+                if fast_products {
+                    let mask = stop_mask.unwrap_or(0);
+                    for (idx, prod) in cache.products.iter().enumerate() {
+                        acc += prod.chance;
+                        if r <= acc {
+                            let mut qty = prod.quantity;
+                            if roll_chance(rng, cache.doubling_chance) {
+                                qty *= 2;
+                                rt.doubling_procs += 1;
+                            }
+                            if qty > 0 {
+                                buffered_products[idx] += qty;
+                                if (mask & (1u64 << idx)) != 0 {
+                                    rt.stop_target_produced += qty;
+                                }
+                            }
+                            break;
                         }
-                        rt.record_primary_item(&prod.item_id, qty, rng);
-                        break;
+                    }
+                } else {
+                    for prod in &cache.products {
+                        acc += prod.chance;
+                        if r <= acc {
+                            let mut qty = prod.quantity;
+                            if roll_chance(rng, cache.doubling_chance) {
+                                qty *= 2;
+                                rt.doubling_procs += 1;
+                            }
+                            rt.record_primary_item(&prod.item_id, qty, rng);
+                            break;
+                        }
                     }
                 }
-                rt.add_skill_xp("MelvorBase:Herblore", cache.xp_per_bottle, rng);
+                rt.add_active_skill_xp(cache.xp_per_bottle, rng);
                 access.snapshot_before(&rt);
-                rt.emit_trigger(
-                    &TriggerEvent {
-                        kind: "MelvorBase:GlobalActionPerformed",
-                        global_action_sub: Some(false),
-                        recipe_id: Some(&recipe.id),
-                        category_id: recipe.category.as_deref(),
-                        subcategory_id: recipe.subcategory.as_deref(),
-                        ..Default::default()
-                    },
-                    rng,
-                );
+                if rt.has_triggers() {
+                    rt.emit_trigger(
+                        &TriggerEvent {
+                            kind: "MelvorBase:GlobalActionPerformed",
+                            global_action_sub: Some(false),
+                            recipe_id: Some(&recipe.id),
+                            category_id: recipe.category.as_deref(),
+                            subcategory_id: recipe.subcategory.as_deref(),
+                            ..Default::default()
+                        },
+                        rng,
+                    );
+                }
                 access.record_after(&mut rt);
 
                 bottles_remaining = bottles_remaining.saturating_sub(1);
@@ -965,6 +1270,15 @@ pub(crate) fn simulate_herblore(
                 }
             }
         }
+    }
+
+    cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+    if !buffered_products.is_empty() {
+        flush_buffered_products(
+            &mut buffered_products,
+            &cache.products,
+            &mut rt.items_produced,
+        );
     }
 
     if rt.is_stats_dirty() {
@@ -1133,15 +1447,50 @@ pub(crate) fn simulate_firemaking(
         None => std::sync::Arc::new(build_firemaking_cache(&rt, recipe)),
     };
     rt.clear_stats_dirty();
+    let fast_costs =
+        !rt.enforce_ingredients && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_));
+    let mut stop_mask = compute_stop_mask(&cache.product_chances, rt.stop_target_item.as_deref());
+    let mut fast_products = !rt.has_triggers()
+        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+        && stop_mask.is_some();
+    let mut cost_buf = CostBuffer::default();
+    let mut buffered_products = vec![
+        0u64;
+        if fast_products {
+            cache.product_chances.len()
+        } else {
+            0
+        }
+    ];
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
+            cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+            if !buffered_products.is_empty() {
+                flush_buffered_products(
+                    &mut buffered_products,
+                    &cache.product_chances,
+                    &mut rt.byproducts_produced,
+                );
+            }
             if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
                 rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
                 break;
             }
             cache = std::sync::Arc::new(build_firemaking_cache(&rt, recipe));
             rt.clear_stats_dirty();
+            stop_mask = compute_stop_mask(&cache.product_chances, rt.stop_target_item.as_deref());
+            fast_products = !rt.has_triggers()
+                && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+                && stop_mask.is_some();
+            buffered_products.resize(
+                if fast_products {
+                    cache.product_chances.len()
+                } else {
+                    0
+                },
+                0,
+            );
         }
 
         if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
@@ -1158,20 +1507,45 @@ pub(crate) fn simulate_firemaking(
 
         if roll_chance(rng, cache.preservation_chance) {
             rt.preservation_procs += 1;
-            rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
+            if fast_costs {
+                cost_buf.record_preserved();
+            } else {
+                rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
+            }
+        } else if fast_costs {
+            cost_buf.record_paid();
         } else {
             rt.pay_costs(&cache.item_costs, &cache.currency_costs);
         }
 
         // Ash / Charcoal byproducts
-        for prod in &cache.product_chances {
-            if roll_chance(rng, prod.chance) {
-                let mut qty = prod.quantity;
-                if roll_chance(rng, cache.doubling_chance) {
-                    qty *= 2;
-                    rt.doubling_procs += 1;
+        if fast_products {
+            let mask = stop_mask.unwrap_or(0);
+            for (idx, prod) in cache.product_chances.iter().enumerate() {
+                if roll_chance(rng, prod.chance) {
+                    let mut qty = prod.quantity;
+                    if roll_chance(rng, cache.doubling_chance) {
+                        qty *= 2;
+                        rt.doubling_procs += 1;
+                    }
+                    if qty > 0 {
+                        buffered_products[idx] += qty;
+                        if (mask & (1u64 << idx)) != 0 {
+                            rt.stop_target_produced += qty;
+                        }
+                    }
                 }
-                rt.record_byproduct(&prod.item_id, qty, rng);
+            }
+        } else {
+            for prod in &cache.product_chances {
+                if roll_chance(rng, prod.chance) {
+                    let mut qty = prod.quantity;
+                    if roll_chance(rng, cache.doubling_chance) {
+                        qty *= 2;
+                        rt.doubling_procs += 1;
+                    }
+                    rt.record_byproduct(&prod.item_id, qty, rng);
+                }
             }
         }
 
@@ -1185,7 +1559,7 @@ pub(crate) fn simulate_firemaking(
             rt.record_currency_gained(curr_id, amt, rng);
         }
 
-        rt.add_skill_xp("MelvorBase:Firemaking", cache.xp_per_burn, rng);
+        rt.add_active_skill_xp(cache.xp_per_burn, rng);
 
         // Firemaking events (`docs/formula-spec.md` §5.7)
         if rt.is_stats_dirty() {
@@ -1219,19 +1593,30 @@ pub(crate) fn simulate_firemaking(
         }
 
         access.snapshot_before(&rt);
-        rt.emit_trigger(
-            &TriggerEvent {
-                kind: "MelvorBase:FiremakingBurnRecipe",
-                global_action_sub: Some(false),
-                recipe_id: Some(&recipe.id),
-                category_id: recipe.category.as_deref(),
-                subcategory_id: recipe.subcategory.as_deref(),
-                was_successful: Some(true),
-                ..Default::default()
-            },
-            rng,
-        );
+        if rt.has_triggers() {
+            rt.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:FiremakingBurnRecipe",
+                    global_action_sub: Some(false),
+                    recipe_id: Some(&recipe.id),
+                    category_id: recipe.category.as_deref(),
+                    subcategory_id: recipe.subcategory.as_deref(),
+                    was_successful: Some(true),
+                    ..Default::default()
+                },
+                rng,
+            );
+        }
         access.record_after(&mut rt);
+    }
+
+    cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+    if !buffered_products.is_empty() {
+        flush_buffered_products(
+            &mut buffered_products,
+            &cache.product_chances,
+            &mut rt.byproducts_produced,
+        );
     }
 
     if rt.is_stats_dirty() {

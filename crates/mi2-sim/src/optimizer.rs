@@ -9,6 +9,7 @@ use mi2_data::requirements::{
 use mi2_data::{GameCatalog, Item};
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -1143,6 +1144,131 @@ impl EvalCache {
             .push((loadout.clone(), key_trials, m.clone()));
         m
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_batch(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        target: &AutoEquipTarget,
+        skill_id: &str,
+        chain_ctx: &ChainEvalContext,
+        loadouts: &[SkillLoadout],
+        trials: usize,
+        cache: Option<&MicroBracketCache>,
+        probes: Option<&ProbeBook>,
+        token: Option<&SimJobToken>,
+    ) -> Result<Vec<LoadoutMetrics>, SimError> {
+        if self.scratch_profile.is_some() || loadouts.len() <= 1 {
+            let mut out = Vec::with_capacity(loadouts.len());
+            for lo in loadouts {
+                if token.is_some_and(SimJobToken::is_cancelled) {
+                    return Err(SimError::Cancelled);
+                }
+                out.push(self.evaluate(
+                    catalog, profile, target, skill_id, chain_ctx, lo, trials, cache, probes,
+                ));
+            }
+            return Ok(out);
+        }
+        let key_trials = if matches!(target, AutoEquipTarget::Passive(_)) {
+            0
+        } else {
+            trials
+        };
+        let hash_lo = |lo: &SkillLoadout| {
+            use std::hash::Hasher;
+            let mut hasher = rustc_hash::FxHasher::default();
+            crate::chain::probes::hash_loadout_bucket(lo, &mut hasher);
+            hasher.finish() ^ (key_trials as u64).rotate_left(19)
+        };
+        let mut results: Vec<Option<LoadoutMetrics>> = vec![None; loadouts.len()];
+        let mut miss_reps: Vec<(usize, u64)> = Vec::new();
+        let mut miss_map: Vec<(usize, usize)> = Vec::new();
+        let mut seen_misses: FxHashMap<u64, Vec<(usize, usize)>> = FxHashMap::default();
+        for (idx, lo) in loadouts.iter().enumerate() {
+            let h = hash_lo(lo);
+            if let Some(bucket) = self.memo.get(&h)
+                && let Some((_, _, m)) = bucket.iter().find(|(k, t, _)| *t == key_trials && k == lo)
+            {
+                results[idx] = Some(m.clone());
+                continue;
+            }
+            if let Some(bucket) = seen_misses.get(&h)
+                && let Some(&(rep_pos, _)) = bucket
+                    .iter()
+                    .find(|&&(_, rep_idx)| &loadouts[rep_idx] == lo)
+            {
+                miss_map.push((idx, rep_pos));
+                continue;
+            }
+            let rep_pos = miss_reps.len();
+            miss_reps.push((idx, h));
+            miss_map.push((idx, rep_pos));
+            seen_misses.entry(h).or_default().push((rep_pos, idx));
+        }
+        let computed: Vec<Option<LoadoutMetrics>> = if miss_reps.len() >= 2 {
+            miss_reps
+                .par_iter()
+                .map(|&(idx, _)| {
+                    if token.is_some_and(SimJobToken::is_cancelled) {
+                        return None;
+                    }
+                    Some(evaluate_loadout_for_target(
+                        catalog,
+                        profile,
+                        target,
+                        skill_id,
+                        chain_ctx,
+                        &loadouts[idx],
+                        trials,
+                        cache,
+                        probes,
+                        None,
+                        self.slayer_blocked.as_ref(),
+                    ))
+                })
+                .collect()
+        } else {
+            miss_reps
+                .iter()
+                .map(|&(idx, _)| {
+                    if token.is_some_and(SimJobToken::is_cancelled) {
+                        return None;
+                    }
+                    Some(evaluate_loadout_for_target(
+                        catalog,
+                        profile,
+                        target,
+                        skill_id,
+                        chain_ctx,
+                        &loadouts[idx],
+                        trials,
+                        cache,
+                        probes,
+                        None,
+                        self.slayer_blocked.as_ref(),
+                    ))
+                })
+                .collect()
+        };
+        if token.is_some_and(SimJobToken::is_cancelled) {
+            return Err(SimError::Cancelled);
+        }
+        let mut unwrapped: Vec<LoadoutMetrics> = Vec::with_capacity(computed.len());
+        for (c, &(idx, h)) in computed.into_iter().zip(&miss_reps) {
+            let m = c.ok_or(SimError::Cancelled)?;
+            self.memo
+                .entry(h)
+                .or_default()
+                .push((loadouts[idx].clone(), key_trials, m.clone()));
+            unwrapped.push(m);
+        }
+        for (idx, rep_pos) in miss_map {
+            results[idx] = Some(unwrapped[rep_pos].clone());
+        }
+        Ok(results.into_iter().map(Option::unwrap).collect())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1172,6 +1298,7 @@ fn evaluate_loadout_for_target(
                 time_weather: Some(profile.time_weather.clone()),
                 // Never waste 64 encounters warming up MicroBracketCache on throwaway gear swaps
                 populate_bracket_cache: false,
+                collect_stat_provenance: false,
                 ..CombatSimConfig::default()
             };
 
@@ -1424,6 +1551,8 @@ fn evaluate_loadout_for_target(
                 enforce_ingredient_stock: false,
                 stop_on_death: true,
                 time_weather: Some(profile.time_weather.clone()),
+                evaluate_mastery_hints: false,
+                collect_stat_provenance: false,
                 ..SkillSimConfig::default()
             };
             let n = trials.max(1) as f64;
@@ -2831,24 +2960,21 @@ pub fn auto_equip_best_owned_with_token(
         }
     }
 
+    let seed_metrics = eval_cache.evaluate_batch(
+        catalog,
+        profile,
+        target,
+        &skill_id,
+        &chain_ctx,
+        &unique_seeds,
+        search_trials,
+        cache,
+        probes_ref,
+        token,
+    )?;
+    candidates_evaluated += unique_seeds.len();
     let mut scored_seeds: Vec<(SkillLoadout, LoadoutMetrics)> =
-        Vec::with_capacity(unique_seeds.len());
-    for seed_lo in unique_seeds {
-        check_cancel()?;
-        let m = eval_cache.evaluate(
-            catalog,
-            profile,
-            target,
-            &skill_id,
-            &chain_ctx,
-            &seed_lo,
-            search_trials,
-            cache,
-            probes_ref,
-        );
-        candidates_evaluated += 1;
-        scored_seeds.push((seed_lo, m));
-    }
+        unique_seeds.into_iter().zip(seed_metrics).collect();
 
     // Sort seeds best-first using strict total-order `cmp_metrics_total` (never panics!)
     scored_seeds.sort_by(|a, b| cmp_metrics_total(goal, &b.1, &a.1));
@@ -2918,12 +3044,12 @@ pub fn auto_equip_best_owned_with_token(
                     .equipment
                     .get("MelvorBase:Weapon")
                     .is_some_and(|wid| weapon_occupies_offhand(catalog, wid));
+                let mut moves: Vec<SkillLoadout> = Vec::new();
 
                 // Evaluate unequipping a harmful piece (e.g. negative stats / interval penalty).
                 if cur_lo.equipment.contains_key(slot_id)
                     && (include_consumables || !locked_cons_eq_slots.contains(slot_id.as_str()))
                 {
-                    check_cancel()?;
                     let mut trial_lo = cur_lo.clone();
                     if let Some(rem_id) = trial_lo.equipment.remove(slot_id) {
                         trial_lo
@@ -2944,47 +3070,16 @@ pub fn auto_equip_best_owned_with_token(
                             );
                         }
                     }
-                    let m = eval_cache.evaluate(
-                        catalog,
-                        profile,
-                        target,
-                        &skill_id,
-                        &chain_ctx,
-                        &trial_lo,
-                        search_trials,
-                        cache,
-                        probes_ref,
-                    );
-                    candidates_evaluated += 1;
-                    if is_better_metrics(goal, &m, &best_slot_m) {
-                        best_slot_lo = trial_lo;
-                        best_slot_m = m;
-                    }
+                    moves.push(trial_lo);
                 }
 
                 for item_id in cands {
-                    check_cancel()?;
                     if cur_lo.equipment.get(slot_id) == Some(item_id) {
                         continue;
                     }
                     let mut trial_lo = cur_lo.clone();
                     equip_item_safely(catalog, &mut trial_lo, slot_id, item_id, &base_loadout);
-                    let m = eval_cache.evaluate(
-                        catalog,
-                        profile,
-                        target,
-                        &skill_id,
-                        &chain_ctx,
-                        &trial_lo,
-                        search_trials,
-                        cache,
-                        probes_ref,
-                    );
-                    candidates_evaluated += 1;
-                    if is_better_metrics(goal, &m, &best_slot_m) {
-                        best_slot_lo = trial_lo.clone();
-                        best_slot_m = m;
-                    }
+                    moves.push(trial_lo.clone());
 
                     // Coupled move 1: switching to a 1H weapon with empty Offhand (e.g. from 2H) -> pair with top Offhands
                     if slot_id == "MelvorBase:Weapon"
@@ -2993,7 +3088,6 @@ pub fn auto_equip_best_owned_with_token(
                     {
                         let compat_ammos = compatible_ammo_for_weapon(item_id);
                         for oh_id in &top_offhand_shortlist {
-                            check_cancel()?;
                             let mut paired_lo = trial_lo.clone();
                             equip_item_safely(
                                 catalog,
@@ -3002,22 +3096,7 @@ pub fn auto_equip_best_owned_with_token(
                                 oh_id,
                                 &base_loadout,
                             );
-                            let pm = eval_cache.evaluate(
-                                catalog,
-                                profile,
-                                target,
-                                &skill_id,
-                                &chain_ctx,
-                                &paired_lo,
-                                search_trials,
-                                cache,
-                                probes_ref,
-                            );
-                            candidates_evaluated += 1;
-                            if is_better_metrics(goal, &pm, &best_slot_m) {
-                                best_slot_lo = paired_lo.clone();
-                                best_slot_m = pm;
-                            }
+                            moves.push(paired_lo.clone());
                             if let Some(best_ammo) = compat_ammos.first()
                                 && paired_lo.equipment.get("MelvorBase:Ammo") != Some(best_ammo)
                             {
@@ -3029,22 +3108,7 @@ pub fn auto_equip_best_owned_with_token(
                                     best_ammo,
                                     &base_loadout,
                                 );
-                                let rpm = eval_cache.evaluate(
-                                    catalog,
-                                    profile,
-                                    target,
-                                    &skill_id,
-                                    &chain_ctx,
-                                    &ranged_paired,
-                                    search_trials,
-                                    cache,
-                                    probes_ref,
-                                );
-                                candidates_evaluated += 1;
-                                if is_better_metrics(goal, &rpm, &best_slot_m) {
-                                    best_slot_lo = ranged_paired;
-                                    best_slot_m = rpm;
-                                }
+                                moves.push(ranged_paired);
                             }
                         }
                     }
@@ -3055,7 +3119,6 @@ pub fn auto_equip_best_owned_with_token(
                             if trial_lo.equipment.get("MelvorBase:Ammo") == Some(&ammo_id) {
                                 continue;
                             }
-                            check_cancel()?;
                             let mut ranged_lo = trial_lo.clone();
                             equip_item_safely(
                                 catalog,
@@ -3064,29 +3127,13 @@ pub fn auto_equip_best_owned_with_token(
                                 &ammo_id,
                                 &base_loadout,
                             );
-                            let rm = eval_cache.evaluate(
-                                catalog,
-                                profile,
-                                target,
-                                &skill_id,
-                                &chain_ctx,
-                                &ranged_lo,
-                                search_trials,
-                                cache,
-                                probes_ref,
-                            );
-                            candidates_evaluated += 1;
-                            if is_better_metrics(goal, &rm, &best_slot_m) {
-                                best_slot_lo = ranged_lo;
-                                best_slot_m = rm;
-                            }
+                            moves.push(ranged_lo);
                         }
                     }
 
                     // Coupled move 3: Equipping an Offhand when currently wearing a 2H weapon -> pair with top 1H weapons
                     if slot_id == "MelvorBase:Offhand" && cur_weapon_is_2h {
                         for w1h_id in &top_1h_weapon_shortlist {
-                            check_cancel()?;
                             let mut paired_lo = trial_lo.clone();
                             equip_item_safely(
                                 catalog,
@@ -3095,23 +3142,27 @@ pub fn auto_equip_best_owned_with_token(
                                 w1h_id,
                                 &base_loadout,
                             );
-                            let pm = eval_cache.evaluate(
-                                catalog,
-                                profile,
-                                target,
-                                &skill_id,
-                                &chain_ctx,
-                                &paired_lo,
-                                search_trials,
-                                cache,
-                                probes_ref,
-                            );
-                            candidates_evaluated += 1;
-                            if is_better_metrics(goal, &pm, &best_slot_m) {
-                                best_slot_lo = paired_lo;
-                                best_slot_m = pm;
-                            }
+                            moves.push(paired_lo);
                         }
+                    }
+                }
+                let move_metrics = eval_cache.evaluate_batch(
+                    catalog,
+                    profile,
+                    target,
+                    &skill_id,
+                    &chain_ctx,
+                    &moves,
+                    search_trials,
+                    cache,
+                    probes_ref,
+                    token,
+                )?;
+                candidates_evaluated += moves.len();
+                for (trial_lo, m) in moves.into_iter().zip(move_metrics) {
+                    if is_better_metrics(goal, &m, &best_slot_m) {
+                        best_slot_lo = trial_lo;
+                        best_slot_m = m;
                     }
                 }
                 if best_slot_lo != cur_lo {
@@ -3126,35 +3177,19 @@ pub fn auto_equip_best_owned_with_token(
                 check_cancel()?;
                 let mut best_slot_lo = cur_lo.clone();
                 let mut best_slot_m = cur_m.clone();
+                let mut moves: Vec<SkillLoadout> = Vec::new();
                 if cur_lo.toolbelt.contains_key(slot_id)
                     && (include_consumables || !locked_cons_tb_slots.contains(slot_id.as_str()))
                 {
-                    check_cancel()?;
                     let mut trial_lo = cur_lo.clone();
                     if let Some(rem_id) = trial_lo.toolbelt.remove(slot_id) {
                         trial_lo
                             .extra_consumables
                             .retain(|k, c| k != slot_id && c.item_id != rem_id);
                     }
-                    let m = eval_cache.evaluate(
-                        catalog,
-                        profile,
-                        target,
-                        &skill_id,
-                        &chain_ctx,
-                        &trial_lo,
-                        search_trials,
-                        cache,
-                        probes_ref,
-                    );
-                    candidates_evaluated += 1;
-                    if is_better_metrics(goal, &m, &best_slot_m) {
-                        best_slot_lo = trial_lo;
-                        best_slot_m = m;
-                    }
+                    moves.push(trial_lo);
                 }
                 for item_id in cands {
-                    check_cancel()?;
                     if cur_lo.toolbelt.get(slot_id) == Some(item_id) {
                         continue;
                     }
@@ -3167,18 +3202,22 @@ pub fn auto_equip_best_owned_with_token(
                     }
                     let mut trial_lo = cur_lo.clone();
                     equip_toolbelt_safely(catalog, &mut trial_lo, slot_id, item_id, &base_loadout);
-                    let m = eval_cache.evaluate(
-                        catalog,
-                        profile,
-                        target,
-                        &skill_id,
-                        &chain_ctx,
-                        &trial_lo,
-                        search_trials,
-                        cache,
-                        probes_ref,
-                    );
-                    candidates_evaluated += 1;
+                    moves.push(trial_lo);
+                }
+                let move_metrics = eval_cache.evaluate_batch(
+                    catalog,
+                    profile,
+                    target,
+                    &skill_id,
+                    &chain_ctx,
+                    &moves,
+                    search_trials,
+                    cache,
+                    probes_ref,
+                    token,
+                )?;
+                candidates_evaluated += moves.len();
+                for (trial_lo, m) in moves.into_iter().zip(move_metrics) {
                     if is_better_metrics(goal, &m, &best_slot_m) {
                         best_slot_lo = trial_lo;
                         best_slot_m = m;
@@ -3196,8 +3235,8 @@ pub fn auto_equip_best_owned_with_token(
                 if !food_candidates.is_empty() {
                     let mut best_f_lo = cur_lo.clone();
                     let mut best_f_m = cur_m.clone();
+                    let mut moves: Vec<SkillLoadout> = Vec::new();
                     for fid in &food_candidates {
-                        check_cancel()?;
                         if cur_lo
                             .food
                             .as_ref()
@@ -3212,18 +3251,22 @@ pub fn auto_equip_best_owned_with_token(
                             .map_or(DepletionMode::Deplete, |f| f.depletion_mode);
                         let mut trial_lo = cur_lo.clone();
                         trial_lo.food = Some(ConsumableSlotConfig::new(fid.clone(), food_mode));
-                        let m = eval_cache.evaluate(
-                            catalog,
-                            profile,
-                            target,
-                            &skill_id,
-                            &chain_ctx,
-                            &trial_lo,
-                            search_trials,
-                            cache,
-                            probes_ref,
-                        );
-                        candidates_evaluated += 1;
+                        moves.push(trial_lo);
+                    }
+                    let move_metrics = eval_cache.evaluate_batch(
+                        catalog,
+                        profile,
+                        target,
+                        &skill_id,
+                        &chain_ctx,
+                        &moves,
+                        search_trials,
+                        cache,
+                        probes_ref,
+                        token,
+                    )?;
+                    candidates_evaluated += moves.len();
+                    for (trial_lo, m) in moves.into_iter().zip(move_metrics) {
                         if is_better_metrics(goal, &m, &best_f_m) {
                             best_f_lo = trial_lo;
                             best_f_m = m;
@@ -3246,35 +3289,19 @@ pub fn auto_equip_best_owned_with_token(
                 {
                     let mut best_p_lo = cur_lo.clone();
                     let mut best_p_m = cur_m.clone();
+                    let mut moves: Vec<SkillLoadout> = Vec::new();
 
                     // For MaxNetGpPerHr, also evaluate unequipping potions (`potion = None`)
                     if goal == AutoEquipGoal::MaxNetGpPerHr
                         && (cur_lo.potion.is_some() || has_toolbelt_potion)
                     {
-                        check_cancel()?;
                         let mut trial_lo = cur_lo.clone();
                         strip_toolbelt_potion_slots(catalog, &mut trial_lo);
                         trial_lo.potion = None;
-                        let m = eval_cache.evaluate(
-                            catalog,
-                            profile,
-                            target,
-                            &skill_id,
-                            &chain_ctx,
-                            &trial_lo,
-                            search_trials,
-                            cache,
-                            probes_ref,
-                        );
-                        candidates_evaluated += 1;
-                        if is_better_metrics(goal, &m, &best_p_m) {
-                            best_p_lo = trial_lo;
-                            best_p_m = m;
-                        }
+                        moves.push(trial_lo);
                     }
 
                     for pid in &potion_candidates {
-                        check_cancel()?;
                         if cur_lo
                             .potion
                             .as_ref()
@@ -3291,18 +3318,22 @@ pub fn auto_equip_best_owned_with_token(
                         let mut trial_lo = cur_lo.clone();
                         strip_toolbelt_potion_slots(catalog, &mut trial_lo);
                         trial_lo.potion = Some(ConsumableSlotConfig::new(pid.clone(), pot_mode));
-                        let m = eval_cache.evaluate(
-                            catalog,
-                            profile,
-                            target,
-                            &skill_id,
-                            &chain_ctx,
-                            &trial_lo,
-                            search_trials,
-                            cache,
-                            probes_ref,
-                        );
-                        candidates_evaluated += 1;
+                        moves.push(trial_lo);
+                    }
+                    let move_metrics = eval_cache.evaluate_batch(
+                        catalog,
+                        profile,
+                        target,
+                        &skill_id,
+                        &chain_ctx,
+                        &moves,
+                        search_trials,
+                        cache,
+                        probes_ref,
+                        token,
+                    )?;
+                    candidates_evaluated += moves.len();
+                    for (trial_lo, m) in moves.into_iter().zip(move_metrics) {
                         if is_better_metrics(goal, &m, &best_p_m) {
                             best_p_lo = trial_lo;
                             best_p_m = m;
@@ -3328,33 +3359,38 @@ pub fn auto_equip_best_owned_with_token(
     }
 
     // Also ensure none of the full set-group candidates beat `best_loadout`
-    for set_lo in set_group_loadouts {
-        check_cancel()?;
-        let mut trial_lo = set_lo;
-        if include_consumables {
-            trial_lo.food = best_loadout.food.clone();
-            if best_loadout.potion.is_some()
-                || base_loadout
-                    .toolbelt
-                    .iter()
-                    .any(|(s, id)| is_potion_toolbelt_entry(catalog, s, id))
-            {
-                strip_toolbelt_potion_slots(catalog, &mut trial_lo);
+    let set_moves: Vec<SkillLoadout> = set_group_loadouts
+        .into_iter()
+        .map(|mut trial_lo| {
+            if include_consumables {
+                trial_lo.food = best_loadout.food.clone();
+                if best_loadout.potion.is_some()
+                    || base_loadout
+                        .toolbelt
+                        .iter()
+                        .any(|(s, id)| is_potion_toolbelt_entry(catalog, s, id))
+                {
+                    strip_toolbelt_potion_slots(catalog, &mut trial_lo);
+                }
+                trial_lo.potion = best_loadout.potion.clone();
             }
-            trial_lo.potion = best_loadout.potion.clone();
-        }
-        let m = eval_cache.evaluate(
-            catalog,
-            profile,
-            target,
-            &skill_id,
-            &chain_ctx,
-            &trial_lo,
-            search_trials,
-            cache,
-            probes_ref,
-        );
-        candidates_evaluated += 1;
+            trial_lo
+        })
+        .collect();
+    let set_metrics = eval_cache.evaluate_batch(
+        catalog,
+        profile,
+        target,
+        &skill_id,
+        &chain_ctx,
+        &set_moves,
+        search_trials,
+        cache,
+        probes_ref,
+        token,
+    )?;
+    candidates_evaluated += set_moves.len();
+    for (trial_lo, m) in set_moves.into_iter().zip(set_metrics) {
         if is_better_metrics(goal, &m, &best_metrics) {
             best_loadout = trial_lo;
             best_metrics = m;

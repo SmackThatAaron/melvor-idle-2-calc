@@ -100,7 +100,7 @@ pub fn bury_reward_per_item(catalog: &GameCatalog, profile: &PlayerProfile, bone
     };
     populate_profile_bonus_events(&mut ctx, profile, None);
     let default_loadout = profile.loadout_for_skill("MelvorBase:Combat");
-    let agg = aggregate_stats(catalog, profile, &default_loadout, &ctx);
+    let agg = crate::stats::aggregate_stats_numeric(catalog, profile, &default_loadout, &ctx);
     let pct = agg.component_value("MelvorBase:ItemBurying", "PercentReward");
     let flat = agg.component_value("MelvorBase:ItemBurying", "FlatReward");
     let val = ((bury.currency_gain.quantity as f64) * (1.0 + pct) + flat) as i64;
@@ -1028,6 +1028,142 @@ impl ResolvedDagNode {
     }
 }
 
+pub(crate) fn unify_owned_pool_stocks(pool: &mut mi2_data::profile::OwnedPool) {
+    if pool.consumable_quantities.is_empty() {
+        return;
+    }
+    let cons = std::mem::take(&mut *pool.consumable_quantities);
+    pool.bank_quantities.extend(cons);
+}
+
+#[derive(Default)]
+struct PlanSkillCaches(std::sync::OnceLock<(std::sync::Weak<()>, Vec<NodeSkillCache>)>);
+
+impl std::fmt::Debug for PlanSkillCaches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlanSkillCaches")
+    }
+}
+
+impl Clone for PlanSkillCaches {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Default)]
+struct NodeSkillCache(std::sync::OnceLock<NodeSkillCacheEntry>);
+
+struct NodeSkillCacheEntry {
+    target: SkillActionTarget,
+    loadout: SkillLoadout,
+    profile: PlayerProfile,
+    time_weather: Option<TimeWeatherConfig>,
+    progression_mode: ProgressionMode,
+    effective_enforce_ingredients: bool,
+    ignore_unlock_requirements: bool,
+    skill_level_cap: u32,
+    initial: crate::skills::SharedInitialCache,
+    hunting: crate::skills::hunting::SharedStats,
+}
+
+fn loadout_references_any(loadout: &SkillLoadout, overrides: &BTreeMap<String, u64>) -> bool {
+    [
+        &loadout.food,
+        &loadout.potion,
+        &loadout.bait,
+        &loadout.trap,
+        &loadout.ammo,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(loadout.extra_consumables.values())
+    .any(|slot| overrides.contains_key(&slot.item_id))
+        || loadout
+            .equipment
+            .values()
+            .chain(loadout.toolbelt.values())
+            .any(|id| overrides.contains_key(id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cached_skill_trial(
+    catalog: &GameCatalog,
+    plan: &ResolvedDagPlan,
+    node_idx: usize,
+    ledger: &TrialStockLedger,
+    loadout: &SkillLoadout,
+    target: &SkillActionTarget,
+    cfg: &SkillSimConfig,
+    rng: &mut Xoshiro256PlusPlus,
+) -> crate::skills::SkillTrialOutcome {
+    let effective_enforce = cfg.enforce_ingredient_stock
+        || matches!(cfg.stop_condition, StopCondition::UntilRequiredDepleted);
+    let overrides_irrelevant = ledger.stock_overrides.is_empty()
+        || (!effective_enforce
+            && !loadout_references_any(loadout, &ledger.stock_overrides)
+            && !ledger
+                .active
+                .skill_loadouts
+                .values()
+                .any(|l| loadout_references_any(l, &ledger.stock_overrides)));
+    let can_borrow =
+        overrides_irrelevant && ledger.active.owned_pool.consumable_quantities.is_empty();
+    let profile = if can_borrow {
+        std::borrow::Cow::Borrowed(&ledger.active)
+    } else {
+        ledger.active_profile_for_sim()
+    };
+    if !ledger.active_mutated && can_borrow && !cfg.collect_stat_provenance {
+        #[cfg(feature = "verify-stat-selection")]
+        assert_eq!(ledger.active, plan.active_working_profile);
+        let my_cat = catalog.identity.downgrade();
+        let (cached_cat, slots) = plan.skill_caches.0.get_or_init(|| {
+            (
+                my_cat.clone(),
+                (0..plan.nodes.len())
+                    .map(|_| NodeSkillCache::default())
+                    .collect(),
+            )
+        });
+        if std::sync::Weak::ptr_eq(cached_cat, &my_cat) && node_idx < slots.len() {
+            let entry = slots[node_idx].0.get_or_init(|| NodeSkillCacheEntry {
+                target: target.clone(),
+                loadout: loadout.clone(),
+                profile: (*profile).clone(),
+                time_weather: cfg.time_weather.clone(),
+                progression_mode: cfg.progression_mode,
+                effective_enforce_ingredients: effective_enforce,
+                ignore_unlock_requirements: cfg.ignore_unlock_requirements,
+                skill_level_cap: cfg.skill_level_cap,
+                initial: Default::default(),
+                hunting: Default::default(),
+            });
+            if entry.target == *target
+                && entry.loadout == *loadout
+                && entry.profile == *profile
+                && entry.time_weather == cfg.time_weather
+                && entry.progression_mode == cfg.progression_mode
+                && entry.effective_enforce_ingredients == effective_enforce
+                && entry.ignore_unlock_requirements == cfg.ignore_unlock_requirements
+                && entry.skill_level_cap == cfg.skill_level_cap
+            {
+                return crate::skills::dispatch_skill_trial(
+                    catalog,
+                    &profile,
+                    loadout,
+                    target,
+                    cfg,
+                    rng,
+                    Some(&entry.hunting),
+                    Some(&entry.initial),
+                );
+            }
+        }
+    }
+    simulate_skill_trial(catalog, &profile, loadout, target, cfg, rng)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedDagPlan {
     pub order_probe: Option<OrderProbe>,
@@ -1056,9 +1192,15 @@ pub(crate) struct ResolvedDagPlan {
     /// Child order depends only on the resolved sources, never on a roll
     /// or a balance. Plans with a single path need no extra allocation.
     supply_orders: std::sync::OnceLock<Vec<Vec<usize>>>,
+    /// Shared immutable initial skill-stat caches keyed by node index across parallel trials.
+    skill_caches: PlanSkillCaches,
 }
 
 impl ResolvedDagPlan {
+    pub(crate) fn invalidate_skill_caches(&mut self) {
+        self.skill_caches = PlanSkillCaches::default();
+    }
+
     fn suppliers(&self, idx: usize) -> &[usize] {
         let children = &self.nodes[idx].children;
         if children.len() < 2 {
@@ -1276,7 +1418,7 @@ pub(crate) fn source_can_produce_item(
                 return false;
             }
             let item_ctx = ctx.clone().with_item(item_id);
-            let stats = aggregate_stats(catalog, profile, loadout, &item_ctx);
+            let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &item_ctx);
             let flat = stats.component_value("MelvorBase:MiningAction", "FlatOnHitItemChance");
             let percent =
                 stats.component_value("MelvorBase:MiningAction", "PercentOnHitItemChance");
@@ -1289,7 +1431,7 @@ pub(crate) fn source_can_produce_item(
         if !rolls.iter().any(|(_, applies)| *applies) {
             return false;
         }
-        let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+        let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
         return rolls.iter().any(|(stat, applies)| {
             *applies && stats.component_value("MelvorBase:MiningAction", stat) > 0.0
         });
@@ -1594,6 +1736,93 @@ fn catalog_skill_access_consumable_items(
         }
     }
     out
+}
+
+pub(crate) fn catalog_access_len_fingerprint(catalog: &GameCatalog) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mix = |h: &mut u64, v: usize| {
+        *h ^= v as u64;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(&mut h, catalog.skills.len());
+    mix(&mut h, catalog.items.len());
+    mix(&mut h, catalog.equipment_slots.len());
+    mix(&mut h, catalog.toolbelt_slots.len());
+    mix(&mut h, catalog.enemies.len());
+    mix(&mut h, catalog.combat_areas.len());
+    mix(&mut h, catalog.dungeons.len());
+    mix(&mut h, catalog.slayer_masters.len());
+    mix(&mut h, catalog.woodcutting_recipes.len());
+    mix(&mut h, catalog.woodcutting_recipe_categories.len());
+    mix(&mut h, catalog.mining_recipes.len());
+    mix(&mut h, catalog.mining_recipe_categories.len());
+    mix(&mut h, catalog.fishing_recipes.len());
+    mix(&mut h, catalog.fishing_locations.len());
+    mix(&mut h, catalog.thieving_recipes.len());
+    mix(&mut h, catalog.thieving_locations.len());
+    mix(&mut h, catalog.thieving_distractions.len());
+    mix(&mut h, catalog.hunting_animals.len());
+    mix(&mut h, catalog.hunting_locations.len());
+    mix(&mut h, catalog.agility_courses.len());
+    mix(&mut h, catalog.agility_locations.len());
+    mix(&mut h, catalog.astrology_constellations.len());
+    mix(&mut h, catalog.cooking_recipes.len());
+    mix(&mut h, catalog.herblore_recipes.len());
+    mix(&mut h, catalog.herblore_potion_groups.len());
+    mix(&mut h, catalog.firemaking_recipes.len());
+    mix(&mut h, catalog.artisan_recipes.len());
+    mix(&mut h, catalog.recipe_categories.len());
+    mix(&mut h, catalog.recipe_subcategories.len());
+    mix(&mut h, catalog.sacrificial_anvil_reward_modes.len());
+    mix(&mut h, catalog.astral_offerings_reward_modes.len());
+    mix(&mut h, catalog.farming_recipes.len());
+    mix(&mut h, catalog.farming_categories.len());
+    mix(&mut h, catalog.grain_mill_recipes.len());
+    mix(&mut h, catalog.farming_mill_categories.len());
+    mix(&mut h, catalog.ranching_animals.len());
+    mix(&mut h, catalog.ranching_categories.len());
+    h
+}
+
+fn cached_skill_access_consumable_items(
+    catalog: &GameCatalog,
+    skill_id: &str,
+) -> std::sync::Arc<BTreeMap<String, u32>> {
+    use rustc_hash::FxHashMap;
+    use std::sync::{Arc, OnceLock, RwLock, Weak};
+    type AccessCacheEntry = (Weak<()>, u64, FxHashMap<String, Arc<BTreeMap<String, u32>>>);
+    static CACHE: OnceLock<RwLock<Vec<AccessCacheEntry>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| RwLock::new(Vec::new()));
+    let id = catalog.identity.downgrade();
+    let fp = catalog_access_len_fingerprint(catalog);
+    if let Ok(guard) = lock.read()
+        && let Some((_, cached_fp, map)) = guard.iter().find(|(w, _, _)| w.ptr_eq(&id))
+        && *cached_fp == fp
+        && let Some(items) = map.get(skill_id)
+    {
+        return Arc::clone(items);
+    }
+    let built = Arc::new(catalog_skill_access_consumable_items(catalog, skill_id));
+    let mut guard = match lock.write() {
+        Ok(g) => g,
+        Err(e) => {
+            lock.clear_poison();
+            e.into_inner()
+        }
+    };
+    guard.retain(|(w, _, _)| w.strong_count() > 0);
+    if let Some((_, cached_fp, map)) = guard.iter_mut().find(|(w, _, _)| w.ptr_eq(&id)) {
+        if *cached_fp != fp {
+            map.clear();
+            *cached_fp = fp;
+        }
+        map.insert(skill_id.to_owned(), Arc::clone(&built));
+    } else {
+        let mut map = FxHashMap::default();
+        map.insert(skill_id.to_owned(), Arc::clone(&built));
+        guard.push((id, fp, map));
+    }
+    built
 }
 
 fn is_permanent_owned_item(catalog: &GameCatalog, item_id: &str) -> bool {
@@ -2974,12 +3203,13 @@ pub(crate) fn sanitize_profile_for_no_bank(
 
     let mut reach_cache = ReachableSourceCache::default();
     let mut promoted_bonus_foods: Vec<(bool, String, String)> = Vec::new();
-    let mut skill_access_cache: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+    let mut skill_access_cache: BTreeMap<String, std::sync::Arc<BTreeMap<String, u32>>> =
+        BTreeMap::new();
     for (skill_id, loadout) in &mut out.skill_loadouts {
         let raw_loadout = profile.loadout_for_skill(skill_id);
         let access_items = skill_access_cache
             .entry(skill_id.clone())
-            .or_insert_with(|| catalog_skill_access_consumable_items(catalog, skill_id));
+            .or_insert_with(|| cached_skill_access_consumable_items(catalog, skill_id));
         if let Some(fid) = sanitize_loadout_fields_no_bank(
             catalog,
             profile,
@@ -3002,7 +3232,7 @@ pub(crate) fn sanitize_profile_for_no_bank(
 
     let combat_access = skill_access_cache
         .entry("MelvorBase:Combat".to_string())
-        .or_insert_with(|| catalog_skill_access_consumable_items(catalog, "MelvorBase:Combat"));
+        .or_insert_with(|| cached_skill_access_consumable_items(catalog, "MelvorBase:Combat"));
     for (enemy_id, loadout) in &mut out.slayer_preferences.enemy_loadouts {
         let raw_loadout = profile.loadout_for_enemy(enemy_id);
         if let Some(fid) = sanitize_loadout_fields_no_bank(
@@ -3132,7 +3362,7 @@ pub(crate) fn sanitize_loadout_for_source_no_bank(
             .then(|| "MelvorBase:Combat".to_string())
         });
     if let Some(sid) = eff_skill.as_deref() {
-        let skill_access_items = catalog_skill_access_consumable_items(catalog, sid);
+        let skill_access_items = cached_skill_access_consumable_items(catalog, sid);
         let mut explicit_infinite: BTreeSet<String> = BTreeSet::new();
         if let Some(p) = &loadout.potion
             && p.enabled
@@ -4860,6 +5090,8 @@ fn estimate_source_unit_standalone(
                     .unwrap_or_else(|| profile.time_weather.clone()),
             ),
             ignore_unlock_requirements: preview_locked,
+            evaluate_mastery_hints: false,
+            collect_stat_provenance: false,
             ..SkillSimConfig::default()
         };
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51A7_E571);
@@ -5238,6 +5470,7 @@ fn estimate_source_unit_standalone(
             ),
             ignore_unlock_requirements: preview_locked,
             populate_bracket_cache: false,
+            collect_stat_provenance: false,
             ..CombatSimConfig::default()
         };
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51A7_E573);
@@ -5470,6 +5703,42 @@ fn hunt_key(kit: &SkillLoadout) -> HuntKey {
 
 type CandidatePrices = rustc_hash::FxHashMap<Option<String>, StandaloneMap>;
 
+#[derive(Default)]
+pub(crate) struct SharedOrderPrices {
+    choices: std::sync::RwLock<choices::Choices>,
+    candidate: std::sync::RwLock<CandidatePrices>,
+}
+
+impl SharedOrderPrices {
+    fn write_choices(&self) -> std::sync::RwLockWriteGuard<'_, choices::Choices> {
+        match self.choices.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.bank_values.clear();
+                g.items.clear();
+                g.currencies.clear();
+                g.hunts.clear();
+                g.harvests.clear();
+                self.choices.clear_poison();
+                g
+            }
+        }
+    }
+
+    fn write_candidate(&self) -> std::sync::RwLockWriteGuard<'_, CandidatePrices> {
+        match self.candidate.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.clear();
+                self.candidate.clear_poison();
+                g
+            }
+        }
+    }
+}
+
 /// Repeated quantity orders from one immutable mastery pricing profile
 /// share only source lists and unexpanded activity rates. Each order still
 /// owns its cycle stack, finite balances, selected setup and winning path.
@@ -5477,12 +5746,24 @@ type CandidatePrices = rustc_hash::FxHashMap<Option<String>, StandaloneMap>;
 pub(crate) struct OrderPrices {
     choices: choices::Choices,
     candidate: CandidatePrices,
+    shared: Option<std::sync::Arc<SharedOrderPrices>>,
+}
+
+impl OrderPrices {
+    pub(crate) fn with_shared(shared: std::sync::Arc<SharedOrderPrices>) -> Self {
+        Self {
+            choices: choices::Choices::default(),
+            candidate: CandidatePrices::default(),
+            shared: Some(shared),
+        }
+    }
 }
 
 /// Bottom-up memoized estimator for selecting the best unlocked non-cyclic source for `item_id`.
 struct DagOptimizer<'a> {
     choices: &'a mut choices::Choices,
     order_prices: Option<&'a mut CandidatePrices>,
+    shared_prices: Option<&'a SharedOrderPrices>,
     probes: Option<probes::Scope<'a>>,
     quantity_sensitive: bool,
     hunting: HuntingSupplies,
@@ -5688,6 +5969,7 @@ impl<'a> DagOptimizer<'a> {
         Self {
             choices,
             order_prices,
+            shared_prices: None,
             quantity_sensitive: false,
             hunting: HuntingSupplies::default(),
             // First give hunting alternatives their best possible times, assuming
@@ -5951,6 +6233,22 @@ impl<'a> DagOptimizer<'a> {
                 hit.clone(),
             );
             hit
+        } else if let Some(hit) = self.shared_prices.and_then(|s| {
+            s.candidate
+                .read()
+                .ok()
+                .and_then(|g| g.get(&self.target_skill_id).and_then(find_probe))
+        }) {
+            let sub_k = (cache_ov_key.to_string(), hunt_k, passive_quantity);
+            if let Some(local) = self.order_prices.as_mut() {
+                insert_probe(
+                    local.entry(self.target_skill_id.clone()).or_default(),
+                    sub_k.clone(),
+                    hit.clone(),
+                );
+            }
+            insert_probe(&mut self.standalone_cache, sub_k, hit.clone());
+            hit
         } else {
             let loadout = setup.cloned().unwrap_or_else(|| {
                 effective_loadout_for_source(
@@ -6012,9 +6310,23 @@ impl<'a> DagOptimizer<'a> {
                 self.probes.as_ref(),
             );
             let sub_k = (cache_ov_key.to_string(), hunt_k, passive_quantity);
-            if let Some(shared) = self.order_prices.as_mut() {
+            if let Some(shared) = self.shared_prices
+                && !self
+                    .probes
+                    .as_ref()
+                    .and_then(probes::Scope::token)
+                    .is_some_and(crate::runner::SimJobToken::is_cancelled)
+            {
+                let mut g = shared.write_candidate();
                 insert_probe(
-                    shared.entry(self.target_skill_id.clone()).or_default(),
+                    g.entry(self.target_skill_id.clone()).or_default(),
+                    sub_k.clone(),
+                    computed.clone(),
+                );
+            }
+            if let Some(local) = self.order_prices.as_mut() {
+                insert_probe(
+                    local.entry(self.target_skill_id.clone()).or_default(),
                     sub_k.clone(),
                     computed.clone(),
                 );
@@ -8940,9 +9252,13 @@ fn price_order(
     // spent on inputs. Use the same objective for both the finished order
     // and its ingredients. Final trials account for shared stock and waits.
     let mut local = choices::Choices::default();
-    let (choices, order_prices) = match pricing {
-        Some(prices) => (&mut prices.choices, Some(&mut prices.candidate)),
-        None => (&mut local, None),
+    let (choices, order_prices, shared_prices) = match pricing {
+        Some(prices) => (
+            &mut prices.choices,
+            Some(&mut prices.candidate),
+            prices.shared.as_deref(),
+        ),
+        None => (&mut local, None, None),
     };
     let mut optimizer = DagOptimizer::new(
         catalog,
@@ -8952,6 +9268,7 @@ fn price_order(
         choices,
         order_prices,
     );
+    optimizer.shared_prices = shared_prices;
     let schedule = optimizer.schedule.clone();
 
     optimizer.price_shortfall = price_shortfall;
@@ -9060,6 +9377,7 @@ fn price_order(
     // The allocator reads the original per-skill permissions from req.profile.
     active_working_profile.farming.displace_global_buffs = false;
     active_working_profile.ranching.displace_global_buffs = false;
+    unify_owned_pool_stocks(&mut active_working_profile.owned_pool);
 
     // Compute exact unit-time estimate from the FINAL overridden DAG for SteadyState sizing and TargetDuration seeding
     let mut visiting = BTreeSet::new();
@@ -9127,6 +9445,7 @@ fn price_order(
         hunt_sample: None,
         displaced: displacement::Displacement::default(),
         supply_orders: Default::default(),
+        skill_caches: PlanSkillCaches::default(),
     };
     plan.hunt_sample = stock::hunt_sample(catalog, req, &plan);
     if req.use_bank_for_submaterials
@@ -9908,9 +10227,13 @@ struct DeferredPassiveSurplus {
 /// Shared mutable finite-stock ledger for one trial (upstream-first topological draw, zero double-spend).
 #[derive(Clone)]
 struct TrialStockLedger {
-    /// All active jobs borrow one private trial profile. The bank stores the
-    /// authoritative quantity for both ingredients and consumables.
+    /// Private trial profile (O(1) clone via `OwnedPool` `Shared<T>`).
     active: PlayerProfile,
+    /// Tracks whether `active` itself (currencies, quests) diverged from `plan.active_working_profile`.
+    active_mutated: bool,
+    /// Sparse per-item balance overrides drawn/credited during this trial; absent keys fall back
+    /// to `active.owned_pool.consumable_quantity(item_id)`.
+    stock_overrides: BTreeMap<String, u64>,
     /// Incidental byproducts pooled across the DAG for cross-branch crediting before surplus GP valuation.
     byproduct_pool: BTreeMap<String, Vec<(usize, u64)>>,
     byproduct_credits: Vec<ByproductCredit>,
@@ -9921,13 +10244,10 @@ struct TrialStockLedger {
 
 impl TrialStockLedger {
     fn from_profile(profile: &PlayerProfile) -> Self {
-        let mut active = profile.clone();
-        let pool = &mut active.owned_pool;
-        // Explicit consumable quantities override the same item in the bank.
-        // With no overrides left, both quantity accessors read the bank.
-        pool.bank_quantities.append(&mut pool.consumable_quantities);
         Self {
-            active,
+            active: profile.clone(),
+            active_mutated: false,
+            stock_overrides: BTreeMap::new(),
             byproduct_pool: BTreeMap::new(),
             byproduct_credits: Vec::new(),
             deferred_passive_surplus: Vec::new(),
@@ -9937,30 +10257,50 @@ impl TrialStockLedger {
     }
 
     fn available_item(&self, item_id: &str) -> u64 {
-        self.active.owned_pool.bank_quantity(item_id)
+        self.stock_overrides
+            .get(item_id)
+            .copied()
+            .unwrap_or_else(|| self.active.owned_pool.consumable_quantity(item_id))
     }
 
     fn draw_item(&mut self, item_id: &str, amount: u64) -> u64 {
-        let stocks = &mut self.active.owned_pool.bank_quantities;
-        let Some(balance) = stocks.get_mut(item_id) else {
-            return 0;
-        };
-        let drawn = (*balance).min(amount);
-        *balance -= drawn;
-        if *balance == 0 && drawn > 0 {
-            stocks.remove(item_id);
+        let cur = self.available_item(item_id);
+        let drawn = cur.min(amount);
+        if drawn > 0 {
+            let rem = cur - drawn;
+            if let Some(entry) = self.stock_overrides.get_mut(item_id) {
+                *entry = rem;
+            } else {
+                self.stock_overrides.insert(item_id.to_owned(), rem);
+            }
         }
         drawn
     }
 
     fn credit_item(&mut self, id: &str, quantity: u64) {
-        let balance = self
-            .active
-            .owned_pool
-            .bank_quantities
-            .entry(id.to_owned())
-            .or_default();
-        *balance = balance.saturating_add(quantity);
+        if quantity == 0 {
+            return;
+        }
+        let next = self.available_item(id).saturating_add(quantity);
+        if let Some(entry) = self.stock_overrides.get_mut(id) {
+            *entry = next;
+        } else {
+            self.stock_overrides.insert(id.to_owned(), next);
+        }
+    }
+
+    fn active_profile_for_sim(&self) -> std::borrow::Cow<'_, PlayerProfile> {
+        if self.stock_overrides.is_empty()
+            && self.active.owned_pool.consumable_quantities.is_empty()
+        {
+            return std::borrow::Cow::Borrowed(&self.active);
+        }
+        let mut p = self.active.clone();
+        unify_owned_pool_stocks(&mut p.owned_pool);
+        for (id, &qty) in &self.stock_overrides {
+            p.owned_pool.bank_quantities.insert(id.clone(), qty);
+        }
+        std::borrow::Cow::Owned(p)
     }
 
     fn available_currency(&self, currency_id: &str) -> u64 {
@@ -9974,15 +10314,27 @@ impl TrialStockLedger {
             return 0;
         };
         let drawn = ((*balance).max(0) as u64).min(amount);
-        *balance -= drawn as i64;
+        if drawn > 0 {
+            *balance -= drawn as i64;
+            self.active_mutated = true;
+        }
         drawn
     }
 
     fn credit_currency(&mut self, currency_id: &str, quantity: u64) {
+        if quantity == 0 {
+            return;
+        }
         let wallet = &mut self.active.owned_pool.currencies;
         let key = currency_balance_key(wallet, currency_id);
         let balance = wallet.entry(key.to_owned()).or_default();
         *balance = balance.saturating_add_unsigned(quantity);
+        self.active_mutated = true;
+    }
+
+    fn complete_quest(&mut self, quest_id: &str) {
+        self.active.complete_quest(quest_id);
+        self.active_mutated = true;
     }
 
     fn available_byproducts(&self, plan: &ResolvedDagPlan, node: &ResolvedDagNode) -> u64 {
@@ -10048,13 +10400,13 @@ impl TrialStockLedger {
     fn passive_profile(&self, base: &PlayerProfile) -> PlayerProfile {
         let mut p = base.clone();
         p.time_weather = self.active.time_weather.clone();
-        p.owned_pool
-            .bank_quantities
-            .clone_from(&self.active.owned_pool.bank_quantities);
-        p.owned_pool.consumable_quantities.clear();
-        p.owned_pool
-            .currencies
-            .clone_from(&self.active.owned_pool.currencies);
+        p.owned_pool.bank_quantities = self.active.owned_pool.bank_quantities.clone();
+        p.owned_pool.consumable_quantities = self.active.owned_pool.consumable_quantities.clone();
+        p.owned_pool.currencies = self.active.owned_pool.currencies.clone();
+        unify_owned_pool_stocks(&mut p.owned_pool);
+        for (id, &qty) in &self.stock_overrides {
+            p.owned_pool.set_bank_quantity(id, qty);
+        }
         p
     }
 }
@@ -10312,6 +10664,7 @@ pub(crate) fn simulate_chain_trial_presanitized(
         trial_seed,
         capture_stats,
         PassiveStartSchedule::default(),
+        false,
     );
     if sample.passive_wall_hours <= 0. {
         return sample;
@@ -10400,6 +10753,7 @@ pub(crate) fn simulate_chain_trial_presanitized(
                 base_hours: 0.,
                 by_node: seen.last(),
             },
+            false,
         );
     }
     sample.incomplete = true;
@@ -10435,9 +10789,11 @@ pub(crate) fn simulate_chain_trial_at(
         trial_seed,
         capture_stats,
         passive_starts,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simulate_chain_trial_at_presanitized(
     catalog: &GameCatalog,
     req: &ChainRequest,
@@ -10446,6 +10802,7 @@ fn simulate_chain_trial_at_presanitized(
     trial_seed: u64,
     capture_stats: bool,
     passive_starts: PassiveStartSchedule<'_>,
+    eval_mastery_hints: bool,
 ) -> ChainTrialSample {
     let root = &plan.nodes[plan.root_idx];
     if !req.preview_locked && !root.requirement_status.is_unlocked() {
@@ -10458,6 +10815,7 @@ fn simulate_chain_trial_at_presanitized(
             trial_seed,
             capture_stats,
             passive_starts,
+            eval_mastery_hints,
         );
         sample.incomplete = true;
         return sample;
@@ -10475,6 +10833,7 @@ fn simulate_chain_trial_at_presanitized(
                         trial_seed,
                         capture_stats,
                         passive_starts,
+                        eval_mastery_hints,
                     )
                 });
             }
@@ -10495,6 +10854,7 @@ fn simulate_chain_trial_at_presanitized(
                     trial_seed,
                     capture_stats,
                     passive_starts,
+                    eval_mastery_hints,
                 )
             } else {
                 run_target_qty_trial(
@@ -10506,6 +10866,7 @@ fn simulate_chain_trial_at_presanitized(
                     trial_seed,
                     capture_stats,
                     passive_starts,
+                    eval_mastery_hints,
                 )
             }
         }
@@ -10519,6 +10880,7 @@ fn simulate_chain_trial_at_presanitized(
                     trial_seed,
                     capture_stats,
                     passive_starts,
+                    eval_mastery_hints,
                 )
             })
         }
@@ -10531,6 +10893,7 @@ fn simulate_chain_trial_at_presanitized(
             trial_seed,
             capture_stats,
             passive_starts,
+            eval_mastery_hints,
         ),
         CalcMode::TargetLevel {
             skill_id,
@@ -10561,6 +10924,7 @@ fn simulate_chain_trial_at_presanitized(
                 trial_seed,
                 capture_stats,
                 passive_starts,
+                eval_mastery_hints,
             )
         }
         CalcMode::TargetXp { skill_id, xp_gain } => {
@@ -10578,6 +10942,7 @@ fn simulate_chain_trial_at_presanitized(
                 trial_seed,
                 capture_stats,
                 passive_starts,
+                eval_mastery_hints,
             )
         }
         CalcMode::TargetDuration(hours) => run_target_duration_trial(
@@ -10589,6 +10954,7 @@ fn simulate_chain_trial_at_presanitized(
             trial_seed,
             capture_stats,
             passive_starts,
+            eval_mastery_hints,
         ),
         CalcMode::MaxFromStock => displacement::replay(req, plan, |working| {
             run_stock_trial(
@@ -10599,6 +10965,7 @@ fn simulate_chain_trial_at_presanitized(
                 trial_seed,
                 capture_stats,
                 passive_starts,
+                eval_mastery_hints,
             )
         }),
         CalcMode::AfkSchedule => {
@@ -10613,6 +10980,7 @@ fn simulate_chain_trial_at_presanitized(
                 trial_seed,
                 capture_stats,
                 passive_starts,
+                eval_mastery_hints,
             )
         }
     }
@@ -10628,6 +10996,7 @@ fn run_fixed_duration_leaf_trial(
     trial_seed: u64,
     capture_stats: bool,
     passive_starts: PassiveStartSchedule<'_>,
+    eval_mastery_hints: bool,
 ) -> ChainTrialSample {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(trial_seed);
     let mut ledger = TrialStockLedger::from_profile(&plan.active_working_profile);
@@ -10650,6 +11019,7 @@ fn run_fixed_duration_leaf_trial(
         &mut rng,
         capture_stats,
         passive_starts,
+        eval_mastery_hints,
     );
 
     finalize_trial_sample(catalog, req, plan, samples, &ledger, passive_makespan)
@@ -10670,6 +11040,7 @@ fn execute_leaf_duration_node(
     rng: &mut Xoshiro256PlusPlus,
     capture_stats: bool,
     passive_starts: PassiveStartSchedule<'_>,
+    eval_mastery_hints: bool,
 ) {
     let node = &plan.nodes[node_idx];
     let sim_loadout = prepare_sim_loadout(catalog, node, ledger, Some(&samples[node_idx]));
@@ -10689,9 +11060,20 @@ fn execute_leaf_duration_node(
             stop_on_death: true,
             time_weather: req.time_weather.clone(),
             ignore_unlock_requirements: req.preview_locked,
+            evaluate_mastery_hints: eval_mastery_hints,
+            collect_stat_provenance: capture_stats,
             ..SkillSimConfig::default()
         };
-        let res = simulate_skill_trial(catalog, &ledger.active, &sim_loadout, &st, &cfg, rng);
+        let res = run_cached_skill_trial(
+            catalog,
+            plan,
+            node_idx,
+            ledger,
+            &sim_loadout,
+            &st,
+            &cfg,
+            rng,
+        );
         record_skill_outcome(
             catalog,
             node,
@@ -10760,6 +11142,7 @@ fn execute_leaf_duration_node(
             cache,
             rng,
             capture_stats,
+            eval_mastery_hints,
         );
     } else if let Some(ct) =
         source_kind_to_combat_target(catalog, &ledger.active, &node.source_kind)
@@ -10771,11 +11154,12 @@ fn execute_leaf_duration_node(
             max_duration_hours: hours.max(1.0) + 1.0,
             time_weather: req.time_weather.clone(),
             ignore_unlock_requirements: req.preview_locked,
+            collect_stat_provenance: capture_stats,
             ..CombatSimConfig::default()
         };
         let res = simulate_combat_trial_with_config(
             catalog,
-            &ledger.active,
+            &ledger.active_profile_for_sim(),
             &sim_loadout,
             &ct,
             CombatStopCondition::DurationHours(hours),
@@ -10805,6 +11189,7 @@ fn run_target_qty_trial(
     trial_seed: u64,
     capture_stats: bool,
     passive_starts: PassiveStartSchedule<'_>,
+    eval_mastery_hints: bool,
 ) -> ChainTrialSample {
     // Resolve each quantity independently, including XP and duration search probes.
     displacement::replay(req, plan, |working| {
@@ -10817,6 +11202,7 @@ fn run_target_qty_trial(
             trial_seed,
             capture_stats,
             passive_starts,
+            eval_mastery_hints,
         )
     })
 }
@@ -10831,6 +11217,7 @@ fn run_quantity_once(
     trial_seed: u64,
     capture_stats: bool,
     passive_starts: PassiveStartSchedule<'_>,
+    eval_mastery_hints: bool,
 ) -> ChainTrialSample {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(trial_seed);
     let mut ledger = TrialStockLedger::from_profile(&plan.active_working_profile);
@@ -10851,6 +11238,7 @@ fn run_quantity_once(
         cache,
         &mut rng,
         capture_stats,
+        eval_mastery_hints,
     );
 
     // Resolve all accumulated passive demands concurrently in ONE unified slot partition!
@@ -10866,6 +11254,7 @@ fn run_quantity_once(
         &mut rng,
         capture_stats,
         passive_starts,
+        eval_mastery_hints,
     );
     let unfunded = discard_unfunded_production(&mut samples, &mut ledger);
     let root = &plan.nodes[plan.root_idx];
@@ -11016,6 +11405,7 @@ fn execute_dag_node_demand(
     cache: Option<&MicroBracketCache>,
     rng: &mut Xoshiro256PlusPlus,
     capture_stats: bool,
+    eval_mastery_hints: bool,
 ) {
     let node = &plan.nodes[node_idx];
     samples[node_idx].qty_demanded += demanded as f64;
@@ -11151,6 +11541,7 @@ fn execute_dag_node_demand(
                     cache,
                     rng,
                     capture_stats,
+                    eval_mastery_hints,
                 );
             }
         }
@@ -11293,7 +11684,7 @@ fn execute_dag_node_demand(
                     .one_time_rewards_claimed
                     .insert(node.source_id.clone())
             {
-                ledger.active.complete_quest(quest_id);
+                ledger.complete_quest(quest_id);
                 samples[node_idx].actions_completed += 1.;
                 record_acquisition_bundle(
                     node,
@@ -11478,11 +11869,15 @@ fn execute_dag_node_demand(
                             stop_on_death: true,
                             time_weather: req.time_weather.clone(),
                             ignore_unlock_requirements: req.preview_locked,
+                            evaluate_mastery_hints: eval_mastery_hints,
+                            collect_stat_provenance: capture_stats && iter == 0,
                             ..SkillSimConfig::default()
                         };
-                        let mut res = simulate_skill_trial(
+                        let mut res = run_cached_skill_trial(
                             catalog,
-                            &ledger.active,
+                            plan,
+                            node_idx,
+                            ledger,
                             &batch_loadout,
                             &st,
                             &cfg,
@@ -11568,11 +11963,15 @@ fn execute_dag_node_demand(
                             stop_on_death: true,
                             time_weather: req.time_weather.clone(),
                             ignore_unlock_requirements: req.preview_locked,
+                            evaluate_mastery_hints: eval_mastery_hints,
+                            collect_stat_provenance: capture_stats && need == remaining,
                             ..SkillSimConfig::default()
                         };
-                        let mut res = simulate_skill_trial(
+                        let mut res = run_cached_skill_trial(
                             catalog,
-                            &ledger.active,
+                            plan,
+                            node_idx,
+                            ledger,
                             &sim_loadout,
                             &st,
                             &cfg,
@@ -11636,13 +12035,14 @@ fn execute_dag_node_demand(
                     max_duration_hours: max_sim_duration_hours,
                     time_weather: req.time_weather.clone(),
                     ignore_unlock_requirements: req.preview_locked,
+                    collect_stat_provenance: capture_stats,
                     ..CombatSimConfig::default()
                 };
                 if let CombatTarget::SlayerMaster(mid) = &ct
                     && node.is_currency
                     && node.item_id == "MelvorBase:SlayerCoins"
                 {
-                    let mut slayer_profile = ledger.active.clone();
+                    let mut slayer_profile = ledger.active_profile_for_sim().into_owned();
                     slayer_profile
                         .skill_loadouts
                         .insert("MelvorBase:Combat".to_string(), sim_loadout.clone());
@@ -11875,7 +12275,7 @@ fn execute_dag_node_demand(
                             batch_cfg.max_duration_hours = remaining_hours;
                             let mut res = simulate_combat_trial_with_config(
                                 catalog,
-                                &ledger.active,
+                                &ledger.active_profile_for_sim(),
                                 &batch_loadout,
                                 &ct,
                                 batch_stop,
@@ -11952,7 +12352,7 @@ fn execute_dag_node_demand(
                             };
                             let mut res = simulate_combat_trial_with_config(
                                 catalog,
-                                &ledger.active,
+                                &ledger.active_profile_for_sim(),
                                 &sim_loadout,
                                 &ct,
                                 stop,
@@ -12086,6 +12486,7 @@ fn execute_dag_node_demand(
                     cache,
                     rng,
                     capture_stats,
+                    eval_mastery_hints,
                 );
             }
             if required > actual || already > required {
@@ -12168,7 +12569,8 @@ fn expected_yield_and_preservation(
                         ctx = ctx.with_category(cat);
                     }
                     ctx.subcategory_id = r.subcategory.clone();
-                    let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                    let stats =
+                        crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                     let cooking_level = f64::from(profile.skill_level("MelvorBase:Cooking").max(1));
                     let prof = (cooking_level
                         + stats.component_value("MelvorBase:CookingAction", "FlatProficiency"))
@@ -12178,7 +12580,8 @@ fn expected_yield_and_preservation(
                     .max(0.0);
                     let success = ((69.0 + prof) / (69.0 + diff)).clamp(0.01, 1.0);
                     let item_ctx = ctx.clone().with_item(item_id);
-                    let item_stats = aggregate_stats(catalog, profile, loadout, &item_ctx);
+                    let item_stats =
+                        crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &item_ctx);
                     let base_prod =
                         r.products
                             .iter()
@@ -12224,7 +12627,8 @@ fn expected_yield_and_preservation(
                         ctx = ctx.with_category(cat);
                     }
                     ctx.subcategory_id = r.subcategory.clone();
-                    let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                    let stats =
+                        crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                     let flat =
                         stats.component_value("MelvorBase:HerbloreAction", "FlatProductQuantity");
                     let pct = stats
@@ -12257,9 +12661,11 @@ fn expected_yield_and_preservation(
                         ctx = ctx.with_category(cat);
                     }
                     ctx.subcategory_id = r.subcategory.clone();
-                    let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                    let stats =
+                        crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                     let item_ctx = ctx.clone().with_item(item_id);
-                    let item_stats = aggregate_stats(catalog, profile, loadout, &item_ctx);
+                    let item_stats =
+                        crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &item_ctx);
                     let base_qty =
                         r.products
                             .iter()
@@ -12299,9 +12705,11 @@ fn expected_yield_and_preservation(
                         ctx = ctx.with_category(cat);
                     }
                     ctx.subcategory_id = r.subcategory.clone();
-                    let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                    let stats =
+                        crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                     let item_ctx = ctx.clone().with_item(item_id);
-                    let item_stats = aggregate_stats(catalog, profile, loadout, &item_ctx);
+                    let item_stats =
+                        crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &item_ctx);
                     let base_qty =
                         r.products
                             .iter()
@@ -12388,6 +12796,7 @@ fn apply_passive_batch_outcome(
     cache: Option<&MicroBracketCache>,
     rng: &mut Xoshiro256PlusPlus,
     capture_stats: bool,
+    eval_mastery_hints: bool,
 ) {
     if alloc_infos.is_empty() {
         return;
@@ -12701,6 +13110,7 @@ fn apply_passive_batch_outcome(
                         cache,
                         rng,
                         capture_stats,
+                        eval_mastery_hints,
                     );
                 }
             }
@@ -12834,6 +13244,7 @@ fn apply_passive_batch_outcome(
                         cache,
                         rng,
                         capture_stats,
+                        eval_mastery_hints,
                     );
                 }
             }
@@ -12861,6 +13272,7 @@ fn apply_passive_batch_outcome(
                     cache,
                     rng,
                     capture_stats,
+                    eval_mastery_hints,
                 );
             }
         }
@@ -12880,6 +13292,7 @@ fn resolve_pending_passive_nodes(
     rng: &mut Xoshiro256PlusPlus,
     capture_stats: bool,
     passive_starts: PassiveStartSchedule<'_>,
+    eval_mastery_hints: bool,
 ) -> f64 {
     let mut max_batch_makespan = 0.0_f64;
     let mut slot_finish_clocks: BTreeMap<String, f64> = BTreeMap::new();
@@ -13158,6 +13571,7 @@ fn resolve_pending_passive_nodes(
                 cache,
                 rng,
                 capture_stats,
+                eval_mastery_hints,
             );
 
             for (nidx, total_demanded) in demanded_by_node {
@@ -14095,6 +14509,7 @@ fn run_target_duration_trial(
     trial_seed: u64,
     capture_stats: bool,
     passive_starts: PassiveStartSchedule<'_>,
+    eval_mastery_hints: bool,
 ) -> ChainTrialSample {
     if target_hours <= 0.0 {
         return run_target_qty_trial(
@@ -14106,6 +14521,7 @@ fn run_target_duration_trial(
             trial_seed,
             capture_stats,
             passive_starts,
+            eval_mastery_hints,
         );
     }
     let root = &plan.nodes[plan.root_idx];
@@ -14120,6 +14536,7 @@ fn run_target_duration_trial(
                 trial_seed,
                 capture_stats,
                 passive_starts,
+                eval_mastery_hints,
             );
         }
         // Instant 0-time leaf root (e.g. GP-only `ShopPurchase` or `UseBankStock`): execute cleanly!
@@ -14132,6 +14549,7 @@ fn run_target_duration_trial(
             trial_seed,
             capture_stats,
             passive_starts,
+            eval_mastery_hints,
         );
     }
 
@@ -14145,6 +14563,7 @@ fn run_target_duration_trial(
             trial_seed,
             cap,
             passive_starts,
+            eval_mastery_hints,
         )
     };
 
@@ -14446,6 +14865,7 @@ fn run_target_xp_trial(
     trial_seed: u64,
     capture_stats: bool,
     passive_starts: PassiveStartSchedule<'_>,
+    eval_mastery_hints: bool,
 ) -> ChainTrialSample {
     if xp_needed <= 0.0 {
         return run_target_qty_trial(
@@ -14457,6 +14877,7 @@ fn run_target_xp_trial(
             trial_seed,
             capture_stats,
             passive_starts,
+            eval_mastery_hints,
         );
     }
     let eval_at = |n: u64, cap: bool| {
@@ -14469,6 +14890,7 @@ fn run_target_xp_trial(
             trial_seed,
             cap,
             passive_starts,
+            eval_mastery_hints,
         )
     };
 
@@ -14560,6 +14982,7 @@ fn run_target_xp_trial(
 
 /// Make a requested quantity or maximize additional output using only
 /// banked inputs and funded conversions.
+#[allow(clippy::too_many_arguments)]
 fn run_stock_trial(
     catalog: &GameCatalog,
     req: &ChainRequest,
@@ -14568,6 +14991,7 @@ fn run_stock_trial(
     trial_seed: u64,
     capture_stats: bool,
     passive_starts: PassiveStartSchedule<'_>,
+    eval_mastery_hints: bool,
 ) -> ChainTrialSample {
     use stock::convertible;
 
@@ -14587,6 +15011,7 @@ fn run_stock_trial(
         capture_stats: bool,
         passive_starts: PassiveStartSchedule<'_>,
         cooking: Option<&mut crate::skills::artisan::CookingReplay>,
+        eval_mastery_hints: bool,
     ) -> bool {
         let node = &plan.nodes[idx];
         let root = idx == plan.root_idx;
@@ -14645,6 +15070,7 @@ fn run_stock_trial(
             &mut bill,
             passive_starts,
             cooking,
+            eval_mastery_hints,
         ) {
             return false;
         }
@@ -14795,6 +15221,7 @@ fn run_stock_trial(
                         capture_stats,
                         passive_starts,
                         None,
+                        eval_mastery_hints,
                     ) {
                         *ledger = saved_ledger;
                         samples.clone_from_slice(&saved_samples);
@@ -14828,6 +15255,7 @@ fn run_stock_trial(
                         capture_stats,
                         passive_starts,
                         None,
+                        eval_mastery_hints,
                     ) {
                         return false;
                     }
@@ -14935,6 +15363,7 @@ fn run_stock_trial(
         bill: &mut BTreeMap<String, u64>,
         passive_starts: PassiveStartSchedule<'_>,
         cooking: Option<&mut crate::skills::artisan::CookingReplay>,
+        eval_mastery_hints: bool,
     ) -> bool {
         let node = &plan.nodes[node_idx];
         let is_root = node.parent_idx.is_none();
@@ -15073,16 +15502,20 @@ fn run_stock_trial(
                 stop_on_death: true,
                 time_weather: req.time_weather.clone(),
                 ignore_unlock_requirements: req.preview_locked,
+                evaluate_mastery_hints: eval_mastery_hints,
+                collect_stat_provenance: capture_stats,
                 ..SkillSimConfig::default()
             };
             let res = {
+                let base_sim = ledger.active_profile_for_sim();
                 let sim_profile = if temporary.is_empty() {
-                    std::borrow::Cow::Borrowed(&ledger.active)
+                    base_sim
                 } else {
-                    let mut p = ledger.active.clone();
+                    let mut p = base_sim.into_owned();
                     for (id, &qty) in temporary {
-                        let bal = p.owned_pool.bank_quantities.entry(id.clone()).or_default();
-                        *bal = bal.saturating_add(qty);
+                        let next = ledger.available_item(id).saturating_add(qty);
+                        p.owned_pool.bank_quantities.insert(id.clone(), next);
+                        p.owned_pool.consumable_quantities.remove(id);
                     }
                     std::borrow::Cow::Owned(p)
                 };
@@ -15153,12 +15586,12 @@ fn run_stock_trial(
                 }
             }
             for (id, &qty) in temporary {
-                let bal = passive_profile
+                let next = ledger.available_item(id).saturating_add(qty);
+                passive_profile
                     .owned_pool
                     .bank_quantities
-                    .entry(id.clone())
-                    .or_default();
-                *bal = bal.saturating_add(qty);
+                    .insert(id.clone(), next);
+                passive_profile.owned_pool.consumable_quantities.remove(id);
             }
             let has_item_costs = !source_direct_costs(catalog, &node.source_kind)
                 .items
@@ -15330,11 +15763,12 @@ fn run_stock_trial(
                 max_duration_hours: 168.0,
                 time_weather: req.time_weather.clone(),
                 ignore_unlock_requirements: req.preview_locked,
+                collect_stat_provenance: capture_stats,
                 ..CombatSimConfig::default()
             };
             let res = simulate_combat_trial_with_config(
                 catalog,
-                &ledger.active,
+                &ledger.active_profile_for_sim(),
                 &sim_loadout,
                 &ct,
                 if limit == u64::MAX {
@@ -15461,6 +15895,7 @@ fn run_stock_trial(
             capture_stats,
             passive_starts,
             cooking.as_mut(),
+            eval_mastery_hints,
         );
         // A fixed order has only one acceptable bill. Never downsize it
         // to a smaller, apparently successful order when a source runs out.
@@ -18035,6 +18470,477 @@ mod tests {
         assert!(
             sample.node_samples[supp_idx].surplus_gp > 0.0,
             "StockSupplement must receive surplus_gp for preserved bars"
+        );
+    }
+
+    #[test]
+    fn perf_wave3_plan_cache_owned_pool_mutation_and_roll_chance_edges() {
+        use crate::skills::roll_chance;
+        use mi2_data::{Item, ItemCapabilities, ModifierBundle, ToolbeltCapability, ToolbeltSlot};
+
+        // 1. `W3-2`: IEEE-754 edge values for `roll_chance` without consuming RNG on boundaries.
+        let mut r1 = Xoshiro256PlusPlus::seed_from_u64(0x5EED);
+        let mut r2 = r1.clone();
+        for (p, want) in [
+            (f64::NAN, false),
+            (f64::NEG_INFINITY, false),
+            (-0.5, false),
+            (-0.0, false),
+            (0.0, false),
+            (1.0, true),
+            (1.5, true),
+            (f64::INFINITY, false),
+        ] {
+            assert_eq!(roll_chance(&mut r1, p), want, "roll_chance({p:?}) mismatch");
+            assert_eq!(
+                r1, r2,
+                "boundary roll_chance({p:?}) must not advance RNG state"
+            );
+        }
+        assert!(roll_chance(&mut r1, 0.5) == (crate::skills::next_double(&mut r2) <= 0.5));
+
+        // 2. `R1-P0`: Reusing a `ResolvedDagPlan` after mutating `active_working_profile.owned_pool`
+        //    in place must NOT serve stale `PlanSkillCaches` entries.
+        let mut cat = GameCatalog::default();
+        cat.toolbelt_slots.insert(
+            "MelvorBase:WoodcuttingUtility1".into(),
+            ToolbeltSlot {
+                id: "MelvorBase:WoodcuttingUtility1".into(),
+                display_name: "WC Util 1".into(),
+                skill_id: Some("MelvorBase:Woodcutting".into()),
+                fits_type: "MelvorBase:WoodcuttingUtility".into(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+        let make_item = |id: &str, name: &str, capabilities: ItemCapabilities| Item {
+            id: id.into(),
+            display_name: name.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 0,
+            },
+            capabilities,
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        };
+        cat.items.insert(
+            "test:Buff".into(),
+            make_item(
+                "test:Buff",
+                "Speed Buff",
+                ItemCapabilities {
+                    toolbelt: Some(ToolbeltCapability {
+                        fits_in_slot: "MelvorBase:WoodcuttingUtility".into(),
+                        requirements: Vec::new(),
+                        bonuses: Some(ModifierBundle {
+                            component: vec![mi2_data::ComponentModifier {
+                                stat: mi2_data::StatKey {
+                                    stats_type: "MelvorBase:WoodcuttingAction".into(),
+                                    name: "PercentInterval".into(),
+                                },
+                                value: -0.9,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            }],
+                            ..Default::default()
+                        }),
+                        can_equip_quantity: true,
+                        consumes_on: vec![mi2_data::TypedData {
+                            kind: "MelvorBase:WoodcuttingCutTree".into(),
+                            data: serde_json::json!({ "Chance": 0.0 }),
+                        }],
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        cat.items.insert(
+            "test:Log".into(),
+            make_item("test:Log", "Log", ItemCapabilities::default()),
+        );
+        cat.woodcutting_recipes.insert(
+            "test:Tree".into(),
+            mi2_data::WoodcuttingRecipe {
+                id: "test:Tree".into(),
+                display_name: "Tree".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1000.0,
+                base_max_health: 50,
+                product: mi2_data::ItemQty {
+                    item_id: "test:Log".into(),
+                    quantity: 1,
+                },
+                random_products_per_hit: Vec::new(),
+                random_products_per_cut: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        cat.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&cat);
+        let mut prof = PlayerProfile::default();
+        prof.set_skill_level("MelvorBase:Woodcutting", 1);
+        prof.skill_loadouts.insert(
+            "MelvorBase:Woodcutting".into(),
+            SkillLoadout {
+                toolbelt: BTreeMap::from([(
+                    "MelvorBase:WoodcuttingUtility1".into(),
+                    "test:Buff".into(),
+                )]),
+                ..Default::default()
+            },
+        );
+        let mut req = ChainRequest::new(
+            prof,
+            ChainTarget::Item {
+                item_id: "test:Log".into(),
+            },
+        );
+        req.mode = CalcMode::TargetQuantity(5);
+        req.seed = 99;
+        let mut plan = resolve_dag_plan(&cat, &req, None).expect("plan");
+        let slow = simulate_chain_trial(&cat, &req, &plan, None, 99, false);
+        // Mutate `active_working_profile.owned_pool` in place via `bank_quantities` first
+        // (keeping `consumable_quantities` empty so `can_borrow == true` and `entry.profile == *profile`
+        // is non-vacuously exercised), WITHOUT calling `invalidate_skill_caches`.
+        plan.active_working_profile
+            .owned_pool
+            .set_bank_quantity("test:Buff", 10);
+        let fast = simulate_chain_trial(&cat, &req, &plan, None, 99, false);
+        assert!(
+            fast.active_hours < slow.active_hours * 0.5,
+            "mutated bank_quantities must bypass stale PlanSkillCaches (slow={}, fast={})",
+            slow.active_hours,
+            fast.active_hours
+        );
+        // Zero sentinel in `consumable_quantities` overrides `bank_quantities` and reverts to slow.
+        plan.active_working_profile
+            .owned_pool
+            .set_consumable_quantity("test:Buff", 0);
+        let reverted = simulate_chain_trial(&cat, &req, &plan, None, 99, false);
+        assert!(
+            (reverted.active_hours - slow.active_hours).abs() < 1e-9,
+            "zero consumable sentinel must revert to slow (slow={}, reverted={})",
+            slow.active_hours,
+            reverted.active_hours
+        );
+    }
+
+    #[test]
+    fn perf_wave4_r2_guards() {
+        use mi2_data::profile::FarmingPlotAssignment;
+        use mi2_data::requirements::{Requirement, RequirementKind};
+        use mi2_data::{
+            CurrencyQty, FarmingRecipe, Item, ItemCapabilities, ModifierBundle, RecipeCategory,
+            ToolbeltCapability, ToolbeltSlot,
+        };
+
+        // 1. `R2-P1d`: inserting into `catalog.recipe_categories` updates `catalog_access_len_fingerprint`.
+        let mut fcat = GameCatalog::default();
+        let fp_before = catalog_access_len_fingerprint(&fcat);
+        fcat.recipe_categories.insert(
+            "test:Cat".into(),
+            RecipeCategory {
+                id: "test:Cat".into(),
+                display_name: "Cat".into(),
+                icon: String::new(),
+                requirements: vec![Requirement {
+                    kind: RequirementKind::ToolbeltItemEquipped {
+                        skill_id: "MelvorBase:Smithing".into(),
+                        item_id: "test:Tool".into(),
+                        quantity: 1,
+                    },
+                    is_or: false,
+                }],
+                display_requirements: Vec::new(),
+            },
+        );
+        assert_ne!(
+            fp_before,
+            catalog_access_len_fingerprint(&fcat),
+            "catalog_access_len_fingerprint must reflect recipe_categories changes"
+        );
+
+        // 2. `R2-P1a`: `TrialStockLedger::passive_profile` keeps `consumable_quantities` empty
+        //    so positive `stock_overrides` cannot shadow a subsequent `bank_quantities` top-up.
+        let mut base = PlayerProfile::default();
+        base.owned_pool.set_bank_quantity("test:Seed", 5);
+        base.owned_pool.set_consumable_quantity("test:Seed", 3);
+        let mut ledger = TrialStockLedger::from_profile(&base);
+        ledger.active_mutated = true;
+        ledger.stock_overrides.insert("test:Seed".into(), 2);
+        let pp = ledger.passive_profile(&base);
+        assert!(
+            pp.owned_pool.consumable_quantities.is_empty(),
+            "passive_profile must keep consumable_quantities empty"
+        );
+        assert_eq!(pp.owned_pool.consumable_quantity("test:Seed"), 2);
+        let mut pp_topped = pp;
+        pp_topped.owned_pool.set_bank_quantity("test:Seed", 7);
+        assert_eq!(
+            pp_topped.owned_pool.consumable_quantity("test:Seed"),
+            7,
+            "subsequent bank_quantities top-up must not be shadowed by consumable_quantities"
+        );
+        ledger.stock_overrides.clear();
+
+        // 3. `R2-P0`: mutating `plan.active_working_profile.farming` (clearing `providing_bonuses`)
+        //    without calling `invalidate_skill_caches()` must bypass `PlanSkillCaches`.
+        let mut cat = GameCatalog::default();
+        cat.items.insert(
+            "test:Log".into(),
+            Item {
+                id: "test:Log".into(),
+                display_name: "Log".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 0,
+                },
+                capabilities: ItemCapabilities::default(),
+                bank_tags: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+        cat.farming_recipes.insert(
+            "test:Flower".into(),
+            FarmingRecipe {
+                id: "test:Flower".into(),
+                display_name: "Flower".into(),
+                icon: String::new(),
+                category: "MelvorBase:Allotment".into(),
+                base_experience: 10.0,
+                base_interval: 60_000.0,
+                product: mi2_data::ItemQty {
+                    item_id: "test:Log".into(),
+                    quantity: 0,
+                },
+                ingredients: mi2_data::CostBundle::default(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: mi2_data::CostBundle::default(),
+                automation_requirements: Vec::new(),
+                free_auto_watering_requirements: Vec::new(),
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: Some(ModifierBundle {
+                    component: vec![mi2_data::ComponentModifier {
+                        stat: mi2_data::StatKey {
+                            stats_type: "MelvorBase:WoodcuttingAction".into(),
+                            name: "PercentInterval".into(),
+                        },
+                        value: -0.9,
+                        local_context: None,
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                }),
+                can_water: Some(false),
+                can_compost: Some(false),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        cat.woodcutting_recipes.insert(
+            "test:Tree".into(),
+            mi2_data::WoodcuttingRecipe {
+                id: "test:Tree".into(),
+                display_name: "Tree".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1000.0,
+                base_max_health: 50,
+                product: mi2_data::ItemQty {
+                    item_id: "test:Log".into(),
+                    quantity: 1,
+                },
+                random_products_per_hit: Vec::new(),
+                random_products_per_cut: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        cat.toolbelt_slots.insert(
+            "MelvorBase:FarmingUtility1".into(),
+            ToolbeltSlot {
+                id: "MelvorBase:FarmingUtility1".into(),
+                display_name: "Farm Util".into(),
+                skill_id: Some("MelvorBase:Farming".into()),
+                fits_type: "MelvorBase:FarmingUtility".into(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+        cat.items.insert(
+            "test:FarmCharm".into(),
+            Item {
+                id: "test:FarmCharm".into(),
+                display_name: "Farm Charm".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 0,
+                },
+                capabilities: ItemCapabilities {
+                    toolbelt: Some(ToolbeltCapability {
+                        fits_in_slot: "MelvorBase:FarmingUtility".into(),
+                        requirements: Vec::new(),
+                        bonuses: Some(ModifierBundle {
+                            component: vec![mi2_data::ComponentModifier {
+                                stat: mi2_data::StatKey {
+                                    stats_type: "MelvorBase:FarmingAction".into(),
+                                    name: "PercentBonusesWhileGrowing".into(),
+                                },
+                                value: 1.0,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            }],
+                            ..Default::default()
+                        }),
+                        can_equip_quantity: true,
+                        consumes_on: vec![mi2_data::TypedData {
+                            kind: "MelvorBase:FarmingHarvest".into(),
+                            data: serde_json::json!({ "Chance": 0.0 }),
+                        }],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+        cat.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&cat);
+        let mut prof = PlayerProfile::default();
+        prof.set_skill_level("MelvorBase:Woodcutting", 1);
+        prof.set_skill_level("MelvorBase:Farming", 1);
+        prof.farming.plot_assignments.insert(
+            "test:Plot1".into(),
+            FarmingPlotAssignment {
+                recipe_id: Some("test:Flower".into()),
+                providing_bonuses: true,
+                ..Default::default()
+            },
+        );
+        let mut req = ChainRequest::new(
+            prof,
+            ChainTarget::Item {
+                item_id: "test:Log".into(),
+            },
+        );
+        req.mode = CalcMode::TargetQuantity(5);
+        req.seed = 42;
+        let mut plan = resolve_dag_plan(&cat, &req, None).expect("plan");
+        let fast = simulate_chain_trial(&cat, &req, &plan, None, 42, false);
+        plan.active_working_profile
+            .farming
+            .plot_assignments
+            .get_mut("test:Plot1")
+            .unwrap()
+            .providing_bonuses = false;
+        let slow = simulate_chain_trial(&cat, &req, &plan, None, 42, false);
+        assert!(
+            slow.active_hours > fast.active_hours * 2.0,
+            "farming plot mutation must bypass stale PlanSkillCaches (fast={}, slow={})",
+            fast.active_hours,
+            slow.active_hours
+        );
+
+        // 4. `R2-P1c`: Farming loadout consumable in `stock_overrides` must bypass warmed `PlanSkillCaches`.
+        let mut f_prof = PlayerProfile::default();
+        f_prof.set_skill_level("MelvorBase:Woodcutting", 1);
+        f_prof.set_skill_level("MelvorBase:Farming", 1);
+        f_prof.skill_loadouts.insert(
+            "MelvorBase:Farming".into(),
+            SkillLoadout {
+                extra_consumables: BTreeMap::from([(
+                    "MelvorBase:FarmingUtility1".into(),
+                    ConsumableSlotConfig::new("test:FarmCharm", DepletionMode::Deplete),
+                )]),
+                ..Default::default()
+            },
+        );
+        f_prof.farming.plot_assignments.insert(
+            "test:Plot1".into(),
+            FarmingPlotAssignment {
+                recipe_id: Some("test:Flower".into()),
+                providing_bonuses: false,
+                is_growing: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut f_req = ChainRequest::new(
+            f_prof,
+            ChainTarget::Item {
+                item_id: "test:Log".into(),
+            },
+        );
+        f_req.mode = CalcMode::TargetQuantity(5);
+        f_req.seed = 42;
+        let f_plan = resolve_dag_plan(&cat, &f_req, None).expect("farming-override plan");
+        let base_ledger = TrialStockLedger::from_profile(&f_plan.active_working_profile);
+        let cfg = SkillSimConfig {
+            stop_condition: StopCondition::Actions(5),
+            collect_stat_provenance: false,
+            ..Default::default()
+        };
+        let mut rng_slow = Xoshiro256PlusPlus::seed_from_u64(7);
+        let slow_out = run_cached_skill_trial(
+            &cat,
+            &f_plan,
+            f_plan.root_idx,
+            &base_ledger,
+            &SkillLoadout::default(),
+            &SkillActionTarget::Woodcutting {
+                recipe_id: "test:Tree".into(),
+            },
+            &cfg,
+            &mut rng_slow,
+        );
+        assert!(
+            f_plan.skill_caches.0.get().is_some(),
+            "slow_out must warm PlanSkillCaches before testing override bypass"
+        );
+        let mut ov_ledger = TrialStockLedger::from_profile(&f_plan.active_working_profile);
+        ov_ledger.stock_overrides.insert("test:FarmCharm".into(), 5);
+        let mut rng_fast = Xoshiro256PlusPlus::seed_from_u64(7);
+        let fast_out = run_cached_skill_trial(
+            &cat,
+            &f_plan,
+            f_plan.root_idx,
+            &ov_ledger,
+            &SkillLoadout::default(),
+            &SkillActionTarget::Woodcutting {
+                recipe_id: "test:Tree".into(),
+            },
+            &cfg,
+            &mut rng_fast,
+        );
+        assert_eq!(slow_out.actions_completed, 5);
+        assert_eq!(fast_out.actions_completed, 5);
+        assert!(
+            fast_out.elapsed_hours < slow_out.elapsed_hours * 0.5,
+            "Farming loadout override must bypass warmed PlanSkillCaches (slow={}, fast={})",
+            slow_out.elapsed_hours,
+            fast_out.elapsed_hours
         );
     }
 }

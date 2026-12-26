@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use mi2_data::profile::{
     AfkSchedule, AgilityTechniqueProgress, AstrologyConstellationState, ConsumableSlotConfig,
@@ -442,7 +442,7 @@ fn test_profile_id_rejects_path_traversal_and_invalid_names() {
 #[test]
 fn test_equipped_and_toolbelt_quantity_strict_loadout_overrides_and_no_bank_inflation() {
     let lookup = RequirementLookup {
-        display_names: HashMap::from([
+        display_names: [
             (
                 "MelvorBase:BronzeSword".to_string(),
                 "Bronze Sword".to_string(),
@@ -461,8 +461,10 @@ fn test_equipped_and_toolbelt_quantity_strict_loadout_overrides_and_no_bank_infl
                 "MelvorBase:Woodcutting".to_string(),
                 "Woodcutting".to_string(),
             ),
-        ]),
-        mastery_rank_thresholds: HashMap::new(),
+        ]
+        .into_iter()
+        .collect(),
+        mastery_rank_thresholds: Default::default(),
         ..RequirementLookup::default()
     };
 
@@ -644,15 +646,17 @@ fn test_equipped_and_toolbelt_quantity_strict_loadout_overrides_and_no_bank_infl
 #[test]
 fn test_skill_scoped_toolbelt_requirement_and_legacy_fallback() {
     let lookup = RequirementLookup {
-        display_names: HashMap::from([
+        display_names: [
             (
                 "MelvorBase:Woodcutting".to_string(),
                 "Woodcutting".to_string(),
             ),
             ("MelvorBase:Mining".to_string(), "Mining".to_string()),
             ("MelvorBase:SteelAxe".to_string(), "Steel Axe".to_string()),
-        ]),
-        mastery_rank_thresholds: HashMap::new(),
+        ]
+        .into_iter()
+        .collect(),
+        mastery_rank_thresholds: Default::default(),
         ..RequirementLookup::default()
     };
 

@@ -1385,9 +1385,9 @@ fn aud_comb_09_cache_hash_discriminants_and_clear_epoch_invalidation() {
         "test:food",
         DepletionMode::Infinite,
     ));
-    let session = CombatSessionState::new(&c, &p, &l_live, 300, &cfg);
+    let mut session = CombatSessionState::new(&c, &p, &l_live, 300, &cfg);
     let cache1 = MicroBracketCache::with_sample_count(8);
-    let entry = cache1.get_or_populate(&c, &session, "test:gob", None, false, &cfg);
+    let entry = cache1.get_or_populate(&c, &mut session, "test:gob", None, false, &cfg);
     assert!(
         entry.is_some(),
         "expected cache1 to populate stationary bracket"
@@ -1399,7 +1399,7 @@ fn aud_comb_09_cache_hash_discriminants_and_clear_epoch_invalidation() {
     let cache2 = MicroBracketCache::with_sample_count(8);
     assert!(
         cache2
-            .get_or_populate(&c, &session, "test:gob", None, false, &cfg_ro)
+            .get_or_populate(&c, &mut session, "test:gob", None, false, &cfg_ro)
             .is_none(),
         "cache2 must not reuse cached_bracket_handle from cache1"
     );
@@ -1408,7 +1408,7 @@ fn aud_comb_09_cache_hash_discriminants_and_clear_epoch_invalidation() {
     cache1.clear();
     assert!(
         cache1
-            .get_or_populate(&c, &session, "test:gob", None, false, &cfg_ro)
+            .get_or_populate(&c, &mut session, "test:gob", None, false, &cfg_ro)
             .is_none(),
         "cache1.clear() must invalidate session cached_bracket_handle via clear_epoch"
     );

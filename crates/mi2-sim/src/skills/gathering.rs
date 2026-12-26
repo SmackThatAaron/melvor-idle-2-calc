@@ -7,7 +7,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::skills::{
     SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopCondition, StopReason,
-    TriggerEvent, next_double, next_double_range, next_inclusive_i64, roll_chance, roll_weighted,
+    TriggerEvent, next_double, next_double_range, next_inclusive_i64, roll_chance,
 };
 use crate::stats::{
     AggregatedStats, TICK_INTERVAL_MS, combine_group_a, combine_group_c, ms_to_ticks,
@@ -277,19 +277,21 @@ pub(crate) fn simulate_woodcutting(
 
         // `TreeDamaged` + `EventBus.ActionPerformed` (`IsSubAction: false`) fire on every hit
         access.snapshot_before(&rt);
-        rt.emit_trigger(
-            &TriggerEvent {
-                kind: "MelvorBase:WoodcuttingDamageTree",
-                global_action_sub: Some(false),
-                recipe_id: Some(&recipe.id),
-                category_id: recipe.category.as_deref(),
-                subcategory_id: recipe.subcategory.as_deref(),
-                damage: Some(dmg),
-                double_damage: Some(is_double_damage),
-                ..Default::default()
-            },
-            rng,
-        );
+        if rt.has_triggers() {
+            rt.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:WoodcuttingDamageTree",
+                    global_action_sub: Some(false),
+                    recipe_id: Some(&recipe.id),
+                    category_id: recipe.category.as_deref(),
+                    subcategory_id: recipe.subcategory.as_deref(),
+                    damage: Some(dmg),
+                    double_damage: Some(is_double_damage),
+                    ..Default::default()
+                },
+                rng,
+            );
+        }
         access.record_after(&mut rt);
 
         let cut = tree_hp == 0;
@@ -321,7 +323,7 @@ pub(crate) fn simulate_woodcutting(
             } else {
                 rt.record_primary_item(&recipe.product.item_id, qty, rng);
             }
-            rt.add_skill_xp("MelvorBase:Woodcutting", cache.xp_per_cut, rng);
+            rt.add_active_skill_xp(cache.xp_per_cut, rng);
 
             // Decrement overgrowth stacks on cut (`WoodcuttingTree.OnCut`)
             let mut expired = Vec::new();
@@ -339,19 +341,21 @@ pub(crate) fn simulate_woodcutting(
             }
 
             access.snapshot_before(&rt);
-            rt.emit_trigger(
-                &TriggerEvent {
-                    kind: "MelvorBase:WoodcuttingCutTree",
-                    recipe_id: Some(&recipe.id),
-                    category_id: recipe.category.as_deref(),
-                    subcategory_id: recipe.subcategory.as_deref(),
-                    damage: Some(dmg),
-                    double_damage: Some(is_double_damage),
-                    instant: Some(is_instant),
-                    ..Default::default()
-                },
-                rng,
-            );
+            if rt.has_triggers() {
+                rt.emit_trigger(
+                    &TriggerEvent {
+                        kind: "MelvorBase:WoodcuttingCutTree",
+                        recipe_id: Some(&recipe.id),
+                        category_id: recipe.category.as_deref(),
+                        subcategory_id: recipe.subcategory.as_deref(),
+                        damage: Some(dmg),
+                        double_damage: Some(is_double_damage),
+                        instant: Some(is_instant),
+                        ..Default::default()
+                    },
+                    rng,
+                );
+            }
             access.record_after(&mut rt);
 
             // Defer tree_hp reset until after top-of-loop `is_stats_dirty()` rebuild
@@ -637,7 +641,7 @@ pub(crate) fn simulate_mining(
                 rt.record_primary_item(primary, qty, rng);
             }
             primary_produced += qty;
-            rt.add_skill_xp("MelvorBase:Mining", cache.xp_per_break * xp_mult, rng);
+            rt.add_active_skill_xp(cache.xp_per_break * xp_mult, rng);
 
             if let Some(bar_id) = &recipe.bar_item
                 && roll_chance(rng, cache.bar_chance)
@@ -652,10 +656,12 @@ pub(crate) fn simulate_mining(
             }
         }
 
-        hit_event.was_broken = Some(broke);
-        hit_event.was_early = Some(was_early);
         access.snapshot_before(&rt);
-        rt.emit_trigger(&hit_event, rng);
+        if rt.has_triggers() {
+            hit_event.was_broken = Some(broke);
+            hit_event.was_early = Some(was_early);
+            rt.emit_trigger(&hit_event, rng);
+        }
         access.record_after(&mut rt);
     }
 
@@ -848,8 +854,56 @@ pub(crate) fn simulate_fishing(
     let mut priority_unlocked = is_priority_unlocked(&rt);
     rt.clear_stats_dirty();
 
+    let fast_fish = !rt.has_triggers()
+        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+        && rt.stop_target_item.is_none();
+    let mut buffered_fish = if fast_fish {
+        vec![0u64; recipe.random_products.len()]
+    } else {
+        Vec::new()
+    };
+    let flush_fish = |rt: &mut SimRuntime<'_>, buf: &mut [u64]| {
+        for (idx, qty) in buf.iter_mut().enumerate() {
+            if *qty > 0 {
+                super::accumulate(
+                    &mut rt.items_produced,
+                    &recipe.random_products[idx].item_id,
+                    *qty,
+                );
+                *qty = 0;
+            }
+        }
+    };
+    let pick_fish_idx = |rng: &mut Xoshiro256PlusPlus| -> Option<usize> {
+        let mut total = 0.0_f64;
+        let mut last = None;
+        for (idx, p) in recipe.random_products.iter().enumerate() {
+            if p.weight.is_finite() && p.weight > 0.0 {
+                total += p.weight;
+                last = Some(idx);
+            }
+        }
+        if total <= 0.0 {
+            return None;
+        }
+        let roll = next_double(rng) * total;
+        let mut acc = 0.0;
+        for (idx, p) in recipe.random_products.iter().enumerate() {
+            if p.weight.is_finite() && p.weight > 0.0 {
+                acc += p.weight;
+                if roll <= acc {
+                    return Some(idx);
+                }
+            }
+        }
+        last
+    };
+
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
+            if fast_fish {
+                flush_fish(&mut rt, &mut buffered_fish);
+            }
             if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
                 rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
                 break;
@@ -867,7 +921,7 @@ pub(crate) fn simulate_fishing(
         rt.actions_completed += 1;
         rt.successful_actions += 1;
 
-        let mut obtained_item_id: Option<String> = None;
+        let mut obtained_item_id: Option<&str> = None;
         let mut caught_junk = false;
 
         // 1. Optional priority product roll (gated by `location.priority_requirements`)
@@ -875,17 +929,22 @@ pub(crate) fn simulate_fishing(
         if priority_unlocked
             && let Some(priority_id) = priority_product_id
             && roll_chance(rng, cache.fish_chance)
-            && let Some(prod) = roll_weighted(rng, &recipe.random_products, |p| p.weight)
-            && prod.item_id == priority_id
+            && let Some(idx) = pick_fish_idx(rng)
+            && recipe.random_products[idx].item_id == priority_id
         {
+            let prod = &recipe.random_products[idx];
             let mut qty =
                 next_inclusive_i64(rng, prod.min_quantity, prod.max_quantity).max(1) as u64;
             if roll_chance(rng, cache.doubling_chance) {
                 qty *= 2;
                 rt.doubling_procs += 1;
             }
-            rt.record_primary_item(&prod.item_id, qty, rng);
-            obtained_item_id = Some(prod.item_id.clone());
+            if fast_fish {
+                buffered_fish[idx] += qty;
+            } else {
+                rt.record_primary_item(&prod.item_id, qty, rng);
+            }
+            obtained_item_id = Some(prod.item_id.as_str());
             caught_priority = true;
         }
 
@@ -896,7 +955,7 @@ pub(crate) fn simulate_fishing(
             if is_junk {
                 caught_junk = true;
                 if let Some(junk_id) = &recipe.junk_item {
-                    obtained_item_id = Some(junk_id.clone());
+                    obtained_item_id = Some(junk_id.as_str());
                     let qty = 1_u64
                         + if roll_chance(rng, cache.doubling_chance) {
                             rt.doubling_procs += 1;
@@ -917,15 +976,20 @@ pub(crate) fn simulate_fishing(
                         rt.record_byproduct(junk_id, qty, rng);
                     }
                 }
-            } else if let Some(prod) = roll_weighted(rng, &recipe.random_products, |p| p.weight) {
+            } else if let Some(idx) = pick_fish_idx(rng) {
+                let prod = &recipe.random_products[idx];
                 let mut qty =
                     next_inclusive_i64(rng, prod.min_quantity, prod.max_quantity).max(1) as u64;
                 if roll_chance(rng, cache.doubling_chance) {
                     qty *= 2;
                     rt.doubling_procs += 1;
                 }
-                rt.record_primary_item(&prod.item_id, qty, rng);
-                obtained_item_id = Some(prod.item_id.clone());
+                if fast_fish {
+                    buffered_fish[idx] += qty;
+                } else {
+                    rt.record_primary_item(&prod.item_id, qty, rng);
+                }
+                obtained_item_id = Some(prod.item_id.as_str());
             }
         }
 
@@ -937,20 +1001,22 @@ pub(crate) fn simulate_fishing(
         }
 
         // 4. XP always awarded per catch (even on junk)
-        rt.add_skill_xp("MelvorBase:Fishing", cache.xp_per_catch, rng);
+        rt.add_active_skill_xp(cache.xp_per_catch, rng);
 
         // 5. FishingBait consumption (`FishingBaitComponent`): optional buff, drops off cleanly on 0 stock
-        let active_bait_id = rt
+        if let Some(bait_id) = rt
             .working_loadout
             .bait
             .as_ref()
             .filter(|b| b.enabled)
-            .map(|b| b.item_id.clone());
-        if let Some(bait_id) = active_bait_id {
+            .map(|b| b.item_id.as_str())
+        {
             if roll_chance(rng, cache.bait_preservation_chance) {
-                rt.record_preserved_consumable(&bait_id);
+                let bid = bait_id.to_owned();
+                rt.record_preserved_consumable(&bid);
             } else {
-                rt.record_consumable(&bait_id, 1);
+                let bid = bait_id.to_owned();
+                rt.record_consumable(&bid, 1);
                 if let Some(rem) = rt.bait_stock.as_mut() {
                     *rem = rem.saturating_sub(1);
                     if *rem == 0 {
@@ -965,22 +1031,27 @@ pub(crate) fn simulate_fishing(
         }
 
         access.snapshot_before(&rt);
-        rt.emit_trigger(
-            &TriggerEvent {
-                kind: "MelvorBase:FishingFishRecipe",
-                global_action_sub: Some(false),
-                recipe_id: Some(&recipe.id),
-                location_id: Some(&recipe.location),
-                subcategory_id: recipe.subcategory.as_deref(),
-                product_id: obtained_item_id.as_deref(),
-                is_junk: Some(caught_junk),
-                ..Default::default()
-            },
-            rng,
-        );
+        if rt.has_triggers() {
+            rt.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:FishingFishRecipe",
+                    global_action_sub: Some(false),
+                    recipe_id: Some(&recipe.id),
+                    location_id: Some(&recipe.location),
+                    subcategory_id: recipe.subcategory.as_deref(),
+                    product_id: obtained_item_id,
+                    is_junk: Some(caught_junk),
+                    ..Default::default()
+                },
+                rng,
+            );
+        }
         access.record_after(&mut rt);
     }
 
+    if fast_fish {
+        flush_fish(&mut rt, &mut buffered_fish);
+    }
     if rt.is_stats_dirty() {
         cache = std::sync::Arc::new(build_fishing_cache(&rt, recipe));
     }

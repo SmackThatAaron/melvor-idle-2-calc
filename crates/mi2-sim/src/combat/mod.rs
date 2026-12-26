@@ -189,6 +189,9 @@ pub struct CombatSimConfig {
     /// full 64-encounter `populate_bracket` warmup on a miss (ideal for short DAG candidate probes).
     #[serde(default = "default_true")]
     pub populate_bracket_cache: bool,
+    /// When `false`, skips collecting `ModifierContribution` provenance in `final_stats`.
+    #[serde(default = "default_true")]
+    pub collect_stat_provenance: bool,
 }
 
 impl CombatSimConfig {
@@ -211,6 +214,7 @@ impl Default for CombatSimConfig {
             skill_level_cap: DEFAULT_SKILL_LEVEL_CAP,
             ignore_unlock_requirements: false,
             populate_bracket_cache: true,
+            collect_stat_provenance: true,
             mastery_skill_id: None,
         }
     }
@@ -776,7 +780,7 @@ fn simulate_from_start(
                     && let Some(c) = cache
                     && let Some(entry) = c.get_or_populate(
                         catalog,
-                        &session,
+                        &mut session,
                         enemy_id,
                         area_id.as_deref(),
                         false,
@@ -988,7 +992,7 @@ fn simulate_from_start(
                     && let Some(c) = cache
                     && let Some(entry) = c.get_or_populate(
                         catalog,
-                        &session,
+                        &mut session,
                         dungeon_id,
                         Some(dungeon_id),
                         true,
@@ -1137,9 +1141,11 @@ fn simulate_from_start(
     // the next snapshot rebuild. Refresh final_stats / encounter_summary for post-trial state
     // without letting this post-stop snapshot raise a false lethal_oneshot_warning.
     if let Some(snap) = last_snap.as_mut()
-        && last_snap_mask.as_ref() != Some(&session.mask)
+        && (last_snap_mask.as_ref() != Some(&session.mask)
+            || (cfg.collect_stat_provenance && !snap.shared.has_stat_provenance))
         && let Some(enemy) = catalog.enemies.get(&snap.enemy_id)
     {
+        session.flush_profile_stocks();
         *snap = build_fight_snapshot(
             catalog,
             &session.profile,

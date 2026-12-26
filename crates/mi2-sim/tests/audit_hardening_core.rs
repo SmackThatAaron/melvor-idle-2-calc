@@ -5370,3 +5370,1051 @@ fn c3_enemy_on_death_stun_removal_effect_does_not_fire_prematurely() {
     assert_eq!(rep.deaths, 0);
     assert_eq!(rep.total_damage_taken_by_player, 0);
 }
+
+#[test]
+fn perf_wave1_sparse_stock_cow_and_mastery_bonus_invalidation_parity() {
+    // 1. OwnedPool Shared<T> CoW isolation & no-op write preservation.
+    let mut base = PlayerProfile::default();
+    base.owned_pool.set_bank_quantity("test:Food", 100);
+    base.owned_pool.set_consumable_quantity("test:Food", 0);
+    base.owned_pool.set_currency("MelvorBase:GP", 500);
+    let mut clone = base.clone();
+    assert!(
+        base.owned_pool
+            .bank_quantities
+            .ptr_eq(&clone.owned_pool.bank_quantities)
+    );
+    // No-op write keeps Arc pointer shared.
+    clone.owned_pool.set_bank_quantity("test:Food", 100);
+    assert!(
+        base.owned_pool
+            .bank_quantities
+            .ptr_eq(&clone.owned_pool.bank_quantities)
+    );
+    // Currency mutation must not CoW-clone bank_quantities.
+    clone.owned_pool.set_currency("MelvorBase:GP", 750);
+    assert!(
+        base.owned_pool
+            .bank_quantities
+            .ptr_eq(&clone.owned_pool.bank_quantities)
+    );
+    assert_eq!(base.owned_pool.currency("MelvorBase:GP"), 500);
+    assert_eq!(clone.owned_pool.currency("MelvorBase:GP"), 750);
+
+    // 2. Explicit consumable_quantities == 0 must not resurrect from bank in sparse combat mask/session.
+    let mut catalog = GameCatalog::default();
+    catalog.items.insert(
+        "test:Food".into(),
+        Item {
+            id: "test:Food".into(),
+            display_name: "Food".into(),
+            capabilities: ItemCapabilities {
+                food: Some(mi2_data::FoodCapability {
+                    base_healing: 100,
+                    bonuses: None,
+                    bonuses_component: None,
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:Food")
+        },
+    );
+    let lo = SkillLoadout {
+        food: Some(ConsumableSlotConfig {
+            item_id: "test:Food".into(),
+            depletion_mode: DepletionMode::Deplete,
+            enabled: true,
+            quantity_override: None,
+        }),
+        ..Default::default()
+    };
+    let mask = ActiveConsumableMask::initial(&catalog, &base, &lo, &CombatSimConfig::default());
+    assert!(
+        !mask.food_active,
+        "consumable_quantities=0 must override bank_quantities=100 in ActiveConsumableMask::initial"
+    );
+
+    // 3. Dynamic skill trial with 0 level-ups vs 1 level-up reports exact final_skill_levels
+    //    without forcing working_profile.to_mut() on 0 level-ups.
+    catalog
+        .items
+        .insert("test:Log".into(), make_item("test:Log"));
+    catalog.woodcutting_recipes.insert(
+        "test:Chop".into(),
+        mi2_data::WoodcuttingRecipe {
+            id: "test:Chop".into(),
+            display_name: "Chop".into(),
+            icon: String::new(),
+            category: Some("MelvorBase:Trees".into()),
+            subcategory: None,
+            product: ItemQty {
+                item_id: "test:Log".into(),
+                quantity: 1,
+            },
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            base_max_health: 1,
+            random_products_per_hit: Vec::new(),
+            random_products_per_cut: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    let mut wc_prof = PlayerProfile::default();
+    wc_prof.set_skill_progress("MelvorBase:Woodcutting", 1, 0.0);
+    let no_lvl = simulate_skill_trial(
+        &catalog,
+        &wc_prof,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Woodcutting {
+            recipe_id: "test:Chop".into(),
+        },
+        &SkillSimConfig {
+            stop_condition: StopCondition::Actions(2),
+            progression_mode: ProgressionMode::Dynamic,
+            ..SkillSimConfig::default()
+        },
+        &mut Xoshiro256PlusPlus::seed_from_u64(401),
+    );
+    assert_eq!(
+        no_lvl
+            .final_skill_levels
+            .get("MelvorBase:Woodcutting")
+            .copied(),
+        Some(1)
+    );
+    let lvl_up = simulate_skill_trial(
+        &catalog,
+        &wc_prof,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Woodcutting {
+            recipe_id: "test:Chop".into(),
+        },
+        &SkillSimConfig {
+            stop_condition: StopCondition::Actions(15),
+            progression_mode: ProgressionMode::Dynamic,
+            ..SkillSimConfig::default()
+        },
+        &mut Xoshiro256PlusPlus::seed_from_u64(402),
+    );
+    assert!(
+        lvl_up
+            .final_skill_levels
+            .get("MelvorBase:Woodcutting")
+            .copied()
+            .unwrap_or(1)
+            >= 2
+    );
+
+    // 4. Synthetic GameCatalog mutated with a Level-gated MasteryGuildBonus (without rebuilding
+    //    AcquisitionIndex) must still evaluate Source 7 even when BOTH mastery_guild_bonuses and
+    //    mastery_guild_ranks are empty (`R1-P2a`).
+    let mut bonus_cat = GameCatalog::default();
+    bonus_cat.mastery_guild_bonuses.insert(
+        "test:Bonus1".into(),
+        mi2_data::MasteryGuildBonus {
+            id: "test:Bonus1".into(),
+            skill_id: None,
+            display_name: "Bonus 1".into(),
+            requirements: vec![mi2_data::requirements::Requirement {
+                kind: mi2_data::requirements::RequirementKind::Level {
+                    skill_id: "MelvorBase:Woodcutting".into(),
+                    level: 1,
+                },
+                is_or: false,
+            }],
+            custom_description: None,
+            rewards: mi2_data::MasteryGuildBonusRewards {
+                items: Vec::new(),
+                currencies: Vec::new(),
+                bonuses: Some(ModifierBundle {
+                    global: vec![mi2_data::GlobalModifier {
+                        stat_group: "GlobalFlatXpGained".into(),
+                        value: 7.0,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                }),
+            },
+        },
+    );
+    let mut bonus_prof = PlayerProfile::default();
+    bonus_prof.set_skill_level("MelvorBase:Woodcutting", 1);
+    assert!(bonus_prof.mastery_guild_bonuses.is_empty());
+    assert!(bonus_prof.mastery_guild_ranks.is_empty());
+    let st = mi2_sim::stats::aggregate_stats(
+        &bonus_cat,
+        &bonus_prof,
+        &SkillLoadout::default(),
+        &mi2_sim::stats::ModifierContext::default(),
+    );
+    assert_eq!(st.global("GlobalFlatXpGained").final_value, 7.0);
+}
+
+#[test]
+fn perf_wave2_cost_buffer_mastery_hints_and_combat_buff_memo_parity() {
+    use mi2_data::requirements::Requirement;
+    use mi2_data::requirements::RequirementKind;
+
+    // 1. Multi-step Artisan CostBuffer exact parity:
+    //    - 4 steps/craft, 35% preservation, 25% doubling
+    //    - Level-gated equipment swaps PercentIngredientCost from 0.0 -> -0.25 at Smithing Lv.2
+    //    - Duration ends mid-craft on an unfinished step (health > 0)
+    //    Compare unbuffered (`enforce_ingredient_stock: true` with huge stock) vs CostBuffer (`false`).
+    let mut artisan_cat = GameCatalog::default();
+    for id in ["test:Ore", "test:Bar"] {
+        artisan_cat.items.insert(id.into(), make_item(id));
+    }
+    artisan_cat.equipment_slots.insert(
+        "MelvorBase:Weapon".into(),
+        EquipmentSlot {
+            id: "MelvorBase:Weapon".into(),
+            display_name: "Weapon".into(),
+            fits_type: "MelvorBase:Weapon".into(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    artisan_cat.equipment_slots.insert(
+        "MelvorBase:Ring".into(),
+        EquipmentSlot {
+            id: "MelvorBase:Ring".into(),
+            display_name: "Ring".into(),
+            fits_type: "MelvorBase:Ring".into(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    artisan_cat.items.insert(
+        "test:Lv2Hammer".into(),
+        Item {
+            id: "test:Lv2Hammer".into(),
+            display_name: "Lv2 Hammer".into(),
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "MelvorBase:Weapon".into(),
+                    occupies_slots: vec!["MelvorBase:Weapon".into()],
+                    requirements: vec![Requirement {
+                        kind: RequirementKind::Level {
+                            skill_id: "MelvorBase:Smithing".into(),
+                            level: 2,
+                        },
+                        is_or: false,
+                    }],
+                    stats: CombatStatsBlock::default(),
+                    bonuses: Some(ModifierBundle {
+                        component: vec![comp_mod(
+                            "MelvorBase:ArtisanAction",
+                            "PercentIngredientCost",
+                            -0.25,
+                            None,
+                        )],
+                        ..Default::default()
+                    }),
+                    can_equip_quantity: false,
+                    attacks: Vec::new(),
+                    ammo_type: None,
+                    consumes_on: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:Lv2Hammer")
+        },
+    );
+    artisan_cat.items.insert(
+        "test:PresRing".into(),
+        Item {
+            id: "test:PresRing".into(),
+            display_name: "Preservation Ring".into(),
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "MelvorBase:Ring".into(),
+                    occupies_slots: vec!["MelvorBase:Ring".into()],
+                    requirements: Vec::new(),
+                    stats: CombatStatsBlock::default(),
+                    bonuses: Some(ModifierBundle {
+                        component: vec![
+                            comp_mod("MelvorBase:ArtisanAction", "PreservationChance", 0.35, None),
+                            comp_mod("MelvorBase:ArtisanAction", "DoublingChance", 0.25, None),
+                        ],
+                        ..Default::default()
+                    }),
+                    can_equip_quantity: false,
+                    attacks: Vec::new(),
+                    ammo_type: None,
+                    consumes_on: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:PresRing")
+        },
+    );
+    artisan_cat.artisan_recipes.insert(
+        "test:SmeltBar".into(),
+        ArtisanRecipe {
+            id: "test:SmeltBar".into(),
+            skill_id: "MelvorBase:Smithing".into(),
+            display_name: "Smelt Bar".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 40.0,
+            base_interval: 1000.0,
+            steps: 4,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "test:Ore".into(),
+                    quantity: 4,
+                }],
+                currencies: vec![CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 10,
+                }],
+            },
+            products: vec![ChanceItemQty {
+                item_id: "test:Bar".into(),
+                chance: 1.0,
+                quantity: 1,
+                is_collectable: false,
+            }],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
+        },
+    );
+    let mut artisan_prof = PlayerProfile::default();
+    artisan_prof.set_skill_level("MelvorBase:Smithing", 1);
+    artisan_prof
+        .owned_pool
+        .set_bank_quantity("test:Ore", 1_000_000);
+    artisan_prof
+        .owned_pool
+        .set_currency("MelvorBase:GoldPieces", 1_000_000);
+    artisan_prof.owned_pool.mark_owned("test:Lv2Hammer");
+    artisan_prof.owned_pool.mark_owned("test:PresRing");
+    let artisan_lo = SkillLoadout {
+        equipment: BTreeMap::from([
+            ("MelvorBase:Weapon".into(), "test:Lv2Hammer".into()),
+            ("MelvorBase:Ring".into(), "test:PresRing".into()),
+        ]),
+        ..Default::default()
+    };
+    let artisan_target = SkillActionTarget::Artisan {
+        skill_id: "MelvorBase:Smithing".into(),
+        recipe_id: "test:SmeltBar".into(),
+        alternative_reward_mode_id: None,
+    };
+    // 50s = 12 complete crafts (48s) + 2 unfinished steps of craft #13.
+    let dur_hours = 50.0 / 3600.0;
+    let unbuffered = simulate_skill_trial(
+        &artisan_cat,
+        &artisan_prof,
+        &artisan_lo,
+        &artisan_target,
+        &SkillSimConfig {
+            stop_condition: StopCondition::DurationHours(dur_hours),
+            progression_mode: ProgressionMode::Dynamic,
+            enforce_ingredient_stock: true,
+            ..Default::default()
+        },
+        &mut Xoshiro256PlusPlus::seed_from_u64(0xC057_B0FF),
+    );
+    let buffered = simulate_skill_trial(
+        &artisan_cat,
+        &artisan_prof,
+        &artisan_lo,
+        &artisan_target,
+        &SkillSimConfig {
+            stop_condition: StopCondition::DurationHours(dur_hours),
+            progression_mode: ProgressionMode::Dynamic,
+            enforce_ingredient_stock: false,
+            ..Default::default()
+        },
+        &mut Xoshiro256PlusPlus::seed_from_u64(0xC057_B0FF),
+    );
+    assert_eq!(buffered.stop_reason, unbuffered.stop_reason);
+    assert_eq!(buffered.actions_completed, 12);
+    assert_eq!(buffered.sub_actions_performed, 50);
+    assert_eq!(buffered.actions_completed, unbuffered.actions_completed);
+    assert_eq!(
+        buffered.sub_actions_performed,
+        unbuffered.sub_actions_performed
+    );
+    assert_eq!(buffered.preservation_procs, unbuffered.preservation_procs);
+    assert_eq!(buffered.doubling_procs, unbuffered.doubling_procs);
+    assert_eq!(
+        buffered.ingredients_consumed,
+        unbuffered.ingredients_consumed
+    );
+    assert_eq!(buffered.currency_spent, unbuffered.currency_spent);
+    assert_eq!(buffered.preserved_items, unbuffered.preserved_items);
+    assert_eq!(
+        buffered.preserved_cost_peaks,
+        unbuffered.preserved_cost_peaks
+    );
+    assert_eq!(buffered.items_produced, unbuffered.items_produced);
+    assert_eq!(buffered.xp_gained, unbuffered.xp_gained);
+    assert!(
+        buffered.final_skill_levels["MelvorBase:Smithing"] >= 2,
+        "test must level up mid-trial to exercise PercentIngredientCost rebuild"
+    );
+    assert!(
+        buffered.preservation_procs > 0,
+        "test must trigger preservation procs"
+    );
+
+    // 2. evaluate_mastery_hints: false must still enforce StopCondition::MasteryTasks exactly.
+    artisan_cat.mastery_guild_tasks.insert(
+        "test:SmeltTask".into(),
+        mi2_data::MasteryGuildTask {
+            id: "test:SmeltTask".into(),
+            skill_id: Some("MelvorBase:Smithing".into()),
+            category: "Standard".into(),
+            custom_description: Some("Smelt 3 bars".into()),
+            goal: Some(json!({
+                "Type": "MelvorBase:ActionGainItem",
+                "Data": { "Item": "test:Bar", "MaxProgress": 3 }
+            })),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+    let task_stop = StopCondition::MasteryTasks(BTreeMap::from([("test:SmeltTask".into(), 3)]));
+    let with_hints = simulate_skill_trial(
+        &artisan_cat,
+        &artisan_prof,
+        &SkillLoadout::default(),
+        &artisan_target,
+        &SkillSimConfig {
+            stop_condition: task_stop.clone(),
+            evaluate_mastery_hints: true,
+            ..Default::default()
+        },
+        &mut Xoshiro256PlusPlus::seed_from_u64(0x4177),
+    );
+    let without_hints = simulate_skill_trial(
+        &artisan_cat,
+        &artisan_prof,
+        &SkillLoadout::default(),
+        &artisan_target,
+        &SkillSimConfig {
+            stop_condition: task_stop,
+            evaluate_mastery_hints: false,
+            ..Default::default()
+        },
+        &mut Xoshiro256PlusPlus::seed_from_u64(0x4177),
+    );
+    assert_eq!(
+        with_hints.stop_reason,
+        mi2_sim::skills::StopReason::ActionsReached
+    );
+    assert_eq!(
+        without_hints.stop_reason,
+        mi2_sim::skills::StopReason::ActionsReached
+    );
+    assert_eq!(
+        without_hints.actions_completed,
+        with_hints.actions_completed
+    );
+    assert_eq!(without_hints.elapsed_ticks, with_hints.elapsed_ticks);
+    assert!(!with_hints.mastery_guild_hints.is_empty());
+    assert!(with_hints.mastery_increments.contains_key("test:SmeltTask"));
+    assert!(without_hints.mastery_guild_hints.is_empty());
+    assert!(without_hints.mastery_increments.is_empty());
+
+    // 3. Combat BuffReqMemo parity with passive-bonus food shared in extra_consumables + imbuement.
+    let mut ccat = GameCatalog::default();
+    ccat.items
+        .insert("test:Rune".into(), make_item("test:Rune"));
+    ccat.attacks.insert(
+        "test:Hit".into(),
+        Attack {
+            id: "test:Hit".into(),
+            display_name: "Hit".into(),
+            damage_type: Some("MelvorBase:Normal".into()),
+            hits: vec![serde_json::json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 15 } }
+                }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    ccat.attack_stances.insert(
+        "MelvorBase:Stab".into(),
+        mi2_data::AttackStance {
+            id: "MelvorBase:Stab".into(),
+            display_name: "Stab".into(),
+            icon: String::new(),
+            combat_style: "MelvorBase:Melee".into(),
+            accuracy_stat: "MelvorBase:StabAttackBonus".into(),
+            evasion_stat: "MelvorBase:StabDefenceBonus".into(),
+            bonuses: None,
+            experience_gain: Vec::new(),
+        },
+    );
+    ccat.weapon_types.insert(
+        "test:WandType".into(),
+        mi2_data::WeaponType {
+            id: "test:WandType".into(),
+            display_name: "Wand".into(),
+            stances: vec!["MelvorBase:Stab".into()],
+        },
+    );
+    ccat.equipment_slots.insert(
+        "MelvorBase:Weapon".into(),
+        EquipmentSlot {
+            id: "MelvorBase:Weapon".into(),
+            display_name: "Weapon".into(),
+            fits_type: "MelvorBase:Weapon".into(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    ccat.toolbelt_slots.insert(
+        "MelvorBase:CombatUtility1".into(),
+        ToolbeltSlot {
+            id: "MelvorBase:CombatUtility1".into(),
+            display_name: "Combat Utility 1".into(),
+            skill_id: None,
+            fits_type: "MelvorBase:CombatUtility".into(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    ccat.items.insert(
+        "test:Wand".into(),
+        Item {
+            id: "test:Wand".into(),
+            display_name: "Test Wand".into(),
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "MelvorBase:Weapon".into(),
+                    occupies_slots: vec!["MelvorBase:Weapon".into()],
+                    requirements: Vec::new(),
+                    stats: CombatStatsBlock {
+                        stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 700.0)]),
+                        ..CombatStatsBlock::default()
+                    },
+                    bonuses: None,
+                    can_equip_quantity: false,
+                    attacks: vec![AttackChance {
+                        attack_id: "test:Hit".into(),
+                        chance: 1.0,
+                    }],
+                    ammo_type: None,
+                    consumes_on: Vec::new(),
+                }),
+                weapon: Some(mi2_data::WeaponCapability {
+                    weapon_type: "test:WandType".into(),
+                    damage_type: "MelvorBase:Normal".into(),
+                    elements: vec!["MelvorBase:Fire".into()],
+                    required_ammo_type: None,
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:Wand")
+        },
+    );
+    ccat.items.insert(
+        "test:BuffFood".into(),
+        Item {
+            id: "test:BuffFood".into(),
+            display_name: "Buff Food".into(),
+            capabilities: ItemCapabilities {
+                food: Some(mi2_data::FoodCapability {
+                    base_healing: 25,
+                    bonuses: Some(ModifierBundle {
+                        component: vec![comp_mod(
+                            "MelvorBase:Character",
+                            "FlatMaxHitpoints",
+                            5.0,
+                            None,
+                        )],
+                        ..Default::default()
+                    }),
+                    bonuses_component: None,
+                }),
+                toolbelt: Some(ToolbeltCapability {
+                    fits_in_slot: "MelvorBase:CombatUtility".into(),
+                    requirements: Vec::new(),
+                    bonuses: None,
+                    can_equip_quantity: false,
+                    consumes_on: vec![TypedData {
+                        kind: "MelvorBase:CharacterAttack".into(),
+                        data: json!({ "Chance": 1.0 }),
+                    }],
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:BuffFood")
+        },
+    );
+    ccat.imbuements.insert(
+        "test:FireImb".into(),
+        mi2_data::Imbuement {
+            id: "test:FireImb".into(),
+            display_name: "Fire Imbuement".into(),
+            icon: String::new(),
+            element: "MelvorBase:Fire".into(),
+            rune_costs: vec![ItemQty {
+                item_id: "test:Rune".into(),
+                quantity: 2,
+            }],
+            unlock_requirements: Vec::new(),
+            bonuses: Some(ModifierBundle {
+                component: vec![comp_mod("MelvorBase:Character", "FlatMaxHit", 2.0, None)],
+                ..Default::default()
+            }),
+        },
+    );
+    ccat.shop_purchases.insert(
+        "test:AutoEat".into(),
+        mi2_data::ShopPurchase {
+            id: "test:AutoEat".into(),
+            display_name: "Auto-Eat".into(),
+            icon: String::new(),
+            subcategory: String::new(),
+            description: None,
+            allow_bulk_purchase: false,
+            default_buy_limit: 1,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            costs: CostBundle::default(),
+            provides: ShopProvides {
+                bonuses: Some(ModifierBundle {
+                    component: vec![
+                        comp_mod("MelvorBase:AutoEat", "Threshold", 0.5, None),
+                        comp_mod("MelvorBase:AutoEat", "Efficiency", 1.0, None),
+                        comp_mod("MelvorBase:AutoEat", "Limit", 1.0, None),
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        },
+    );
+    ccat.enemies.insert(
+        "test:Dummy".into(),
+        Enemy {
+            id: "test:Dummy".into(),
+            display_name: "Dummy".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 60)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 500.0)]),
+                ..CombatStatsBlock::default()
+            },
+            damage_type: Some("MelvorBase:Normal".into()),
+            element: None,
+            stances: Vec::new(),
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:Hit".into(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    let mut cprof = PlayerProfile::default();
+    cprof.set_skill_level("MelvorBase:Hitpoints", 40);
+    cprof.set_skill_level("MelvorBase:Attack", 40);
+    cprof.set_skill_level("MelvorBase:Strength", 40);
+    cprof.set_shop_purchase("test:AutoEat", 1);
+    cprof.owned_pool.mark_owned("test:Wand");
+    cprof
+        .owned_pool
+        .set_consumable_quantity("test:BuffFood", 500);
+    cprof.owned_pool.set_consumable_quantity("test:Rune", 500);
+    let cloadout = SkillLoadout {
+        equipment: BTreeMap::from([("MelvorBase:Weapon".into(), "test:Wand".into())]),
+        attack_stance: Some("MelvorBase:Stab".into()),
+        toolbelt: BTreeMap::from([("MelvorBase:CombatUtility1".into(), "test:BuffFood".into())]),
+        food: Some(ConsumableSlotConfig::new(
+            "test:BuffFood",
+            DepletionMode::Deplete,
+        )),
+        extra_consumables: BTreeMap::from([(
+            "MelvorBase:CombatUtility1".into(),
+            ConsumableSlotConfig::new("test:BuffFood", DepletionMode::Deplete),
+        )]),
+        magic_imbuement: Some("test:FireImb".into()),
+        rune_depletion_mode: DepletionMode::Deplete,
+        ..Default::default()
+    };
+    let cout = simulate_combat_trial_with_config(
+        &ccat,
+        &cprof,
+        &cloadout,
+        &CombatTarget::Enemy("test:Dummy".into()),
+        CombatStopCondition::Kills(5),
+        None,
+        &CombatSimConfig::default(),
+        &mut Xoshiro256PlusPlus::seed_from_u64(0xB0FF_1E70),
+    );
+    assert_eq!(cout.kills, 5);
+    assert!(
+        cout.food_consumed > 0,
+        "expected food consumption across 5 kills"
+    );
+    let runes_used = cout.runes_consumed.get("test:Rune").copied().unwrap_or(0);
+    assert!(runes_used > 0, "expected imbuement rune consumption");
+    assert!(
+        cout.food_required >= cout.food_consumed.saturating_add(1),
+        "passive food must retain >= 1 beyond food_consumed (req={}, consumed={})",
+        cout.food_required,
+        cout.food_consumed
+    );
+    assert!(
+        cout.required_items
+            .get("test:BuffFood")
+            .copied()
+            .unwrap_or(0)
+            >= cout.food_consumed.saturating_add(1)
+    );
+    assert!(
+        cout.required_items.get("test:Rune").copied().unwrap_or(0) >= runes_used.max(2),
+        "imbuement rune requirement must cover all spent runes (req={:?}, used={runes_used})",
+        cout.required_items.get("test:Rune")
+    );
+}
+
+#[test]
+fn perf_wave3_unified_stock_source3_and_source7_index_parity() {
+    use mi2_data::requirements::{Requirement, RequirementKind};
+
+    // 1. `R1-P1a`: MaxFromStock respects consumable-only stock (bank=0, cons=50 -> 50 crafts)
+    //    and zero-sentinel consumable override (bank=100, cons=0 -> 0 crafts).
+    let mut cat = GameCatalog::default();
+    for id in ["test:Herb", "test:Potion"] {
+        cat.items.insert(id.into(), make_item(id));
+    }
+    cat.artisan_recipes.insert(
+        "test:Mix".into(),
+        ArtisanRecipe {
+            id: "test:Mix".into(),
+            skill_id: "MelvorBase:Smithing".into(),
+            display_name: "Mix".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            steps: 1,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "test:Herb".into(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+            },
+            products: vec![ChanceItemQty {
+                item_id: "test:Potion".into(),
+                chance: 1.0,
+                quantity: 1,
+                is_collectable: false,
+            }],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
+        },
+    );
+    cat.acquisition_index = AcquisitionIndex::build(&cat);
+    let make_req = |prof: PlayerProfile| {
+        let mut req = ChainRequest::new(
+            prof,
+            ChainTarget::Item {
+                item_id: "test:Potion".into(),
+            },
+        );
+        req.mode = CalcMode::MaxFromStock;
+        req.seed = 7;
+        req.use_bank_for_submaterials = true;
+        req.no_bank_consumables = false;
+        req
+    };
+    let runner = SimRunner::new(Arc::new(cat), PlayerProfile::default());
+    let mut cons_only_prof = PlayerProfile::default();
+    cons_only_prof.set_skill_level("MelvorBase:Smithing", 1);
+    cons_only_prof
+        .owned_pool
+        .set_consumable_quantity("test:Herb", 50);
+    let rep_50 = runner
+        .run_chain_two_stage(&make_req(cons_only_prof), &SimJobToken::new(), |_| {})
+        .expect("consumable-only MaxFromStock should succeed");
+    assert_eq!(rep_50.output_quantity.round() as u64, 50);
+
+    let mut zero_sent_prof = PlayerProfile::default();
+    zero_sent_prof.set_skill_level("MelvorBase:Smithing", 1);
+    zero_sent_prof
+        .owned_pool
+        .set_bank_quantity("test:Herb", 100);
+    zero_sent_prof
+        .owned_pool
+        .set_consumable_quantity("test:Herb", 0);
+    let rep_0 = runner
+        .run_chain_two_stage(&make_req(zero_sent_prof), &SimJobToken::new(), |_| {})
+        .expect("zero-sentinel MaxFromStock should succeed");
+    assert_eq!(rep_0.output_quantity.round() as u64, 0);
+
+    // 2. `W3-1`: Indexed Source 7 (0%-rank Initiate + >0%-rank bonus) & Source 3 (2-piece + 0-piece set).
+    let mut scat = GameCatalog::default();
+    for id in ["test:Helm", "test:Cape", "test:Other"] {
+        scat.items.insert(id.into(), make_item(id));
+    }
+    scat.equipment_slots.insert(
+        "MelvorBase:Helmet".into(),
+        EquipmentSlot {
+            id: "MelvorBase:Helmet".into(),
+            display_name: "Helmet".into(),
+            fits_type: "MelvorBase:Helmet".into(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    scat.equipment_slots.insert(
+        "MelvorBase:Cape".into(),
+        EquipmentSlot {
+            id: "MelvorBase:Cape".into(),
+            display_name: "Cape".into(),
+            fits_type: "MelvorBase:Cape".into(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    scat.mastery_guild_ranks.insert(
+        "test:InitRank".into(),
+        mi2_data::MasteryGuildRank {
+            id: "test:InitRank".into(),
+            skill_id: Some("MelvorBase:Woodcutting".into()),
+            display_name: "Initiate".into(),
+            point_percent_required: 0.0,
+        },
+    );
+    scat.mastery_guild_ranks.insert(
+        "test:MidRank".into(),
+        mi2_data::MasteryGuildRank {
+            id: "test:MidRank".into(),
+            skill_id: Some("MelvorBase:Woodcutting".into()),
+            display_name: "Mid".into(),
+            point_percent_required: 50.0,
+        },
+    );
+    scat.mastery_guild_bonuses.insert(
+        "test:MidBonus".into(),
+        mi2_data::MasteryGuildBonus {
+            id: "test:MidBonus".into(),
+            skill_id: Some("MelvorBase:Woodcutting".into()),
+            display_name: "Mid Bonus".into(),
+            requirements: vec![Requirement {
+                kind: RequirementKind::MasteryGuildRank {
+                    skill_id: "MelvorBase:Woodcutting".into(),
+                    rank_id: "test:MidRank".into(),
+                },
+                is_or: false,
+            }],
+            custom_description: None,
+            rewards: mi2_data::MasteryGuildBonusRewards {
+                items: Vec::new(),
+                currencies: Vec::new(),
+                bonuses: Some(ModifierBundle {
+                    global: vec![mi2_data::GlobalModifier {
+                        stat_group: "GlobalFlatXpGained".into(),
+                        value: 11.0,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                }),
+            },
+        },
+    );
+    scat.equipment_set_bonuses.insert(
+        "test:ZeroSet".into(),
+        mi2_data::EquipmentSetBonus {
+            id: "test:ZeroSet".into(),
+            display_name: "Zero Set".into(),
+            items: vec!["test:Other".into()],
+            applies_to: Vec::new(),
+            bonuses: vec![mi2_data::EquipmentSetBonusTier {
+                item_count: 0,
+                modifiers: ModifierBundle {
+                    global: vec![mi2_data::GlobalModifier {
+                        stat_group: "GlobalFlatXpGained".into(),
+                        value: 3.0,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                },
+            }],
+        },
+    );
+    scat.equipment_set_bonuses.insert(
+        "test:TwoSet".into(),
+        mi2_data::EquipmentSetBonus {
+            id: "test:TwoSet".into(),
+            display_name: "Two Set".into(),
+            items: vec!["test:Helm".into(), "test:Cape".into()],
+            applies_to: Vec::new(),
+            bonuses: vec![mi2_data::EquipmentSetBonusTier {
+                item_count: 2,
+                modifiers: ModifierBundle {
+                    global: vec![mi2_data::GlobalModifier {
+                        stat_group: "GlobalFlatXpGained".into(),
+                        value: 5.0,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                },
+            }],
+        },
+    );
+    scat.acquisition_index = AcquisitionIndex::build(&scat);
+    assert!(
+        scat.acquisition_index
+            .lookup()
+            .mastery_bonuses_always_check
+            .is_empty(),
+        "0%-rank Initiate must NOT force non-0%-rank mastery bonuses into always_check"
+    );
+    let mut sprof = PlayerProfile::default();
+    sprof.owned_pool.mark_owned("test:Helm");
+    sprof.owned_pool.mark_owned("test:Cape");
+    let empty_st = mi2_sim::stats::aggregate_stats(
+        &scat,
+        &sprof,
+        &SkillLoadout::default(),
+        &mi2_sim::stats::ModifierContext::default(),
+    );
+    assert_eq!(empty_st.global("GlobalFlatXpGained").final_value, 3.0);
+    sprof
+        .mastery_guild_ranks
+        .entry("MelvorBase:Woodcutting".into())
+        .or_default()
+        .insert("test:MidRank".into());
+    let two_lo = SkillLoadout {
+        equipment: BTreeMap::from([
+            ("MelvorBase:Helmet".into(), "test:Helm".into()),
+            ("MelvorBase:Cape".into(), "test:Cape".into()),
+        ]),
+        ..Default::default()
+    };
+    let full_st = mi2_sim::stats::aggregate_stats(
+        &scat,
+        &sprof,
+        &two_lo,
+        &mi2_sim::stats::ModifierContext::default(),
+    );
+    assert_eq!(full_st.global("GlobalFlatXpGained").final_value, 19.0);
+}
+
+#[test]
+fn perf_wave4_combat_seed_override_flush() {
+    use mi2_data::{
+        ComponentModifier, CurrencyQty, FoodCapability, GameCatalog, Item, ItemCapabilities,
+        ModifierBundle, Prayer, PrayerSlot, StatKey,
+    };
+    use mi2_sim::combat::CombatSimConfig;
+    use mi2_sim::combat::tick::CombatSessionState;
+
+    let mut cat = GameCatalog::default();
+    cat.prayer_slots.insert(
+        "MelvorBase:CombatPrayer1".into(),
+        PrayerSlot {
+            id: "MelvorBase:CombatPrayer1".into(),
+            fits_type: "MelvorBase:CombatPrayer".into(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    cat.prayers.insert(
+        "test:Pray".into(),
+        Prayer {
+            id: "test:Pray".into(),
+            display_name: "Pray".into(),
+            icon: String::new(),
+            fits_in_slot: "MelvorBase:CombatPrayer".into(),
+            bonuses: None,
+            cost: CurrencyQty {
+                currency_id: "MelvorBase:PrayerPoints".into(),
+                quantity: 10,
+            },
+            consumes_on: None,
+            unlock_requirements: Vec::new(),
+        },
+    );
+    cat.items.insert(
+        "test:CheapFood".into(),
+        Item {
+            id: "test:CheapFood".into(),
+            display_name: "Cheap Food".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 0,
+            },
+            capabilities: ItemCapabilities {
+                food: Some(FoodCapability {
+                    base_healing: 50,
+                    bonuses: Some(ModifierBundle {
+                        component: vec![ComponentModifier {
+                            stat: StatKey {
+                                stats_type: "MelvorBase:Prayer".into(),
+                                name: "PercentPrayerCost".into(),
+                            },
+                            value: -0.5,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        }],
+                        ..Default::default()
+                    }),
+                    bonuses_component: None,
+                }),
+                ..Default::default()
+            },
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    cat.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&cat);
+
+    let mut prof = PlayerProfile::default();
+    prof.set_skill_level("MelvorBase:Prayer", 1);
+    prof.owned_pool.set_currency("MelvorBase:PrayerPoints", 5);
+    // Pool stock of `test:CheapFood` is 0; `quantity_override: Some(10)` MUST be flushed
+    // into `working_profile.owned_pool` before `ActiveConsumableMask::initial_from_stocks`.
+    prof.owned_pool.set_consumable_quantity("test:CheapFood", 0);
+
+    let lo = SkillLoadout {
+        food: Some(ConsumableSlotConfig {
+            item_id: "test:CheapFood".into(),
+            enabled: true,
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(10),
+        }),
+        prayers: std::collections::BTreeMap::from([(
+            "MelvorBase:CombatPrayer1".into(),
+            "test:Pray".into(),
+        )]),
+        ..Default::default()
+    };
+
+    let cfg = CombatSimConfig::default();
+    let session = CombatSessionState::new(&cat, &prof, &lo, 500, &cfg);
+    assert!(
+        session
+            .mask
+            .active_prayer_slots
+            .contains("MelvorBase:CombatPrayer1"),
+        "seed_override must flush before initial_from_stocks so food prayer discount keeps prayer active"
+    );
+}

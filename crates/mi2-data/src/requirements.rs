@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::profile::PlayerProfile;
@@ -279,23 +278,56 @@ impl GameCatalog {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequirementLookup {
     /// Localized display names for skills, items, shops, quests, ranks, enemies, dungeons, etc.
-    pub display_names: HashMap<String, String>,
+    pub display_names: FxHashMap<String, String>,
     /// Mastery guild rank ID -> `(skill_id, point_percent_required)`.
-    pub mastery_rank_thresholds: HashMap<String, (String, f64)>,
+    pub mastery_rank_thresholds: FxHashMap<String, (String, f64)>,
     /// Live Agility technique IDs so `AgilityNumTechniquesLevel` handles `level <= 1` on sparse profiles.
     #[serde(default)]
     pub agility_technique_ids: Vec<String>,
     /// AttackStance ID -> CombatStyle ID (e.g. `"MelvorBase:Accurate"` -> `"MelvorBase:Ranged"`).
     #[serde(default)]
-    pub attack_stance_styles: HashMap<String, String>,
+    pub attack_stance_styles: FxHashMap<String, String>,
     /// Weapon Item ID -> CombatStyle ID resolved via WeaponType -> AttackStance.
     #[serde(default)]
-    pub weapon_item_styles: HashMap<String, String>,
+    pub weapon_item_styles: FxHashMap<String, String>,
+    /// Mastery guild rank IDs whose `point_percent_required` is finite `0.0`.
+    #[serde(default)]
+    pub zero_pct_mastery_rank_ids: FxHashSet<String>,
+    /// Count of `catalog.mastery_guild_bonuses` when this lookup was built (guards mutated synthetic catalogs).
+    #[serde(default)]
+    pub mastery_bonus_count: usize,
+    /// Count of `catalog.mastery_guild_ranks` when this lookup was built (guards mutated synthetic catalogs).
+    #[serde(default)]
+    pub mastery_rank_count: usize,
+    /// Bonus IDs with `rewards.bonuses.is_some()` in exact `BTreeMap` key order.
+    #[serde(default)]
+    pub mastery_bonuses_ordered: Vec<String>,
+    /// Bonus ID -> index in `mastery_bonuses_ordered`.
+    #[serde(default)]
+    pub mastery_bonus_index: FxHashMap<String, usize>,
+    /// First required non-0% `MasteryGuildRank` skill ID -> indices in `mastery_bonuses_ordered`.
+    #[serde(default)]
+    pub mastery_bonuses_by_skill: FxHashMap<String, Vec<usize>>,
+    /// Indices in `mastery_bonuses_ordered` with non-rank, `is_or`, or 0%-rank requirements.
+    #[serde(default)]
+    pub mastery_bonuses_always_check: Vec<usize>,
+    /// Count of `catalog.equipment_set_bonuses` when this lookup was built.
+    #[serde(default)]
+    pub set_bonus_count: usize,
+    /// Equipment set bonus IDs in exact `BTreeMap` key order.
+    #[serde(default)]
+    pub set_bonus_ordered: Vec<String>,
+    /// Item ID -> sorted unique indices in `set_bonus_ordered` whose `.items` contains that item ID.
+    #[serde(default)]
+    pub item_to_set_bonuses: FxHashMap<String, Vec<usize>>,
+    /// Bitmask (`idx < 64`) of equipment sets having any tier with `item_count == 0`.
+    #[serde(default)]
+    pub zero_count_set_bonus_mask: u64,
 }
 
 impl RequirementLookup {
     pub fn from_catalog(catalog: &GameCatalog) -> Self {
-        let mut display_names = HashMap::new();
+        let mut display_names = FxHashMap::default();
         for (id, skill) in &catalog.skills {
             display_names.insert(id.clone(), skill.display_name.clone());
         }
@@ -366,7 +398,7 @@ impl RequirementLookup {
             display_names.insert(id.clone(), currency.display_name.clone());
         }
 
-        let mut mastery_rank_thresholds = HashMap::new();
+        let mut mastery_rank_thresholds = FxHashMap::default();
         for (rank_id, rank) in &catalog.mastery_guild_ranks {
             if let Some(skill_id) = &rank.skill_id {
                 mastery_rank_thresholds.insert(
@@ -375,17 +407,79 @@ impl RequirementLookup {
                 );
             }
         }
+        let zero_pct_mastery_rank_ids: FxHashSet<String> = mastery_rank_thresholds
+            .iter()
+            .filter(|(_, (_, pct))| pct.is_finite() && *pct == 0.0)
+            .map(|(rank_id, _)| rank_id.clone())
+            .collect();
+        let mastery_bonus_count = catalog.mastery_guild_bonuses.len();
+        let mastery_rank_count = catalog.mastery_guild_ranks.len();
+        let mut mastery_bonuses_ordered = Vec::new();
+        let mut mastery_bonus_index = FxHashMap::default();
+        let mut mastery_bonuses_by_skill: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut mastery_bonuses_always_check = Vec::new();
+        for (bonus_id, bonus) in &catalog.mastery_guild_bonuses {
+            if bonus.rewards.bonuses.is_none() {
+                continue;
+            }
+            let idx = mastery_bonuses_ordered.len();
+            mastery_bonuses_ordered.push(bonus_id.clone());
+            mastery_bonus_index.insert(bonus_id.clone(), idx);
+            if bonus.requirements.is_empty() {
+                continue;
+            }
+            let first_nonzero_rank_skill = if bonus.requirements.iter().all(|r| {
+                !r.is_or
+                    && matches!(
+                        &r.kind,
+                        RequirementKind::MasteryGuildRank { rank_id, .. }
+                            if !zero_pct_mastery_rank_ids.contains(rank_id)
+                    )
+            }) {
+                match &bonus.requirements[0].kind {
+                    RequirementKind::MasteryGuildRank { skill_id, .. } => Some(skill_id.as_str()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(skill_id) = first_nonzero_rank_skill {
+                mastery_bonuses_by_skill
+                    .entry(skill_id.to_owned())
+                    .or_default()
+                    .push(idx);
+            } else {
+                mastery_bonuses_always_check.push(idx);
+            }
+        }
+
+        let set_bonus_count = catalog.equipment_set_bonuses.len();
+        let mut set_bonus_ordered = Vec::with_capacity(set_bonus_count);
+        let mut item_to_set_bonuses: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut zero_count_set_bonus_mask = 0u64;
+        for (idx, (set_id, set_bonus)) in catalog.equipment_set_bonuses.iter().enumerate() {
+            set_bonus_ordered.push(set_id.clone());
+            if idx < 64 && set_bonus.bonuses.iter().any(|tier| tier.item_count == 0) {
+                zero_count_set_bonus_mask |= 1u64 << idx;
+            }
+            for item_id in &set_bonus.items {
+                let list = item_to_set_bonuses.entry(item_id.clone()).or_default();
+                if list.last().copied() != Some(idx) {
+                    list.push(idx);
+                }
+            }
+        }
 
         let agility_technique_ids: Vec<String> =
             catalog.agility_techniques.keys().cloned().collect();
 
-        let attack_stance_styles: HashMap<String, String> = catalog
+        let attack_stance_styles: FxHashMap<String, String> = catalog
             .attack_stances
             .iter()
             .map(|(id, stance)| (id.clone(), stance.combat_style.clone()))
             .collect();
 
-        let mut weapon_item_styles = HashMap::new();
+        let mut weapon_item_styles = FxHashMap::default();
         for (item_id, item) in &catalog.items {
             if let Some(weapon) = &item.capabilities.weapon
                 && let Some(wt) = catalog.weapon_types.get(&weapon.weapon_type)
@@ -404,6 +498,17 @@ impl RequirementLookup {
             agility_technique_ids,
             attack_stance_styles,
             weapon_item_styles,
+            zero_pct_mastery_rank_ids,
+            mastery_bonus_count,
+            mastery_rank_count,
+            mastery_bonuses_ordered,
+            mastery_bonus_index,
+            mastery_bonuses_by_skill,
+            mastery_bonuses_always_check,
+            set_bonus_count,
+            set_bonus_ordered,
+            item_to_set_bonuses,
+            zero_count_set_bonus_mask,
         }
     }
 
@@ -1684,8 +1789,12 @@ fn is_mastery_rank_met(
     skill_id: &str,
     required_rank_id: &str,
 ) -> bool {
-    if profile.has_mastery_guild_rank(skill_id, required_rank_id) {
+    let unlocked_ranks = profile.mastery_guild_ranks.get(skill_id);
+    if unlocked_ranks.is_some_and(|ranks| ranks.contains(required_rank_id)) {
         return true;
+    }
+    if unlocked_ranks.is_none() && !lookup.zero_pct_mastery_rank_ids.contains(required_rank_id) {
+        return false;
     }
     let Some((req_skill, req_pct)) = lookup.mastery_rank_thresholds.get(required_rank_id) else {
         return false;
@@ -1696,7 +1805,7 @@ fn is_mastery_rank_met(
     if *req_pct == 0.0 {
         return true;
     }
-    let Some(unlocked_ranks) = profile.mastery_guild_ranks.get(skill_id) else {
+    let Some(unlocked_ranks) = unlocked_ranks else {
         return false;
     };
     unlocked_ranks.iter().any(|owned_rank_id| {

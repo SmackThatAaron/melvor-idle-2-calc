@@ -362,7 +362,7 @@ impl MicroBracketCache {
     pub fn get_or_populate(
         &self,
         catalog: &GameCatalog,
-        session: &CombatSessionState,
+        session: &mut CombatSessionState,
         target_id: &str,
         area_id: Option<&str>,
         is_dungeon: bool,
@@ -398,6 +398,7 @@ impl MicroBracketCache {
             return handle.entry.clone();
         }
 
+        session.flush_profile_stocks();
         if session.has_missing_configured_supply(catalog, cfg) {
             return None;
         }
@@ -1026,6 +1027,7 @@ fn populate_bracket(
     let stationary_cfg = CombatSimConfig {
         progression_mode: ProgressionMode::FrozenSnapshot,
         stop_on_death: false,
+        collect_stat_provenance: false,
         ..cfg.clone()
     };
 
@@ -2227,12 +2229,19 @@ mod tests {
 
         let cfg = CombatSimConfig::default();
         let cache = MicroBracketCache::with_sample_count(8);
-        let session = CombatSessionState::new(&catalog, &profile, &loadout, 990, &cfg);
+        let mut session = CombatSessionState::new(&catalog, &profile, &loadout, 990, &cfg);
         let e_entry = cache
-            .get_or_populate(&catalog, &session, "enemy:1", Some("area:1"), false, &cfg)
+            .get_or_populate(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg,
+            )
             .expect("enemy bracket populates");
         let d_entry = cache
-            .get_or_populate(&catalog, &session, "dung:1", Some("dung:1"), true, &cfg)
+            .get_or_populate(&catalog, &mut session, "dung:1", Some("dung:1"), true, &cfg)
             .expect("dungeon bracket populates");
         assert!(!e_entry.samples.is_empty());
         assert!(!d_entry.samples.is_empty());

@@ -28,6 +28,11 @@ impl<T> Shared<T> {
     {
         Arc::unwrap_or_clone(self.0)
     }
+
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl<T> Clone for Shared<T> {
@@ -270,14 +275,14 @@ pub struct ActiveRareBonusEvent {
 }
 
 /// Player's owned equipment/toolbelt pool, bank & consumable quantities, and currency balances.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Eq, Serialize, Deserialize)]
 pub struct OwnedPool {
     /// Checked-off owned permanent/equippable items (equipment, skill tools, toolbelt gear).
     #[serde(default)]
-    pub owned_items: BTreeSet<String>,
+    pub owned_items: Shared<BTreeSet<String>>,
     /// Exact integer bank stock quantities by item ID (crafting inputs and general inventory).
     #[serde(default)]
-    pub bank_quantities: BTreeMap<String, u64>,
+    pub bank_quantities: Shared<BTreeMap<String, u64>>,
     /// Exact integer consumable quantities by item ID (potions per group/potency, food, bait,
     /// runes, ammo, traps, feed, charcoal, toolbelt utility charges).
     ///
@@ -285,11 +290,24 @@ pub struct OwnedPool {
     /// (avoiding double-counting against `bank_quantities`); otherwise it falls back to
     /// `bank_quantities`.
     #[serde(default)]
-    pub consumable_quantities: BTreeMap<String, u64>,
+    pub consumable_quantities: Shared<BTreeMap<String, u64>>,
     /// Exact integer currency balances by currency ID (`MelvorBase:GP`, `MelvorBase:SlayerCoins`,
     /// `MelvorBase:PrayerPoints`, etc.).
     #[serde(default)]
-    pub currencies: BTreeMap<String, i64>,
+    pub currencies: Shared<BTreeMap<String, i64>>,
+}
+
+impl PartialEq for OwnedPool {
+    fn eq(&self, other: &Self) -> bool {
+        (self.owned_items.ptr_eq(&other.owned_items) || self.owned_items == other.owned_items)
+            && (self.bank_quantities.ptr_eq(&other.bank_quantities)
+                || self.bank_quantities == other.bank_quantities)
+            && (self
+                .consumable_quantities
+                .ptr_eq(&other.consumable_quantities)
+                || self.consumable_quantities == other.consumable_quantities)
+            && (self.currencies.ptr_eq(&other.currencies) || self.currencies == other.currencies)
+    }
 }
 
 /// Some older profiles store gold under GP. Resolve the key against the
@@ -321,7 +339,10 @@ impl OwnedPool {
     }
 
     pub fn mark_owned(&mut self, item_id: impl Into<String>) {
-        self.owned_items.insert(item_id.into());
+        let key = item_id.into();
+        if !self.owned_items.contains(&key) {
+            self.owned_items.insert(key);
+        }
     }
 
     pub fn bank_quantity(&self, item_id: &str) -> u64 {
@@ -331,11 +352,13 @@ impl OwnedPool {
     pub fn set_bank_quantity(&mut self, item_id: impl Into<String>, quantity: u64) {
         let key = item_id.into();
         if quantity == 0 {
-            self.bank_quantities.remove(&key);
+            if self.bank_quantities.contains_key(&key) {
+                self.bank_quantities.remove(&key);
+            }
             if self.consumable_quantities.get(&key) == Some(&0) {
                 self.consumable_quantities.remove(&key);
             }
-        } else {
+        } else if self.bank_quantities.get(&key) != Some(&quantity) {
             self.bank_quantities.insert(key, quantity);
         }
     }
@@ -354,11 +377,13 @@ impl OwnedPool {
         let key = item_id.into();
         if quantity == 0 {
             if self.bank_quantities.contains_key(&key) {
-                self.consumable_quantities.insert(key, 0);
-            } else {
+                if self.consumable_quantities.get(&key) != Some(&0) {
+                    self.consumable_quantities.insert(key, 0);
+                }
+            } else if self.consumable_quantities.contains_key(&key) {
                 self.consumable_quantities.remove(&key);
             }
-        } else {
+        } else if self.consumable_quantities.get(&key) != Some(&quantity) {
             self.consumable_quantities.insert(key, quantity);
         }
     }
@@ -372,8 +397,12 @@ impl OwnedPool {
 
     pub fn set_currency(&mut self, currency_id: impl Into<String>, quantity: i64) {
         let id = currency_id.into();
-        let key = currency_balance_key(&self.currencies, &id);
-        if let Some(balance) = self.currencies.get_mut(key) {
+        let resolved = currency_balance_key(&self.currencies, &id);
+        if self.currencies.get(resolved) == Some(&quantity) {
+            return;
+        }
+        let key = resolved.to_owned();
+        if let Some(balance) = self.currencies.get_mut(&key) {
             *balance = quantity;
         } else {
             self.currencies.insert(id, quantity);

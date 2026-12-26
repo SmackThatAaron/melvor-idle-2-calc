@@ -113,6 +113,8 @@ impl<'a> Batches<'a> {
             max_duration_hours: 96.0,
             progression_mode: ProgressionMode::Dynamic,
             time_weather: Some(profile.time_weather.clone()),
+            evaluate_mastery_hints: false,
+            collect_stat_provenance: false,
             ..Default::default()
         };
         let group = crate::skills::SkillTrials::new(catalog, profile, setup.clone(), target, cfg);
@@ -236,7 +238,7 @@ pub(super) fn species_rates<'a>(
     ctx.hunting_tool_id = animal.tool.clone();
     ctx.hunting_trap_type = animal.trap_type.clone();
     ctx.hunting_bait_active = setup.bait.is_some();
-    let stats = aggregate_stats(catalog, profile, setup, &ctx);
+    let stats = crate::stats::aggregate_stats_numeric(catalog, profile, setup, &ctx);
     let chance = combine_group_c(
         animal.base_rare_species_chance,
         stats.component_value("MelvorBase:HuntingAction", "FlatRareSpeciesChance"),

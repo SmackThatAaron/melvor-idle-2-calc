@@ -653,7 +653,8 @@ fn analytical_rates(
                         .with_category(&r.category)
                         .with_location(&r.category);
                     ctx.recipe_type = r.recipe_type.clone();
-                    let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                    let stats =
+                        crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                     let thieving_lvl = f64::from(profile.skill_level("MelvorBase:Thieving").max(1));
                     let flat_stealth =
                         stats.component_value("MelvorBase:ThievingAction", "FlatStealth");
@@ -806,7 +807,7 @@ fn analytical_rates(
                     ctx = ctx.with_category(cat);
                 }
                 ctx.subcategory_id = recipe.subcategory.clone();
-                let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                 let flat_qty =
                     stats.component_value("MelvorBase:WoodcuttingAction", "FlatProductQuantity");
                 let product_qty = (recipe.product.quantity + flat_qty.trunc() as i64).max(1) as f64;
@@ -880,7 +881,7 @@ fn analytical_rates(
                     ctx = ctx.with_category(cat);
                 }
                 ctx.subcategory_id = recipe.subcategory.clone();
-                let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
 
                 let flat_qty =
                     stats.component_value("MelvorBase:MiningAction", "FlatProductQuantity");
@@ -997,7 +998,7 @@ fn analytical_rates(
                     .with_recipe(&recipe.id)
                     .with_location(&recipe.location);
                 ctx.subcategory_id = recipe.subcategory.clone();
-                let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
 
                 let flat_fish = stats.component_value("MelvorBase:FishingAction", "FlatFishChance");
                 let inc_fish =
@@ -1164,7 +1165,7 @@ fn analytical_rates(
                                 }) > 0)
                     })
                 });
-                let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                 let flat_prod =
                     stats.component_value("MelvorBase:HuntingAction", "FlatProductQuantity");
                 let pct_prod =
@@ -1275,7 +1276,7 @@ fn analytical_rates(
                     ctx = ctx.with_category(cat);
                 }
                 ctx.subcategory_id = recipe.subcategory.clone();
-                let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                 let flat_int = stats.component_value("MelvorBase:FiremakingAction", "FlatInterval");
                 let pct_int =
                     stats.component_value("MelvorBase:FiremakingAction", "PercentInterval");
@@ -1351,7 +1352,7 @@ fn analytical_rates(
                     ctx = ctx.with_category(cat);
                 }
                 ctx.subcategory_id = recipe.subcategory.clone();
-                let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                 let doubling = stats
                     .component_value("MelvorBase:ArtisanAction", "DoublingChance")
                     .clamp(0.0, 1.0);
@@ -1398,7 +1399,7 @@ fn analytical_rates(
                     ctx = ctx.with_category(cat);
                 }
                 ctx.subcategory_id = recipe.subcategory.clone();
-                let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                 let doubling = stats
                     .component_value("MelvorBase:CookingAction", "DoublingChance")
                     .clamp(0.0, 1.0);
@@ -1450,7 +1451,7 @@ fn analytical_rates(
                     ctx = ctx.with_category(cat);
                 }
                 ctx.subcategory_id = recipe.subcategory.clone();
-                let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                 let flat_q =
                     stats.component_value("MelvorBase:HerbloreAction", "FlatProductQuantity");
                 let pct_q =
@@ -1512,7 +1513,8 @@ fn analytical_rates(
                     };
                     let mut ev_ctx = ctx.clone();
                     ev_ctx.astrology_event_id = Some(ev_id.clone());
-                    let ev_stats = aggregate_stats(catalog, profile, loadout, &ev_ctx);
+                    let ev_stats =
+                        crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ev_ctx);
                     let flat_c =
                         ev_stats.component_value("MelvorBase:AstrologyAction", "FlatEventChance");
                     let pct_c = ev_stats
@@ -1548,7 +1550,7 @@ fn analytical_rates(
                     .with_location(&course.location);
                 ctx.agility_course_id = Some(course.id.clone());
                 ctx.agility_path_id = Some(path.id.clone());
-                let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
                 let pct_reward_qty =
                     stats.component_value("MelvorBase:Agility", "PercentRewardQuantity");
                 let doubling = stats
@@ -1577,7 +1579,9 @@ fn analytical_rates(
                         let survive_prob = obs_survival.get(r_idx).copied().unwrap_or(1.0);
                         let mut obs_ctx = ctx.clone().with_agility_obstacle(&obs.id);
                         obs_ctx.agility_technique_id = obs.technique.clone();
-                        let obs_stats = aggregate_stats(catalog, profile, loadout, &obs_ctx);
+                        let obs_stats = crate::stats::aggregate_stats_numeric(
+                            catalog, profile, loadout, &obs_ctx,
+                        );
                         let inc_rew_c = obs_stats
                             .component_value("MelvorBase:Agility", "IncreasedObstacleRewardChance");
                         let flat_rew_c = obs_stats
@@ -1688,7 +1692,7 @@ fn combat_drop_rates(
     let eff_loadout = crate::skills::thieving::strip_zero_stock_bare_toolbelt_consumables(
         catalog, profile, loadout,
     );
-    let stats = aggregate_stats(catalog, profile, &eff_loadout, &ctx);
+    let stats = crate::stats::aggregate_stats_numeric(catalog, profile, &eff_loadout, &ctx);
     let item_double = stats
         .component_value("MelvorBase:CombatLoot", "ItemDoublingChance")
         .clamp(0.0, 1.0);
@@ -2977,6 +2981,8 @@ fn precompute_skill_activity_rates(
                         enforce_ingredient_stock: false,
                         stop_on_death: true,
                         time_weather: Some(profile.time_weather.clone()),
+                        evaluate_mastery_hints: false,
+                        collect_stat_provenance: false,
                         ..SkillSimConfig::default()
                     };
                     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
@@ -3324,7 +3330,7 @@ fn agility_course_is_oneshot_safe(
         }
         let mut obs_ctx = path_ctx.clone().with_agility_obstacle(&obs.id);
         obs_ctx.agility_technique_id = obs.technique.clone();
-        let obs_stats = aggregate_stats(catalog, profile, &eff_lo, &obs_ctx);
+        let obs_stats = crate::stats::aggregate_stats_numeric(catalog, profile, &eff_lo, &obs_ctx);
 
         let success_chance = if obs.is_trap {
             let flat_trap =
@@ -5554,7 +5560,7 @@ fn plan_mastery_with_handoff_cost_and_progress(
         };
         let mut collected: Vec<(usize, MasteryRushTaskRow, f64)> =
             Vec::with_capacity(active_tasks.len());
-        let chunk_size = if active_tasks.len() > 24 { 2 } else { 1 };
+        let chunk_size = 1;
         let chunks: Vec<_> = active_tasks
             .par_chunks(chunk_size)
             .map(score_chunk)

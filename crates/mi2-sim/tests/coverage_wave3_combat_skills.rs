@@ -4079,7 +4079,7 @@ fn combat_cache_and_effects_remaining_branches() {
         }),
         ..Default::default()
     };
-    let sess_c = CombatSessionState::new(&cc, &pc, &lc, 300, &cfg_pinned);
+    let mut sess_c = CombatSessionState::new(&cc, &pc, &lc, 300, &cfg_pinned);
     let _k = build_bracket_key(&pc, &lc, &sess_c.mask, "e1", None, false, &cfg_pinned);
 
     let can_tok = SimJobToken::new();
@@ -4090,7 +4090,7 @@ fn combat_cache_and_effects_remaining_branches() {
     };
     assert!(
         cache
-            .get_or_populate(&cc, &sess_c, "e1", None, false, &cfg_can)
+            .get_or_populate(&cc, &mut sess_c, "e1", None, false, &cfg_can)
             .is_none()
     );
 
@@ -4204,8 +4204,8 @@ fn combat_cache_and_effects_remaining_branches() {
     );
     let mut pc_pop = pc.clone();
     set_item_stock(&mut pc_pop, "arrow", 50);
-    let sess_pop1 = CombatSessionState::new(&cc, &pc_pop, &lc_pop1, 300, &def_cfg);
-    let _e_pop1 = cache.get_or_populate(&cc, &sess_pop1, "e1", None, false, &def_cfg);
+    let mut sess_pop1 = CombatSessionState::new(&cc, &pc_pop, &lc_pop1, 300, &def_cfg);
+    let _e_pop1 = cache.get_or_populate(&cc, &mut sess_pop1, "e1", None, false, &def_cfg);
 
     let mut lc_pop2 = SkillLoadout::default();
     lc_pop2.ammo = Some(ConsumableSlotConfig {
@@ -4214,8 +4214,8 @@ fn combat_cache_and_effects_remaining_branches() {
         enabled: false,
         quantity_override: None,
     });
-    let sess_pop2 = CombatSessionState::new(&cc, &pc_pop, &lc_pop2, 300, &def_cfg);
-    let _e_pop2 = cache.get_or_populate(&cc, &sess_pop2, "e1", None, false, &def_cfg);
+    let mut sess_pop2 = CombatSessionState::new(&cc, &pc_pop, &lc_pop2, 300, &def_cfg);
+    let _e_pop2 = cache.get_or_populate(&cc, &mut sess_pop2, "e1", None, false, &def_cfg);
 }
 
 // ============================================================================
@@ -5843,10 +5843,10 @@ fn combat_tick_and_skills_deep_edge_sweep() {
     // (a) food_active == false while base_loadout.food configured (L4234-4236)
     let mut l_mfood = SkillLoadout::default();
     l_mfood.food = Some(ConsumableSlotConfig::new("bread", DepletionMode::Deplete));
-    let sess_mfood = CombatSessionState::new(&c, &p, &l_mfood, 300, &cfg_pop);
+    let mut sess_mfood = CombatSessionState::new(&c, &p, &l_mfood, 300, &cfg_pop);
     assert!(
         cache
-            .get_or_populate(&c, &sess_mfood, "e_plain", None, false, &cfg_pop)
+            .get_or_populate(&c, &mut sess_mfood, "e_plain", None, false, &cfg_pop)
             .is_none()
     );
 
@@ -5860,7 +5860,7 @@ fn combat_tick_and_skills_deep_edge_sweep() {
     sess_mammo.mask.ammo_active = false;
     assert!(
         cache
-            .get_or_populate(&c, &sess_mammo, "e_plain", None, false, &cfg_pop)
+            .get_or_populate(&c, &mut sess_mammo, "e_plain", None, false, &cfg_pop)
             .is_none()
     );
 
@@ -5874,7 +5874,8 @@ fn combat_tick_and_skills_deep_edge_sweep() {
         l_mimb.magic_imbuement = Some(imb_id.into());
         let mut sess_mimb = CombatSessionState::new(&c, &p, &l_mimb, 300, &cfg_pop);
         sess_mimb.mask.imbuement_active = false;
-        let cached_opt = cache.get_or_populate(&c, &sess_mimb, "e_plain", None, false, &cfg_pop);
+        let cached_opt =
+            cache.get_or_populate(&c, &mut sess_mimb, "e_plain", None, false, &cfg_pop);
         assert!(
             cached_opt.is_none(),
             "missing/locked imbuement {imb_id} must skip bracket cache population"

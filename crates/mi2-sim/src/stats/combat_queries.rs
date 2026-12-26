@@ -74,8 +74,26 @@ impl<'a> CombatQueries<'a> {
         loadout: &'a SkillLoadout,
         ctx: &'a ModifierContext,
     ) -> Self {
+        Self::new_with_provenance(catalog, profile, loadout, ctx, false)
+    }
+
+    pub(crate) fn new_with_provenance(
+        catalog: &'a GameCatalog,
+        profile: &'a PlayerProfile,
+        loadout: &'a SkillLoadout,
+        ctx: &'a ModifierContext,
+        collect_provenance: bool,
+    ) -> Self {
         let mut selectors = CombatSelectors::default();
-        let base = aggregate_selected(catalog, profile, loadout, ctx, None, Some(&mut selectors));
+        let base = aggregate_selected(
+            catalog,
+            profile,
+            loadout,
+            ctx,
+            None,
+            Some(&mut selectors),
+            !collect_provenance,
+        );
         Self {
             catalog,
             profile,

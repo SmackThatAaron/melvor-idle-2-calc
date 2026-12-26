@@ -1876,6 +1876,7 @@ dependencies = [
  "dirs 6.0.0",
  "mi2-pck",
  "proptest",
+ "rustc-hash",
  "serde",
  "serde_json",
  "tempfile",

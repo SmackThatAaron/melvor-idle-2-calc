@@ -665,37 +665,8 @@ fn build_skill_loadout_variants(
     let mut best_unowned_by_tag: BTreeMap<&'static str, (f64, &Item, bool, String)> =
         BTreeMap::new();
 
-    for item in catalog.items.values() {
-        // Never prefer broken/damaged toolbelt variants when intact versions exist.
-        if item.id.ends_with("Damaged") || item.display_name.contains("(Damaged)") {
-            continue;
-        }
-        // Skip depleting consumables here (handled via consumable/potion planner).
-        if item
-            .capabilities
-            .toolbelt
-            .as_ref()
-            .is_some_and(|t| t.can_equip_quantity && !t.consumes_on.is_empty())
-            || item
-                .capabilities
-                .equipment
-                .as_ref()
-                .is_some_and(|e| e.can_equip_quantity && !e.consumes_on.is_empty())
-        {
-            continue;
-        }
-        let bonuses = item
-            .capabilities
-            .toolbelt
-            .as_ref()
-            .and_then(|t| t.bonuses.as_ref())
-            .or_else(|| {
-                item.capabilities
-                    .equipment
-                    .as_ref()
-                    .and_then(|e| e.bonuses.as_ref())
-            });
-        let Some(tag) = synergy_modifier_tag(bonuses) else {
+    for (item_id, tag, strength) in cached_synergy_items(catalog).iter() {
+        let Some(item) = catalog.items.get(item_id) else {
             continue;
         };
         let Some((is_toolbelt, slot_id)) =
@@ -703,10 +674,6 @@ fn build_skill_loadout_variants(
         else {
             continue;
         };
-        // Score strength of the synergy modifier on this item.
-        let strength: f64 = bonuses
-            .map(|b| b.component.iter().map(|m| m.value.abs()).sum::<f64>())
-            .unwrap_or(0.0);
         let owned = is_item_owned(base_profile, &item.id);
         let target_map = if owned {
             &mut best_owned_by_tag
@@ -716,10 +683,10 @@ fn build_skill_loadout_variants(
             continue;
         };
         if target_map
-            .get(tag)
-            .is_none_or(|(prev, ..)| strength > *prev)
+            .get(*tag)
+            .is_none_or(|(prev, ..)| *strength > *prev)
         {
-            target_map.insert(tag, (strength, item, is_toolbelt, slot_id));
+            target_map.insert(*tag, (*strength, item, is_toolbelt, slot_id));
         }
     }
 
@@ -1026,6 +993,8 @@ pub fn build_activity_matrix_for_skills(
                 progression_mode: ProgressionMode::FrozenSnapshot,
                 time_weather: Some(job.projected.time_weather.clone()),
                 max_duration_hours: 4.0,
+                evaluate_mastery_hints: false,
+                collect_stat_provenance: false,
                 ..Default::default()
             };
             let out = simulate_skill_trial(
@@ -1579,10 +1548,134 @@ fn collect_toolbelt_access_item_ids(
     }
 }
 
+fn cached_synergy_items(catalog: &GameCatalog) -> std::sync::Arc<Vec<(String, &'static str, f64)>> {
+    use std::sync::{Arc, OnceLock, RwLock, Weak};
+    type SynergyEntry = (Weak<()>, u64, Arc<Vec<(String, &'static str, f64)>>);
+    static CACHE: OnceLock<RwLock<Vec<SynergyEntry>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| RwLock::new(Vec::new()));
+    let id = catalog.identity.downgrade();
+    let fp = crate::chain::catalog_access_len_fingerprint(catalog);
+    if let Ok(guard) = lock.read()
+        && let Some((_, cached_fp, items)) = guard.iter().find(|(w, _, _)| w.ptr_eq(&id))
+        && *cached_fp == fp
+    {
+        return Arc::clone(items);
+    }
+    let mut list = Vec::new();
+    for item in catalog.items.values() {
+        if item.id.ends_with("Damaged") || item.display_name.contains("(Damaged)") {
+            continue;
+        }
+        if item
+            .capabilities
+            .toolbelt
+            .as_ref()
+            .is_some_and(|t| t.can_equip_quantity && !t.consumes_on.is_empty())
+            || item
+                .capabilities
+                .equipment
+                .as_ref()
+                .is_some_and(|e| e.can_equip_quantity && !e.consumes_on.is_empty())
+        {
+            continue;
+        }
+        let bonuses = item
+            .capabilities
+            .toolbelt
+            .as_ref()
+            .and_then(|t| t.bonuses.as_ref())
+            .or_else(|| {
+                item.capabilities
+                    .equipment
+                    .as_ref()
+                    .and_then(|e| e.bonuses.as_ref())
+            });
+        let Some(tag) = synergy_modifier_tag(bonuses) else {
+            continue;
+        };
+        let strength: f64 = bonuses
+            .map(|b| b.component.iter().map(|m| m.value.abs()).sum::<f64>())
+            .unwrap_or(0.0);
+        list.push((item.id.clone(), tag, strength));
+    }
+    let built = Arc::new(list);
+    let mut guard = match lock.write() {
+        Ok(g) => g,
+        Err(e) => {
+            lock.clear_poison();
+            e.into_inner()
+        }
+    };
+    guard.retain(|(w, _, _)| w.strong_count() > 0);
+    if let Some((_, cached_fp, items)) = guard.iter_mut().find(|(w, _, _)| w.ptr_eq(&id)) {
+        *cached_fp = fp;
+        *items = Arc::clone(&built);
+    } else {
+        guard.push((id, fp, Arc::clone(&built)));
+    }
+    built
+}
+
+fn cached_required_toolbelt_access_items(
+    catalog: &GameCatalog,
+    skill_id: Option<&str>,
+) -> std::sync::Arc<BTreeSet<String>> {
+    use rustc_hash::FxHashMap;
+    use std::sync::{Arc, OnceLock, RwLock, Weak};
+    type AccessEntry = (
+        Weak<()>,
+        u64,
+        FxHashMap<Option<String>, Arc<BTreeSet<String>>>,
+    );
+    static CACHE: OnceLock<RwLock<Vec<AccessEntry>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| RwLock::new(Vec::new()));
+    let id = catalog.identity.downgrade();
+    let fp = crate::chain::catalog_access_len_fingerprint(catalog);
+    if let Ok(guard) = lock.read()
+        && let Some((_, cached_fp, map)) = guard.iter().find(|(w, _, _)| w.ptr_eq(&id))
+        && *cached_fp == fp
+        && let Some(found) = match skill_id {
+            Some(s) => map.get(&Some(s.to_owned())),
+            None => map.get(&None),
+        }
+    {
+        return Arc::clone(found);
+    }
+    let built = Arc::new(compute_required_toolbelt_access_items(catalog, skill_id));
+    let mut guard = match lock.write() {
+        Ok(g) => g,
+        Err(e) => {
+            lock.clear_poison();
+            e.into_inner()
+        }
+    };
+    guard.retain(|(w, _, _)| w.strong_count() > 0);
+    let key = skill_id.map(str::to_owned);
+    if let Some((_, cached_fp, map)) = guard.iter_mut().find(|(w, _, _)| w.ptr_eq(&id)) {
+        if *cached_fp != fp {
+            map.clear();
+            *cached_fp = fp;
+        }
+        map.insert(key, Arc::clone(&built));
+    } else {
+        let mut map = FxHashMap::default();
+        map.insert(key, Arc::clone(&built));
+        guard.push((id, fp, map));
+    }
+    built
+}
+
 /// Collect all item IDs required by any `RequirementKind::ToolbeltItemEquipped` gate in `catalog`
 /// (optionally scoped to `skill_id`), so `strip_consumable_toolbelt_items` never strips required
 /// access consumables (e.g. Lockpicks, Keys, Torches, Slayer/Combat access items).
 pub(crate) fn required_toolbelt_access_items(
+    catalog: &GameCatalog,
+    skill_id: Option<&str>,
+) -> BTreeSet<String> {
+    (*cached_required_toolbelt_access_items(catalog, skill_id)).clone()
+}
+
+fn compute_required_toolbelt_access_items(
     catalog: &GameCatalog,
     skill_id: Option<&str>,
 ) -> BTreeSet<String> {
@@ -1931,7 +2024,7 @@ pub(crate) fn strip_consumable_toolbelt_items_for_skill(
     skill_id: Option<&str>,
     lo: &mut SkillLoadout,
 ) {
-    let protected = required_toolbelt_access_items(catalog, skill_id);
+    let protected = cached_required_toolbelt_access_items(catalog, skill_id);
     strip_consumable_toolbelt_items_preserving(catalog, &protected, lo);
 }
 
@@ -2934,6 +3027,7 @@ fn probe_combat_columns(
                 max_duration_hours: 0.5,
                 time_weather: Some(projected.time_weather.clone()),
                 populate_bracket_cache: false,
+                collect_stat_provenance: false,
                 ..CombatSimConfig::default()
             };
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(MATRIX_SEED);

@@ -79,8 +79,14 @@ impl CycleState {
         steps: &[ScheduleStepCandidate],
         preview_locked: bool,
     ) -> Self {
-        let mut inventory = profile.owned_pool.bank_quantities.clone();
-        inventory.extend(profile.owned_pool.consumable_quantities.clone());
+        let mut inventory = (*profile.owned_pool.bank_quantities).clone();
+        inventory.extend(
+            profile
+                .owned_pool
+                .consumable_quantities
+                .iter()
+                .map(|(k, &v)| (k.clone(), v)),
+        );
         let mut profile = profile.clone();
         for step in steps {
             for kit in fight::enemy_kits(catalog, &profile, &step.target, preview_locked) {
@@ -102,8 +108,9 @@ impl CycleState {
 
     pub fn sync_balances(&mut self) {
         let pool = &mut self.profile.owned_pool;
-        pool.bank_quantities.clone_from(&self.inventory);
-        pool.consumable_quantities.clone_from(&self.inventory);
+        let shared = mi2_data::profile::Shared::new(self.inventory.clone());
+        pool.bank_quantities = shared.clone();
+        pool.consumable_quantities = shared;
     }
 
     pub fn available_currency(&self, id: &str) -> u64 {

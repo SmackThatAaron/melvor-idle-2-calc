@@ -401,10 +401,10 @@ pub fn is_known_global_stat_group(stat_group: &str) -> bool {
 }
 
 pub fn is_known_component_stat(stats_type: &str, name: &str) -> bool {
-    use std::collections::HashSet;
+    use rustc_hash::FxHashSet;
     use std::sync::LazyLock;
 
-    static KNOWN: LazyLock<HashSet<(&str, &str)>> =
+    static KNOWN: LazyLock<FxHashSet<(&str, &str)>> =
         LazyLock::new(|| KNOWN_COMPONENT_STATS.iter().copied().collect());
     KNOWN.contains(&(stats_type, name))
 }

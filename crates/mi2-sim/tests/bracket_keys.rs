@@ -106,11 +106,11 @@ fn bracket_keys_follow_cross_skill_spell_gates() {
     };
     let cfg = CombatSimConfig::default();
     let fetch = |cache: &MicroBracketCache, profile: &PlayerProfile| {
-        let session = CombatSessionState::new(&catalog, profile, &kit, 800, &cfg);
+        let mut session = CombatSessionState::new(&catalog, profile, &kit, 800, &cfg);
         cache
             .get_or_populate(
                 &catalog,
-                &session,
+                &mut session,
                 "MelvorBase:SafeBruiser",
                 None,
                 false,

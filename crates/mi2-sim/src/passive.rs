@@ -1154,8 +1154,24 @@ struct FirstHarvest<'a> {
     scheduled: bool,
 }
 
+#[derive(Clone, Copy)]
+enum StockLookup<'a, 'b> {
+    Map(&'a BTreeMap<String, u64>),
+    Stock(&'a PassiveStock<'b>),
+}
+
+impl StockLookup<'_, '_> {
+    #[inline]
+    fn get(&self, id: &str) -> u64 {
+        match self {
+            Self::Map(m) => m.get(id).copied().unwrap_or(0),
+            Self::Stock(s) => s.get(id),
+        }
+    }
+}
+
 /// Remaining items and currencies for compost and automatic harvests.
-type HarvestBalances<'a> = (&'a BTreeMap<String, u64>, &'a BTreeMap<String, u64>);
+type HarvestBalances<'a, 'b> = (StockLookup<'a, 'b>, &'a BTreeMap<String, u64>);
 
 // Forecast one collection per plot. Reserve paid automation in event order,
 // including the candidate, without spending real stock or rolling preservation.
@@ -1164,7 +1180,7 @@ fn covered_before_planting<'a>(
     candidate: FirstHarvest<'a>,
     schedule: &AfkSchedule,
     lag: f64,
-    balances: Option<HarvestBalances<'_>>,
+    balances: Option<HarvestBalances<'_, '_>>,
     target: u64,
 ) -> bool {
     let mut events: Vec<_> = pending.chain([candidate]).enumerate().collect();
@@ -1183,9 +1199,7 @@ fn covered_before_planting<'a>(
                 return true;
             }
             for (id, _) in &stats.auto_item_costs {
-                items
-                    .entry(id.clone())
-                    .or_insert_with(|| stock.get(id).copied().unwrap_or(0));
+                items.entry(id.clone()).or_insert_with(|| stock.get(id));
             }
             for (id, _) in &stats.auto_currency_costs {
                 let key = currency_balance_key(funds, id);
@@ -1195,7 +1209,7 @@ fn covered_before_planting<'a>(
             }
             try_pay_bundle(
                 false,
-                &mut items,
+                &mut PassiveStock::Owned(&mut items),
                 &mut currencies,
                 &stats.auto_item_costs,
                 &stats.auto_currency_costs,
@@ -2820,7 +2834,7 @@ fn partition_slots(
                         candidate,
                         schedule,
                         profile.farming.manual_checkin_lag_hours,
-                        balances.as_ref().map(|(s, f)| (s, f)),
+                        balances.as_ref().map(|(s, f)| (StockLookup::Map(s), f)),
                         demand.target_quantity,
                     ) {
                         first_harvests.pop();
@@ -3349,18 +3363,98 @@ fn record_xp(outcome: &mut PassiveTrialOutcome, skill_id: &str, amount: f64) {
     }
 }
 
+enum PassiveStock<'a> {
+    Owned(&'a mut BTreeMap<String, u64>),
+    Overlay {
+        pool: &'a mi2_data::profile::OwnedPool,
+        overrides: BTreeMap<String, u64>,
+    },
+}
+
+impl PassiveStock<'_> {
+    #[inline]
+    fn get(&self, id: &str) -> u64 {
+        match self {
+            Self::Owned(map) => map.get(id).copied().unwrap_or(0),
+            Self::Overlay { pool, overrides } => overrides
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| pool.consumable_quantity(id)),
+        }
+    }
+
+    #[inline]
+    fn debit(&mut self, id: &str, qty: u64) {
+        if qty == 0 {
+            return;
+        }
+        match self {
+            Self::Owned(map) => {
+                if let Some(v) = map.get_mut(id) {
+                    *v = v.saturating_sub(qty);
+                }
+            }
+            Self::Overlay { pool, overrides } => {
+                if let Some(v) = overrides.get_mut(id) {
+                    *v = v.saturating_sub(qty);
+                } else {
+                    let cur = pool.consumable_quantity(id);
+                    overrides.insert(id.to_owned(), cur.saturating_sub(qty));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn credit(&mut self, id: String, qty: u64) {
+        if qty == 0 {
+            return;
+        }
+        match self {
+            Self::Owned(map) => {
+                *map.entry(id).or_insert(0) += qty;
+            }
+            Self::Overlay { pool, overrides } => {
+                if let Some(v) = overrides.get_mut(&id) {
+                    *v = v.saturating_add(qty);
+                } else {
+                    let cur = pool.consumable_quantity(&id);
+                    overrides.insert(id, cur.saturating_add(qty));
+                }
+            }
+        }
+    }
+}
+
+fn can_afford_stock(
+    assume_infinite: bool,
+    stock: &PassiveStock<'_>,
+    items: &[(String, u64)],
+) -> bool {
+    assume_infinite
+        || items.iter().enumerate().all(|(idx, (id, qty))| {
+            let total = items[..idx]
+                .iter()
+                .filter(|(previous, _)| previous == id)
+                .fold(*qty, |total, (_, amount)| total.saturating_add(*amount));
+            stock.get(id) >= total
+        })
+}
+
 fn try_consume_from_stock(
     assume_infinite: bool,
-    stock: &mut BTreeMap<String, u64>,
+    stock: &mut PassiveStock<'_>,
     items: &[(String, u64)],
 ) -> bool {
     if assume_infinite {
         return true;
     }
-    if !can_afford_items(false, stock, items) {
+    if !can_afford_stock(false, stock, items) {
         return false;
     }
-    debit_affordable(stock, items);
+    for (id, qty) in items {
+        stock.debit(id, *qty);
+    }
     true
 }
 
@@ -3376,7 +3470,7 @@ fn debit_affordable(stock: &mut BTreeMap<String, u64>, costs: &[(String, u64)]) 
 // for one currency must be affordable together, just like repeated ingredients.
 fn try_pay_bundle(
     infinite: bool,
-    stock: &mut BTreeMap<String, u64>,
+    stock: &mut PassiveStock<'_>,
     funds: &mut BTreeMap<String, u64>,
     items: &[(String, u64)],
     currencies: &[(String, u64)],
@@ -3414,8 +3508,10 @@ pub fn simulate_passive_trial_at(
     rng: &mut Xoshiro256PlusPlus,
     elapsed_hours: f64,
 ) -> PassiveTrialOutcome {
-    let mut stock = profile.owned_pool.bank_quantities.clone();
-    stock.extend(profile.owned_pool.consumable_quantities.clone());
+    let mut stock = PassiveStock::Overlay {
+        pool: &profile.owned_pool,
+        overrides: BTreeMap::new(),
+    };
     let stop = PassiveStop {
         token: None,
         banked_extras: false,
@@ -3451,8 +3547,10 @@ pub(crate) fn simulate_passive_order_at(
     elapsed_hours: f64,
     demand_starts: Option<&BTreeMap<String, f64>>,
 ) -> PassiveTrialOutcome {
-    let mut stock = profile.owned_pool.bank_quantities.clone();
-    stock.extend(profile.owned_pool.consumable_quantities.clone());
+    let mut stock = PassiveStock::Overlay {
+        pool: &profile.owned_pool,
+        overrides: BTreeMap::new(),
+    };
     let stop = PassiveStop {
         token,
         banked_extras,
@@ -3595,8 +3693,10 @@ pub(crate) fn simulate_passive_goal_at(
     goal: Option<PassiveGoal<'_>>,
     elapsed_hours: f64,
 ) -> Option<PassiveTrialOutcome> {
-    let mut stock = profile.owned_pool.bank_quantities.clone();
-    stock.extend(profile.owned_pool.consumable_quantities.clone());
+    let mut stock = PassiveStock::Overlay {
+        pool: &profile.owned_pool,
+        overrides: BTreeMap::new(),
+    };
     let stop = PassiveStop {
         token: Some(token),
         goal,
@@ -3637,12 +3737,13 @@ pub(crate) fn simulate_passive_trial_until(
     stock: &mut BTreeMap<String, u64>,
     timeline: &mut PassiveScheduleTimeline,
 ) -> PassiveTrialOutcome {
+    let mut stock_view = PassiveStock::Owned(stock);
     simulate_passive_trial_inner(
         catalog,
         profile,
         plan,
         rng,
-        stock,
+        &mut stock_view,
         Some(timeline),
         Default::default(),
         0.0,
@@ -3656,7 +3757,7 @@ fn simulate_passive_trial_inner(
     profile: &PlayerProfile,
     plan: &SlotPartitionPlan,
     rng: &mut Xoshiro256PlusPlus,
-    stock: &mut BTreeMap<String, u64>,
+    stock: &mut PassiveStock<'_>,
     mut timeline: Option<&mut PassiveScheduleTimeline>,
     stop: PassiveStop<'_>,
     start_offset: f64,
@@ -4024,14 +4125,14 @@ fn prepare_passive_loadout_consumables(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     loadout: &mut SkillLoadout,
-    stock_override: Option<&BTreeMap<String, u64>>,
+    stock_override: Option<&PassiveStock<'_>>,
     check_slot_unlocks: bool,
 ) -> Vec<PassiveConsumableEntry> {
     let stock_of = |item_id: &str, qty_override: Option<u64>| -> u64 {
         qty_override.unwrap_or_else(|| {
             stock_override.map_or_else(
                 || profile.owned_pool.consumable_quantity(item_id),
-                |map| map.get(item_id).copied().unwrap_or(0),
+                |map| map.get(item_id),
             )
         })
     };
@@ -4227,7 +4328,7 @@ fn strip_zero_stock_passive_consumables(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     loadout: &mut SkillLoadout,
-    stock_override: Option<&BTreeMap<String, u64>>,
+    stock_override: Option<&PassiveStock<'_>>,
 ) {
     let _ = prepare_passive_loadout_consumables(catalog, profile, loadout, stock_override, false);
 }
@@ -4260,7 +4361,7 @@ fn get_or_create_shared_tracker<'a>(
     skill_id: &str,
     displaced_farming_plots: &BTreeSet<String>,
     displaced_ranching_lands: &BTreeSet<String>,
-    shared_consumable_stocks: &BTreeMap<String, u64>,
+    shared_consumable_stocks: &PassiveStock<'_>,
 ) -> &'a mut PassiveConsumableTracker {
     if let Some(pos) = shared_trackers
         .iter()
@@ -4297,7 +4398,7 @@ impl PassiveConsumableTracker {
         skill_id: &str,
         displaced_farming_plots: &BTreeSet<String>,
         displaced_ranching_lands: &BTreeSet<String>,
-        shared_consumable_stocks: &BTreeMap<String, u64>,
+        shared_consumable_stocks: &PassiveStock<'_>,
     ) -> Self {
         let mut working_loadout = base_loadout.clone();
         let entries = prepare_passive_loadout_consumables(
@@ -4328,15 +4429,12 @@ impl PassiveConsumableTracker {
         profile: &PlayerProfile,
         displaced_farming_plots: &BTreeSet<String>,
         displaced_ranching_lands: &BTreeSet<String>,
-        shared_consumable_stocks: &BTreeMap<String, u64>,
+        shared_consumable_stocks: &PassiveStock<'_>,
     ) {
         let mut newly_depleted: BTreeSet<String> = BTreeSet::new();
         for entry in &mut self.entries {
             if entry.depletion_mode == DepletionMode::Deplete && !entry.has_qty_override {
-                let avail = shared_consumable_stocks
-                    .get(&entry.item_id)
-                    .copied()
-                    .unwrap_or(0);
+                let avail = shared_consumable_stocks.get(&entry.item_id);
                 let cur = entry.remaining.unwrap_or(0).min(avail);
                 entry.remaining = Some(cur);
                 if cur == 0 {
@@ -4413,7 +4511,7 @@ impl PassiveConsumableTracker {
         animal_id: Option<&str>,
         item_id: Option<&str>,
         quantity: Option<f64>,
-        shared_consumable_stocks: &mut BTreeMap<String, u64>,
+        shared_consumable_stocks: &mut PassiveStock<'_>,
         outcome: &mut PassiveTrialOutcome,
         rng: &mut Xoshiro256PlusPlus,
     ) -> bool {
@@ -4423,10 +4521,7 @@ impl PassiveConsumableTracker {
         let mut newly_depleted: BTreeSet<String> = BTreeSet::new();
         for entry in &mut self.entries {
             if entry.depletion_mode == DepletionMode::Deplete && !entry.has_qty_override {
-                let available = shared_consumable_stocks
-                    .get(&entry.item_id)
-                    .copied()
-                    .unwrap_or(0);
+                let available = shared_consumable_stocks.get(&entry.item_id);
                 entry.remaining = Some(entry.remaining.unwrap_or(0).min(available));
             }
             if entry.remaining == Some(0) {
@@ -4505,10 +4600,8 @@ impl PassiveConsumableTracker {
                     && let Some(rem) = entry.remaining.as_mut()
                 {
                     *rem = rem.saturating_sub(1);
-                    if !entry.has_qty_override
-                        && let Some(shared) = shared_consumable_stocks.get_mut(&entry.item_id)
-                    {
-                        *shared = shared.saturating_sub(1);
+                    if !entry.has_qty_override {
+                        shared_consumable_stocks.debit(&entry.item_id, 1);
                     }
                     if *rem == 0 {
                         newly_depleted.insert(entry.item_id.clone());
@@ -4592,7 +4685,7 @@ fn simulate_farming_allocation(
     run_until: f64,
     imported_at: Option<f64>,
     pending: &mut Option<FarmingProgress>,
-    stock: &mut BTreeMap<String, u64>,
+    stock: &mut PassiveStock<'_>,
     funds: &mut BTreeMap<String, u64>,
     consumables: &mut PassiveConsumableTracker,
     outcome: &mut PassiveTrialOutcome,
@@ -4753,7 +4846,7 @@ fn simulate_farming_allocation(
          start: f64,
          produced: u64,
          tracker: &PassiveConsumableTracker,
-         stock: &BTreeMap<String, u64>,
+         stock: &PassiveStock<'_>,
          funds: &BTreeMap<String, u64>| {
             if target_qty == 0
                 || demand.duration_hours_cap.is_some()
@@ -4809,7 +4902,7 @@ fn simulate_farming_allocation(
                 candidate,
                 &plan.schedule,
                 lag,
-                (!unlimited_extras).then_some((stock, funds)),
+                (!unlimited_extras).then_some((StockLookup::Stock(stock), funds)),
                 target_qty.saturating_sub(produced),
             )
         };
@@ -5301,7 +5394,7 @@ fn simulate_farming_allocation(
                 plots[p_idx].is_regrowing = false;
                 plots[p_idx].unwatered_fallback = None;
                 let can_auto_plant_now = plots[p_idx].detail.auto_plant
-                    && can_afford_items(
+                    && can_afford_stock(
                         unlimited_extras,
                         stock,
                         &plots[p_idx].replant_no_compost_stats.auto_item_costs,
@@ -5542,7 +5635,7 @@ fn simulate_farming_allocation(
 fn try_pay_farming_automation_costs(
     stats: &ComputedFarmingStats,
     assume_infinite: bool,
-    stock: &mut BTreeMap<String, u64>,
+    stock: &mut PassiveStock<'_>,
     funds: &mut BTreeMap<String, u64>,
     outcome: &mut PassiveTrialOutcome,
 ) -> bool {
@@ -5572,7 +5665,7 @@ fn can_apply_compost(
     auto_compost: bool,
     assume_infinite_inputs: bool,
     unlimited_extras: bool,
-    stock: &BTreeMap<String, u64>,
+    stock: &PassiveStock<'_>,
     funds: &BTreeMap<String, u64>,
 ) -> bool {
     // Per DLL `ActiveFarmingPlot.PerformStateChangeAutomation()`:
@@ -5599,7 +5692,7 @@ fn can_apply_compost(
         if auto_compost {
             currencies.extend(stats_without_compost.auto_currency_costs.iter().cloned());
         }
-        can_afford_items(false, stock, &costs) && can_afford_items(false, funds, &currencies)
+        can_afford_stock(false, stock, &costs) && can_afford_items(false, funds, &currencies)
     })
 }
 
@@ -5612,7 +5705,7 @@ fn apply_farming_plant_costs(
     is_auto_replant: bool,
     assume_infinite_inputs: bool,
     unlimited_extras: bool,
-    stock: &mut BTreeMap<String, u64>,
+    stock: &mut PassiveStock<'_>,
     funds: &mut BTreeMap<String, u64>,
     outcome: &mut PassiveTrialOutcome,
     rng: &mut Xoshiro256PlusPlus,
@@ -5693,7 +5786,7 @@ fn apply_farming_plant_costs(
                 add_u64(funds, currency_balance_key(funds, id), *qty);
             }
             for (id, qty) in &effective_stats.item_costs {
-                add_u64(stock, id, *qty);
+                stock.credit(id.clone(), *qty);
             }
         }
         return (false, compost_applied, true);
@@ -5706,7 +5799,7 @@ fn apply_farming_plant_costs(
                 add_u64(funds, currency_balance_key(funds, id), *qty);
             }
             for (item_id, qty) in &effective_stats.item_costs {
-                add_u64(stock, item_id, *qty);
+                stock.credit(item_id.clone(), *qty);
             }
         }
     } else {
@@ -5743,7 +5836,7 @@ fn simulate_grain_mill_allocation(
     start_hours: f64,
     run_until: f64,
     pending: &mut Option<MillProgress>,
-    bank_stock: &mut BTreeMap<String, u64>,
+    bank_stock: &mut PassiveStock<'_>,
     funds: &mut BTreeMap<String, u64>,
     outcome: &mut PassiveTrialOutcome,
     mut timeline: Option<&mut PassiveScheduleTimeline>,
@@ -5798,7 +5891,7 @@ fn simulate_grain_mill_allocation(
     // Mill internal hopper (`GrainMillInventory`) filled up to `gm.max_stack` at initial check-in
 
     let refill_hopper = |hopper: &mut BTreeMap<String, u64>,
-                         bank: &mut BTreeMap<String, u64>,
+                         bank: &mut PassiveStock<'_>,
                          assume_inf: bool|
      -> bool {
         let mut deposited_any = false;
@@ -5811,11 +5904,9 @@ fn simulate_grain_mill_allocation(
             let deposit = if assume_inf {
                 space
             } else {
-                let avail = bank.get(item_id).copied().unwrap_or(0);
+                let avail = bank.get(item_id);
                 let take = avail.min(space);
-                if let Some(v) = bank.get_mut(item_id) {
-                    *v -= take;
-                }
+                bank.debit(item_id, take);
                 take
             };
             if deposit > 0 {
@@ -5878,7 +5969,7 @@ fn simulate_grain_mill_allocation(
             let can_refill_afford = demand.assume_infinite_inputs
                 || gm.item_costs.iter().all(|(id, q)| {
                     let cur = hopper.get(id).copied().unwrap_or(0);
-                    let bank_avail = bank_stock.get(id).copied().unwrap_or(0);
+                    let bank_avail = bank_stock.get(id);
                     let deposit = bank_avail.min(gm.max_stack.saturating_sub(cur));
                     cur.saturating_add(deposit) >= *q
                 });
@@ -6109,7 +6200,7 @@ fn simulate_grain_mill_allocation(
     if !demand.assume_infinite_inputs {
         for (item_id, leftover) in hopper {
             if leftover > 0 {
-                *bank_stock.entry(item_id).or_insert(0) += leftover;
+                bank_stock.credit(item_id, leftover);
             }
         }
     }
@@ -6334,7 +6425,7 @@ fn repair_currencies(enc: &EnclosureSimState) -> Vec<(String, u64)> {
 fn try_repair_enclosure(
     enc: &mut EnclosureSimState,
     assume_infinite: bool,
-    stock: &mut BTreeMap<String, u64>,
+    stock: &mut PassiveStock<'_>,
     funds: &mut BTreeMap<String, u64>,
     outcome: &mut PassiveTrialOutcome,
 ) -> bool {
@@ -6414,7 +6505,7 @@ fn simulate_ranching_allocation(
     run_until: f64,
     allow_imported: bool,
     pending: &mut Option<RanchProgress>,
-    stock: &mut BTreeMap<String, u64>,
+    stock: &mut PassiveStock<'_>,
     funds: &mut BTreeMap<String, u64>,
     consumables: &mut PassiveConsumableTracker,
     outcome: &mut PassiveTrialOutcome,
@@ -6432,7 +6523,7 @@ fn simulate_ranching_allocation(
     let demand = &alloc.demand;
     // ActiveRanchingAnimal.ConsumeTreats attempts each enabled treat at
     // purchase and on the shared cooldown. A missing item loses its bonus.
-    let consume_treats = |stock: &mut BTreeMap<String, u64>, outcome: &mut PassiveTrialOutcome| {
+    let consume_treats = |stock: &mut PassiveStock<'_>, outcome: &mut PassiveTrialOutcome| {
         let mut active = BTreeSet::new();
         if demand.use_treats {
             for treat in &animal.treats {
@@ -6583,7 +6674,7 @@ fn simulate_ranching_allocation(
                         enclosure_stats: &ComputedRanchingVariantStats,
                         base_stats: &ComputedRanchingVariantStats,
                         pet_immediately: bool,
-                        stock: &mut BTreeMap<String, u64>,
+                        stock: &mut PassiveStock<'_>,
                         funds: &mut BTreeMap<String, u64>,
                         consumables: &mut PassiveConsumableTracker,
                         outcome: &mut PassiveTrialOutcome,
@@ -7792,14 +7883,14 @@ fn simulate_ranching_allocation(
                             )
                         })
                         .collect();
-                    can_afford_items(false, stock, &repair_items)
+                    can_afford_stock(false, stock, &repair_items)
                         && can_afford_items(false, funds, &repair_currencies(enc))
                 };
                 if !can_repair {
                     return false;
                 }
                 let can_rebuy =
-                    can_afford_items(false, stock, &enc.enclosure_stats.purchase_item_costs)
+                    can_afford_stock(false, stock, &enc.enclosure_stats.purchase_item_costs)
                         && can_afford_items(
                             false,
                             funds,
@@ -7811,7 +7902,7 @@ fn simulate_ranching_allocation(
                 enc.animals.iter().any(|a| a.hunger > 0.0)
                     || enc.animals.iter().any(|a| {
                         let vstats = &enc.variant_stats[variant_index(a.variant_id.as_deref())];
-                        can_afford_items(false, stock, &vstats.eats_costs)
+                        can_afford_stock(false, stock, &vstats.eats_costs)
                     })
             });
             if !any_possible_future_output {

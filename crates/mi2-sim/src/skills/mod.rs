@@ -225,6 +225,14 @@ pub struct SkillSimConfig {
     /// Bypass equipment/toolbelt/rare-species unlock checks during stat aggregation.
     #[serde(default)]
     pub ignore_unlock_requirements: bool,
+    /// Evaluate `mastery_guild_hints` and `mastery_increments` in `SimRuntime::finish`.
+    /// Does not affect `StopCondition::MasteryTasks`.
+    #[serde(default = "default_true")]
+    pub evaluate_mastery_hints: bool,
+    /// Collect full `ModifierContribution` provenance and `unmodeled_modifiers`.
+    /// Internal simulations, optimizers, and planners disable this for numeric-only speed.
+    #[serde(default = "default_true")]
+    pub collect_stat_provenance: bool,
 }
 
 impl Default for SkillSimConfig {
@@ -239,6 +247,8 @@ impl Default for SkillSimConfig {
             time_weather: None,
             skill_level_cap: DEFAULT_SKILL_LEVEL_CAP,
             ignore_unlock_requirements: false,
+            evaluate_mastery_hints: true,
+            collect_stat_provenance: true,
         }
     }
 }
@@ -560,14 +570,16 @@ pub(crate) fn next_double_range(rng: &mut Xoshiro256PlusPlus, min: f64, max: f64
 }
 
 /// Inclusive probability roll matching `RollChance(double chance)` (`<=` inclusive).
-#[inline]
+#[inline(always)]
 pub(crate) fn roll_chance(rng: &mut Xoshiro256PlusPlus, chance: f64) -> bool {
-    if !chance.is_finite() || chance <= 0.0 {
-        false
-    } else if chance >= 1.0 {
-        true
+    if chance > 0.0 {
+        if chance < 1.0 {
+            next_double(rng) <= chance
+        } else {
+            chance.is_finite()
+        }
     } else {
-        next_double(rng) <= chance
+        false
     }
 }
 
@@ -747,6 +759,7 @@ pub(crate) struct SimRuntime<'a> {
     stop_target_item: Option<String>,
     stop_target_produced: u64,
     stop_target_xp: Option<(String, f64, f64, StopReason)>, // (skill_id, start_xp, target_xp, reason)
+    advance_calls: u64,
     pub stop_reason: Option<StopReason>,
 }
 
@@ -1104,6 +1117,7 @@ impl<'a> SimRuntime<'a> {
             stop_target_item,
             stop_target_produced: 0,
             stop_target_xp,
+            advance_calls: 0,
             stop_reason: None,
         }
     }
@@ -1209,6 +1223,49 @@ impl<'a> SimRuntime<'a> {
         self.record_cost_peaks(item_costs, currency_costs);
     }
 
+    pub(super) fn flush_cost_buffer(
+        &mut self,
+        item_costs: &[(String, u64)],
+        currency_costs: &[(String, u64)],
+        paid: u64,
+        preserved: u64,
+        peak_at_paid: Option<u64>,
+    ) {
+        if preserved > 0 {
+            for (id, qty) in item_costs {
+                accumulate(&mut self.preserved_items, id, qty.saturating_mul(preserved));
+            }
+        }
+        if let Some(p) = peak_at_paid {
+            for (costs, spent) in [
+                (item_costs, &self.ingredients_consumed),
+                (currency_costs, &self.currency_spent),
+            ] {
+                for (id, qty) in costs {
+                    let needed = spent
+                        .get(id)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(qty.saturating_mul(p))
+                        .saturating_add(*qty);
+                    if let Some(peak) = self.preserved_cost_peaks.get_mut(id) {
+                        *peak = (*peak).max(needed);
+                    } else {
+                        self.preserved_cost_peaks.insert(id.clone(), needed);
+                    }
+                }
+            }
+        }
+        if paid > 0 {
+            for (id, qty) in item_costs {
+                self.record_ingredient(id, qty.saturating_mul(paid));
+            }
+            for (cid, qty) in currency_costs {
+                self.record_currency_spent(cid, qty.saturating_mul(paid));
+            }
+        }
+    }
+
     pub fn record_cost_peaks(
         &mut self,
         item_costs: &[(String, u64)],
@@ -1255,15 +1312,17 @@ impl<'a> SimRuntime<'a> {
     ) {
         if qty > 0 {
             accumulate(&mut self.currency_gained, currency_id, qty);
-            self.emit_trigger(
-                &TriggerEvent {
-                    kind: "MelvorBase:ActionGainCurrency",
-                    currency_id: Some(currency_id),
-                    quantity: Some(qty as i64),
-                    ..Default::default()
-                },
-                rng,
-            );
+            if self.has_triggers() {
+                self.emit_trigger(
+                    &TriggerEvent {
+                        kind: "MelvorBase:ActionGainCurrency",
+                        currency_id: Some(currency_id),
+                        quantity: Some(qty as i64),
+                        ..Default::default()
+                    },
+                    rng,
+                );
+            }
         }
     }
 
@@ -1292,12 +1351,21 @@ impl<'a> SimRuntime<'a> {
 
     /// Aggregates stats against the current working profile & loadout.
     pub fn aggregate(&self, ctx: &ModifierContext) -> AggregatedStats {
-        aggregate_stats(
-            self.catalog,
-            &self.working_profile,
-            &self.working_loadout,
-            ctx,
-        )
+        if self.cfg.collect_stat_provenance {
+            aggregate_stats(
+                self.catalog,
+                &self.working_profile,
+                &self.working_loadout,
+                ctx,
+            )
+        } else {
+            crate::stats::aggregate_stats_numeric(
+                self.catalog,
+                &self.working_profile,
+                &self.working_loadout,
+                ctx,
+            )
+        }
     }
 
     /// Numeric, scoped lookups never replace the full action breakdown.
@@ -1322,16 +1390,37 @@ impl<'a> SimRuntime<'a> {
     /// Advances simulation time by `step_ticks`, respecting `DurationHours` and `max_duration_hours`.
     /// Returns `false` if advancing would cross the duration cap (setting `stop_reason` and clamping
     /// `elapsed_ticks` to the cap so an incomplete action does not finish past the boundary).
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn advance_rare_event_timer_slow(&mut self, step: u64) {
+        // `RareEventsComponent.Tick()`: fires `TimedEventTimerFired` every 60,000 ms (3,600 ticks)
+        // while `TrackedAction.IsStarted`, decrementing `ActiveRareBonusesEvent.ChargesLeft`.
+        self.rare_event_timer_ticks = self.rare_event_timer_ticks.saturating_add(step);
+        let fires = self.rare_event_timer_ticks / RARE_EVENT_TIMER_TICKS;
+        if fires > 0 {
+            self.rare_event_timer_ticks %= RARE_EVENT_TIMER_TICKS;
+            let mut depleted = false;
+            if let Some(active) = self.active_rare_bonus_event.as_mut() {
+                active.charges_left = (active.charges_left - fires as i64).max(0);
+                if active.charges_left == 0 {
+                    depleted = true;
+                }
+            }
+            if depleted {
+                self.active_rare_bonus_event = None;
+                self.mark_stats_dirty();
+            }
+        }
+    }
+
+    #[inline(always)]
     pub fn advance_ticks(&mut self, step_ticks: u64) -> bool {
-        if self
-            .cfg
-            .cancel_token
-            .as_ref()
-            .is_some_and(|t| t.is_cancelled())
-        {
-            self.stop_reason = Some(StopReason::Cancelled);
-            return false;
+        if let Some(t) = self.cfg.cancel_token.as_ref() {
+            if (self.advance_calls & 63) == 0 && t.is_cancelled_relaxed() {
+                self.stop_reason = Some(StopReason::Cancelled);
+                return false;
+            }
+            self.advance_calls = self.advance_calls.wrapping_add(1);
         }
         let requested = step_ticks.max(1);
         let step = requested.min(
@@ -1339,25 +1428,8 @@ impl<'a> SimRuntime<'a> {
                 .saturating_sub(self.elapsed_ticks),
         );
         self.elapsed_ticks += step;
-        // `RareEventsComponent.Tick()`: fires `TimedEventTimerFired` every 60,000 ms (3,600 ticks)
-        // while `TrackedAction.IsStarted`, decrementing `ActiveRareBonusesEvent.ChargesLeft`.
         if self.active_rare_bonus_event.is_some() {
-            self.rare_event_timer_ticks = self.rare_event_timer_ticks.saturating_add(step);
-            let fires = self.rare_event_timer_ticks / RARE_EVENT_TIMER_TICKS;
-            if fires > 0 {
-                self.rare_event_timer_ticks %= RARE_EVENT_TIMER_TICKS;
-                let mut depleted = false;
-                if let Some(active) = self.active_rare_bonus_event.as_mut() {
-                    active.charges_left = (active.charges_left - fires as i64).max(0);
-                    if active.charges_left == 0 {
-                        depleted = true;
-                    }
-                }
-                if depleted {
-                    self.active_rare_bonus_event = None;
-                    self.mark_stats_dirty();
-                }
-            }
+            self.advance_rare_event_timer_slow(step);
         }
         if step < requested {
             self.stop_reason = Some(self.effective_limit_reason);
@@ -1368,7 +1440,7 @@ impl<'a> SimRuntime<'a> {
 
     /// Checks non-time stop conditions (`Actions`, `TargetItemQty`, `TargetSkillXp`, `TargetLevel`,
     /// or zero-duration `DurationHours`). Returns `true` if the trial should stop.
-    #[inline]
+    #[inline(always)]
     pub fn should_stop_now(&mut self) -> bool {
         if self.stop_reason.is_some() {
             return true;
@@ -1383,6 +1455,29 @@ impl<'a> SimRuntime<'a> {
                 }
                 false
             }
+            StopCondition::Actions(target) => {
+                if self.actions_completed >= *target {
+                    self.stop_reason = Some(StopReason::ActionsReached);
+                    return true;
+                }
+                false
+            }
+            StopCondition::TargetItemQty { quantity, .. } => {
+                if self.stop_target_produced >= *quantity {
+                    self.stop_reason = Some(StopReason::TargetItemReached);
+                    return true;
+                }
+                false
+            }
+            StopCondition::UntilRequiredDepleted => false,
+            _ => self.should_stop_now_slow(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn should_stop_now_slow(&mut self) -> bool {
+        match &self.cfg.stop_condition {
             StopCondition::HuntingJournalLevel(_)
             | StopCondition::HuntingSpecies { .. }
             | StopCondition::AstrologyKnowledge(_)
@@ -1526,24 +1621,9 @@ impl<'a> SimRuntime<'a> {
                 }
                 done
             }
-            StopCondition::Actions(target) | StopCondition::HuntingFirstAttemptCatches(target) => {
-                let completed = if matches!(
-                    self.cfg.stop_condition,
-                    StopCondition::HuntingFirstAttemptCatches(_)
-                ) {
-                    self.hunting_traps_without_fail
-                } else {
-                    self.actions_completed
-                };
-                if completed >= *target {
+            StopCondition::HuntingFirstAttemptCatches(target) => {
+                if self.hunting_traps_without_fail >= *target {
                     self.stop_reason = Some(StopReason::ActionsReached);
-                    return true;
-                }
-                false
-            }
-            StopCondition::TargetItemQty { quantity, .. } => {
-                if self.stop_target_produced >= *quantity {
-                    self.stop_reason = Some(StopReason::TargetItemReached);
                     return true;
                 }
                 false
@@ -1603,7 +1683,10 @@ impl<'a> SimRuntime<'a> {
                 }
                 false
             }
-            StopCondition::UntilRequiredDepleted => false,
+            StopCondition::DurationHours(_)
+            | StopCondition::Actions(_)
+            | StopCondition::TargetItemQty { .. }
+            | StopCondition::UntilRequiredDepleted => false,
         }
     }
 
@@ -1622,91 +1705,124 @@ impl<'a> SimRuntime<'a> {
         }
     }
 
-    /// [`ProgressionMode::Dynamic`] advances skill level & marks stats dirty.
-    #[inline]
-    pub fn add_skill_xp(&mut self, skill_id: &str, amount: f64, rng: &mut Xoshiro256PlusPlus) {
+    #[cold]
+    #[inline(never)]
+    fn on_active_skill_level_up_slow(&mut self) {
+        let old_level = self.active_skill_level;
+        let new_level =
+            standard_level_from_xp(self.active_skill_xp, self.cfg.skill_level_cap).max(old_level);
+        if new_level > old_level {
+            self.active_skill_level = new_level;
+            self.active_skill_next_xp = if new_level < self.cfg.skill_level_cap {
+                standard_xp_for_level(new_level + 1)
+            } else {
+                f64::INFINITY
+            };
+            self.sync_active_skill_xp();
+            let skill_name = self
+                .catalog
+                .skills
+                .get(&self.skill_id)
+                .map_or(self.skill_id.as_str(), |s| s.display_name.as_str());
+            let elapsed_hours = self.elapsed_hours();
+            let at_action = self.actions_completed;
+            self.milestones.push(LevelMilestone {
+                kind: MilestoneKind::SkillLevel,
+                target_id: self.skill_id.clone(),
+                label: format!("{skill_name} Lv.{new_level}"),
+                old_value: old_level,
+                new_value: new_level,
+                elapsed_hours,
+                at_action,
+            });
+            self.mark_stats_dirty();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_active_xp_trigger_slow(&mut self, amount: f64, rng: &mut Xoshiro256PlusPlus) {
+        let sid = self.skill_id.clone();
+        self.emit_trigger(
+            &TriggerEvent {
+                kind: "MelvorBase:GainExperience",
+                entity: Some(&sid),
+                xp_amount: Some(amount),
+                ..Default::default()
+            },
+            rng,
+        );
+    }
+
+    /// Awards XP directly to the active skill (`self.skill_id`), skipping skill-ID comparisons.
+    #[inline(always)]
+    pub fn add_active_skill_xp(&mut self, amount: f64, rng: &mut Xoshiro256PlusPlus) {
         if !amount.is_finite() || amount <= 0.0 {
             return;
         }
-        if skill_id == self.skill_id {
-            self.active_xp_gained += amount;
-        } else {
-            accumulate(&mut self.xp_gained, skill_id, amount);
-        }
+        self.active_xp_gained += amount;
         if self.cfg.progression_mode == ProgressionMode::Dynamic {
-            if skill_id == self.skill_id {
-                self.active_skill_xp += amount;
-                self.active_skill_xp_dirty = true;
-                let old_level = self.active_skill_level;
-                if old_level < self.cfg.skill_level_cap
-                    && self.active_skill_xp >= self.active_skill_next_xp
-                {
-                    let new_level =
-                        standard_level_from_xp(self.active_skill_xp, self.cfg.skill_level_cap)
-                            .max(old_level);
-                    if new_level > old_level {
-                        self.active_skill_level = new_level;
-                        self.active_skill_next_xp = if new_level < self.cfg.skill_level_cap {
-                            standard_xp_for_level(new_level + 1)
-                        } else {
-                            f64::INFINITY
-                        };
-                        self.sync_active_skill_xp();
-                        let skill_name = self
-                            .catalog
-                            .skills
-                            .get(skill_id)
-                            .map_or(skill_id, |s| s.display_name.as_str());
-                        let elapsed_hours = self.elapsed_hours();
-                        let at_action = self.actions_completed;
-                        self.milestones.push(LevelMilestone {
-                            kind: MilestoneKind::SkillLevel,
-                            target_id: skill_id.to_string(),
-                            label: format!("{skill_name} Lv.{new_level}"),
-                            old_value: old_level,
-                            new_value: new_level,
-                            elapsed_hours,
-                            at_action,
-                        });
-                        self.mark_stats_dirty();
-                    }
-                }
+            self.active_skill_xp += amount;
+            self.active_skill_xp_dirty = true;
+            if self.active_skill_level < self.cfg.skill_level_cap
+                && self.active_skill_xp >= self.active_skill_next_xp
+            {
+                self.on_active_skill_level_up_slow();
+            }
+        }
+        if self.has_triggers() {
+            self.emit_active_xp_trigger_slow(amount, rng);
+        }
+    }
+
+    /// Awards skill XP, fires `MelvorBase:GainExperience` when positive, and in
+    /// [`ProgressionMode::Dynamic`] advances skill level & marks stats dirty.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn add_skill_xp(&mut self, skill_id: &str, amount: f64, rng: &mut Xoshiro256PlusPlus) {
+        if skill_id == self.skill_id {
+            self.add_active_skill_xp(amount, rng);
+            return;
+        }
+        if !amount.is_finite() || amount <= 0.0 {
+            return;
+        }
+        accumulate(&mut self.xp_gained, skill_id, amount);
+        if self.cfg.progression_mode == ProgressionMode::Dynamic {
+            let entry = self
+                .working_profile
+                .to_mut()
+                .skills
+                .entry(skill_id.to_owned())
+                .or_default();
+            let old_level = entry.level.max(1);
+            entry.xp += amount;
+            let new_level = if old_level < self.cfg.skill_level_cap
+                && entry.xp >= standard_xp_for_level(old_level + 1)
+            {
+                standard_level_from_xp(entry.xp, self.cfg.skill_level_cap).max(old_level)
             } else {
-                let entry = self
-                    .working_profile
-                    .to_mut()
+                old_level
+            };
+            if new_level > old_level {
+                entry.level = new_level;
+                let skill_name = self
+                    .catalog
                     .skills
-                    .entry(skill_id.to_owned())
-                    .or_default();
-                let old_level = entry.level.max(1);
-                entry.xp += amount;
-                let new_level = if old_level < self.cfg.skill_level_cap
-                    && entry.xp >= standard_xp_for_level(old_level + 1)
-                {
-                    standard_level_from_xp(entry.xp, self.cfg.skill_level_cap).max(old_level)
-                } else {
-                    old_level
-                };
-                if new_level > old_level {
-                    entry.level = new_level;
-                    let skill_name = self
-                        .catalog
-                        .skills
-                        .get(skill_id)
-                        .map_or(skill_id, |s| s.display_name.as_str());
-                    let elapsed_hours = self.elapsed_hours();
-                    let at_action = self.actions_completed;
-                    self.milestones.push(LevelMilestone {
-                        kind: MilestoneKind::SkillLevel,
-                        target_id: skill_id.to_string(),
-                        label: format!("{skill_name} Lv.{new_level}"),
-                        old_value: old_level,
-                        new_value: new_level,
-                        elapsed_hours,
-                        at_action,
-                    });
-                    self.mark_stats_dirty();
-                }
+                    .get(skill_id)
+                    .map_or(skill_id, |s| s.display_name.as_str());
+                let elapsed_hours = self.elapsed_hours();
+                let at_action = self.actions_completed;
+                self.milestones.push(LevelMilestone {
+                    kind: MilestoneKind::SkillLevel,
+                    target_id: skill_id.to_string(),
+                    label: format!("{skill_name} Lv.{new_level}"),
+                    old_value: old_level,
+                    new_value: new_level,
+                    elapsed_hours,
+                    at_action,
+                });
+                self.mark_stats_dirty();
             }
         }
         if self.has_triggers() {
@@ -1723,6 +1839,7 @@ impl<'a> SimRuntime<'a> {
     }
 
     /// Validates whether `item_costs` and `currency_costs` can be paid when `enforce_ingredients` is enabled.
+    #[inline(always)]
     pub fn can_afford_costs(
         &self,
         item_costs: &[(String, u64)],
@@ -1731,6 +1848,16 @@ impl<'a> SimRuntime<'a> {
         if !self.enforce_ingredients {
             return true;
         }
+        self.can_afford_costs_slow(item_costs, currency_costs)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn can_afford_costs_slow(
+        &self,
+        item_costs: &[(String, u64)],
+        currency_costs: &[(String, u64)],
+    ) -> bool {
         for (item_id, qty) in item_costs {
             if self
                 .bank_stock
@@ -1925,7 +2052,6 @@ impl<'a> SimRuntime<'a> {
 
     /// Finalizes the simulation runtime into a complete [`SkillTrialOutcome`].
     pub fn finish(mut self, final_stats: AggregatedStats) -> SkillTrialOutcome {
-        self.sync_active_skill_xp();
         if self.active_xp_gained > 0.0 {
             accumulate(&mut self.xp_gained, &self.skill_id, self.active_xp_gained);
             self.active_xp_gained = 0.0;
@@ -1964,11 +2090,18 @@ impl<'a> SimRuntime<'a> {
             }
         }
         let mut mastery_increments = BTreeMap::new();
-        let mastery_guild_hints = self.evaluate_mastery_guild_hints(&mut mastery_increments);
+        let mastery_guild_hints = if self.cfg.evaluate_mastery_hints {
+            self.evaluate_mastery_guild_hints(&mut mastery_increments)
+        } else {
+            Vec::new()
+        };
 
         let mut final_skill_levels = BTreeMap::new();
         for (sid, prog) in &self.working_profile.skills {
             final_skill_levels.insert(sid.clone(), prog.level.max(1));
+        }
+        if self.active_skill_xp_dirty || self.cfg.progression_mode == ProgressionMode::Dynamic {
+            final_skill_levels.insert(self.skill_id.clone(), self.active_skill_level.max(1));
         }
 
         let mut final_hunting_journal_levels = BTreeMap::new();
@@ -2640,7 +2773,7 @@ impl<'a> SimRuntime<'a> {
                 }
                 let req_lvl = data.get("Level").and_then(serde_json::Value::as_u64)?;
                 let start_lvl = u64::from(self.starting_profile.skill_level(skill_id));
-                let final_lvl = u64::from(self.working_profile.skill_level(skill_id));
+                let final_lvl = u64::from(self.active_skill_level);
                 if final_lvl > start_lvl && final_lvl >= req_lvl {
                     Some((req_lvl, final_lvl))
                 } else {
@@ -3259,7 +3392,7 @@ pub fn simulate_skill_trial(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dispatch_skill_trial(
+pub(crate) fn dispatch_skill_trial(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     loadout: &SkillLoadout,

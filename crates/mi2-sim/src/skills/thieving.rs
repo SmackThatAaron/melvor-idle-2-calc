@@ -941,7 +941,7 @@ pub(crate) fn simulate_thieving(
                         rng,
                     );
                 }
-                rt.add_skill_xp("MelvorBase:Thieving", cache.xp_per_completion, rng);
+                rt.add_active_skill_xp(cache.xp_per_completion, rng);
                 current_stage = 1;
             }
         } else {
@@ -964,19 +964,21 @@ pub(crate) fn simulate_thieving(
             *met_before = rt.consumer_meets_min(item_id, *min_q);
         }
 
-        rt.emit_trigger(
-            &TriggerEvent {
-                kind: "MelvorBase:ThievingActionPerformed",
-                global_action_sub: Some(false),
-                recipe_id: Some(&recipe.id),
-                category_id: Some(&recipe.category),
-                location_id: Some(&recipe.category),
-                recipe_type: recipe.recipe_type.as_deref(),
-                was_successful: Some(success),
-                ..Default::default()
-            },
-            rng,
-        );
+        if rt.has_triggers() {
+            rt.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:ThievingActionPerformed",
+                    global_action_sub: Some(false),
+                    recipe_id: Some(&recipe.id),
+                    category_id: Some(&recipe.category),
+                    location_id: Some(&recipe.category),
+                    recipe_type: recipe.recipe_type.as_deref(),
+                    was_successful: Some(success),
+                    ..Default::default()
+                },
+                rng,
+            );
+        }
 
         for (item_id, min_q, before, met_before) in &required_access_consumers {
             if *met_before {

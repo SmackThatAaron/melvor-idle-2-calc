@@ -1332,6 +1332,7 @@ pub(crate) fn combat_training_options_with_token(
         progression_mode: ProgressionMode::FrozenSnapshot,
         populate_bracket_cache: false,
         cancel_token: token.cloned(),
+        collect_stat_provenance: false,
         ..CombatSimConfig::default()
     };
     let selected_enemies: Vec<_> = enemy_indices

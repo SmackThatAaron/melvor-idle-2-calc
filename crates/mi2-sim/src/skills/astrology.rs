@@ -388,7 +388,7 @@ pub(crate) fn simulate_astrology(
         }
 
         // 2. Award Astrology XP (fires `MelvorBase:GainExperience`)
-        rt.add_skill_xp("MelvorBase:Astrology", cache.xp_per_study, rng);
+        rt.add_active_skill_xp(cache.xp_per_study, rng);
 
         // 3. Independently roll all GlobalEvents ∪ constellation.Events (respecting `CanOccur`)
         for ev in &cache.events {
@@ -405,15 +405,17 @@ pub(crate) fn simulate_astrology(
         // 4. Emit `AstrologyConstellationStudied` + `EventBus.ActionPerformed` (`IsSubAction: false`)
         //    (consumes Astrology potions and ONLY matching pre-activated bonus events such as `Aurora`).
         access.snapshot_before(&rt);
-        rt.emit_trigger(
-            &TriggerEvent {
-                kind: "MelvorBase:AstrologyConstellationStudied",
-                global_action_sub: Some(false),
-                constellation_id: Some(&constellation.id),
-                ..Default::default()
-            },
-            rng,
-        );
+        if rt.has_triggers() {
+            rt.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:AstrologyConstellationStudied",
+                    global_action_sub: Some(false),
+                    constellation_id: Some(&constellation.id),
+                    ..Default::default()
+                },
+                rng,
+            );
+        }
         access.record_after(&mut rt);
     }
 

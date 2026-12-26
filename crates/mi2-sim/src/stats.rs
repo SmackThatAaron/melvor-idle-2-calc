@@ -9,6 +9,7 @@ use mi2_data::{
     ComponentModifier, ComponentRef, GameCatalog, GlobalModifier, ModifierBundle, SchemaWarning,
     SchemaWarningKind, TypedData,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 /// Base Auto-Eat threshold fraction (`FoodComponent.BaseAutoEatThreshold = 0.25`).
@@ -862,9 +863,9 @@ struct ResolvedContext<'a> {
     ranching_animal_id: Option<String>,
     ranching_variant_id: Option<String>,
 
-    active_equipment_slots: BTreeSet<String>,
-    occupied_only_equipment_slots: BTreeSet<String>,
-    active_prayers: BTreeSet<String>,
+    active_equipment_slots: FxHashSet<&'a str>,
+    occupied_only_equipment_slots: FxHashSet<&'a str>,
+    active_prayers: FxHashSet<&'a str>,
 
     time_weather: TimeWeatherConfig,
     day_segment_weights: std::sync::Arc<BTreeMap<String, f64>>,
@@ -1058,15 +1059,15 @@ pub(crate) fn prayer_is_eligible(
 
 #[allow(clippy::too_many_arguments)]
 fn build_resolved_context<'a>(
-    catalog: &GameCatalog,
-    profile: &PlayerProfile,
-    loadout: &SkillLoadout,
+    catalog: &'a GameCatalog,
+    profile: &'a PlayerProfile,
+    loadout: &'a SkillLoadout,
     ctx: &'a ModifierContext,
-    active_equipment_items: &BTreeMap<String, String>,
-    skip_duplicate_equip_slots: &BTreeSet<String>,
-    active_equipment_slots: BTreeSet<String>,
-    occupied_only_equipment_slots: BTreeSet<String>,
-    active_prayers: BTreeSet<String>,
+    active_equipment_items: &[(&'a str, &'a str)],
+    skip_duplicate_equip_slots: &FxHashSet<&'a str>,
+    active_equipment_slots: FxHashSet<&'a str>,
+    occupied_only_equipment_slots: FxHashSet<&'a str>,
+    active_prayers: FxHashSet<&'a str>,
 ) -> ResolvedContext<'a> {
     let mut active_components: Vec<(&str, &str)> = Vec::with_capacity(16);
 
@@ -1224,18 +1225,22 @@ fn build_resolved_context<'a>(
         combat_style = Some(stance.combat_style.clone());
     }
     if !ctx.is_enemy && combat_style.is_none() {
-        let weapon_item_id = loadout.equipment.get("MelvorBase:Weapon").or_else(|| {
-            active_equipment_items
-                .iter()
-                .find_map(|(slot_id, item_id)| {
-                    (!skip_duplicate_equip_slots.contains(slot_id)
-                        && catalog
-                            .items
-                            .get(item_id)
-                            .is_some_and(|i| i.capabilities.weapon.is_some()))
-                    .then_some(item_id)
-                })
-        });
+        let weapon_item_id = loadout
+            .equipment
+            .get("MelvorBase:Weapon")
+            .map(String::as_str)
+            .or_else(|| {
+                active_equipment_items
+                    .iter()
+                    .find_map(|&(slot_id, item_id)| {
+                        (!skip_duplicate_equip_slots.contains(slot_id)
+                            && catalog
+                                .items
+                                .get(item_id)
+                                .is_some_and(|i| i.capabilities.weapon.is_some()))
+                        .then_some(item_id)
+                    })
+            });
         if let Some(wcap) = weapon_item_id
             .and_then(|wid| catalog.items.get(wid))
             .and_then(|i| i.capabilities.weapon.as_ref())
@@ -1277,7 +1282,7 @@ fn build_resolved_context<'a>(
         .then(|| loadout.magic_spell.clone())
         .flatten()
     });
-    let mut elements = BTreeSet::new();
+    let mut elements = std::collections::BTreeSet::new();
     if let Some(el) = &ctx.element {
         elements.insert(el.clone());
     }
@@ -1290,7 +1295,7 @@ fn build_resolved_context<'a>(
     let mut damage_type = ctx.damage_type.clone();
     let mut ammo_type = ctx.ammo_type.clone();
     if !ctx.is_enemy {
-        for (slot_id, item_id) in active_equipment_items {
+        for &(slot_id, item_id) in active_equipment_items {
             if skip_duplicate_equip_slots.contains(slot_id) {
                 continue;
             }
@@ -2247,9 +2252,44 @@ fn matches_stat_key(key: &str, stats_type: &str, name: &str) -> bool {
         && &key[a + 2..] == name
 }
 
-struct Collector<'a, 'query> {
+enum GlobalNumAccum {
+    One(f64),
+    Many(Vec<f64>),
+}
+
+impl GlobalNumAccum {
+    #[inline]
+    fn push(&mut self, val: f64) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, val]),
+            Self::Many(vals) => vals.push(val),
+        }
+    }
+
+    #[inline]
+    fn sum(&self) -> f64 {
+        match self {
+            Self::One(v) => *v,
+            Self::Many(vals) => vals.iter().copied().sum(),
+        }
+    }
+
+    #[inline]
+    fn add_into(&self, acc: &mut f64) {
+        match self {
+            Self::One(v) => *acc += *v,
+            Self::Many(vals) => {
+                for &v in vals {
+                    *acc += v;
+                }
+            }
+        }
+    }
+}
+
+struct Collector<'a, 'sel, 'query> {
     selectors: Option<&'query mut CombatSelectors>,
-    selection: Option<StatSelection<'a>>,
+    selection: Option<StatSelection<'sel>>,
     numeric_only: bool,
     profile: &'a PlayerProfile,
     resolved: &'a ResolvedContext<'a>,
@@ -2257,18 +2297,22 @@ struct Collector<'a, 'query> {
     component_contribs: BTreeMap<String, Vec<ModifierContribution>>,
     global_nums: Vec<(&'static str, Vec<f64>)>,
     component_nums: Vec<(String, Vec<f64>)>,
+    all_global_nums: FxHashMap<String, GlobalNumAccum>,
+    all_component_nums: FxHashMap<String, f64>,
+    key_buf: String,
     unmodeled: Vec<SchemaWarning>,
 }
 
-impl<'a, 'query> Collector<'a, 'query> {
+impl<'a, 'sel, 'query> Collector<'a, 'sel, 'query> {
     fn new(
         catalog: &GameCatalog,
         profile: &'a PlayerProfile,
         resolved: &'a ResolvedContext<'a>,
-        selection: Option<StatSelection<'a>>,
+        selection: Option<StatSelection<'sel>>,
         selectors: Option<&'query mut CombatSelectors>,
+        numeric_only: bool,
     ) -> Self {
-        let numeric_only = selection.is_some();
+        let numeric_only = numeric_only || selection.is_some();
         let unmodeled: Vec<SchemaWarning> = if numeric_only {
             Vec::new()
         } else {
@@ -2297,6 +2341,9 @@ impl<'a, 'query> Collector<'a, 'query> {
             component_contribs: BTreeMap::new(),
             global_nums: Vec::new(),
             component_nums: Vec::new(),
+            all_global_nums: FxHashMap::default(),
+            all_component_nums: FxHashMap::default(),
+            key_buf: String::new(),
             unmodeled,
         }
     }
@@ -2403,15 +2450,21 @@ impl<'a, 'query> Collector<'a, 'query> {
             return;
         }
         if self.numeric_only {
-            let group_static = matched_group.expect("matched_group is Some when selection is Some");
-            if let Some((_, vals)) = self
-                .global_nums
-                .iter_mut()
-                .find(|(g, _)| *g == group_static)
-            {
-                vals.push(effective);
+            if let Some(group_static) = matched_group {
+                if let Some((_, vals)) = self
+                    .global_nums
+                    .iter_mut()
+                    .find(|(g, _)| *g == group_static)
+                {
+                    vals.push(effective);
+                } else {
+                    self.global_nums.push((group_static, vec![effective]));
+                }
+            } else if let Some(acc) = self.all_global_nums.get_mut(modifier.stat_group.as_str()) {
+                acc.push(effective);
             } else {
-                self.global_nums.push((group_static, vec![effective]));
+                self.all_global_nums
+                    .insert(modifier.stat_group.clone(), GlobalNumAccum::One(effective));
             }
             return;
         }
@@ -2481,15 +2534,26 @@ impl<'a, 'query> Collector<'a, 'query> {
             return;
         }
         if self.numeric_only {
-            if let Some((_, vals)) = self
-                .component_nums
-                .iter_mut()
-                .find(|(k, _)| matches_stat_key(k, &modifier.stat.stats_type, &modifier.stat.name))
-            {
-                vals.push(effective);
+            if self.selection.is_some() {
+                if let Some((_, vals)) = self.component_nums.iter_mut().find(|(k, _)| {
+                    matches_stat_key(k, &modifier.stat.stats_type, &modifier.stat.name)
+                }) {
+                    vals.push(effective);
+                } else {
+                    let key = component_stat_key(&modifier.stat.stats_type, &modifier.stat.name);
+                    self.component_nums.push((key, vec![effective]));
+                }
             } else {
-                let key = component_stat_key(&modifier.stat.stats_type, &modifier.stat.name);
-                self.component_nums.push((key, vec![effective]));
+                self.key_buf.clear();
+                self.key_buf.push_str(&modifier.stat.stats_type);
+                self.key_buf.push_str("::");
+                self.key_buf.push_str(&modifier.stat.name);
+                if let Some(acc) = self.all_component_nums.get_mut(self.key_buf.as_str()) {
+                    *acc += effective;
+                } else {
+                    self.all_component_nums
+                        .insert(self.key_buf.clone(), effective);
+                }
             }
             return;
         }
@@ -2512,11 +2576,15 @@ impl<'a, 'query> Collector<'a, 'query> {
 
     fn current_component_sum(&self, stats_type: &str, name: &str) -> f64 {
         if self.numeric_only {
-            return self
-                .component_nums
-                .iter()
-                .find(|(k, _)| matches_stat_key(k, stats_type, name))
-                .map_or(0.0, |(_, v)| v.iter().copied().sum());
+            if self.selection.is_some() {
+                return self
+                    .component_nums
+                    .iter()
+                    .find(|(k, _)| matches_stat_key(k, stats_type, name))
+                    .map_or(0.0, |(_, v)| v.iter().copied().sum());
+            }
+            let key = component_stat_key(stats_type, name);
+            return self.all_component_nums.get(&key).copied().unwrap_or(0.0);
         }
         let key = component_stat_key(stats_type, name);
         self.component_contribs
@@ -2577,7 +2645,78 @@ pub fn aggregate_stats(
     loadout: &SkillLoadout,
     ctx: &ModifierContext,
 ) -> AggregatedStats {
-    aggregate_selected(catalog, profile, loadout, ctx, None, None)
+    aggregate_selected(catalog, profile, loadout, ctx, None, None, false)
+}
+
+/// Numeric-only aggregation for internal simulations, optimizers, and planners that never
+/// inspect `ModifierContribution` provenance or `unmodeled_modifiers`.
+pub(crate) fn aggregate_stats_numeric(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    ctx: &ModifierContext,
+) -> AggregatedStats {
+    let stats = aggregate_selected(catalog, profile, loadout, ctx, None, None, true);
+    #[cfg(feature = "verify-stat-selection")]
+    {
+        let reference = aggregate_stats(catalog, profile, loadout, ctx);
+        assert_eq!(stats.global_stats.len(), reference.global_stats.len());
+        for (k, r) in &reference.global_stats {
+            let v = stats.global_stats.get(k).expect("missing global stat key");
+            assert_eq!(
+                v.final_value.to_bits(),
+                r.final_value.to_bits(),
+                "numeric global {k} differs ({} vs {})",
+                v.final_value,
+                r.final_value
+            );
+            assert_eq!(
+                v.clamped_from.map(f64::to_bits),
+                r.clamped_from.map(f64::to_bits)
+            );
+        }
+        assert_eq!(stats.component_stats.len(), reference.component_stats.len());
+        for (k, r) in &reference.component_stats {
+            let v = stats
+                .component_stats
+                .get(k)
+                .expect("missing component stat key");
+            assert_eq!(
+                v.final_value.to_bits(),
+                r.final_value.to_bits(),
+                "numeric component {k} differs ({} vs {})",
+                v.final_value,
+                r.final_value
+            );
+            assert_eq!(
+                v.clamped_from.map(f64::to_bits),
+                r.clamped_from.map(f64::to_bits)
+            );
+        }
+        assert_eq!(
+            stats.auto_eat_threshold.final_value.to_bits(),
+            reference.auto_eat_threshold.final_value.to_bits()
+        );
+        assert_eq!(
+            stats.auto_eat_limit.final_value.to_bits(),
+            reference.auto_eat_limit.final_value.to_bits()
+        );
+        assert_eq!(
+            stats.auto_eat_efficiency.final_value.to_bits(),
+            reference.auto_eat_efficiency.final_value.to_bits()
+        );
+        assert_eq!(
+            stats
+                .ranching_pack_satisfaction
+                .as_ref()
+                .map(|b| b.final_value.to_bits()),
+            reference
+                .ranching_pack_satisfaction
+                .as_ref()
+                .map(|b| b.final_value.to_bits())
+        );
+    }
+    stats
 }
 
 /// Numeric queries never expose a partial breakdown to the stat inspector.
@@ -2593,7 +2732,7 @@ pub(crate) fn component_values<const N: usize>(
         stats_type,
         names: &names,
     };
-    let stats = aggregate_selected(catalog, profile, loadout, ctx, Some(selection), None);
+    let stats = aggregate_selected(catalog, profile, loadout, ctx, Some(selection), None, true);
     let values = names.map(|name| stats.component_value(stats_type, name));
     #[cfg(feature = "verify-stat-selection")]
     {
@@ -2620,7 +2759,7 @@ pub(crate) fn action_stats(
     types: &[&str],
 ) -> AggregatedStats {
     let selection = StatSelection::Types(types);
-    let stats = aggregate_selected(catalog, profile, loadout, ctx, Some(selection), None);
+    let stats = aggregate_selected(catalog, profile, loadout, ctx, Some(selection), None, true);
     #[cfg(feature = "verify-stat-selection")]
     {
         let reference = aggregate_stats(catalog, profile, loadout, ctx);
@@ -2643,18 +2782,20 @@ pub(crate) fn action_stats(
     stats
 }
 
-fn aggregate_selected(
-    catalog: &GameCatalog,
-    profile: &PlayerProfile,
-    loadout: &SkillLoadout,
-    ctx: &ModifierContext,
+fn aggregate_selected<'a>(
+    catalog: &'a GameCatalog,
+    profile: &'a PlayerProfile,
+    loadout: &'a SkillLoadout,
+    ctx: &'a ModifierContext,
     selection: Option<StatSelection<'_>>,
     selectors: Option<&mut CombatSelectors>,
+    numeric_only: bool,
 ) -> AggregatedStats {
     // 1. Validate active equipment slots (12 live slots; strip Tier-1 disabled RingSlot2; handle 2H occupies_slots)
-    let mut active_equipment_slots: BTreeSet<String> = BTreeSet::new();
-    let mut occupied_only_equipment_slots: BTreeSet<String> = BTreeSet::new();
-    let mut active_equipment_items: BTreeMap<String, String> = BTreeMap::new(); // slot -> item_id
+    let mut active_equipment_slots: FxHashSet<&'a str> = FxHashSet::default();
+    let mut occupied_only_equipment_slots: FxHashSet<&'a str> = FxHashSet::default();
+    let mut active_equipment_items: Vec<(&'a str, &'a str)> =
+        Vec::with_capacity(loadout.equipment.len() + 1); // sorted slot -> item_id
 
     for (slot_id, item_id) in &loadout.equipment {
         if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
@@ -2691,8 +2832,8 @@ fn aggregate_selected(
         {
             continue;
         }
-        active_equipment_slots.insert(slot_id.clone());
-        active_equipment_items.insert(slot_id.clone(), item_id.clone());
+        active_equipment_slots.insert(slot_id.as_str());
+        active_equipment_items.push((slot_id.as_str(), item_id.as_str()));
     }
 
     // Fall back to `loadout.ammo` (when active) if the `"MelvorBase:Ammo"` equipment slot is unset
@@ -2717,19 +2858,23 @@ fn aggregate_selected(
         };
         if ammo_slot_ok
             && !active_equipment_items
-                .values()
-                .any(|id| id == &ammo_cfg.item_id)
+                .iter()
+                .any(|&(_, id)| id == ammo_cfg.item_id.as_str())
         {
-            active_equipment_slots.insert("MelvorBase:Ammo".to_string());
-            active_equipment_items.insert("MelvorBase:Ammo".to_string(), ammo_cfg.item_id.clone());
+            active_equipment_slots.insert("MelvorBase:Ammo");
+            if let Err(pos) =
+                active_equipment_items.binary_search_by_key(&"MelvorBase:Ammo", |&(slot, _)| slot)
+            {
+                active_equipment_items.insert(pos, ("MelvorBase:Ammo", ammo_cfg.item_id.as_str()));
+            }
         }
     }
 
     // Identify secondary slots occupied by multi-slot (2H) weapons (e.g., `StoneMallet` with
     // `Type = MelvorBase:Weapon`, `OccupiesSlots = ["MelvorBase:Offhand"]`) so we neither
     // double-count nor falsely satisfy `EquipmentSlotEquipped(Offhand)`.
-    let mut skip_duplicate_equip_slots: BTreeSet<String> = BTreeSet::new();
-    for (slot_id, item_id) in &active_equipment_items {
+    let mut skip_duplicate_equip_slots: FxHashSet<&'a str> = FxHashSet::default();
+    for &(slot_id, item_id) in &active_equipment_items {
         if let Some(item) = catalog.items.get(item_id)
             && let Some(eq) = &item.capabilities.equipment
             && !eq.occupies_slots.is_empty()
@@ -2740,15 +2885,18 @@ fn aggregate_selected(
                     .get(slot_id)
                     .is_none_or(|s| s.fits_type != eq.equipment_type);
             if is_secondary {
-                occupied_only_equipment_slots.insert(slot_id.clone());
-                skip_duplicate_equip_slots.insert(slot_id.clone());
+                occupied_only_equipment_slots.insert(slot_id);
+                skip_duplicate_equip_slots.insert(slot_id);
                 continue;
             }
             for occ in &eq.occupies_slots {
                 if occ != slot_id {
-                    occupied_only_equipment_slots.insert(occ.clone());
-                    if active_equipment_items.get(occ) == Some(item_id) {
-                        skip_duplicate_equip_slots.insert(occ.clone());
+                    occupied_only_equipment_slots.insert(occ.as_str());
+                    if active_equipment_items
+                        .iter()
+                        .any(|&(s, i)| s == occ.as_str() && i == item_id)
+                    {
+                        skip_duplicate_equip_slots.insert(occ.as_str());
                     }
                 }
             }
@@ -2756,8 +2904,8 @@ fn aggregate_selected(
     }
 
     // 2. Validate active prayers (strip Tier-1 disabled UniqueCombatSlot; check slot unlock)
-    let mut active_prayers: BTreeSet<String> = BTreeSet::new();
-    let mut active_prayer_entries: Vec<(String, String)> = Vec::new();
+    let mut active_prayers: FxHashSet<&'a str> = FxHashSet::default();
+    let mut active_prayer_entries: Vec<(&'a str, &'a str)> = Vec::new();
     for (slot_id, prayer_id) in &loadout.prayers {
         if prayer_is_eligible(
             catalog,
@@ -2765,9 +2913,9 @@ fn aggregate_selected(
             slot_id,
             prayer_id,
             ctx.ignore_unlock_requirements,
-        ) && active_prayers.insert(prayer_id.clone())
+        ) && active_prayers.insert(prayer_id.as_str())
         {
-            active_prayer_entries.push((slot_id.clone(), prayer_id.clone()));
+            active_prayer_entries.push((slot_id.as_str(), prayer_id.as_str()));
         }
     }
 
@@ -2783,16 +2931,23 @@ fn aggregate_selected(
         active_prayers,
     );
 
-    let mut collector = Collector::new(catalog, profile, &resolved, selection, selectors);
+    let mut collector = Collector::new(
+        catalog,
+        profile,
+        &resolved,
+        selection,
+        selectors,
+        numeric_only,
+    );
     let default_binding = TemplateBinding::default();
 
     // ==================== Source 1: Equipment ====================
-    let mut unique_equipped_item_ids: BTreeSet<String> = BTreeSet::new();
-    for (slot_id, item_id) in &active_equipment_items {
+    let mut unique_equipped_item_ids: FxHashSet<&'a str> = FxHashSet::default();
+    for &(slot_id, item_id) in &active_equipment_items {
         if skip_duplicate_equip_slots.contains(slot_id) {
             continue;
         }
-        unique_equipped_item_ids.insert(item_id.clone());
+        unique_equipped_item_ids.insert(item_id);
         if let Some(item) = catalog.items.get(item_id)
             && let Some(eq) = &item.capabilities.equipment
             && let Some(bonuses) = &eq.bonuses
@@ -2810,12 +2965,13 @@ fn aggregate_selected(
 
     // ==================== Source 2: Toolbelt Slots (175) & Potions ====================
     let potion_item_id = loadout.potion.as_ref().map(|p| p.item_id.as_str());
-    let mut toolbelt_items_by_skill: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
-    let mut applied_extra_slots: BTreeSet<String> = BTreeSet::new();
-    let mut applied_toolbelt_items: BTreeSet<String> = BTreeSet::new();
+    let mut toolbelt_items_by_skill: FxHashMap<Option<&'a str>, FxHashSet<&'a str>> =
+        FxHashMap::default();
+    let mut applied_extra_slots: FxHashSet<&'a str> = FxHashSet::default();
+    let mut applied_toolbelt_items: FxHashSet<&'a str> = FxHashSet::default();
 
     for (slot_id, item_id) in &loadout.toolbelt {
-        let slot_skill_id = if !catalog.toolbelt_slots.is_empty() {
+        let slot_skill_id: Option<&'a str> = if !catalog.toolbelt_slots.is_empty() {
             let Some(slot_def) = catalog.toolbelt_slots.get(slot_id) else {
                 continue;
             };
@@ -2827,9 +2983,9 @@ fn aggregate_selected(
             ) {
                 continue;
             }
-            slot_def.skill_id.clone().or_else(|| ctx.skill_id.clone())
+            slot_def.skill_id.as_deref().or(ctx.skill_id.as_deref())
         } else {
-            ctx.skill_id.clone()
+            ctx.skill_id.as_deref()
         };
 
         // If this item is governed by `loadout.potion`, apply it once under the Potion step below
@@ -2849,20 +3005,20 @@ fn aggregate_selected(
                     .find(|(_, c)| c.item_id == *item_id)
             });
         if let Some((extra_key, extra_cfg)) = matched_extra {
-            applied_extra_slots.insert(extra_key.clone());
+            applied_extra_slots.insert(extra_key.as_str());
             if !is_consumable_active(extra_cfg, profile, ctx.require_consumable_stock) {
-                applied_extra_slots.insert(slot_id.clone());
+                applied_extra_slots.insert(slot_id.as_str());
                 continue;
             }
         }
-        applied_extra_slots.insert(slot_id.clone());
-        if !applied_toolbelt_items.insert(item_id.clone()) {
+        applied_extra_slots.insert(slot_id.as_str());
+        if !applied_toolbelt_items.insert(item_id.as_str()) {
             continue;
         }
         toolbelt_items_by_skill
             .entry(slot_skill_id)
             .or_default()
-            .insert(item_id.clone());
+            .insert(item_id.as_str());
 
         if let Some(item) = catalog.items.get(item_id)
             && let Some(tb) = &item.capabilities.toolbelt
@@ -2919,13 +3075,13 @@ fn aggregate_selected(
         let slot_ok = matching_slots.is_empty() || unlocked_slot.is_some();
         if slot_ok {
             let skill_key = unlocked_slot
-                .and_then(|s| s.skill_id.clone())
-                .or_else(|| ctx.skill_id.clone());
-            applied_toolbelt_items.insert(item.id.clone());
+                .and_then(|s| s.skill_id.as_deref())
+                .or(ctx.skill_id.as_deref());
+            applied_toolbelt_items.insert(item.id.as_str());
             toolbelt_items_by_skill
                 .entry(skill_key)
                 .or_default()
-                .insert(item.id.clone());
+                .insert(item.id.as_str());
             if let Some(bonuses) = &tb.bonuses {
                 collector.apply_bundle(
                     ModifierSourceKind::Potion,
@@ -2941,8 +3097,8 @@ fn aggregate_selected(
 
     // Extra consumables configured outside `loadout.toolbelt`
     for (slot_id, extra_cfg) in &loadout.extra_consumables {
-        if applied_extra_slots.contains(slot_id)
-            || applied_toolbelt_items.contains(&extra_cfg.item_id)
+        if applied_extra_slots.contains(slot_id.as_str())
+            || applied_toolbelt_items.contains(extra_cfg.item_id.as_str())
         {
             continue;
         }
@@ -2958,18 +3114,18 @@ fn aggregate_selected(
             ) {
                 continue;
             }
-            slot_def.skill_id.clone().or_else(|| ctx.skill_id.clone())
+            slot_def.skill_id.as_deref().or(ctx.skill_id.as_deref())
         } else {
-            ctx.skill_id.clone()
+            ctx.skill_id.as_deref()
         };
         if let Some(item) = catalog.items.get(&extra_cfg.item_id)
             && let Some(tb) = &item.capabilities.toolbelt
         {
-            applied_toolbelt_items.insert(item.id.clone());
+            applied_toolbelt_items.insert(item.id.as_str());
             toolbelt_items_by_skill
                 .entry(slot_skill_id)
                 .or_default()
-                .insert(item.id.clone());
+                .insert(item.id.as_str());
             if let Some(bonuses) = &tb.bonuses {
                 collector.apply_bundle(
                     ModifierSourceKind::Toolbelt,
@@ -2984,7 +3140,9 @@ fn aggregate_selected(
     }
 
     // ==================== Source 3: Equipment & Toolbelt Set Bonuses (42 sets) ====================
-    for set_bonus in catalog.equipment_set_bonuses.values() {
+    let req_lookup = catalog.acquisition_index.lookup();
+    let eval_set_bonus = |collector: &mut Collector<'_, '_, '_>,
+                          set_bonus: &mi2_data::EquipmentSetBonus| {
         let applies_to_equipment = set_bonus.applies_to.is_empty()
             || set_bonus
                 .applies_to
@@ -2994,7 +3152,7 @@ fn aggregate_selected(
             set_bonus
                 .items
                 .iter()
-                .filter(|id| unique_equipped_item_ids.contains(*id))
+                .filter(|id| unique_equipped_item_ids.contains(id.as_str()))
                 .count() as u32
         } else {
             0
@@ -3003,7 +3161,7 @@ fn aggregate_selected(
             .iter()
             .filter(|(skill_opt, _)| {
                 set_bonus.applies_to.is_empty()
-                    || skill_opt.as_deref().is_some_and(|skill| {
+                    || skill_opt.is_some_and(|skill| {
                         set_bonus
                             .applies_to
                             .iter()
@@ -3014,28 +3172,105 @@ fn aggregate_selected(
                 set_bonus
                     .items
                     .iter()
-                    .filter(|id| items.contains(*id))
+                    .filter(|id| items.contains(id.as_str()))
                     .count() as u32
             })
             .max()
             .unwrap_or(0);
         for tier in &set_bonus.bonuses {
             if eq_count >= tier.item_count || tb_count >= tier.item_count {
-                let label = format!("{} ({}-piece)", set_bonus.display_name, tier.item_count);
-                collector.apply_bundle(
-                    ModifierSourceKind::SetBonus,
-                    &set_bonus.id,
-                    &label,
-                    &tier.modifiers,
-                    1.0,
-                    &default_binding,
+                if collector.numeric_only {
+                    collector.apply_bundle(
+                        ModifierSourceKind::SetBonus,
+                        &set_bonus.id,
+                        "",
+                        &tier.modifiers,
+                        1.0,
+                        &default_binding,
+                    );
+                } else {
+                    let owned = format!("{} ({}-piece)", set_bonus.display_name, tier.item_count);
+                    collector.apply_bundle(
+                        ModifierSourceKind::SetBonus,
+                        &set_bonus.id,
+                        &owned,
+                        &tier.modifiers,
+                        1.0,
+                        &default_binding,
+                    );
+                }
+            }
+        }
+    };
+    if req_lookup.set_bonus_count == catalog.equipment_set_bonuses.len()
+        && req_lookup.set_bonus_ordered.len() <= 64
+    {
+        let mut mask = req_lookup.zero_count_set_bonus_mask;
+        for &id in &unique_equipped_item_ids {
+            if let Some(indices) = req_lookup.item_to_set_bonuses.get(id) {
+                for &idx in indices {
+                    mask |= 1u64 << idx;
+                }
+            }
+        }
+        for items in toolbelt_items_by_skill.values() {
+            for &id in items {
+                if let Some(indices) = req_lookup.item_to_set_bonuses.get(id) {
+                    for &idx in indices {
+                        mask |= 1u64 << idx;
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "verify-stat-selection")]
+        let checked_mask = mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(set_bonus) = catalog
+                .equipment_set_bonuses
+                .get(&req_lookup.set_bonus_ordered[idx])
+            {
+                eval_set_bonus(&mut collector, set_bonus);
+            }
+        }
+        #[cfg(feature = "verify-stat-selection")]
+        for (idx, set_bonus) in catalog.equipment_set_bonuses.values().enumerate() {
+            if (checked_mask & (1u64 << idx)) != 0 {
+                continue;
+            }
+            let eq_count = set_bonus
+                .items
+                .iter()
+                .filter(|id| unique_equipped_item_ids.contains(id.as_str()))
+                .count() as u32;
+            let tb_count = toolbelt_items_by_skill
+                .iter()
+                .map(|(_, items)| {
+                    set_bonus
+                        .items
+                        .iter()
+                        .filter(|id| items.contains(id.as_str()))
+                        .count() as u32
+                })
+                .max()
+                .unwrap_or(0);
+            for tier in &set_bonus.bonuses {
+                assert!(
+                    eq_count < tier.item_count && tb_count < tier.item_count,
+                    "Source 3 inverted index skipped active set bonus {}",
+                    set_bonus.id
                 );
             }
+        }
+    } else {
+        for set_bonus in catalog.equipment_set_bonuses.values() {
+            eval_set_bonus(&mut collector, set_bonus);
         }
     }
 
     // ==================== Source 4: Prayers ====================
-    for (_slot_id, prayer_id) in &active_prayer_entries {
+    for &(_slot_id, prayer_id) in &active_prayer_entries {
         if let Some(prayer) = catalog.prayers.get(prayer_id)
             && let Some(bonuses) = &prayer.bonuses
         {
@@ -3098,9 +3333,12 @@ fn aggregate_selected(
     }
 
     // ==================== Source 7: Mastery Guild Ranks & Bonuses ====================
-    for bonus in catalog.mastery_guild_bonuses.values() {
+    let index_fresh = req_lookup.mastery_bonus_count == catalog.mastery_guild_bonuses.len()
+        && req_lookup.mastery_rank_count == catalog.mastery_guild_ranks.len();
+    let eval_mastery_bonus = |collector: &mut Collector<'_, '_, '_>,
+                              bonus: &mi2_data::MasteryGuildBonus| {
         let Some(bonuses) = &bonus.rewards.bonuses else {
-            continue;
+            return;
         };
         let active = profile.mastery_guild_bonuses.contains(&bonus.id)
             || (!bonus.requirements.is_empty()
@@ -3114,6 +3352,86 @@ fn aggregate_selected(
                 1.0,
                 &default_binding,
             );
+        }
+    };
+    if index_fresh {
+        if !(profile.mastery_guild_bonuses.is_empty()
+            && profile.mastery_guild_ranks.is_empty()
+            && req_lookup.mastery_bonuses_always_check.is_empty())
+        {
+            if req_lookup.mastery_bonuses_ordered.len() <= 256 {
+                let mut bits = [0u64; 4];
+                for &idx in &req_lookup.mastery_bonuses_always_check {
+                    bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+                for skill_id in profile.mastery_guild_ranks.keys() {
+                    if let Some(indices) = req_lookup.mastery_bonuses_by_skill.get(skill_id) {
+                        for &idx in indices {
+                            bits[idx >> 6] |= 1u64 << (idx & 63);
+                        }
+                    }
+                }
+                for bonus_id in &profile.mastery_guild_bonuses {
+                    if let Some(&idx) = req_lookup.mastery_bonus_index.get(bonus_id) {
+                        bits[idx >> 6] |= 1u64 << (idx & 63);
+                    }
+                }
+                #[cfg(feature = "verify-stat-selection")]
+                let checked_bits = bits;
+                for (word_idx, word) in bits.iter().copied().enumerate() {
+                    let mut w = word;
+                    while w != 0 {
+                        let bit = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let idx = (word_idx << 6) | bit;
+                        if let Some(bonus) = catalog
+                            .mastery_guild_bonuses
+                            .get(&req_lookup.mastery_bonuses_ordered[idx])
+                        {
+                            eval_mastery_bonus(&mut collector, bonus);
+                        }
+                    }
+                }
+                #[cfg(feature = "verify-stat-selection")]
+                for (idx, bonus_id) in req_lookup.mastery_bonuses_ordered.iter().enumerate() {
+                    if (checked_bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                        continue;
+                    }
+                    if let Some(bonus) = catalog.mastery_guild_bonuses.get(bonus_id) {
+                        let active = profile.mastery_guild_bonuses.contains(&bonus.id)
+                            || (!bonus.requirements.is_empty()
+                                && requirements_met(&bonus.requirements, profile, catalog));
+                        assert!(
+                            !active,
+                            "Source 7 per-skill index skipped active bonus {}",
+                            bonus.id
+                        );
+                    }
+                }
+            } else {
+                for bonus in catalog.mastery_guild_bonuses.values() {
+                    eval_mastery_bonus(&mut collector, bonus);
+                }
+            }
+        } else {
+            #[cfg(feature = "verify-stat-selection")]
+            for bonus in catalog.mastery_guild_bonuses.values() {
+                if bonus.rewards.bonuses.is_none() {
+                    continue;
+                }
+                let active = profile.mastery_guild_bonuses.contains(&bonus.id)
+                    || (!bonus.requirements.is_empty()
+                        && requirements_met(&bonus.requirements, profile, catalog));
+                assert!(
+                    !active,
+                    "Source 7 fast-skip missed active bonus {}",
+                    bonus.id
+                );
+            }
+        }
+    } else {
+        for bonus in catalog.mastery_guild_bonuses.values() {
+            eval_mastery_bonus(&mut collector, bonus);
         }
     }
 
@@ -3512,6 +3830,21 @@ fn aggregate_selected(
                         .sum()
                 })
         });
+        if collector.numeric_only {
+            let mut raw = 0.0_f64;
+            for bonus in &animal.pack_satisfaction_bonuses {
+                if same_species_count >= bonus.animal_count {
+                    raw += bonus.satisfaction;
+                }
+            }
+            let (final_value, clamped_from) = StatBreakdown::apply_clamp(raw, None, None);
+            return Some(StatBreakdown {
+                stat_key: "MelvorBase:RanchingAction::PackSatisfaction".to_string(),
+                final_value,
+                clamped_from,
+                contributions: Vec::new(),
+            });
+        }
         let mut contribs = Vec::new();
         for bonus in &animal.pack_satisfaction_bonuses {
             if same_species_count >= bonus.animal_count {
@@ -3888,7 +4221,7 @@ fn aggregate_selected(
     // never queried or applied here.
 
     // ==================== Finalize Global & Attached Component StatBreakdowns ====================
-    if collector.numeric_only {
+    if collector.numeric_only && collector.selection.is_some() {
         let mut merged_nums = collector.component_nums;
         for &(group_name, targets) in GLOBAL_STAT_GROUP_ATTACHMENTS {
             if let Some((_, g_vals)) = collector.global_nums.iter().find(|(g, _)| *g == group_name)
@@ -3931,6 +4264,101 @@ fn aggregate_selected(
             auto_eat_limit: StatBreakdown::empty("MelvorBase:CombatFood::AutoEatLimit"),
             auto_eat_efficiency: StatBreakdown::empty("MelvorBase:CombatFood::AutoEatEfficiency"),
             ranching_pack_satisfaction: None,
+            unmodeled_modifiers: Vec::new(),
+        };
+    }
+
+    if collector.numeric_only {
+        let mut global_stats: BTreeMap<String, StatBreakdown> = BTreeMap::new();
+        for (group, accum) in &collector.all_global_nums {
+            let raw = accum.sum();
+            let (final_value, clamped_from) = StatBreakdown::apply_clamp(raw, None, None);
+            global_stats.insert(
+                group.clone(),
+                StatBreakdown {
+                    stat_key: group.clone(),
+                    final_value,
+                    clamped_from,
+                    contributions: Vec::new(),
+                },
+            );
+        }
+
+        let mut merged_nums = collector.all_component_nums;
+        for &(group_name, targets) in GLOBAL_STAT_GROUP_ATTACHMENTS {
+            if let Some(accum) = collector.all_global_nums.get(group_name) {
+                for &(stats_type, stat_name) in targets {
+                    let key = component_stat_key(stats_type, stat_name);
+                    let dst = merged_nums.entry(key).or_insert(0.0);
+                    accum.add_into(dst);
+                }
+            }
+        }
+
+        let mut component_stats: BTreeMap<String, StatBreakdown> = BTreeMap::new();
+        for (key, raw) in merged_nums {
+            let (min, max) = match key.split_once("::") {
+                Some((st, nm)) if is_standalone_probability_stat(st, nm) => (Some(0.0), Some(1.0)),
+                _ => (None, None),
+            };
+            let (final_value, clamped_from) = StatBreakdown::apply_clamp(raw, min, max);
+            component_stats.insert(
+                key.clone(),
+                StatBreakdown {
+                    stat_key: key,
+                    final_value,
+                    clamped_from,
+                    contributions: Vec::new(),
+                },
+            );
+        }
+
+        let flat_ae_threshold = component_stats
+            .get("MelvorBase:CombatFood::FlatAutoEatThreshold")
+            .map_or(0.0, |b| b.final_value);
+        let (ae_thresh_val, ae_thresh_clamped) = StatBreakdown::apply_clamp(
+            BASE_AUTO_EAT_THRESHOLD + flat_ae_threshold,
+            Some(0.0),
+            Some(1.0),
+        );
+        let auto_eat_threshold = StatBreakdown {
+            stat_key: "MelvorBase:CombatFood::AutoEatThreshold".to_string(),
+            final_value: ae_thresh_val,
+            clamped_from: ae_thresh_clamped,
+            contributions: Vec::new(),
+        };
+
+        let flat_ae_limit = component_stats
+            .get("MelvorBase:CombatFood::FlatAutoEatLimit")
+            .map_or(0.0, |b| b.final_value);
+        let (ae_limit_val, ae_limit_clamped) =
+            StatBreakdown::apply_clamp(BASE_AUTO_EAT_LIMIT + flat_ae_limit, Some(0.0), Some(1.0));
+        let auto_eat_limit = StatBreakdown {
+            stat_key: "MelvorBase:CombatFood::AutoEatLimit".to_string(),
+            final_value: ae_limit_val,
+            clamped_from: ae_limit_clamped,
+            contributions: Vec::new(),
+        };
+
+        let flat_ae_eff = component_stats
+            .get("MelvorBase:CombatFood::FlatAutoEatEfficiency")
+            .map_or(0.0, |b| b.final_value);
+        let (ae_eff_val, ae_eff_clamped) =
+            StatBreakdown::apply_clamp(BASE_AUTO_EAT_EFFICIENCY + flat_ae_eff, Some(0.01), None);
+        let auto_eat_efficiency = StatBreakdown {
+            stat_key: "MelvorBase:CombatFood::AutoEatEfficiency".to_string(),
+            final_value: ae_eff_val,
+            clamped_from: ae_eff_clamped,
+            contributions: Vec::new(),
+        };
+
+        return AggregatedStats {
+            global_stats,
+            component_stats,
+            auto_eat_threshold,
+            auto_eat_limit,
+            auto_eat_efficiency,
+            ranching_pack_satisfaction,
             unmodeled_modifiers: Vec::new(),
         };
     }
@@ -4379,5 +4807,134 @@ mod apply_clamp_tests {
             contributions: vec![],
         };
         assert_eq!(bd, bd);
+    }
+
+    #[test]
+    fn aggregate_stats_numeric_matches_full_breakdown_bit_for_bit() {
+        use super::{ModifierContext, aggregate_stats, aggregate_stats_numeric};
+        use mi2_data::profile::{PlayerProfile, SkillLoadout};
+        use mi2_data::{
+            ComponentModifier, EquipmentCapability, EquipmentSlot, GameCatalog, GlobalModifier,
+            Item, ItemCapabilities, ModifierBundle, StatKey,
+        };
+        let mut cat = GameCatalog::default();
+        cat.equipment_slots.insert(
+            "MelvorBase:Helmet".into(),
+            EquipmentSlot {
+                id: "MelvorBase:Helmet".into(),
+                display_name: "Helmet".into(),
+                fits_type: "MelvorBase:Helmet".into(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+        cat.items.insert(
+            "test:Helm".into(),
+            Item {
+                id: "test:Helm".into(),
+                display_name: "Helm".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 0,
+                },
+                capabilities: ItemCapabilities {
+                    equipment: Some(EquipmentCapability {
+                        equipment_type: "MelvorBase:Helmet".into(),
+                        occupies_slots: Vec::new(),
+                        requirements: Vec::new(),
+                        stats: mi2_data::CombatStatsBlock::default(),
+                        bonuses: Some(ModifierBundle {
+                            global: vec![GlobalModifier {
+                                stat_group: "GlobalFlatXpGained".into(),
+                                value: 4.5,
+                                condition: None,
+                                scaling: None,
+                            }],
+                            component: vec![ComponentModifier {
+                                stat: StatKey {
+                                    stats_type: "MelvorBase:CombatFood".into(),
+                                    name: "FlatAutoEatThreshold".into(),
+                                },
+                                value: 0.15,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            }],
+                            combat_effect: Vec::new(),
+                        }),
+                        can_equip_quantity: false,
+                        attacks: Vec::new(),
+                        ammo_type: None,
+                        consumes_on: Vec::new(),
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+        cat.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&cat);
+        let mut prof = PlayerProfile::default();
+        prof.owned_pool.mark_owned("test:Helm");
+        let lo = SkillLoadout {
+            equipment: std::collections::BTreeMap::from([(
+                "MelvorBase:Helmet".into(),
+                "test:Helm".into(),
+            )]),
+            ..Default::default()
+        };
+        let ctx = ModifierContext::for_skill("MelvorBase:Woodcutting");
+        let full = aggregate_stats(&cat, &prof, &lo, &ctx);
+        let num = aggregate_stats_numeric(&cat, &prof, &lo, &ctx);
+        assert_eq!(num.global_stats.len(), full.global_stats.len());
+        for (k, r) in &full.global_stats {
+            assert_eq!(
+                num.global_stats[k].final_value.to_bits(),
+                r.final_value.to_bits()
+            );
+            assert!(num.global_stats[k].contributions.is_empty());
+        }
+        assert_eq!(num.component_stats.len(), full.component_stats.len());
+        for (k, r) in &full.component_stats {
+            assert_eq!(
+                num.component_stats[k].final_value.to_bits(),
+                r.final_value.to_bits()
+            );
+            assert!(num.component_stats[k].contributions.is_empty());
+        }
+        assert_eq!(
+            num.auto_eat_threshold.final_value.to_bits(),
+            full.auto_eat_threshold.final_value.to_bits()
+        );
+        assert_eq!(num.global("GlobalFlatXpGained").final_value, 4.5);
+        assert_eq!(
+            num.component_value("MelvorBase:Experience", "FlatXPGained"),
+            4.5
+        );
+
+        let cq_prov = super::CombatQueries::new_with_provenance(&cat, &prof, &lo, &ctx, true).base;
+        let cq_num = super::CombatQueries::new_with_provenance(&cat, &prof, &lo, &ctx, false).base;
+        assert!(
+            !cq_prov
+                .global("GlobalFlatXpGained")
+                .contributions
+                .is_empty(),
+            "CombatQueries with provenance must preserve contributions"
+        );
+        assert_eq!(
+            cq_prov.global("GlobalFlatXpGained").contributions,
+            full.global("GlobalFlatXpGained").contributions
+        );
+        assert!(
+            cq_num.global("GlobalFlatXpGained").contributions.is_empty(),
+            "CombatQueries numeric-only must drop contributions"
+        );
+        assert_eq!(
+            cq_num.global("GlobalFlatXpGained").final_value.to_bits(),
+            cq_prov.global("GlobalFlatXpGained").final_value.to_bits()
+        );
     }
 }

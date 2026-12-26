@@ -1419,7 +1419,7 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
     let cfg = CombatSimConfig::default();
     let mut session = CombatSessionState::new(&c, &p_cache, &lo_deact, 500, &cfg);
     let entry = cache
-        .get_or_populate(&c, &session, "e:easy", None, false, &cfg)
+        .get_or_populate(&c, &mut session, "e:easy", None, false, &cfg)
         .expect("entry should populate for safe easy enemy");
     assert!(can_safely_bootstrap_next(&c, &session, &entry));
 
@@ -1465,11 +1465,11 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
         "ammo:arrow",
         DepletionMode::Deplete,
     ));
-    let session_miss = CombatSessionState::new(&c, &p_no_arrow, &lo_miss_ammo, 500, &cfg);
+    let mut session_miss = CombatSessionState::new(&c, &p_no_arrow, &lo_miss_ammo, 500, &cfg);
     assert!(!session_miss.mask.ammo_active);
     assert!(
         cache
-            .get_or_populate(&c, &session_miss, "e:easy", None, false, &cfg)
+            .get_or_populate(&c, &mut session_miss, "e:easy", None, false, &cfg)
             .is_none(),
         "L4248 must prevent cache lookup when configured loadout.ammo is missing"
     );
@@ -1492,11 +1492,11 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
         depletion_mode: DepletionMode::Deplete,
         quantity_override: None,
     });
-    let session_miss_eq = CombatSessionState::new(&c, &p_no_arrow, &lo_miss_eq_ammo, 500, &cfg);
+    let mut session_miss_eq = CombatSessionState::new(&c, &p_no_arrow, &lo_miss_eq_ammo, 500, &cfg);
     assert!(!session_miss_eq.mask.ammo_active && session_miss_eq.mask.depleted_items.is_empty());
     assert!(
         cache
-            .get_or_populate(&c, &session_miss_eq, "e:easy", None, false, &cfg)
+            .get_or_populate(&c, &mut session_miss_eq, "e:easy", None, false, &cfg)
             .is_none(),
         "L4249 must prevent cache lookup when equipment Ammo slot is missing"
     );
@@ -1519,11 +1519,11 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
         depletion_mode: DepletionMode::Deplete,
         quantity_override: None,
     });
-    let session_miss_jav = CombatSessionState::new(&c, &p_no_arrow, &lo_miss_jav, 500, &cfg);
+    let mut session_miss_jav = CombatSessionState::new(&c, &p_no_arrow, &lo_miss_jav, 500, &cfg);
     assert!(!session_miss_jav.mask.ammo_active && session_miss_jav.mask.depleted_items.is_empty());
     assert!(
         cache
-            .get_or_populate(&c, &session_miss_jav, "e:easy", None, false, &cfg)
+            .get_or_populate(&c, &mut session_miss_jav, "e:easy", None, false, &cfg)
             .is_none(),
         "L4250 must prevent cache lookup when resolved_loadout_ammo_id is Some (thrown weapon)"
     );

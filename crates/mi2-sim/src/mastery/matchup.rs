@@ -479,6 +479,7 @@ pub(super) fn measure(
         max_duration_hours: hours + 1.,
         time_weather: Some(profile.time_weather.clone()),
         populate_bracket_cache: false,
+        collect_stat_provenance: false,
         ..Default::default()
     };
     let setup = projections::combat_setup(profile, target, override_setup);

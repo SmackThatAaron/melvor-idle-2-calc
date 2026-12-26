@@ -76,6 +76,7 @@ pub(super) fn replay(
     let mut reserved = std::mem::take(&mut sample.displaced);
     loop {
         reserved.apply(&mut working.active_working_profile);
+        working.invalidate_skill_caches();
         working.displaced = reserved.clone();
         let previous = sample;
         sample = run(&working);
@@ -288,7 +289,7 @@ mod tests {
         reservation.plots.insert("buff".into());
         reservation.apply(&mut stripped.active_working_profile);
         let run = |p: &ResolvedDagPlan, s| {
-            run_quantity_once(&cat, &req, p, 2, None, s, true, Default::default())
+            run_quantity_once(&cat, &req, p, 2, None, s, true, Default::default(), false)
         };
         let seed = (0..128)
             .find(|&s| {

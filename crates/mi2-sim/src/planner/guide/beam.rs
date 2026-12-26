@@ -11,6 +11,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::time::Instant;
 
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+
 use mi2_data::GameCatalog;
 use mi2_data::profile::PlayerProfile;
 use mi2_data::requirements::{Requirement, RequirementKind};
@@ -580,11 +582,15 @@ where
             break;
         }
 
-        // Evaluate candidates sequentially while keeping full Rayon parallelism INSIDE
-        // `build_activity_matrix_for_skills` — prevents N× simultaneous `microlp` tableaux and
-        // `ActivityMatrix` clones from spiking RAM on 25-skill full-account crunches!
+        // Evaluate candidates in bounded parallel chunks while preserving exact candidate-order
+        // tie-breaking and capping concurrent `microlp` tableaux / `ActivityMatrix` clones.
+        let chunk_sz = if current.matrix.target_levels.len() > 10 {
+            3
+        } else {
+            4
+        };
         let mut best: Option<CampaignState> = None;
-        for (idx, s) in screened.iter().enumerate() {
+        for (chunk_idx, batch) in screened.chunks(chunk_sz).enumerate() {
             if token.is_cancelled() {
                 return Err(SimError::Cancelled);
             }
@@ -594,38 +600,52 @@ where
             {
                 break;
             }
+            let idx_start = chunk_idx * chunk_sz;
             on_progress(GuideProgressEvent {
                 stage: "Optimizing shop, masteries, astrology, gear & quests".into(),
                 stage_index: 2,
                 stage_total: 4,
-                fraction: frac + 0.02 + 0.03 * ((idx as f64) / (screened.len().max(1) as f64)),
+                fraction: frac
+                    + 0.02
+                    + 0.03 * ((idx_start as f64) / (screened.len().max(1) as f64)),
                 detail: format!(
-                    "Pass {}/{} — evaluating {}/{}: {}",
+                    "Pass {}/{} — evaluating {}/{} ({} parallel)",
                     round + 1,
                     max_rounds,
-                    idx + 1,
+                    idx_start + 1,
                     screened.len(),
-                    s.unlock.label
+                    batch.len()
                 ),
                 elapsed_ms: started.elapsed().as_millis() as u64,
             });
-            evaluated_candidates += 1;
-            if let Some(cand_state) = evaluate_unlock_step(
-                runner,
-                &current,
-                &s.unlock,
-                excluded,
-                allow_sell_surplus,
-                use_bank_stock,
-                token,
-            ) {
-                let is_better = best.as_ref().is_none_or(|cur_best| {
-                    cand_state.lp.deficits.len() < cur_best.lp.deficits.len()
-                        || (cand_state.lp.deficits.len() == cur_best.lp.deficits.len()
-                            && cand_state.lp.total_hours < cur_best.lp.total_hours)
-                });
-                if is_better {
-                    best = Some(cand_state);
+            let results: Vec<Option<CampaignState>> = batch
+                .par_iter()
+                .map(|s| {
+                    evaluate_unlock_step(
+                        runner,
+                        &current,
+                        &s.unlock,
+                        excluded,
+                        allow_sell_surplus,
+                        use_bank_stock,
+                        token,
+                    )
+                })
+                .collect();
+            if token.is_cancelled() {
+                return Err(SimError::Cancelled);
+            }
+            for cand_state in results {
+                evaluated_candidates += 1;
+                if let Some(cand_state) = cand_state {
+                    let is_better = best.as_ref().is_none_or(|cur_best| {
+                        cand_state.lp.deficits.len() < cur_best.lp.deficits.len()
+                            || (cand_state.lp.deficits.len() == cur_best.lp.deficits.len()
+                                && cand_state.lp.total_hours < cur_best.lp.total_hours)
+                    });
+                    if is_better {
+                        best = Some(cand_state);
+                    }
                 }
             }
         }

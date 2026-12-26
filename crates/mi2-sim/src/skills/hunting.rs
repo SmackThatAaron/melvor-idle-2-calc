@@ -154,7 +154,7 @@ struct HuntingCache {
 /// and weather, starting setup, and simulation rules are fixed by that group.
 /// Include every input to stat aggregation that a hunt can change mid-trial.
 #[derive(Default)]
-pub(super) struct SharedStats(Mutex<Vec<StatsRow>>);
+pub(crate) struct SharedStats(Mutex<Vec<StatsRow>>);
 
 struct StatsRow {
     failures: u32,
@@ -506,9 +506,7 @@ impl JournalProgress {
         if !animal.log_to_journal || !amount.is_finite() || amount <= 0.0 {
             return;
         }
-        *rt.hunting_journal_xp_gained
-            .entry(animal.id.clone())
-            .or_default() += amount;
+        super::accumulate(&mut rt.hunting_journal_xp_gained, &animal.id, amount);
         if rt.cfg.progression_mode != ProgressionMode::Dynamic {
             return;
         }
@@ -752,7 +750,7 @@ pub(super) fn simulate_hunting(
                 }
 
                 if cache.xp_per_survey > 0.0 {
-                    rt.add_skill_xp("MelvorBase:Hunting", cache.xp_per_survey, rng);
+                    rt.add_active_skill_xp(cache.xp_per_survey, rng);
                 }
 
                 if allow_surveying_products {
@@ -774,16 +772,18 @@ pub(super) fn simulate_hunting(
                 }
 
                 access.snapshot_before(&rt);
-                rt.emit_trigger(
-                    &TriggerEvent {
-                        kind: "MelvorBase:GlobalActionPerformed",
-                        global_action_sub: Some(true),
-                        recipe_id: Some(&animal.id),
-                        location_id: Some(&animal.location),
-                        ..Default::default()
-                    },
-                    rng,
-                );
+                if rt.has_triggers() {
+                    rt.emit_trigger(
+                        &TriggerEvent {
+                            kind: "MelvorBase:GlobalActionPerformed",
+                            global_action_sub: Some(true),
+                            recipe_id: Some(&animal.id),
+                            location_id: Some(&animal.location),
+                            ..Default::default()
+                        },
+                        rng,
+                    );
+                }
                 access.record_after(&mut rt);
             }
 
@@ -807,16 +807,18 @@ pub(super) fn simulate_hunting(
                 }
 
                 access.snapshot_before(&rt);
-                rt.emit_trigger(
-                    &TriggerEvent {
-                        kind: "MelvorBase:GlobalActionPerformed",
-                        global_action_sub: Some(true),
-                        recipe_id: Some(&animal.id),
-                        location_id: Some(&animal.location),
-                        ..Default::default()
-                    },
-                    rng,
-                );
+                if rt.has_triggers() {
+                    rt.emit_trigger(
+                        &TriggerEvent {
+                            kind: "MelvorBase:GlobalActionPerformed",
+                            global_action_sub: Some(true),
+                            recipe_id: Some(&animal.id),
+                            location_id: Some(&animal.location),
+                            ..Default::default()
+                        },
+                        rng,
+                    );
+                }
                 access.record_after(&mut rt);
 
                 if current_step >= required_steps {
@@ -962,19 +964,21 @@ pub(super) fn simulate_hunting(
                     }
 
                     // Positive XP fires `MelvorBase:GainExperience` ONLY on successful trap
-                    rt.add_skill_xp("MelvorBase:Hunting", cache.xp_per_trap * stat_pct, rng);
+                    rt.add_active_skill_xp(cache.xp_per_trap * stat_pct, rng);
                     access.snapshot_before(&rt);
-                    rt.emit_trigger(
-                        &TriggerEvent {
-                            kind: "MelvorBase:GlobalActionPerformed",
-                            global_action_sub: Some(false),
-                            recipe_id: Some(&animal.id),
-                            location_id: Some(&animal.location),
-                            was_successful: Some(true),
-                            ..Default::default()
-                        },
-                        rng,
-                    );
+                    if rt.has_triggers() {
+                        rt.emit_trigger(
+                            &TriggerEvent {
+                                kind: "MelvorBase:GlobalActionPerformed",
+                                global_action_sub: Some(false),
+                                recipe_id: Some(&animal.id),
+                                location_id: Some(&animal.location),
+                                was_successful: Some(true),
+                                ..Default::default()
+                            },
+                            rng,
+                        );
+                    }
                     access.record_after(&mut rt);
 
                     trap_fail_count = 0;
@@ -1012,17 +1016,19 @@ pub(super) fn simulate_hunting(
                     trap_fail_count += 1;
                     // Note: NO XP awarded on trap failure -> `GainExperience` does NOT fire.
                     access.snapshot_before(&rt);
-                    rt.emit_trigger(
-                        &TriggerEvent {
-                            kind: "MelvorBase:GlobalActionPerformed",
-                            global_action_sub: Some(false),
-                            recipe_id: Some(&animal.id),
-                            location_id: Some(&animal.location),
-                            was_successful: Some(false),
-                            ..Default::default()
-                        },
-                        rng,
-                    );
+                    if rt.has_triggers() {
+                        rt.emit_trigger(
+                            &TriggerEvent {
+                                kind: "MelvorBase:GlobalActionPerformed",
+                                global_action_sub: Some(false),
+                                recipe_id: Some(&animal.id),
+                                location_id: Some(&animal.location),
+                                was_successful: Some(false),
+                                ..Default::default()
+                            },
+                            rng,
+                        );
+                    }
                     access.record_after(&mut rt);
 
                     if requires_trap && trap_depleted {

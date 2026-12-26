@@ -15,12 +15,13 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::{Deserialize, Serialize};
 
 use crate::combat::effects::{
-    ActiveEffectState, AttackEffectSpec, CombatEffectConditionContext, CombatEffectModifierBinding,
-    CombatEffectTriggerKind, CombatEffectsStore, CombatSide, ConfiguredEffectSpec, DynamicCharMods,
-    EffectKind, EffectTickEvent, FormulaRollInput, ParsedDamageEntry, RelativeTarget,
-    collect_combat_effect_modifiers, compute_dynamic_char_mods, local_ctx_str,
-    lookup_combat_effect, matches_char_context, matches_on_attack_trigger,
-    matches_when_attacked_trigger, max_damage_entry, roll_damage_entry,
+    ActiveEffectState, AttackEffectSpec, CachedDynamicCharMods, CombatEffectConditionContext,
+    CombatEffectModifierBinding, CombatEffectTriggerKind, CombatEffectsStore, CombatSide,
+    ConfiguredEffectSpec, DynamicCharMods, EffectKind, EffectTickEvent, FastDynamicCharModsRef,
+    FormulaRollInput, ParsedDamageEntry, RelativeTarget, collect_combat_effect_modifiers,
+    compute_dynamic_char_mods, compute_dynamic_char_mods_fast, local_ctx_str, lookup_combat_effect,
+    matches_char_context, matches_on_attack_trigger, matches_when_attacked_trigger,
+    max_damage_entry, roll_damage_entry,
 };
 use crate::combat::{
     CombatCharacterSnapshot, CombatEncounterSummary, CombatSimConfig, CombatStopCondition,
@@ -746,10 +747,14 @@ pub(crate) struct ConfiguredSupplyExpectations {
     pub consumables: Vec<ConfiguredConsumableSupply>,
 }
 
+static NEXT_FIGHT_SNAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Immutable stat breakdowns, attacks and modifiers can be shared across kills.
 /// The analytical bound is computed once for this exact configuration.
 #[derive(Debug)]
 pub struct FightSnapshotShared {
+    pub(crate) snap_id: u64,
+    pub(crate) has_stat_provenance: bool,
     analytical_lethal_warning: std::sync::OnceLock<bool>,
     /// Counterpart snapshot with ONLY `mask.food_active = true`, built when finite healing food
     /// with passive bonuses is currently inactive so food depletion can be distinguished from
@@ -1428,12 +1433,6 @@ impl ActiveConsumableMask {
         cfg: &CombatSimConfig,
     ) -> Self {
         let mut item_stocks = BTreeMap::new();
-        for (k, &v) in &profile.owned_pool.bank_quantities {
-            item_stocks.insert(k.clone(), v);
-        }
-        for (k, &v) in &profile.owned_pool.consumable_quantities {
-            item_stocks.insert(k.clone(), v);
-        }
         if let Some(f) = &loadout.food
             && let Some(ov) = f.quantity_override
         {
@@ -1469,7 +1468,12 @@ impl ActiveConsumableMask {
         prayer_pts: u64,
         cfg: &CombatSimConfig,
     ) -> Self {
-        let stock_of = |id: &str| -> u64 { item_stocks.get(id).copied().unwrap_or(0) };
+        let stock_of = |id: &str| -> u64 {
+            item_stocks
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| profile.owned_pool.consumable_quantity(id))
+        };
         let check_stock = |c: &ConsumableSlotConfig| -> bool {
             if !c.enabled {
                 return false;
@@ -2257,7 +2261,13 @@ pub fn build_fight_snapshot(
     player_ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
     populate_profile_bonus_events(&mut player_ctx, profile, Some("MelvorBase:Combat"));
 
-    let player_queries = CombatQueries::new(catalog, profile, &loadout, &player_ctx);
+    let player_queries = CombatQueries::new_with_provenance(
+        catalog,
+        profile,
+        &loadout,
+        &player_ctx,
+        cfg.collect_stat_provenance,
+    );
     let player_agg = &player_queries.base;
     let no_death_penalty =
         player_agg.component_value("MelvorBase:CombatAction", "NoDeathPenalty") > 0.0;
@@ -2834,6 +2844,8 @@ pub fn build_fight_snapshot(
     FightStaticSnapshot {
         player_prayers,
         shared: Arc::new(FightSnapshotShared {
+            snap_id: NEXT_FIGHT_SNAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            has_stat_provenance: cfg.collect_stat_provenance,
             analytical_lethal_warning: Default::default(),
             food_restored_snapshot,
             mask: mask.clone(),
@@ -4401,6 +4413,7 @@ pub fn build_encounter_summary(
 ) -> Option<CombatEncounterSummary> {
     let cfg = CombatSimConfig {
         fighting_slayer_task,
+        collect_stat_provenance: false,
         ..CombatSimConfig::default()
     };
     let synced_profile = profile_with_combat_loadout(profile, loadout, None);
@@ -4485,12 +4498,47 @@ impl TurnActionState {
 impl EncounterSample {
     #[inline]
     pub(crate) fn item_consumed(&self, item_id: &str) -> u64 {
+        if self.use_flat_items {
+            return self
+                .flat_items
+                .iter()
+                .find(|(k, _, _)| k.len() == item_id.len() && k == item_id)
+                .map_or(0, |(_, c, _)| *c);
+        }
         self.items_consumed.get(item_id).copied().unwrap_or(0)
+    }
+
+    #[cfg(feature = "verify-stat-selection")]
+    #[inline]
+    pub(crate) fn item_required(&self, item_id: &str) -> u64 {
+        if self.use_flat_items {
+            return self
+                .flat_items
+                .iter()
+                .find(|(k, _, _)| k.len() == item_id.len() && k == item_id)
+                .map_or(0, |(_, _, r)| *r);
+        }
+        self.required_items.get(item_id).copied().unwrap_or(0)
     }
 
     #[inline]
     pub(crate) fn require_item(&mut self, item_id: &str, need: u64) {
         if need == 0 {
+            return;
+        }
+        if self.use_flat_items {
+            if let Some((_, c, r)) = self
+                .flat_items
+                .iter_mut()
+                .find(|(k, _, _)| k.len() == item_id.len() && k == item_id)
+            {
+                let needed = c.saturating_add(need);
+                if needed > *r {
+                    *r = needed;
+                }
+            } else {
+                self.flat_items.push((item_id.to_owned(), 0, need));
+            }
             return;
         }
         let needed = self.item_consumed(item_id).saturating_add(need);
@@ -4508,10 +4556,48 @@ impl EncounterSample {
         if qty == 0 {
             return;
         }
+        self.item_consume_gen = self.item_consume_gen.wrapping_add(1);
+        if self.use_flat_items {
+            if let Some((_, c, _)) = self
+                .flat_items
+                .iter_mut()
+                .find(|(k, _, _)| k.len() == item_id.len() && k == item_id)
+            {
+                *c = c.saturating_add(qty);
+            } else {
+                self.flat_items.push((item_id.to_owned(), qty, 0));
+            }
+            return;
+        }
         if let Some(cur) = self.items_consumed.get_mut(item_id) {
             *cur = cur.saturating_add(qty);
         } else {
             self.items_consumed.insert(item_id.to_owned(), qty);
+        }
+    }
+
+    pub(crate) fn flush_flat_items(&mut self) {
+        if !self.use_flat_items {
+            return;
+        }
+        self.use_flat_items = false;
+        for (id, consumed, required) in self.flat_items.drain(..) {
+            if consumed > 0 {
+                if let Some(cur) = self.items_consumed.get_mut(id.as_str()) {
+                    *cur = cur.saturating_add(consumed);
+                } else {
+                    self.items_consumed.insert(id.clone(), consumed);
+                }
+            }
+            if required > 0 {
+                if let Some(peak) = self.required_items.get_mut(id.as_str()) {
+                    if required > *peak {
+                        *peak = required;
+                    }
+                } else {
+                    self.required_items.insert(id, required);
+                }
+            }
         }
     }
 
@@ -4593,6 +4679,12 @@ pub struct EncounterSample {
     /// used internally to compose peak `required_items` under a single shared item budget.
     #[serde(skip)]
     pub(crate) items_consumed: BTreeMap<String, u64>,
+    #[serde(skip)]
+    pub(super) item_consume_gen: u64,
+    #[serde(skip)]
+    pub(crate) use_flat_items: bool,
+    #[serde(skip)]
+    pub(crate) flat_items: Vec<(String, u64, u64)>,
     pub elapsed_ticks: u64,
     pub survived: bool,
     pub kills: u64,
@@ -4636,7 +4728,7 @@ pub struct EncounterSample {
 
 // ==================== Mutable Combat Session State ====================
 
-type CachedLiveStats = Vec<(DynamicCharMods, Arc<LiveCombatantStats>)>;
+type CachedLiveStats = Vec<(CachedDynamicCharMods, Arc<LiveCombatantStats>)>;
 
 #[derive(Default)]
 struct LiveStatsCache {
@@ -4646,12 +4738,12 @@ struct LiveStatsCache {
 }
 
 impl LiveStatsCache {
-    fn compute(
+    fn compute_fast(
         &mut self,
         catalog: &GameCatalog,
         snap: &FightStaticSnapshot,
         side: CombatSide,
-        mods: DynamicCharMods,
+        mods: &FastDynamicCharModsRef<'_>,
     ) -> Arc<LiveCombatantStats> {
         if mods.is_empty() {
             return match side {
@@ -4690,15 +4782,16 @@ impl LiveStatsCache {
                 0,
             ),
         };
-        if let Some((_, stats)) = cache.iter().find(|(known, _)| *known == mods) {
+        if let Some((_, stats)) = cache.iter().find(|(known, _)| mods.matches(known)) {
             return Arc::clone(stats);
         }
+        let d_mods = mods.to_dynamic_char_mods();
         let updated = Arc::new(compute_live_stats(
             catalog,
             levels,
             stats,
             static_mods,
-            &mods,
+            &d_mods,
             style,
             stance,
             opponent,
@@ -4711,7 +4804,7 @@ impl LiveStatsCache {
         if cache.len() == 8 {
             cache.remove(0);
         }
-        cache.push((mods, Arc::clone(&updated)));
+        cache.push((mods.to_owned_cached(), Arc::clone(&updated)));
         updated
     }
 }
@@ -4748,6 +4841,8 @@ pub struct CombatSessionState {
     /// Authoritative mutable consumable/item stock map for the entire session (never resurrected
     /// from `owned_pool.bank_quantities` once depleted).
     pub item_stocks: BTreeMap<String, u64>,
+    /// Tracks whether `item_stocks` has changes not yet flushed into `self.profile.owned_pool`.
+    profile_stocks_dirty: bool,
     /// Tracks which item IDs have already had an explicit `quantity_override` seeded once so
     /// switching loadouts back and forth in Slayer never resets depleted overrides.
     pub initialized_override_items: BTreeSet<String>,
@@ -4813,29 +4908,16 @@ impl CombatSessionState {
             .currency("MelvorBase:PrayerPoints")
             .max(0) as u64;
 
-        // Build authoritative mutable consumable stock map ONCE from owned_pool + loadout overrides
+        // Sparse mutable consumable stock overlay (falls back to `working_profile.owned_pool`).
         let mut item_stocks = BTreeMap::new();
-        for (k, &v) in &working_profile.owned_pool.bank_quantities {
-            item_stocks.insert(k.clone(), v);
-        }
-        for (k, &v) in &working_profile.owned_pool.consumable_quantities {
-            item_stocks.insert(k.clone(), v);
-        }
+        let mut profile_stocks_dirty = false;
         let mut initialized_override_items = BTreeSet::new();
         let mut seed_override = |c: &ConsumableSlotConfig| {
             if c.enabled && c.depletion_mode == DepletionMode::Deplete {
                 initialized_override_items.insert(c.item_id.clone());
                 if let Some(ov) = c.quantity_override {
                     item_stocks.insert(c.item_id.clone(), ov);
-                    working_profile
-                        .owned_pool
-                        .set_consumable_quantity(&c.item_id, ov);
-                    if ov == 0 {
-                        working_profile
-                            .owned_pool
-                            .bank_quantities
-                            .remove(&c.item_id);
-                    }
+                    profile_stocks_dirty = true;
                 }
             }
         };
@@ -4858,10 +4940,24 @@ impl CombatSessionState {
             initialized_override_items.insert(item_id.clone());
         }
 
-        let food_stock = loadout
-            .food
-            .as_ref()
-            .map_or(0, |f| item_stocks.get(&f.item_id).copied().unwrap_or(0));
+        if profile_stocks_dirty {
+            for (item_id, &rem) in &item_stocks {
+                working_profile
+                    .owned_pool
+                    .set_consumable_quantity(item_id, rem);
+                if rem == 0 {
+                    working_profile.owned_pool.set_bank_quantity(item_id, 0);
+                }
+            }
+            profile_stocks_dirty = false;
+        }
+
+        let food_stock = loadout.food.as_ref().map_or(0, |f| {
+            item_stocks
+                .get(&f.item_id)
+                .copied()
+                .unwrap_or_else(|| working_profile.owned_pool.consumable_quantity(&f.item_id))
+        });
         let mask = ActiveConsumableMask::initial_from_stocks(
             catalog,
             &working_profile,
@@ -4891,6 +4987,7 @@ impl CombatSessionState {
             hp_initialized: false,
             prayer_points_remaining: prayer_pts,
             item_stocks,
+            profile_stocks_dirty,
             initialized_override_items,
             imbuement_activation_checked: false,
             player_effects: CombatEffectsStore::default(),
@@ -5044,21 +5141,42 @@ impl CombatSessionState {
     }
 
     pub fn stock_of(&self, item_id: &str) -> u64 {
-        self.item_stocks.get(item_id).copied().unwrap_or(0)
+        self.item_stocks
+            .get(item_id)
+            .copied()
+            .unwrap_or_else(|| self.profile.owned_pool.consumable_quantity(item_id))
     }
 
-    /// Updates authoritative `item_stocks` AND keeps working `profile.owned_pool` consistent
-    /// (removing depleted items from `bank_quantities` too so `owned_pool.consumable_quantity`
-    /// can NEVER resurrect depleted stock!). Also marks `item_id` in `initialized_override_items`
-    /// so a late loadout switch can never overwrite mutated live stock.
+    pub(crate) fn flush_profile_stocks(&mut self) {
+        if !self.profile_stocks_dirty {
+            return;
+        }
+        self.profile_stocks_dirty = false;
+        for (item_id, &rem) in &self.item_stocks {
+            self.profile
+                .owned_pool
+                .set_consumable_quantity(item_id, rem);
+            if rem == 0 {
+                self.profile.owned_pool.set_bank_quantity(item_id, 0);
+            }
+        }
+    }
+
+    /// Updates authoritative `item_stocks` lazily (flushed into `self.profile.owned_pool`
+    /// only before snapshot rebuilds or external `session.profile` reads). Also marks `item_id`
+    /// in `initialized_override_items` so a late loadout switch can never overwrite mutated live stock.
     pub fn sync_pool_stock(&mut self, item_id: &str, rem: u64) {
-        self.initialized_override_items.insert(item_id.to_string());
-        self.item_stocks.insert(item_id.to_string(), rem);
-        self.profile
-            .owned_pool
-            .set_consumable_quantity(item_id, rem);
-        if rem == 0 {
-            self.profile.owned_pool.bank_quantities.remove(item_id);
+        if !self.initialized_override_items.contains(item_id) {
+            self.initialized_override_items.insert(item_id.to_string());
+        }
+        if let Some(slot) = self.item_stocks.get_mut(item_id) {
+            if *slot != rem {
+                *slot = rem;
+                self.profile_stocks_dirty = true;
+            }
+        } else {
+            self.item_stocks.insert(item_id.to_string(), rem);
+            self.profile_stocks_dirty = true;
         }
     }
 
@@ -5237,6 +5355,7 @@ impl CombatSessionState {
         if let Some(snap) = self.snapshot_cache.get(&key) {
             return snap.clone();
         }
+        self.flush_profile_stocks();
         let snap = build_fight_snapshot(
             catalog,
             &self.profile,
@@ -5399,34 +5518,42 @@ fn refresh_live_combat_stats(
     player_ward: Option<&mut i64>,
     enemy_ward: Option<&mut i64>,
 ) {
-    let p_dyn = compute_dynamic_char_mods(
-        &session.player_effects,
-        CombatSide::Player,
-        &snap.player_style,
-        &snap.player_stance,
-        &snap.player_element,
-        &snap.relevant_damage_types,
-        &snap.enemy_style,
-        &snap.enemy_stance,
-        &snap.enemy_element,
-    );
-    let e_dyn = compute_dynamic_char_mods(
-        &session.player_effects,
-        CombatSide::Enemy,
-        &snap.enemy_style,
-        &snap.enemy_stance,
-        &snap.enemy_element,
-        &snap.relevant_damage_types,
-        &snap.player_style,
-        &snap.player_stance,
-        &snap.player_element,
-    );
-    *p_stats = session
-        .live_stats_cache
-        .compute(catalog, snap, CombatSide::Player, p_dyn);
-    *e_stats = session
-        .live_stats_cache
-        .compute(catalog, snap, CombatSide::Enemy, e_dyn);
+    *p_stats = if session.player_effects.list(CombatSide::Player).is_empty() {
+        Arc::clone(&snap.base_player_live)
+    } else {
+        let p_dyn = compute_dynamic_char_mods_fast(
+            &session.player_effects,
+            CombatSide::Player,
+            &snap.player_style,
+            &snap.player_stance,
+            &snap.player_element,
+            &snap.relevant_damage_types,
+            &snap.enemy_style,
+            &snap.enemy_stance,
+            &snap.enemy_element,
+        );
+        session
+            .live_stats_cache
+            .compute_fast(catalog, snap, CombatSide::Player, &p_dyn)
+    };
+    *e_stats = if session.player_effects.list(CombatSide::Enemy).is_empty() {
+        Arc::clone(&snap.base_enemy_live)
+    } else {
+        let e_dyn = compute_dynamic_char_mods_fast(
+            &session.player_effects,
+            CombatSide::Enemy,
+            &snap.enemy_style,
+            &snap.enemy_stance,
+            &snap.enemy_element,
+            &snap.relevant_damage_types,
+            &snap.player_style,
+            &snap.player_stance,
+            &snap.player_element,
+        );
+        session
+            .live_stats_cache
+            .compute_fast(catalog, snap, CombatSide::Enemy, &e_dyn)
+    };
     if session.auto_eat.current_hp > p_stats.max_hitpoints as f64 {
         session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
     }
@@ -5512,39 +5639,104 @@ fn record_spawn_interval_requirements(
     }
 }
 
+#[derive(Default)]
+struct BuffReqMemo {
+    snap_id: u64,
+    item_consume_gen: u64,
+    food_consumed: u64,
+    recorded_unbuffered_imb: bool,
+}
+
 fn record_active_buff_requirements(
     session: &mut CombatSessionState,
     snap: &FightStaticSnapshot,
     sample: &mut EncounterSample,
     imbuement_buffered: bool,
+    memo: &mut BuffReqMemo,
 ) {
     let expected = &snap.configured_supplies;
-    if let Some(food) = &expected.food
-        && food.has_passive_bonuses
-    {
-        sample.food_required = sample
-            .food_required
-            .max(sample.food_consumed.saturating_add(1));
-        sample.require_item(&food.item_id, 1);
-    }
-    if let Some(ammo) = &expected.ammo
-        && ammo.has_passive_non_attack_bonuses
-    {
-        sample.require_item(&ammo.item_id, 1);
-    }
-    for item in &expected.consumables {
-        sample.require_item(&item.item_id, 1);
-    }
-    if let Some(imb) = &expected.imbuement {
-        if !session.imbuement_activation_checked {
-            for (rune_id, qty) in &imb.initial_rune_costs {
-                sample.require_item(rune_id, *qty);
-            }
-            session.imbuement_activation_checked = true;
+    let imb_activation_ready = expected.imbuement.is_none() || session.imbuement_activation_checked;
+    let same_state = memo.snap_id == snap.shared.snap_id
+        && memo.item_consume_gen == sample.item_consume_gen
+        && memo.food_consumed == sample.food_consumed;
+    let skip_items =
+        imb_activation_ready && same_state && (memo.recorded_unbuffered_imb || imbuement_buffered);
+    if !skip_items {
+        if let Some(food) = &expected.food
+            && food.has_passive_bonuses
+        {
+            sample.food_required = sample
+                .food_required
+                .max(sample.food_consumed.saturating_add(1));
+            sample.require_item(&food.item_id, 1);
         }
-        if !imbuement_buffered {
-            for (rune_id, qty) in &imb.turn_rune_costs {
-                sample.require_item(rune_id, *qty);
+        if let Some(ammo) = &expected.ammo
+            && ammo.has_passive_non_attack_bonuses
+        {
+            sample.require_item(&ammo.item_id, 1);
+        }
+        for item in &expected.consumables {
+            sample.require_item(&item.item_id, 1);
+        }
+        if let Some(imb) = &expected.imbuement {
+            if !session.imbuement_activation_checked {
+                for (rune_id, qty) in &imb.initial_rune_costs {
+                    sample.require_item(rune_id, *qty);
+                }
+                session.imbuement_activation_checked = true;
+            }
+            if !imbuement_buffered {
+                for (rune_id, qty) in &imb.turn_rune_costs {
+                    sample.require_item(rune_id, *qty);
+                }
+            }
+        }
+        memo.recorded_unbuffered_imb = if same_state {
+            memo.recorded_unbuffered_imb || !imbuement_buffered
+        } else {
+            !imbuement_buffered
+        };
+        memo.snap_id = snap.shared.snap_id;
+        memo.item_consume_gen = sample.item_consume_gen;
+        memo.food_consumed = sample.food_consumed;
+    } else {
+        #[cfg(feature = "verify-stat-selection")]
+        {
+            let check_req = |id: &str, need: u64| {
+                if need > 0 {
+                    let needed = sample.item_consumed(id).saturating_add(need);
+                    let existing = sample.item_required(id);
+                    assert!(
+                        needed <= existing,
+                        "BuffReqMemo skipped required_items update for {id}: {needed} > {existing}"
+                    );
+                }
+            };
+            if let Some(food) = &expected.food
+                && food.has_passive_bonuses
+            {
+                let food_needed = sample.food_consumed.saturating_add(1);
+                assert!(
+                    food_needed <= sample.food_required,
+                    "BuffReqMemo skipped food_required update: {food_needed} > {}",
+                    sample.food_required
+                );
+                check_req(&food.item_id, 1);
+            }
+            if let Some(ammo) = &expected.ammo
+                && ammo.has_passive_non_attack_bonuses
+            {
+                check_req(&ammo.item_id, 1);
+            }
+            for item in &expected.consumables {
+                check_req(&item.item_id, 1);
+            }
+            if let Some(imb) = &expected.imbuement
+                && !imbuement_buffered
+            {
+                for (rune_id, qty) in &imb.turn_rune_costs {
+                    check_req(rune_id, *qty);
+                }
             }
         }
     }
@@ -5826,11 +6018,42 @@ pub fn run_enemy_encounter(
     max_ticks_budget: Option<u64>,
     rng: &mut Xoshiro256PlusPlus,
 ) -> (EncounterSample, FightStaticSnapshot) {
+    let (mut sample, snap) = run_enemy_encounter_inner(
+        catalog,
+        session,
+        enemy,
+        area_id,
+        is_dungeon,
+        enemies_drop_loot,
+        cfg,
+        max_ticks_budget,
+        rng,
+    );
+    sample.flush_flat_items();
+    (sample, snap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_enemy_encounter_inner(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    enemy: &Enemy,
+    area_id: Option<&str>,
+    is_dungeon: bool,
+    enemies_drop_loot: bool,
+    cfg: &CombatSimConfig,
+    max_ticks_budget: Option<u64>,
+    rng: &mut Xoshiro256PlusPlus,
+) -> (EncounterSample, FightStaticSnapshot) {
     let enemy_stance = roll_enemy_stance(enemy, rng);
     let mut snap =
         session.get_or_build_snapshot(catalog, enemy, enemy_stance, area_id, is_dungeon, cfg);
 
-    let mut sample = EncounterSample::default();
+    let mut sample = EncounterSample {
+        use_flat_items: true,
+        ..EncounterSample::default()
+    };
+    let mut buff_req_memo = BuffReqMemo::default();
     let mut ticks_spent: u64 = 0;
 
     // 1. SpawnTimer phase (during spawning, existing Player DoTs still tick per CombatEntity.Tick!)
@@ -5841,26 +6064,25 @@ pub fn run_enemy_encounter(
     let mut lethal_oneshot_death = false;
     let mut food_exhaustion_death = false;
 
-    let p_dyn = compute_dynamic_char_mods(
-        &session.player_effects,
-        CombatSide::Player,
-        &snap.player_style,
-        &snap.player_stance,
-        &snap.player_element,
-        &snap.relevant_damage_types,
-        &snap.enemy_style,
-        &snap.enemy_stance,
-        &snap.enemy_element,
-    );
-    let mut p_stats = session
-        .live_stats_cache
-        .compute(catalog, &snap, CombatSide::Player, p_dyn);
-    let mut e_stats = session.live_stats_cache.compute(
-        catalog,
-        &snap,
-        CombatSide::Enemy,
-        DynamicCharMods::default(),
-    );
+    let mut p_stats = if session.player_effects.list(CombatSide::Player).is_empty() {
+        Arc::clone(&snap.base_player_live)
+    } else {
+        let p_dyn = compute_dynamic_char_mods_fast(
+            &session.player_effects,
+            CombatSide::Player,
+            &snap.player_style,
+            &snap.player_stance,
+            &snap.player_element,
+            &snap.relevant_damage_types,
+            &snap.enemy_style,
+            &snap.enemy_stance,
+            &snap.enemy_element,
+        );
+        session
+            .live_stats_cache
+            .compute_fast(catalog, &snap, CombatSide::Player, &p_dyn)
+    };
+    let mut e_stats = Arc::clone(&snap.base_enemy_live);
     let mut last_effects_gen: u64 = session.player_effects.generation;
 
     // Ensure initial HP reflects true modified MaxHitpoints (+Flat/+PercentMaxHitpoints)
@@ -5972,7 +6194,13 @@ pub fn run_enemy_encounter(
                 if let Some(guild) = &mut session.guild {
                     guild.select(catalog, &snap);
                 }
-                record_active_buff_requirements(session, &snap, &mut sample, false);
+                record_active_buff_requirements(
+                    session,
+                    &snap,
+                    &mut sample,
+                    false,
+                    &mut buff_req_memo,
+                );
             }
             for ev in eff_events {
                 match ev {
@@ -6146,7 +6374,7 @@ pub fn run_enemy_encounter(
     enemy_turn_timer.start_with_interval(e_stats.attack_interval_ms);
 
     // Fire `AtStartOfFight` CombatEffect triggers & `CharacterFightStarted` consumables
-    record_active_buff_requirements(session, &snap, &mut sample, false);
+    record_active_buff_requirements(session, &snap, &mut sample, false, &mut buff_req_memo);
     snapshot_dirty |= consume_triggers_for_event(
         catalog,
         session,
@@ -6328,6 +6556,7 @@ pub fn run_enemy_encounter(
                     &snap,
                     &mut sample,
                     player_turn.is_started_attack(),
+                    &mut buff_req_memo,
                 );
                 process_effect_events(
                     catalog,
@@ -6409,6 +6638,7 @@ pub fn run_enemy_encounter(
                     &snap,
                     &mut sample,
                     player_turn.is_started_attack(),
+                    &mut buff_req_memo,
                 );
                 let turn_result = step_character_turn(
                     catalog,
@@ -6525,6 +6755,7 @@ pub fn run_enemy_encounter(
                     &snap,
                     &mut sample,
                     player_turn.is_started_attack(),
+                    &mut buff_req_memo,
                 );
                 step_character_turn(
                     catalog,
@@ -7476,15 +7707,12 @@ fn perform_single_attack_hit(
 
         // 6. ModifyAttackDamage + Apply Damage + Reflect + Ward + Armour Break
         if raw > 0 {
-            let attack_dt = attack
-                .damage_type
-                .as_deref()
-                .unwrap_or(match attacker {
-                    CombatSide::Player => snap.player_damage_type.as_str(),
-                    CombatSide::Enemy => snap.enemy_damage_type.as_str(),
-                })
-                .to_string();
-            let defender_res = def_stats.resistance_against(atk_stats, &attack_dt);
+            let snap_shared = Arc::clone(&snap.shared);
+            let attack_dt = attack.damage_type.as_deref().unwrap_or(match attacker {
+                CombatSide::Player => snap_shared.player_damage_type.as_str(),
+                CombatSide::Enemy => snap_shared.enemy_damage_type.as_str(),
+            });
+            let defender_res = def_stats.resistance_against(atk_stats, attack_dt);
             let mut d = (raw as f64) * (1.0 + atk_stats.percent_damage_dealt);
             d *= 1.0
                 + def_stats.percent_damage_taken
@@ -7595,7 +7823,7 @@ fn perform_single_attack_hit(
                 CombatSide::Player => {
                     let attack_damage_kind = PlayerDamageKind::Attack {
                         raw_damage: raw,
-                        damage_type: &attack_dt,
+                        damage_type: attack_dt,
                         player_armour_broken: *player_armour_broken,
                     };
                     if session.player_effects.has_any_effects()

@@ -598,19 +598,21 @@ fn emit_agility_obstacle_attempted(
     was_successful: bool,
     rng: &mut Xoshiro256PlusPlus,
 ) {
-    rt.emit_trigger(
-        &TriggerEvent {
-            kind: "MelvorBase:AgilityObstacleAttempted",
-            global_action_sub: Some(false),
-            course_id: Some(&course.id),
-            path_id: Some(&path.id),
-            obstacle_id: Some(obstacle_id),
-            location_id: Some(&course.location),
-            was_successful: Some(was_successful),
-            ..Default::default()
-        },
-        rng,
-    );
+    if rt.has_triggers() {
+        rt.emit_trigger(
+            &TriggerEvent {
+                kind: "MelvorBase:AgilityObstacleAttempted",
+                global_action_sub: Some(false),
+                course_id: Some(&course.id),
+                path_id: Some(&path.id),
+                obstacle_id: Some(obstacle_id),
+                location_id: Some(&course.location),
+                was_successful: Some(was_successful),
+                ..Default::default()
+            },
+            rng,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1067,19 +1069,21 @@ fn complete_agility_path(
         break;
     }
 
-    rt.add_skill_xp("MelvorBase:Agility", cache.xp_per_course, rng);
+    rt.add_active_skill_xp(cache.xp_per_course, rng);
     for (tid, &xp) in tech_xp_map {
         add_agility_technique_xp(rt, tid, xp, cache);
     }
-    rt.emit_trigger(
-        &TriggerEvent {
-            kind: "MelvorBase:AgilityCourseCompleted",
-            global_action_sub: Some(false),
-            course_id: Some(&course.id),
-            path_id: Some(&path.id),
-            location_id: Some(&course.location),
-            ..Default::default()
-        },
-        rng,
-    );
+    if rt.has_triggers() {
+        rt.emit_trigger(
+            &TriggerEvent {
+                kind: "MelvorBase:AgilityCourseCompleted",
+                global_action_sub: Some(false),
+                course_id: Some(&course.id),
+                path_id: Some(&path.id),
+                location_id: Some(&course.location),
+                ..Default::default()
+            },
+            rng,
+        );
+    }
 }

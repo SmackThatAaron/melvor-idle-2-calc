@@ -8,6 +8,7 @@ description = "Patch-resilient Melvor Idle 2 game catalog, Tier-1/Tier-2 availab
 [dependencies]
 dirs.workspace = true
 mi2-pck = { path = "../mi2-pck" }
+rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

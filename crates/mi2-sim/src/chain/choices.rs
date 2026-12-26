@@ -4,16 +4,18 @@
 use super::*;
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
+
 type Candidates = Arc<[CandidateSource]>;
 type Kits = Arc<[(String, SkillLoadout)]>;
 
 #[derive(Default)]
 pub(super) struct Choices {
-    bank_values: HashMap<String, f64>,
-    items: HashMap<String, Candidates>,
-    currencies: HashMap<String, Candidates>,
-    hunts: HashMap<String, Kits>,
-    harvests: HashMap<String, Option<Arc<CandidateSource>>>,
+    pub(super) bank_values: FxHashMap<String, f64>,
+    pub(super) items: FxHashMap<String, Candidates>,
+    pub(super) currencies: FxHashMap<String, Candidates>,
+    pub(super) hunts: FxHashMap<String, Kits>,
+    pub(super) harvests: FxHashMap<String, Option<Arc<CandidateSource>>>,
 }
 
 impl DagOptimizer<'_> {
@@ -40,8 +42,25 @@ impl DagOptimizer<'_> {
         if let Some(value) = self.choices.bank_values.get(id) {
             return *value;
         }
+        if let Some(shared) = self.shared_prices
+            && let Some(value) = shared
+                .choices
+                .read()
+                .ok()
+                .and_then(|g| g.bank_values.get(id).copied())
+        {
+            self.choices.bank_values.insert(id.to_owned(), value);
+            return value;
+        }
         let value = item_opportunity_value_gp(self.catalog, id);
         self.choices.bank_values.insert(id.to_owned(), value);
+        if let Some(shared) = self.shared_prices {
+            shared
+                .write_choices()
+                .bank_values
+                .entry(id.to_owned())
+                .or_insert(value);
+        }
         value
     }
 
@@ -76,6 +95,18 @@ impl DagOptimizer<'_> {
         if let Some(hit) = cache.get(id) {
             return hit.clone();
         }
+        if let Some(shared) = self.shared_prices
+            && let Some(hit) = shared.choices.read().ok().and_then(|g| {
+                if currency {
+                    g.currencies.get(id).cloned()
+                } else {
+                    g.items.get(id).cloned()
+                }
+            })
+        {
+            cache.insert(id.to_owned(), hit.clone());
+            return hit;
+        }
         let result: Candidates = if currency {
             sales::currency_sources(self.catalog, self.req, id, path, self.probes.as_ref())
         } else {
@@ -83,6 +114,21 @@ impl DagOptimizer<'_> {
         }
         .into();
         cache.insert(id.to_owned(), result.clone());
+        if let Some(shared) = self.shared_prices
+            && !self
+                .probes
+                .as_ref()
+                .and_then(probes::Scope::token)
+                .is_some_and(crate::runner::SimJobToken::is_cancelled)
+        {
+            let mut g = shared.write_choices();
+            let dst = if currency {
+                &mut g.currencies
+            } else {
+                &mut g.items
+            };
+            dst.entry(id.to_owned()).or_insert_with(|| result.clone());
+        }
         result
     }
 
@@ -93,16 +139,45 @@ impl DagOptimizer<'_> {
         if let Some(hit) = self.choices.harvests.get(&sale.source_id) {
             return hit.clone();
         }
+        if let Some(shared) = self.shared_prices
+            && let Some(hit) = shared
+                .choices
+                .read()
+                .ok()
+                .and_then(|g| g.harvests.get(&sale.source_id).cloned())
+        {
+            self.choices
+                .harvests
+                .insert(sale.source_id.clone(), hit.clone());
+            return hit;
+        }
         let result = sales::harvest(self.catalog, self.req, &sale.kind).map(Arc::new);
         self.choices
             .harvests
             .insert(sale.source_id.clone(), result.clone());
+        if let Some(shared) = self.shared_prices {
+            shared
+                .write_choices()
+                .harvests
+                .entry(sale.source_id.clone())
+                .or_insert_with(|| result.clone());
+        }
         result
     }
 
     pub(super) fn kits(&mut self, animal: &mi2_data::HuntingAnimal) -> Kits {
         if let Some(hit) = self.choices.hunts.get(&animal.id) {
             return hit.clone();
+        }
+        if let Some(shared) = self.shared_prices
+            && let Some(hit) = shared
+                .choices
+                .read()
+                .ok()
+                .and_then(|g| g.hunts.get(&animal.id).cloned())
+        {
+            self.choices.hunts.insert(animal.id.clone(), hit.clone());
+            return hit;
         }
         let kits: Kits = crate::mastery::supplies::hunting_setups_with_preview(
             self.catalog,
@@ -112,6 +187,13 @@ impl DagOptimizer<'_> {
         )
         .into();
         self.choices.hunts.insert(animal.id.clone(), kits.clone());
+        if let Some(shared) = self.shared_prices {
+            shared
+                .write_choices()
+                .hunts
+                .entry(animal.id.clone())
+                .or_insert_with(|| kits.clone());
+        }
         kits
     }
 }

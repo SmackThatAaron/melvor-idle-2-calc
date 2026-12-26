@@ -764,6 +764,7 @@ pub(super) struct Orders {
     routes: RwLock<FxHashMap<String, SharedRoute>>,
     template_req: OnceLock<Arc<ChainRequest>>,
     hunting_trials: RwLock<FxHashMap<u64, HuntingTrialBucket>>,
+    shared_pricing: Arc<crate::chain::SharedOrderPrices>,
 }
 
 impl Orders {
@@ -908,6 +909,8 @@ impl<'a> Estimator<'a> {
     }
     pub fn with_orders(mut self, orders: &Arc<Orders>) -> Self {
         self.orders = Arc::clone(orders);
+        self.pilots.pricing =
+            crate::chain::OrderPrices::with_shared(Arc::clone(&orders.shared_pricing));
         self
     }
     fn priced(&mut self, id: &str, qty: u64, reserved: &Stock) -> Option<Bill> {
@@ -1119,6 +1122,7 @@ impl<'a> Estimator<'a> {
             cached.clone().ok_or(None)?
         } else {
             let mut run = || -> Result<Bill, Option<String>> {
+                plan.invalidate_skill_caches();
                 let pool = &mut plan.active_working_profile.owned_pool;
                 pool.clone_from(&self.profile.owned_pool);
                 for stocks in [&mut pool.bank_quantities, &mut pool.consumable_quantities] {
@@ -1129,6 +1133,7 @@ impl<'a> Estimator<'a> {
                 for (key, n) in &mut pool.currencies {
                     *n = scale_stock(key, (*n).max(0) as u64) as i64;
                 }
+                crate::chain::unify_owned_pool_stocks(pool);
                 let sample =
                     simulate_chain_trial(self.catalog, req, plan, self.cache, req.seed, false);
                 if self.token.is_cancelled() {
@@ -1265,6 +1270,7 @@ impl<'a> Estimator<'a> {
         let mut req = self.req.take().unwrap_or_else(|| {
             let tmpl = self.orders.template_req.get_or_init(|| {
                 let mut req = ChainRequest::new(self.profile.clone(), ChainTarget::default());
+                crate::chain::unify_owned_pool_stocks(&mut req.profile.owned_pool);
                 // A frozen procurement run never reads the guild task table.
                 // Ranks, rewards and all other requirements remain in the profile.
                 req.profile.mastery_guild_task_progress.clear();
