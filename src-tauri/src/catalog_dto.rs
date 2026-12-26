@@ -1727,7 +1727,7 @@ pub fn build_catalog_index(
             display_name: p.display_name.clone(),
             category: p.category.clone(),
             costs: p.costs.clone(),
-            requirements: p.requirements.clone(),
+            requirements: catalog.effective_farming_plot_requirements(p),
         })
         .collect();
 

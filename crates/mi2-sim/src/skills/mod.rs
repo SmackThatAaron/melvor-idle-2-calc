@@ -929,6 +929,17 @@ impl<'a> SimRuntime<'a> {
             }
         }
 
+        for (cid, entry) in &profile.astrology_constellations {
+            if !entry.knowledge.is_finite() || entry.knowledge < 0.0 {
+                let changed = working_profile
+                    .to_mut()
+                    .astrology_constellations
+                    .get_mut(cid)
+                    .unwrap();
+                changed.knowledge = 0.0;
+            }
+        }
+
         let enforce_ingredients = cfg.enforce_ingredient_stock
             || matches!(cfg.stop_condition, StopCondition::UntilRequiredDepleted);
 
@@ -1534,10 +1545,22 @@ impl<'a> SimRuntime<'a> {
                             >= *count as f64
                     }
                     StopCondition::AstrologyKnowledge(target) => {
-                        self.starting_profile
+                        if !target.is_finite() {
+                            self.stop_reason = Some(StopReason::InvalidTarget);
+                            return true;
+                        }
+                        let start = self
+                            .starting_profile
                             .astrology_constellations
                             .get(&self.target_id)
-                            .map_or(0., |s| s.knowledge)
+                            .map_or(0., |s| {
+                                if s.knowledge.is_finite() {
+                                    s.knowledge.max(0.)
+                                } else {
+                                    0.
+                                }
+                            });
+                        start
                             + self
                                 .astrology_knowledge_gained
                                 .get(&self.target_id)

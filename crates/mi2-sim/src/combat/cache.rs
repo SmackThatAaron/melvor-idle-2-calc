@@ -379,6 +379,10 @@ impl MicroBracketCache {
             return None;
         }
 
+        let eff_slayer = !is_dungeon && cfg.fighting_slayer_task;
+        let eff_master = eff_slayer
+            .then_some(cfg.slayer_master_id.as_deref())
+            .flatten();
         let epoch = self.clear_epoch.load(Ordering::Acquire);
         let cfg_key = hash_cfg_env(cfg);
         let level_bracket = CombatLevelBracket::from_profile(&session.profile);
@@ -391,8 +395,8 @@ impl MicroBracketCache {
             && handle.is_dungeon == is_dungeon
             && handle.populate_bracket_cache == cfg.populate_bracket_cache
             && handle.cfg_key == cfg_key
-            && handle.fighting_slayer_task == cfg.fighting_slayer_task
-            && handle.slayer_master_id.as_deref() == cfg.slayer_master_id.as_deref()
+            && handle.fighting_slayer_task == eff_slayer
+            && handle.slayer_master_id.as_deref() == eff_master
             && handle.levels == lvls
         {
             return handle.entry.clone();
@@ -424,8 +428,8 @@ impl MicroBracketCache {
             target_id,
             area_id,
             is_dungeon,
-            cfg.fighting_slayer_task,
-            cfg.slayer_master_id.as_deref(),
+            eff_slayer,
+            eff_master,
             loadout_hash,
             level_bracket,
             env_hash,
@@ -444,8 +448,8 @@ impl MicroBracketCache {
                     is_dungeon,
                     populate_bracket_cache: cfg.populate_bracket_cache,
                     cfg_key,
-                    fighting_slayer_task: cfg.fighting_slayer_task,
-                    slayer_master_id: cfg.slayer_master_id.clone(),
+                    fighting_slayer_task: eff_slayer,
+                    slayer_master_id: eff_master.map(str::to_owned),
                     levels: lvls,
                     entry: entry.clone(),
                 });
@@ -459,8 +463,8 @@ impl MicroBracketCache {
                     target_id,
                     area_id,
                     is_dungeon,
-                    cfg.fighting_slayer_task,
-                    cfg.slayer_master_id.as_deref(),
+                    eff_slayer,
+                    eff_master,
                     loadout_hash,
                     level_bracket,
                     env_hash,
@@ -1233,12 +1237,14 @@ fn build_bracket_key_with_hashes(
     cfg: &CombatSimConfig,
     env_hash: u64,
 ) -> MicroBracketKey {
+    let eff_slayer = !is_dungeon && cfg.fighting_slayer_task;
+    let eff_master = eff_slayer.then(|| cfg.slayer_master_id.clone()).flatten();
     MicroBracketKey {
         target_id: target_id.to_string(),
         area_id: area_id.map(String::from),
         is_dungeon,
-        fighting_slayer_task: cfg.fighting_slayer_task,
-        slayer_master_id: cfg.slayer_master_id.clone(),
+        fighting_slayer_task: eff_slayer,
+        slayer_master_id: eff_master,
         loadout_hash,
         level_bracket: CombatLevelBracket::from_profile(profile),
         env_hash,

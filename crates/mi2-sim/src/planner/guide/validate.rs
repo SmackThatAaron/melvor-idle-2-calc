@@ -805,11 +805,15 @@ fn ensure_prayer_points(
         .values()
         .filter_map(|it| {
             let bury = it.capabilities.bury.as_ref()?;
-            if bury.currency_gain.currency_id != PRAYER_POINTS || bury.currency_gain.quantity <= 0 {
+            if bury.currency_gain.currency_id != PRAYER_POINTS {
+                return None;
+            }
+            let per_bone = crate::chain::bury_reward_per_item(catalog, &ledger.profile, &it.id);
+            if per_bone == 0 {
                 return None;
             }
             let qty = ledger.profile.owned_pool.bank_quantity(&it.id);
-            (qty > 0).then(|| (it.id.clone(), qty, bury.currency_gain.quantity as u64))
+            (qty > 0).then_some((it.id.clone(), qty, per_bone))
         })
         .collect();
     owned_bones.sort_by_key(|a| std::cmp::Reverse(a.2));
@@ -899,7 +903,11 @@ fn ensure_prayer_points(
         .values()
         .filter_map(|it| {
             let bury = it.capabilities.bury.as_ref()?;
-            if bury.currency_gain.currency_id != PRAYER_POINTS || bury.currency_gain.quantity <= 0 {
+            if bury.currency_gain.currency_id != PRAYER_POINTS {
+                return None;
+            }
+            let per_bone = crate::chain::bury_reward_per_item(catalog, &ledger.profile, &it.id);
+            if per_bone == 0 {
                 return None;
             }
             let best_rate = catalog
@@ -909,8 +917,7 @@ fn ensure_prayer_points(
                 .filter(|s| s.kind != mi2_data::acquisition::SourceKind::UseBankStock)
                 .map(|s| s.expected_quantity_per_action.unwrap_or(0.5))
                 .fold(0.0_f64, f64::max);
-            (best_rate > 0.0)
-                .then(|| (it.id.clone(), bury.currency_gain.quantity as u64, best_rate))
+            (best_rate > 0.0).then_some((it.id.clone(), per_bone, best_rate))
         })
         .collect();
     bone_sources.sort_by(|a, b| {
@@ -994,8 +1001,11 @@ fn ensure_prayer_points(
         .values()
         .filter_map(|it| {
             let bury = it.capabilities.bury.as_ref()?;
-            (bury.currency_gain.currency_id == PRAYER_POINTS && bury.currency_gain.quantity > 0)
-                .then(|| (it.id.clone(), bury.currency_gain.quantity as u64))
+            if bury.currency_gain.currency_id != PRAYER_POINTS {
+                return None;
+            }
+            let per_bone = crate::chain::bury_reward_per_item(catalog, &ledger.profile, &it.id);
+            (per_bone > 0).then(|| (it.id.clone(), per_bone))
         })
         .collect();
     if bone_pp.is_empty() {
@@ -2264,11 +2274,13 @@ fn execute_ready_instants(
                     continue;
                 };
                 let avail = ledger.profile.owned_pool.bank_quantity(item_id);
+                let per_bone =
+                    crate::chain::bury_reward_per_item(catalog, &ledger.profile, item_id);
                 let count = rem.min(avail);
-                if count == 0 || bury.currency_gain.quantity <= 0 {
+                if count == 0 || per_bone == 0 {
                     continue;
                 }
-                let gained = (bury.currency_gain.quantity as u64) * count;
+                let gained = per_bone * count;
                 let inputs = BTreeMap::from([(item_id.clone(), count)]);
                 let step = TimedStep {
                     activity_id: format!("bury:{item_id}"),
@@ -7121,6 +7133,124 @@ mod tests {
             lo_unlocked.magic_spell.as_deref(),
             Some("MelvorBase:BookSpell"),
             "Spell must be equipped once effective_magic_spell_requirements are satisfied"
+        );
+    }
+
+    #[test]
+    fn c4_validate_bury_uses_item_burying_modifiers() {
+        use mi2_data::{
+            BuryCapability, ComponentModifier, Currency, MasteryGuildBonus,
+            MasteryGuildBonusRewards, ModifierBundle, StatKey,
+        };
+
+        let mut catalog = GameCatalog::default();
+        catalog.currencies.insert(
+            PRAYER_POINTS.into(),
+            Currency {
+                id: PRAYER_POINTS.into(),
+                display_name: "Prayer Points".into(),
+                display_name_short: "PP".into(),
+                icon: String::new(),
+                display_priority: 1,
+            },
+        );
+        catalog.items.insert(
+            "test:Bones".into(),
+            Item {
+                id: "test:Bones".into(),
+                display_name: "Bones".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: GOLD.into(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities {
+                    bury: Some(BuryCapability {
+                        currency_gain: CurrencyQty {
+                            currency_id: PRAYER_POINTS.into(),
+                            quantity: 20,
+                        },
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.mastery_guild_bonuses.insert(
+            "test:PrayerBuryBonus".into(),
+            MasteryGuildBonus {
+                id: "test:PrayerBuryBonus".into(),
+                skill_id: Some(PRAYER.into()),
+                display_name: "Bury +25%".into(),
+                requirements: vec![],
+                custom_description: None,
+                rewards: MasteryGuildBonusRewards {
+                    items: vec![],
+                    currencies: vec![],
+                    bonuses: Some(ModifierBundle {
+                        component: vec![ComponentModifier {
+                            stat: StatKey {
+                                stats_type: "MelvorBase:ItemBurying".into(),
+                                name: "PercentReward".into(),
+                            },
+                            value: 0.25,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        }],
+                        ..Default::default()
+                    }),
+                },
+            },
+        );
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level(PRAYER, 1);
+        profile
+            .mastery_guild_bonuses
+            .insert("test:PrayerBuryBonus".into());
+        profile.owned_pool.set_bank_quantity("test:Bones", 4);
+
+        let campaign = CampaignState {
+            profile: profile.clone(),
+            matrix: super::super::matrix::ActivityMatrix {
+                columns: vec![super::super::matrix::ActivityColumn {
+                    id: "bury:test:Bones".into(),
+                    label: "Bury Bones".into(),
+                    action: ColumnAction::Bury {
+                        item_id: "test:Bones".into(),
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            overlay: super::super::lp::LpOverlay::default(),
+            lp: super::super::lp::LpSolution::default(),
+            unlocks: vec![],
+            applied_ids: BTreeSet::new(),
+        };
+        let mut ledger = Ledger::new(profile, AfkSchedule::Continuous);
+        let mut remaining_instants = BTreeMap::from([(0usize, 4u64)]);
+        let mut newly_produced = BTreeMap::new();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+        execute_ready_instants(
+            &catalog,
+            &campaign,
+            &BTreeSet::new(),
+            &mut ledger,
+            &mut remaining_instants,
+            &mut newly_produced,
+            &mut rng,
+        );
+        assert_eq!(ledger.profile.owned_pool.bank_quantity("test:Bones"), 0);
+        assert_eq!(
+            ledger.profile.owned_pool.currency(PRAYER_POINTS),
+            100,
+            "4 bones at 20 * 1.25 = 25 PP each must grant 100 PP"
         );
     }
 }

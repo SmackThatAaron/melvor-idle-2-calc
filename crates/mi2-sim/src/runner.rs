@@ -3308,13 +3308,16 @@ impl SimRunner {
                 }
             });
 
+        let is_dungeon = matches!(req.target, CombatTarget::Dungeon(_));
         let cfg = CombatSimConfig {
             cancel_token: Some(token.clone()),
             progression_mode: req.progression_mode,
             stop_on_death: true,
             max_duration_hours: duration_h + 1.0,
-            fighting_slayer_task: req.fighting_slayer_task,
-            slayer_master_id: req.slayer_master_id.clone(),
+            fighting_slayer_task: req.fighting_slayer_task && !is_dungeon,
+            slayer_master_id: (req.fighting_slayer_task && !is_dungeon)
+                .then(|| req.slayer_master_id.clone())
+                .flatten(),
             time_weather: req.time_weather.clone(),
             ..CombatSimConfig::default()
         };

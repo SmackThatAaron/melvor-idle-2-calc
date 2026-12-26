@@ -29,6 +29,15 @@ tempfile = "3"
 thiserror = "2"
 winreg = "0.55"
 
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[profile.prof]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+debug = "line-tables-only"

@@ -3331,31 +3331,32 @@ fn build_instant_columns(catalog: &GameCatalog, profile: &PlayerProfile) -> Vec<
         }
 
         // 3. Burying bones -> Prayer Points!
-        if let Some(bury) = &item.capabilities.bury
-            && bury.currency_gain.quantity > 0
-        {
-            cols.push(ActivityColumn {
-                id: format!("bury:{}", item.id),
-                label: format!("Bury {}", item.display_name),
-                primary_skill_id: None,
-                epoch_idx: 0,
-                min_level_required: 1,
-                kind: ActivityKind::Instant,
-                passive_bucket: None,
-                action: ColumnAction::Bury {
-                    item_id: item.id.clone(),
-                },
-                xp_per_unit: BTreeMap::new(),
-                outputs_per_unit: BTreeMap::new(),
-                inputs_per_unit: BTreeMap::from([(item.id.clone(), 1.0)]),
-                currency_net_per_unit: BTreeMap::from([(
-                    bury.currency_gain.currency_id.clone(),
-                    bury.currency_gain.quantity as f64,
-                )]),
-                instant_unit_scale: 10.0,
-                requires_unlock_id: None,
-                synergy_tag: Some("Prayer Points".into()),
-            });
+        if let Some(bury) = &item.capabilities.bury {
+            let per_bone = crate::chain::bury_reward_per_item(catalog, profile, &item.id);
+            if per_bone > 0 {
+                cols.push(ActivityColumn {
+                    id: format!("bury:{}", item.id),
+                    label: format!("Bury {}", item.display_name),
+                    primary_skill_id: None,
+                    epoch_idx: 0,
+                    min_level_required: 1,
+                    kind: ActivityKind::Instant,
+                    passive_bucket: None,
+                    action: ColumnAction::Bury {
+                        item_id: item.id.clone(),
+                    },
+                    xp_per_unit: BTreeMap::new(),
+                    outputs_per_unit: BTreeMap::new(),
+                    inputs_per_unit: BTreeMap::from([(item.id.clone(), 1.0)]),
+                    currency_net_per_unit: BTreeMap::from([(
+                        bury.currency_gain.currency_id.clone(),
+                        per_bone as f64,
+                    )]),
+                    instant_unit_scale: 10.0,
+                    requires_unlock_id: None,
+                    synergy_tag: Some("Prayer Points".into()),
+                });
+            }
         }
     }
 

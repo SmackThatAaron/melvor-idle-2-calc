@@ -236,30 +236,30 @@ impl CampaignUnlock {
                 }
             }
             UnlockEffect::Quest { quest_id, .. } => {
-                if profile.has_completed_quest(quest_id) {
-                    return true;
-                }
-                if let Some(q) = catalog.quests.get(quest_id) {
-                    for it in &q.rewards.items {
-                        if it.quantity > 0 {
-                            let cur = profile.owned_pool.bank_quantity(&it.item_id);
-                            let next = cur.saturating_add(it.quantity as u64);
-                            profile.owned_pool.set_bank_quantity(&it.item_id, next);
-                            profile
-                                .owned_pool
-                                .set_consumable_quantity(&it.item_id, next);
+                if !profile.has_completed_quest(quest_id) {
+                    if let Some(q) = catalog.quests.get(quest_id) {
+                        for it in &q.rewards.items {
+                            if it.quantity > 0 {
+                                let cur = profile.owned_pool.bank_quantity(&it.item_id);
+                                let next = cur.saturating_add(it.quantity as u64);
+                                profile.owned_pool.set_bank_quantity(&it.item_id, next);
+                                profile
+                                    .owned_pool
+                                    .set_consumable_quantity(&it.item_id, next);
+                            }
+                        }
+                        for cur in &q.rewards.currencies {
+                            if cur.quantity > 0 {
+                                let have = profile.owned_pool.currency(&cur.currency_id);
+                                profile.owned_pool.set_currency(
+                                    &cur.currency_id,
+                                    have.saturating_add(cur.quantity),
+                                );
+                            }
                         }
                     }
-                    for cur in &q.rewards.currencies {
-                        if cur.quantity > 0 {
-                            let have = profile.owned_pool.currency(&cur.currency_id);
-                            profile
-                                .owned_pool
-                                .set_currency(&cur.currency_id, have.saturating_add(cur.quantity));
-                        }
-                    }
+                    profile.complete_quest(quest_id);
                 }
-                profile.complete_quest(quest_id);
                 true
             }
             UnlockEffect::MasteryGuild {
@@ -3416,9 +3416,19 @@ mod tests {
         assert_eq!(profile.owned_pool.bank_quantity("test:Gem"), 5);
         assert_eq!(profile.owned_pool.currency("MelvorBase:GoldPieces"), 100);
 
-        // Preview on already-completed quest -> no-op (no double grant)
-        assert!(unlock.apply_preview_to_profile(&catalog, &mut profile));
+        // Preview on already-completed quest -> no-op (no double grant) AND must restore saved_skills!
+        let mut unlock_with_prereq = unlock.clone();
+        unlock_with_prereq
+            .prereq_levels
+            .insert("MelvorBase:Attack".into(), 60);
+        profile.set_skill_level("MelvorBase:Attack", 1);
+        assert!(unlock_with_prereq.apply_preview_to_profile(&catalog, &mut profile));
         assert_eq!(profile.owned_pool.bank_quantity("test:Gem"), 5);
         assert_eq!(profile.owned_pool.currency("MelvorBase:GoldPieces"), 100);
+        assert_eq!(
+            profile.skill_level("MelvorBase:Attack"),
+            1,
+            "already-completed Quest preview must restore profile.skills instead of leaking prereq_levels"
+        );
     }
 }

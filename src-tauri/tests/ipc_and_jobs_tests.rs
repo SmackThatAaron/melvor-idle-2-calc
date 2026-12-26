@@ -2767,3 +2767,211 @@ fn c3_catalog_dto_filters_impossible_fishing_junk_and_zero_qty_farming_products(
     assert!(products_of("test:ZeroMill").is_empty());
     assert_eq!(products_of("test:RealMill"), vec!["MelvorBase:Flour"]);
 }
+
+#[test]
+fn c4_farming_plot_dto_combat_effect_conditions_and_sim_cache_bucket_safety() {
+    use mi2_data::requirements::{Requirement, RequirementKind};
+    use mi2_data::{
+        CurrencyQty, FarmingCategory, FarmingPlot, GameCatalog, Item, ItemCapabilities,
+        ModifierBundle, ToolbeltCapability,
+    };
+
+    let mut catalog = GameCatalog::default();
+    catalog.farming_categories.insert(
+        "MelvorBase:MillFarm".into(),
+        FarmingCategory {
+            id: "MelvorBase:MillFarm".into(),
+            display_name: "Mill Farm".into(),
+            icon: String::new(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            can_water: false,
+            can_compost: false,
+            attracts_disease: false,
+            attracts_pests: false,
+            watering_modifier_template: Vec::new(),
+            requirements: vec![Requirement {
+                kind: RequirementKind::ShopPurchase {
+                    purchase_id: "MelvorBase:GrainMill".into(),
+                    amount: 1,
+                },
+                is_or: false,
+            }],
+            display_requirements: vec![Requirement {
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Farming".into(),
+                    level: 5,
+                },
+                is_or: false,
+            }],
+        },
+    );
+    catalog.farming_plots.insert(
+        "MelvorBase:MillFarm1".into(),
+        FarmingPlot {
+            id: "MelvorBase:MillFarm1".into(),
+            display_name: "Mill Farm 1".into(),
+            category: "MelvorBase:MillFarm".into(),
+            costs: CostBundle::default(),
+            requirements: vec![Requirement {
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Farming".into(),
+                    level: 10,
+                },
+                is_or: false,
+            }],
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.items.insert(
+        "test:SlayerContract".into(),
+        Item {
+            id: "test:SlayerContract".into(),
+            display_name: "Slayer Contract".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 0,
+            },
+            capabilities: ItemCapabilities {
+                toolbelt: Some(ToolbeltCapability {
+                    fits_in_slot: "MelvorBase:CombatUtility".into(),
+                    requirements: Vec::new(),
+                    bonuses: Some(ModifierBundle {
+                        combat_effect: vec![serde_json::json!({
+                            "Chance": 1.0,
+                            "Modifier": {
+                                "Trigger": { "Type": "MelvorBase:AtStartOfFight" },
+                                "Effect": "MelvorBase:Aggravated",
+                                "Target": "Target",
+                                "Turns": 6
+                            },
+                            "Condition": {
+                                "Type": "MelvorBase:FightingSlayerTask",
+                                "Data": {}
+                            },
+                            "Scaling": {
+                                "Type": "MelvorBase:Level",
+                                "Data": {
+                                    "Experience": {
+                                        "Entity": "MelvorBase:Slayer",
+                                        "Component": "Experience"
+                                    }
+                                }
+                            }
+                        })],
+                        ..Default::default()
+                    }),
+                    can_equip_quantity: false,
+                    consumes_on: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+
+    let dto = mi2_tauri::catalog_dto::build_catalog_index(&catalog, None);
+    let plot = dto
+        .farming_plots
+        .iter()
+        .find(|p| p.id == "MelvorBase:MillFarm1")
+        .expect("MillFarm1 plot DTO");
+    assert!(
+        plot.requirements.iter().any(|r| matches!(
+            &r.kind,
+            RequirementKind::ShopPurchase { purchase_id, .. }
+                if purchase_id == "MelvorBase:GrainMill"
+        )),
+        "FarmingPlotSummaryDto must include parent category ShopPurchase gate: {:?}",
+        plot.requirements
+    );
+    assert!(
+        plot.requirements.iter().any(|r| matches!(
+            &r.kind,
+            RequirementKind::Level { skill_id, level }
+                if skill_id == "MelvorBase:Farming" && *level == 10
+        )),
+        "FarmingPlotSummaryDto must preserve plot Level(10) gate"
+    );
+    assert!(
+        plot.requirements.iter().any(|r| matches!(
+            &r.kind,
+            RequirementKind::Level { skill_id, level }
+                if skill_id == "MelvorBase:Farming" && *level == 5
+        )),
+        "FarmingPlotSummaryDto must include parent category display_requirements gate"
+    );
+
+    let item = dto
+        .items
+        .iter()
+        .find(|i| i.id == "test:SlayerContract")
+        .expect("SlayerContract item DTO");
+    let joined = item.toolbelt_effects.join(" | ");
+    assert!(
+        joined.contains("if Fighting Slayer Task"),
+        "CombatEffect formatting must include Condition clause, got: {joined}"
+    );
+    assert!(
+        joined.contains("per Slayer level"),
+        "CombatEffect formatting must include Scaling clause, got: {joined}"
+    );
+
+    // Windows reserved DOS device names, leading dash, and symlink safety in sim cache buckets.
+    let tmp = TempDir::new().unwrap();
+    let state = AppState::new(temp_app_paths(&tmp));
+    for bad in ["con", "prn", "aux", "nul", "com1", "lpt9", "-bad"] {
+        assert!(
+            state.load_sim_cache_bucket_core(bad).is_err(),
+            "load must reject invalid bucket `{bad}`"
+        );
+        assert!(
+            state.save_sim_cache_bucket_core(bad, "{}").is_err(),
+            "save must reject invalid bucket `{bad}`"
+        );
+        assert!(
+            state.delete_sim_cache_bucket_core(bad).is_err(),
+            "delete must reject invalid bucket `{bad}`"
+        );
+    }
+
+    // Positive round-trip for a safe bucket name.
+    assert!(
+        state
+            .save_sim_cache_bucket_core("v44_rankings", r#"{"ok":true}"#)
+            .is_ok()
+    );
+    assert_eq!(
+        state.load_sim_cache_bucket_core("v44_rankings").unwrap(),
+        Some(r#"{"ok":true}"#.to_string())
+    );
+
+    #[cfg(unix)]
+    {
+        let target = tmp.path().join("secret.json");
+        std::fs::write(&target, "secret").unwrap();
+        let cache_dir = temp_app_paths(&tmp).sim_cache_dir();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let link = cache_dir.join("sym_bucket.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            state.load_sim_cache_bucket_core("sym_bucket").is_err(),
+            "load must refuse symlink sim cache file"
+        );
+        assert!(
+            state
+                .save_sim_cache_bucket_core("sym_bucket", "overwrite")
+                .is_err(),
+            "save must refuse overwriting symlink sim cache file"
+        );
+        assert!(
+            state.delete_sim_cache_bucket_core("sym_bucket").is_err(),
+            "delete must refuse deleting symlink sim cache file"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "secret");
+    }
+}

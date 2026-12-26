@@ -289,7 +289,22 @@ pub(super) fn effects(
                     .or(t["Type"].as_str())
                     .unwrap_or("Trigger"),
             );
-            lines.push(proc_line(c, v, &when, p["Chance"].as_f64().unwrap_or(1.)));
+            let mut line = proc_line(c, v, &when, p["Chance"].as_f64().unwrap_or(1.));
+            if let Some(kind) = p["Scaling"]["Type"].as_str() {
+                let td = TypedData {
+                    kind: kind.into(),
+                    data: p["Scaling"]["Data"].clone(),
+                };
+                line.push_str(&scaling_suffix(&td));
+            }
+            if let Some(kind) = p["Condition"]["Type"].as_str() {
+                line.push_str(&format!(
+                    " if {}{}",
+                    label(kind),
+                    context(&p["Condition"]["Data"])
+                ));
+            }
+            lines.push(line);
         }
     }
     for e in consumes {

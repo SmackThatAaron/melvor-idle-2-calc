@@ -29,6 +29,7 @@ import {
   buildPlannerCacheKey,
   buildRankingsCacheKey,
   clearSimCache,
+  getCachedAfkSchedule,
   getCachedChainReport,
   getCachedCombatLab,
   getCachedRankings,
@@ -2419,16 +2420,24 @@ describe("W4 frontend audit hardening regressions", () => {
     expect(getCachedCombatLab(combatKey)).toBeNull();
 
     // Positive hydration round-trip: valid CombatLabReport and SkillRankingRow survive localStorage reload
+    const emptyDist = { mean: 0, p50: 0, p90: 0, p99: 0, min: 0, max: 0 };
     const validCombatReport = {
       xp_per_hr: { "MelvorBase:Attack": 1200 },
       total_xp_per_hr: 1200,
       kills_per_hr: 45,
+      kills_per_hr_dist: emptyDist,
+      final_stats: {
+        auto_eat_threshold: { stat_key: "t", final_value: 0.4, clamped_from: null, contributions: [] },
+        auto_eat_limit: { stat_key: "l", final_value: 0.8, clamped_from: null, contributions: [] },
+        auto_eat_efficiency: { stat_key: "e", final_value: 1, clamped_from: null, contributions: [] },
+      },
     };
     const validRankingRow = {
       target: { SkillAction: { Mining: { recipe_id: "MelvorBase:CopperOre" } } },
       skill_id: "MelvorBase:Mining",
       target_id: "MelvorBase:CopperOre",
       display_name: "Copper Ore",
+      requirement_status: "Unlocked",
     };
     const validRankKey = `${rankKey}:valid`;
     clearSimCache();
@@ -2733,5 +2742,180 @@ describe("W4 frontend audit hardening regressions", () => {
       expect(screen.getByRole("button", { name: "Estimate with my schedule" })).toBeInTheDocument();
     });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("C4-FE-1: simCache rejects malformed rankings, chain, combat, afk, and planner entries while keeping valid ones", () => {
+    const profileId = "c4-cache";
+    const profile = createDefaultProfile(profileId, "Hero", makeCatalog());
+    const emptyDist = { mean: 0, p50: 0, p90: 0, p99: 0, min: 0, max: 0 };
+    const validRank = [
+      {
+        target: { SkillAction: { Mining: { recipe_id: "MelvorBase:CopperOre" } } },
+        skill_id: "MelvorBase:Mining",
+        target_id: "MelvorBase:CopperOre",
+        display_name: "Copper Ore",
+        requirement_status: { Locked: [] },
+      },
+    ];
+    const validChain = {
+      root: { children: [] },
+      xp_by_skill: {},
+      xp_per_hr_by_skill: {},
+      time_hours_dist: emptyDist,
+      net_gp_per_hr_dist: emptyDist,
+      warnings: [],
+    };
+    const validCombat = {
+      xp_per_hr: { "MelvorBase:Attack": 500 },
+      total_xp_per_hr: 500,
+      kills_per_hr: 30,
+      kills_per_hr_dist: emptyDist,
+      final_stats: {
+        auto_eat_threshold: { stat_key: "t", final_value: 0.4, clamped_from: null, contributions: [] },
+        auto_eat_limit: { stat_key: "l", final_value: 0.8, clamped_from: null, contributions: [] },
+        auto_eat_efficiency: { stat_key: "e", final_value: 1, clamped_from: null, contributions: [] },
+      },
+    };
+    const validAfk = {
+      blocks: [{ stock_requirements: [] }],
+      p90_shortfall_warnings: [],
+    };
+    const validPlanner = {
+      report: {
+        rejected: [],
+        warnings: [],
+        combat: [],
+        alternatives: [],
+        guide: { targets: {}, already_complete: {} },
+      },
+      balances: {},
+    };
+    const now = Date.now();
+    clearSimCache();
+    stubMemoryLocalStorage({
+      "mi2.simCache.v44.rankings": JSON.stringify([
+        {
+          key: "r-bad",
+          profileId,
+          savedAtMs: now,
+          value: [
+            {
+              target: { SkillAction: { Mining: { recipe_id: "MelvorBase:CopperOre" } } },
+              skill_id: "MelvorBase:Mining",
+              target_id: "x",
+              display_name: "X",
+              requirement_status: {},
+            },
+          ],
+        },
+        { key: "r-ok", profileId, savedAtMs: now, value: validRank },
+      ]),
+      "mi2.simCache.v44.chain": JSON.stringify([
+        {
+          key: "c-bad",
+          profileId,
+          savedAtMs: now,
+          value: { ...validChain, root: {} },
+        },
+        { key: "c-ok", profileId, savedAtMs: now, value: validChain },
+      ]),
+      "mi2.simCache.v44.combat": JSON.stringify([
+        {
+          key: "cb-bad",
+          profileId,
+          savedAtMs: now,
+          value: { ...validCombat, kills_per_hr_dist: undefined },
+        },
+        { key: "cb-ok", profileId, savedAtMs: now, value: validCombat },
+      ]),
+      "mi2.simCache.v44.afk": JSON.stringify([
+        {
+          key: "a-bad",
+          profileId,
+          savedAtMs: now,
+          value: { ...validAfk, blocks: [{}] },
+        },
+        { key: "a-ok", profileId, savedAtMs: now, value: validAfk },
+      ]),
+      "mi2.simCache.v44.planner": JSON.stringify([
+        {
+          key: "p-bad",
+          profileId,
+          savedAtMs: now,
+          value: {
+            ...validPlanner,
+            report: { ...validPlanner.report, guide: { already_complete: {} } },
+          },
+        },
+        { key: "p-ok", profileId, savedAtMs: now, value: validPlanner },
+      ]),
+    });
+
+    expect(getCachedRankings("r-bad")).toBeNull();
+    expect(getCachedRankings("r-ok")?.value).toEqual(validRank);
+    expect(getCachedChainReport("c-bad")).toBeNull();
+    expect(getCachedChainReport("c-ok")?.value).toEqual(validChain);
+    expect(getCachedCombatLab("cb-bad")).toBeNull();
+    expect(getCachedCombatLab("cb-ok")?.value).toEqual(validCombat);
+    expect(getCachedAfkSchedule("a-bad")).toBeNull();
+    expect(getCachedAfkSchedule("a-ok")?.value).toEqual(validAfk);
+    expect(lookupPlanner("p-bad", profile)).toBeNull();
+    expect(lookupPlanner("p-ok", profile)?.report).toEqual(validPlanner.report);
+  });
+
+  it("C4-FE-2: PlannerView suppresses cancellation alerts and clears errors on cancelGeneration", async () => {
+    const catalog = makeCatalog();
+    const profile = createDefaultProfile("c4-planner-cancel", "Hero", catalog);
+    const listeners = new Map<string, (e: { payload: unknown }) => void>();
+    mockListen.mockImplementation(async (event: string, cb: (e: { payload: unknown }) => void) => {
+      listeners.set(event, cb);
+      return () => {
+        listeners.delete(event);
+      };
+    });
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_route") {
+        throw new Error("simulation cancelled");
+      }
+      return undefined;
+    });
+
+    const { rerender } = render(
+      <PlannerView
+        catalog={catalog}
+        profile={profile}
+        activeSkill="MelvorBase:Mining"
+        initialGoal={null}
+        onSchedule={() => {}}
+        cancelGeneration={0}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Build Leveling Guide/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("plan_route", expect.anything());
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Non-cancel error displays alert, then cancelGeneration clears it.
+    mockInvoke.mockImplementationOnce(async () => {
+      throw new Error("boom planner error");
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Build Leveling Guide/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("boom planner error");
+    });
+    rerender(
+      <PlannerView
+        catalog={catalog}
+        profile={profile}
+        activeSkill="MelvorBase:Mining"
+        initialGoal={null}
+        onSchedule={() => {}}
+        cancelGeneration={1}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
   });
 });

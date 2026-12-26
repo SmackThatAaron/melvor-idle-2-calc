@@ -13,6 +13,7 @@ jobs:
   verify:
     name: Rust & Frontend Verification Gate
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -84,6 +85,7 @@ jobs:
   build-portable:
     name: Build Portable (${{ matrix.platform }})
     needs: verify
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

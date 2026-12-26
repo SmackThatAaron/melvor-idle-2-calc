@@ -2135,6 +2135,17 @@ impl GameCatalog {
         reqs
     }
 
+    pub fn effective_farming_plot_requirements(&self, p: &FarmingPlot) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        if let Some(cat) = self.farming_categories.get(&p.category) {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        append_condition_group(&mut reqs, &p.requirements);
+        append_condition_group(&mut reqs, &p.display_requirements);
+        reqs
+    }
+
     pub fn effective_grain_mill_recipe_requirements(
         &self,
         r: &GrainMillRecipe,

@@ -6418,3 +6418,339 @@ fn perf_wave4_combat_seed_override_flush() {
         "seed_override must flush before initial_from_stocks so food prayer discount keeps prayer active"
     );
 }
+
+#[test]
+fn c4_dungeon_strips_fighting_slayer_task_across_snapshot_cache_and_combat_lab() {
+    use mi2_data::{
+        CombatArea, CombatStatsBlock, ComponentModifier, CurrencyQty, Dungeon, DungeonWave,
+        DungeonWaveEnemy, Enemy, EnemyStanceWeight, EquipmentCapability, EquipmentSlot,
+        GameCatalog, Item, ItemCapabilities, ModifierBundle, StatKey,
+    };
+    use mi2_sim::combat::tick::{ActiveConsumableMask, build_fight_snapshot};
+    use mi2_sim::combat::{CombatSimConfig, CombatTarget};
+    use mi2_sim::runner::{CombatLabRequest, SimJobToken, SimRunner};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let mut cat = GameCatalog::default();
+    cat.equipment_slots.insert(
+        "MelvorBase:Helmet".into(),
+        EquipmentSlot {
+            id: "MelvorBase:Helmet".into(),
+            display_name: "Helmet".into(),
+            fits_type: "MelvorBase:Helmet".into(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    cat.items.insert(
+        "test:SlayerHelm".into(),
+        Item {
+            id: "test:SlayerHelm".into(),
+            display_name: "Slayer Helm".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 0,
+            },
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "MelvorBase:Helmet".into(),
+                    occupies_slots: Vec::new(),
+                    requirements: Vec::new(),
+                    stats: CombatStatsBlock::default(),
+                    bonuses: Some(ModifierBundle {
+                        component: vec![ComponentModifier {
+                            stat: StatKey {
+                                stats_type: "MelvorBase:Character".into(),
+                                name: "FlatMaxHit".into(),
+                            },
+                            value: 500.0,
+                            local_context: None,
+                            from_context: None,
+                            condition: Some(mi2_data::TypedData {
+                                kind: "MelvorBase:FightingSlayerTask".into(),
+                                data: json!({}),
+                            }),
+                            scaling: None,
+                        }],
+                        ..Default::default()
+                    }),
+                    can_equip_quantity: false,
+                    attacks: Vec::new(),
+                    ammo_type: None,
+                    consumes_on: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    let enemy = Enemy {
+        id: "e:Dummy".into(),
+        display_name: "Dummy".into(),
+        icon: String::new(),
+        levels: [("MelvorBase:Hitpoints".into(), 200)].into(),
+        stats: CombatStatsBlock::default(),
+        damage_type: None,
+        element: None,
+        stances: vec![EnemyStanceWeight {
+            stance_id: "MelvorBase:Stab".into(),
+            weight: 1.0,
+        }],
+        drops: Default::default(),
+        attacks: Vec::new(),
+        passives: Vec::new(),
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+        ignore_completion: false,
+    };
+    cat.enemies.insert("e:Dummy".into(), enemy.clone());
+    cat.combat_areas.insert(
+        "a:Field".into(),
+        CombatArea {
+            id: "a:Field".into(),
+            display_name: "Field".into(),
+            icon: String::new(),
+            category: "MelvorBase:StandardAreas".into(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec!["e:Dummy".into()],
+            passives: Vec::new(),
+            effect: None,
+            rewards: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.dungeons.insert(
+        "d:Vault".into(),
+        Dungeon {
+            id: "d:Vault".into(),
+            display_name: "Vault".into(),
+            icon: String::new(),
+            category: "MelvorBase:StandardDungeons".into(),
+            difficulty: None,
+            darkness: 0,
+            waves: vec![DungeonWave {
+                enemies: vec![DungeonWaveEnemy {
+                    enemy_id: "e:Dummy".into(),
+                    weight: 1.0,
+                }],
+                count: 1,
+            }],
+            rewards: Default::default(),
+            passives: Vec::new(),
+            effect: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&cat);
+
+    let mut prof = PlayerProfile::default();
+    for sid in [
+        "MelvorBase:Attack",
+        "MelvorBase:Strength",
+        "MelvorBase:Defence",
+        "MelvorBase:Hitpoints",
+    ] {
+        prof.set_skill_level(sid, 40);
+    }
+    prof.owned_pool.mark_owned("test:SlayerHelm");
+    let lo = SkillLoadout {
+        equipment: [("MelvorBase:Helmet".into(), "test:SlayerHelm".into())].into(),
+        ..Default::default()
+    };
+    prof.skill_loadouts
+        .insert("MelvorBase:Combat".into(), lo.clone());
+
+    let cfg_slayer = CombatSimConfig {
+        fighting_slayer_task: true,
+        slayer_master_id: Some("MelvorBase:Easy".into()),
+        ..Default::default()
+    };
+    let mask = ActiveConsumableMask::initial(&cat, &prof, &lo, &cfg_slayer);
+    let snap_enemy = build_fight_snapshot(
+        &cat,
+        &prof,
+        &lo,
+        &mask,
+        &enemy,
+        "MelvorBase:Stab",
+        Some("a:Field"),
+        false,
+        &cfg_slayer,
+    );
+    let snap_dungeon = build_fight_snapshot(
+        &cat,
+        &prof,
+        &lo,
+        &mask,
+        &enemy,
+        "MelvorBase:Stab",
+        Some("d:Vault"),
+        true,
+        &cfg_slayer,
+    );
+    assert!(snap_enemy.fighting_slayer_task);
+    assert!(!snap_dungeon.fighting_slayer_task);
+    assert!(
+        snap_enemy.base_player_live.max_hit > snap_dungeon.base_player_live.max_hit + 400,
+        "Dungeon snapshot must strip FightingSlayerTask bonus (enemy={}, dungeon={})",
+        snap_enemy.base_player_live.max_hit,
+        snap_dungeon.base_player_live.max_hit
+    );
+
+    // MicroBracketCache key normalization: dungeon with fighting_slayer_task true vs false share same normalized key.
+    let cfg_plain = CombatSimConfig::default();
+    let mask_plain = ActiveConsumableMask::initial(&cat, &prof, &lo, &cfg_plain);
+    let k_true = mi2_sim::combat::cache::build_bracket_key(
+        &prof,
+        &lo,
+        &mask,
+        "e:Dummy",
+        Some("d:Vault"),
+        true,
+        &cfg_slayer,
+    );
+    let k_false = mi2_sim::combat::cache::build_bracket_key(
+        &prof,
+        &lo,
+        &mask_plain,
+        "e:Dummy",
+        Some("d:Vault"),
+        true,
+        &cfg_plain,
+    );
+    assert!(!k_true.fighting_slayer_task);
+    assert_eq!(k_true.slayer_master_id, None);
+    assert_eq!(k_true, k_false);
+
+    // SimRunner::run_combat_lab parity on Dungeon with fighting_slayer_task = true vs false.
+    let runner = SimRunner::new(Arc::new(cat), prof.clone());
+    let token = SimJobToken::new();
+    let rep_slayer = runner
+        .run_combat_lab(
+            &CombatLabRequest {
+                profile: prof.clone(),
+                target: CombatTarget::Dungeon("d:Vault".into()),
+                loadout_override: Some(lo.clone()),
+                duration_hours: 0.25,
+                trials: 8,
+                fighting_slayer_task: true,
+                slayer_master_id: Some("MelvorBase:Easy".into()),
+                seed: 11,
+                ..Default::default()
+            },
+            &token,
+        )
+        .expect("dungeon lab with slayer flag");
+    let rep_plain = runner
+        .run_combat_lab(
+            &CombatLabRequest {
+                profile: prof,
+                target: CombatTarget::Dungeon("d:Vault".into()),
+                loadout_override: Some(lo),
+                duration_hours: 0.25,
+                trials: 8,
+                fighting_slayer_task: false,
+                seed: 11,
+                ..Default::default()
+            },
+            &token,
+        )
+        .expect("dungeon lab plain");
+    assert_eq!(
+        rep_slayer.dungeon_clears_per_hr.to_bits(),
+        rep_plain.dungeon_clears_per_hr.to_bits(),
+        "Dungeon CombatLab must produce bit-identical clears/hr regardless of fighting_slayer_task"
+    );
+}
+
+#[test]
+fn c4_astrology_non_finite_target_and_starting_knowledge_halt_cleanly() {
+    use mi2_data::profile::AstrologyConstellationState;
+    use mi2_data::{AstrologyConstellation, GameCatalog};
+    use mi2_sim::skills::{
+        SkillActionTarget, SkillSimConfig, StopCondition, StopReason, simulate_skill_trial,
+    };
+    use rand_core::SeedableRng;
+    use rand_xoshiro::Xoshiro256PlusPlus;
+
+    let mut cat = GameCatalog::default();
+    cat.astrology_constellations.insert(
+        "test:Star".into(),
+        AstrologyConstellation {
+            id: "test:Star".into(),
+            display_name: "Star".into(),
+            icon: String::new(),
+            category: None,
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            base_knowledge: 5.0,
+            minor_node_unlock_knowledge: Vec::new(),
+            minor_nodes: Vec::new(),
+            minor_nodes_per_major_node: 0,
+            major_nodes: Vec::new(),
+            star_nodes: Vec::new(),
+            events: Vec::new(),
+            entities: Vec::new(),
+            per_minor_node_bonuses: None,
+            requirements: Vec::new(),
+            secondary_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&cat);
+    let target = SkillActionTarget::Astrology {
+        constellation_id: "test:Star".into(),
+    };
+    let mut prof = PlayerProfile::default();
+    prof.set_skill_level("MelvorBase:Astrology", 1);
+
+    for bad_target in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let cfg = SkillSimConfig {
+            stop_condition: StopCondition::AstrologyKnowledge(bad_target),
+            max_duration_hours: 100.0,
+            ..Default::default()
+        };
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+        let out = simulate_skill_trial(
+            &cat,
+            &prof,
+            &SkillLoadout::default(),
+            &target,
+            &cfg,
+            &mut rng,
+        );
+        assert_eq!(out.stop_reason, StopReason::InvalidTarget);
+        assert_eq!(out.actions_completed, 0);
+    }
+
+    // Non-finite starting knowledge must sanitize to 0.0 and still hit finite target cleanly.
+    for bad_start in [f64::NAN, f64::INFINITY, -5.0] {
+        let mut p = prof.clone();
+        p.astrology_constellations.insert(
+            "test:Star".into(),
+            AstrologyConstellationState {
+                knowledge: bad_start,
+                ..Default::default()
+            },
+        );
+        let cfg = SkillSimConfig {
+            stop_condition: StopCondition::AstrologyKnowledge(25.0),
+            max_duration_hours: 100.0,
+            ..Default::default()
+        };
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+        let out = simulate_skill_trial(&cat, &p, &SkillLoadout::default(), &target, &cfg, &mut rng);
+        assert_eq!(out.stop_reason, StopReason::ActionsReached);
+        assert_eq!(
+            out.actions_completed, 5,
+            "sanitized starting knowledge ({bad_start}) should take 5 actions of +5 knowledge"
+        );
+    }
+}

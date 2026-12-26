@@ -2334,3 +2334,350 @@ fn optimize_afk_schedule_with_zero_trials_and_passive_supply_never_panics() {
     assert!(report.true_xp_per_day.is_finite());
     assert!(report.true_net_gp_per_day.is_finite());
 }
+
+#[test]
+fn c4_guide_item_burying_modifiers_and_ranching_treat_consumables() {
+    use mi2_data::profile::{RanchingAnimalSlot, RanchingEnclosureAssignment};
+    use mi2_data::{
+        BuryCapability, MasteryGuildBonus, MasteryGuildBonusRewards, PackSatisfactionBonus,
+        RanchingAnimal, RanchingAnimalVariant, RanchingEnclosure, RanchingLand, RanchingTreat,
+        RanchingVariantRef,
+    };
+
+    let mut catalog = GameCatalog::default();
+    add_gp_currency(&mut catalog);
+    catalog.currencies.insert(
+        "MelvorBase:PrayerPoints".into(),
+        Currency {
+            id: "MelvorBase:PrayerPoints".into(),
+            display_name: "Prayer Points".into(),
+            display_name_short: "PP".into(),
+            icon: String::new(),
+            display_priority: 1,
+        },
+    );
+    catalog.skills.insert(
+        "MelvorBase:Prayer".into(),
+        Skill {
+            id: "MelvorBase:Prayer".into(),
+            display_name: "Prayer".into(),
+            icon: String::new(),
+            category: None,
+            is_combat: true,
+            requirements: Vec::new(),
+        },
+    );
+    catalog.skills.insert(
+        "MelvorBase:Ranching".into(),
+        Skill {
+            id: "MelvorBase:Ranching".into(),
+            display_name: "Ranching".into(),
+            icon: String::new(),
+            category: None,
+            is_combat: false,
+            requirements: Vec::new(),
+        },
+    );
+    catalog.items.insert(
+        "test:Bones".into(),
+        Item {
+            id: "test:Bones".into(),
+            display_name: "Bones".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: GOLD.into(),
+                quantity: 1,
+            },
+            capabilities: ItemCapabilities {
+                bury: Some(BuryCapability {
+                    currency_gain: CurrencyQty {
+                        currency_id: "MelvorBase:PrayerPoints".into(),
+                        quantity: 20,
+                    },
+                }),
+                ..Default::default()
+            },
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    catalog.items.insert(
+        "test:Milk".into(),
+        Item {
+            id: "test:Milk".into(),
+            display_name: "Milk".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: GOLD.into(),
+                quantity: 1,
+            },
+            capabilities: ItemCapabilities::default(),
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    catalog.mastery_guild_bonuses.insert(
+        "test:PrayerBuryBonus".into(),
+        MasteryGuildBonus {
+            id: "test:PrayerBuryBonus".into(),
+            skill_id: Some("MelvorBase:Prayer".into()),
+            display_name: "Bury +25%".into(),
+            requirements: Vec::new(),
+            custom_description: None,
+            rewards: MasteryGuildBonusRewards {
+                items: Vec::new(),
+                currencies: Vec::new(),
+                bonuses: Some(ModifierBundle {
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:ItemBurying".into(),
+                            name: "PercentReward".into(),
+                        },
+                        value: 0.25,
+                        local_context: None,
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                }),
+            },
+        },
+    );
+    // Ranching treat present ONLY in consumable_quantities (food overlap).
+    catalog.items.insert(
+        "test:TreatFood".into(),
+        Item {
+            id: "test:TreatFood".into(),
+            display_name: "Treat Food".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: GOLD.into(),
+                quantity: 1,
+            },
+            capabilities: ItemCapabilities {
+                food: Some(FoodCapability {
+                    base_healing: 50,
+                    bonuses: None,
+                    bonuses_component: None,
+                }),
+                ..Default::default()
+            },
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    catalog.ranching_animal_variants.insert(
+        "test:BaseCow".into(),
+        RanchingAnimalVariant {
+            id: "test:BaseCow".into(),
+            display_name: "Base Cow".into(),
+            icon: String::new(),
+            requirements: Vec::new(),
+            self_bonuses: Vec::new(),
+            global_bonuses: None,
+        },
+    );
+    catalog.ranching_animals.insert(
+        "test:Cow".into(),
+        RanchingAnimal {
+            id: "test:Cow".into(),
+            display_name: "Cow".into(),
+            display_name_plural: None,
+            icon: String::new(),
+            category: None,
+            base_experience: 10.0,
+            purchase_costs: CostBundle::default(),
+            base_variant_interval: 60_000.0,
+            lifespan_interval: 3_600_000.0,
+            product_interval: 60_000.0,
+            base_variant: Some("test:BaseCow".into()),
+            variants: vec![RanchingVariantRef {
+                variant_id: "test:BaseCow".into(),
+                weight: 1.0,
+            }],
+            products: vec![ItemQty {
+                item_id: "test:Milk".into(),
+                quantity: 1,
+            }],
+            eats: Vec::new(),
+            treats: vec![RanchingTreat {
+                item_id: "test:TreatFood".into(),
+                quantity: 1,
+                satisfaction: 1.0,
+            }],
+            requires_pets: false,
+            pack_satisfaction_bonuses: Vec::<PackSatisfactionBonus>::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.ranching_lands.insert(
+        "test:Pasture".into(),
+        RanchingLand {
+            id: "test:Pasture".into(),
+            display_name: "Pasture".into(),
+            icon: String::new(),
+            costs: CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.ranching_enclosures.insert(
+        "test:Pen".into(),
+        RanchingEnclosure {
+            id: "test:Pen".into(),
+            display_name: "Pen".into(),
+            icon: String::new(),
+            category: None,
+            animals: vec!["test:Cow".into()],
+            animal_limit: 5,
+            costs: CostBundle::default(),
+            upgrades_to: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.mastery_guild_categories.insert(
+        "test:RanchCat".into(),
+        MasteryGuildCategory {
+            id: "test:RanchCat".into(),
+            display_name: "Easy".into(),
+            icon: String::new(),
+            base_points: 10,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.mastery_guild_ranks.insert(
+        "test:RanchRank1".into(),
+        MasteryGuildRank {
+            id: "test:RanchRank1".into(),
+            skill_id: Some("MelvorBase:Ranching".into()),
+            display_name: "Rancher".into(),
+            point_percent_required: 0.5,
+        },
+    );
+    catalog.mastery_guild_tasks.insert(
+        "test:RanchTask".into(),
+        MasteryGuildTask {
+            id: "test:RanchTask".into(),
+            skill_id: Some("MelvorBase:Ranching".into()),
+            category: "test:RanchCat".into(),
+            custom_description: None,
+            goal: None,
+            condition_goal: Some(json!({
+                "Type": "MelvorBase:RanchingAnimalStatistic",
+                "Data": {
+                    "Animal": "test:Cow",
+                    "Statistic": "MelvorBase:RanchingAnimalTimeSpentAliveStatistic",
+                    "Value": 1.0
+                }
+            })),
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+    // 1. `C4-S3-3`: Leveling Guide LP column must credit 25 PP per bone (20 * 1.25), not 20.
+    let mut prof = PlayerProfile::default();
+    prof.set_skill_level("MelvorBase:Prayer", 1);
+    prof.set_skill_level("MelvorBase:Ranching", 1);
+    prof.mastery_guild_bonuses
+        .insert("test:PrayerBuryBonus".into());
+    prof.owned_pool.set_bank_quantity("test:Bones", 10);
+    let runner = SimRunner::new(Arc::new(catalog.clone()), prof.clone());
+    let mat = build_activity_matrix(
+        &runner,
+        &prof,
+        &BTreeMap::from([("MelvorBase:Prayer".to_string(), 1)]),
+        &BTreeSet::new(),
+        false,
+        true,
+        false,
+        &SimJobToken::new(),
+    )
+    .expect("matrix");
+    let bury_col = mat
+        .columns
+        .iter()
+        .find(|c| c.id == "bury:test:Bones")
+        .expect("bury column");
+    assert_eq!(
+        bury_col
+            .currency_net_per_unit
+            .get("MelvorBase:PrayerPoints")
+            .copied(),
+        Some(25.0),
+        "matrix bury column must include +25% ItemBurying modifier"
+    );
+
+    // 2. `C4-S3-4`: Ranching Mastery Rush with `use_bank_stock: false` must strip treat consumable_quantities.
+    prof.owned_pool
+        .set_consumable_quantity("test:TreatFood", 50);
+    prof.ranching.unlocked_lands.insert("test:Pasture".into());
+    prof.unlocked_ranching_lands.insert("test:Pasture".into());
+    prof.ranching.enclosures.insert(
+        "test:Pasture".into(),
+        RanchingEnclosureAssignment {
+            enclosure_id: "test:Pen".into(),
+            animals: vec![RanchingAnimalSlot {
+                animal_id: "test:Cow".into(),
+                variant_id: Some("test:BaseCow".into()),
+                count: 1,
+            }],
+            ..Default::default()
+        },
+    );
+    let mr = plan_mastery_rush(
+        &catalog,
+        &MasteryRushRequest {
+            profile: prof,
+            skill_id: "MelvorBase:Ranching".into(),
+            target_rank_id: None,
+            use_bank_stock: false,
+            include_locked: false,
+            min_thieving_success_chance: None,
+        },
+        None,
+        &SimJobToken::new(),
+    )
+    .expect("ranching mastery rush");
+    let task = mr
+        .all_tasks
+        .iter()
+        .find(|t| t.task_id == "test:RanchTask")
+        .expect("ranching task row");
+    assert_eq!(
+        task.status,
+        MasteryTaskStatus::Ready,
+        "status={:?} lock={:?} detail={}",
+        task.status,
+        task.lock_reason,
+        task.detail
+    );
+    assert!(
+        task.best_activity_name
+            .as_deref()
+            .is_some_and(|n| n.contains("(no treats)")),
+        "use_bank_stock=false must not consume treat stock left in consumable_quantities, got {:?}",
+        task.best_activity_name
+    );
+    assert!(
+        task.bank_inputs
+            .iter()
+            .all(|bi| bi.item_id != "test:TreatFood")
+            && task
+                .prep_steps
+                .iter()
+                .all(|ps| ps.item_id != "test:TreatFood"),
+        "use_bank_stock=false must not reference treat stock in bank_inputs or prep_steps"
+    );
+}

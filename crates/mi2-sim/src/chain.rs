@@ -11670,7 +11670,8 @@ fn execute_dag_node_demand(
             *item_child_demands.entry(sold.clone()).or_insert(0) += units;
         }
         SourceKind::BuryItem { item_id: bone_id } => {
-            let gain = bury_reward_per_item(catalog, &ledger.active, bone_id).max(1);
+            let gain =
+                bury_reward_per_item(catalog, &ledger.active_profile_for_sim(), bone_id).max(1);
             let bones = remaining.div_ceil(gain);
             samples[node_idx].actions_completed += bones as f64;
             samples[node_idx].qty_produced += (bones * gain) as f64;
@@ -15033,12 +15034,10 @@ fn run_stock_trial(
                     // can replenish an input beyond already earned drops.
                     let mut qty = ledger.available_byproducts(plan, source);
                     if convertible(catalog, &source.source_kind) {
-                        qty = qty.saturating_add(stock::input_credit(
-                            catalog,
-                            plan,
-                            source,
-                            &ledger.active,
-                        ));
+                        qty =
+                            qty.saturating_add(stock::input_credit(catalog, plan, source, &|id| {
+                                ledger.available_item(id)
+                            }));
                     }
                     if qty == 0 {
                         continue;
@@ -15463,7 +15462,9 @@ fn run_stock_trial(
             SourceKind::BuryItem { item_id: bone_id } => {
                 let avail = credited_item(ledger, bone_id);
                 if avail > 0 {
-                    let gain = bury_reward_per_item(catalog, &ledger.active, bone_id).max(1);
+                    let gain =
+                        bury_reward_per_item(catalog, &ledger.active_profile_for_sim(), bone_id)
+                            .max(1);
                     let drawn = avail.min(if is_root { limit } else { limit.div_ceil(gain) });
                     bill.insert(bone_id.clone(), drawn);
                     let produced = drawn.saturating_mul(gain);
@@ -18941,6 +18942,174 @@ mod tests {
             "Farming loadout override must bypass warmed PlanSkillCaches (slow={}, fast={})",
             slow_out.elapsed_hours,
             fast_out.elapsed_hours
+        );
+    }
+
+    #[test]
+    fn c4_stock_trial_input_credit_and_boundary_honor_ledger_overrides() {
+        use mi2_data::{
+            ArtisanRecipe, CurrencyQty, Item, ItemCapabilities, ItemQty, OpenableCapability,
+            WeightedItemDrop,
+        };
+
+        let mk_item = |id: &str, openable: Option<OpenableCapability>| Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 0,
+            },
+            capabilities: ItemCapabilities {
+                openable,
+                ..Default::default()
+            },
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        };
+
+        let mut cat = GameCatalog::default();
+        cat.items
+            .insert("test:Out".into(), mk_item("test:Out", None));
+        cat.items
+            .insert("test:Seed".into(), mk_item("test:Seed", None));
+        cat.items
+            .insert("test:Side".into(), mk_item("test:Side", None));
+        cat.items
+            .insert("test:SideRaw".into(), mk_item("test:SideRaw", None));
+        cat.items.insert(
+            "test:Box".into(),
+            mk_item(
+                "test:Box",
+                Some(OpenableCapability {
+                    always_drops: vec![ItemQty {
+                        item_id: "test:Seed".into(),
+                        quantity: 2,
+                    }],
+                    drop_table: Vec::<WeightedItemDrop>::new(),
+                    requirements: Vec::new(),
+                }),
+            ),
+        );
+        cat.items.insert(
+            "test:SideBox".into(),
+            mk_item(
+                "test:SideBox",
+                Some(OpenableCapability {
+                    always_drops: vec![ItemQty {
+                        item_id: "test:Side".into(),
+                        quantity: 1,
+                    }],
+                    drop_table: Vec::new(),
+                    requirements: Vec::new(),
+                }),
+            ),
+        );
+        cat.artisan_recipes.insert(
+            "test:CraftOut".into(),
+            ArtisanRecipe {
+                id: "test:CraftOut".into(),
+                skill_id: "MelvorBase:Smithing".into(),
+                display_name: "Craft Out".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1000.0,
+                products: vec![mi2_data::ChanceItemQty {
+                    item_id: "test:Out".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                ingredients: mi2_data::CostBundle {
+                    items: vec![
+                        ItemQty {
+                            item_id: "test:Seed".into(),
+                            quantity: 1,
+                        },
+                        ItemQty {
+                            item_id: "test:Side".into(),
+                            quantity: 1,
+                        },
+                    ],
+                    currencies: Vec::new(),
+                },
+                steps: 1,
+                goal_categories: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        cat.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&cat);
+
+        // 1. `C4-S3-1`: `stock::input_credit` reads live `ledger.available_item` callback,
+        //    NOT stale `ledger.active.owned_pool` after `draw_item` / `credit_item`.
+        let mut prof = PlayerProfile::default();
+        prof.set_skill_level("MelvorBase:Smithing", 1);
+        prof.owned_pool.set_bank_quantity("test:Box", 5);
+        prof.owned_pool.set_bank_quantity("test:SideBox", 0);
+        let mut req = ChainRequest::new(
+            prof,
+            ChainTarget::Item {
+                item_id: "test:Seed".into(),
+            },
+        );
+        req.mode = CalcMode::MaxFromStock;
+        req.seed = 42;
+        let plan = resolve_dag_plan(&cat, &req, None).expect("openable plan");
+        let mut ledger = TrialStockLedger::from_profile(&plan.active_working_profile);
+        let root_node = &plan.nodes[plan.root_idx];
+        assert_eq!(
+            stock::input_credit(&cat, &plan, root_node, &|id| ledger.available_item(id)),
+            10
+        );
+        ledger.draw_item("test:Box", 5);
+        assert_eq!(
+            stock::input_credit(&cat, &plan, root_node, &|id| ledger.available_item(id)),
+            0,
+            "input_credit must reflect stock_overrides drain instead of stale ledger.active"
+        );
+        ledger.credit_item("test:Box", 3);
+        assert_eq!(
+            stock::input_credit(&cat, &plan, root_node, &|id| ledger.available_item(id)),
+            6,
+            "input_credit must reflect stock_overrides credit instead of stale ledger.active"
+        );
+
+        // 2. `C4-S3-2`: `stock::boundary` must simulate against `ledger.active_profile_for_sim()`
+        //    so sibling convertible ingredient `test:Side` credited via `stock_overrides` is visible.
+        let mut bprof = PlayerProfile::default();
+        bprof.set_skill_level("MelvorBase:Smithing", 1);
+        bprof.owned_pool.set_bank_quantity("test:Box", 2);
+        bprof.owned_pool.set_bank_quantity("test:SideBox", 10);
+        let mut breq = ChainRequest::new(
+            bprof,
+            ChainTarget::Item {
+                item_id: "test:Out".into(),
+            },
+        );
+        breq.mode = CalcMode::MaxFromStock;
+        breq.seed = 42;
+        let bplan = resolve_dag_plan(&cat, &breq, None).expect("boundary plan");
+        let root = &bplan.nodes[bplan.root_idx];
+        let seed_child = root.child_for_item["test:Seed"];
+        let side_child = root.child_for_item["test:Side"];
+        let mut samples = vec![NodeTrialSample::default(); bplan.nodes.len()];
+        samples[bplan.root_idx].input_demands.insert(seed_child, 4);
+        samples[bplan.root_idx].input_demands.insert(side_child, 4);
+        samples[seed_child].qty_farmed = 3.0;
+        samples[seed_child].actions_completed = 2.0;
+        samples[side_child].qty_farmed = 10.0;
+        samples[side_child].actions_completed = 10.0;
+        // Supplied 3 seeds (< needed 4), reached 4 crafts -> boundary should be 3 (NOT 0!).
+        let b = stock::boundary(&cat, &breq, &bplan, &samples, 4, 42);
+        assert_eq!(
+            b,
+            Some(3),
+            "stock::boundary must see sibling convertible ingredient credited into stock_overrides"
         );
     }
 }

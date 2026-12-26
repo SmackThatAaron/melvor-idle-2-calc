@@ -599,7 +599,7 @@ pub(super) fn input_credit(
     catalog: &GameCatalog,
     plan: &ResolvedDagPlan,
     child: &ResolvedDagNode,
-    profile: &PlayerProfile,
+    available: &impl Fn(&str) -> u64,
 ) -> u64 {
     let unlimited = u64::MAX / 4;
     let SourceKind::Openable { container_item_id } = &child.source_kind else {
@@ -612,11 +612,11 @@ pub(super) fn input_credit(
     {
         return unlimited;
     }
-    let mut count = available_stock(profile, container_item_id, false);
+    let mut count = available(container_item_id);
     if let Some(&i) = child.child_for_item.get(container_item_id)
         && convertible(catalog, &plan.nodes[i].source_kind)
     {
-        count = count.saturating_add(input_credit(catalog, plan, &plan.nodes[i], profile));
+        count = count.saturating_add(input_credit(catalog, plan, &plan.nodes[i], available));
     }
     if count == 0 {
         return 0;
@@ -965,7 +965,9 @@ pub(super) fn boundary(
         if n.parent_idx
             .is_some_and(|i| matches!(plan.nodes[i].source_kind, SourceKind::Passive { .. }))
             && samples[n.idx].actions_completed == 0.
-            && input_credit(catalog, plan, n, &plan.active_working_profile) == 0
+            && input_credit(catalog, plan, n, &|id| {
+                available_stock(&plan.active_working_profile, id, false)
+            }) == 0
         {
             return false;
         }
@@ -990,7 +992,7 @@ pub(super) fn boundary(
     let mut ledger = TrialStockLedger::from_profile(&plan.active_working_profile);
     for (id, &i) in &root.child_for_item {
         if i == child {
-            ledger.active.owned_pool.set_bank_quantity(id, supplied);
+            ledger.stock_overrides.insert(id.clone(), supplied);
         } else if !plan.nodes[i].is_currency && convertible(catalog, &plan.nodes[i].source_kind) {
             ledger.credit_item(id, u64::MAX / 4);
         }
@@ -1003,10 +1005,13 @@ pub(super) fn boundary(
         enforce_ingredient_stock: true,
         time_weather: req.time_weather.clone(),
         ignore_unlock_requirements: req.preview_locked,
+        evaluate_mastery_hints: false,
+        collect_stat_provenance: false,
         ..SkillSimConfig::default()
     };
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(trial_seed);
     let loadout = prepare_sim_loadout(catalog, root, &ledger, None);
-    let outcome = simulate_skill_trial(catalog, &ledger.active, &loadout, &target, &cfg, &mut rng);
+    let sim_profile = ledger.active_profile_for_sim();
+    let outcome = simulate_skill_trial(catalog, &sim_profile, &loadout, &target, &cfg, &mut rng);
     Some(outcome.actions_completed)
 }

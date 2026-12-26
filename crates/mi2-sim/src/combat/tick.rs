@@ -2254,8 +2254,12 @@ pub fn build_fight_snapshot(
     player_ctx.enemy_id = Some(enemy.id.clone());
     player_ctx.enemy_style = Some(enemy_style.clone());
     player_ctx.enemy_element = Some(enemy_element.clone());
-    player_ctx.fighting_slayer_task = cfg.fighting_slayer_task;
-    player_ctx.slayer_master_id = cfg.slayer_master_id.clone();
+    let fighting_slayer_task = !is_dungeon && cfg.fighting_slayer_task;
+    let slayer_master_id = fighting_slayer_task
+        .then(|| cfg.slayer_master_id.clone())
+        .flatten();
+    player_ctx.fighting_slayer_task = fighting_slayer_task;
+    player_ctx.slayer_master_id = slayer_master_id.clone();
     player_ctx.active_combat_passives = active_passives.clone();
     player_ctx.time_weather = Some(tw.clone());
     player_ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
@@ -2303,8 +2307,8 @@ pub fn build_fight_snapshot(
     enemy_ctx.enemy_id = Some(enemy.id.clone());
     enemy_ctx.enemy_style = Some(enemy_style.clone());
     enemy_ctx.enemy_element = Some(enemy_element.clone());
-    enemy_ctx.fighting_slayer_task = cfg.fighting_slayer_task;
-    enemy_ctx.slayer_master_id = cfg.slayer_master_id.clone();
+    enemy_ctx.fighting_slayer_task = fighting_slayer_task;
+    enemy_ctx.slayer_master_id = slayer_master_id.clone();
     enemy_ctx.active_combat_passives = active_passives.clone();
     enemy_ctx.time_weather = Some(tw.clone());
     enemy_ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
@@ -2698,7 +2702,7 @@ pub fn build_fight_snapshot(
         player_spell_id: player_spell_id.as_deref(),
         combat_area_id: area_id,
         combat_area_category_id: area_category_id.as_deref(),
-        fighting_slayer_task: cfg.fighting_slayer_task,
+        fighting_slayer_task,
         active_equipment_slots: &active_equip_slots,
         active_prayers: &active_prayer_ids,
         area_effect_magnitude,
@@ -2770,7 +2774,7 @@ pub fn build_fight_snapshot(
     let compile_ctx = TriggerCompileCtx {
         area_id,
         area_category_id: area_category_id.as_deref(),
-        fighting_slayer_task: cfg.fighting_slayer_task,
+        fighting_slayer_task,
         player_style: &player_style,
         player_stance: &player_stance,
         enemy_style: &enemy_style,
@@ -2854,7 +2858,7 @@ pub fn build_fight_snapshot(
             area_id: area_id.map(String::from),
             area_category_id,
             is_dungeon,
-            fighting_slayer_task: cfg.fighting_slayer_task,
+            fighting_slayer_task,
             area_darkness,
             area_effect_magnitude,
             active_passives,
@@ -9934,7 +9938,7 @@ fn compile_consumable_triggers(
 /// Evaluates a Melvor Idle 2 `ConditionGroup` (`Conditions` array with `IsOr` semantics) attached
 /// to a combat `ConsumesOn` trigger (`SteelLanternLit`, `WardBreakerPotion`, `SlayerPotion`,
 /// `PrayerPotion`, `*AccuracyCharm`, `*EvasionCharm`, `FirefliesinaJarCombat`, `SlayerChallengeContract`).
-fn combat_trigger_conditions_met(
+pub(crate) fn combat_trigger_conditions_met(
     conds_val: Option<&serde_json::Value>,
     snap: &FightStaticSnapshot,
     player_base_max_ward: i64,

@@ -999,13 +999,26 @@ impl AppState {
         self.jobs.cancel(channel)
     }
 
+    fn validate_sim_cache_dir(dir: &Path, bucket: &str) -> Result<(), String> {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => Err(
+                format!("refusing to use non-directory sim cache root for `{bucket}`"),
+            ),
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
     fn sim_cache_bucket_path(&self, bucket: &str) -> Result<PathBuf, String> {
         let trimmed = bucket.trim();
         let valid = !trimmed.is_empty()
             && trimmed.len() <= 64
+            && !trimmed.starts_with('-')
             && trimmed
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            && !mi2_data::profile::is_windows_reserved_device_name(trimmed);
         if !valid {
             return Err(format!("invalid simulation cache bucket name `{bucket}`"));
         }
@@ -1018,6 +1031,17 @@ impl AppState {
             .sim_cache_mutex
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        Self::validate_sim_cache_dir(&self.paths.sim_cache_dir(), bucket)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err(format!(
+                    "refusing to read non-regular sim cache file for `{bucket}`"
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.to_string()),
+        }
         match fs::read_to_string(&path) {
             Ok(raw) => Ok(Some(raw)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1032,6 +1056,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let dir = self.paths.sim_cache_dir();
+        Self::validate_sim_cache_dir(&dir, bucket)?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut tmp = TempFileBuilder::new()
             .prefix(".mi2-simcache-")
@@ -1041,6 +1066,13 @@ impl AppState {
         tmp.write_all(payload.as_bytes())
             .map_err(|e| e.to_string())?;
         tmp.flush().map_err(|e| e.to_string())?;
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            return Err(format!(
+                "refusing to overwrite non-regular sim cache file for `{bucket}`"
+            ));
+        }
         tmp.persist(&path).map_err(|e| e.error.to_string())?;
         Ok(())
     }
@@ -1051,6 +1083,17 @@ impl AppState {
             .sim_cache_mutex
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        Self::validate_sim_cache_dir(&self.paths.sim_cache_dir(), bucket)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err(format!(
+                    "refusing to delete non-regular sim cache file for `{bucket}`"
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.to_string()),
+        }
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),

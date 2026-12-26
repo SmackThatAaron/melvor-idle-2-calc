@@ -4263,119 +4263,6 @@ fn analytical_drop_pool_ev_gp(
     ev
 }
 
-fn analytical_trigger_conditions_met(
-    conds_val: Option<&serde_json::Value>,
-    snap: &crate::combat::tick::FightStaticSnapshot,
-) -> bool {
-    let Some(arr) = conds_val.and_then(serde_json::Value::as_array) else {
-        return true;
-    };
-    if arr.is_empty() {
-        return true;
-    }
-    let eval_one = |cond: &serde_json::Value| -> bool {
-        let Some(kind) = cond.get("Type").and_then(serde_json::Value::as_str) else {
-            return true;
-        };
-        let data = cond.get("Data").unwrap_or(&serde_json::Value::Null);
-        let comp_name = data
-            .get("Component")
-            .and_then(|c| c.get("Component"))
-            .and_then(serde_json::Value::as_str);
-        match kind {
-            "MelvorBase:CombatInArea" => {
-                if snap.area_id.is_none() && snap.area_category_id.is_none() {
-                    return false;
-                }
-                let area = data.get("Area").and_then(serde_json::Value::as_str);
-                let cat = data.get("Category").and_then(serde_json::Value::as_str);
-                area.is_none_or(|a| snap.area_id.as_deref() == Some(a))
-                    && cat.is_none_or(|c| snap.area_category_id.as_deref() == Some(c))
-            }
-            "MelvorBase:FightingSlayerTask" => {
-                if !snap.fighting_slayer_task {
-                    return false;
-                }
-                let style = data.get("PlayerStyle").and_then(serde_json::Value::as_str);
-                style.is_none_or(|s| s == snap.player_style)
-            }
-            "MelvorBase:PrayerActive" => {
-                let target = data.get("Prayer").and_then(serde_json::Value::as_str);
-                match target {
-                    None => snap.player_prayers.iter().any(|p| p.active),
-                    Some(pid) => snap
-                        .player_prayers
-                        .iter()
-                        .any(|p| p.active && p.prayer_id == pid),
-                }
-            }
-            "MelvorBase:CharacterUsingCombatStyle" => {
-                let target = data.get("Style").and_then(serde_json::Value::as_str);
-                let active = if comp_name == Some("Enemy") {
-                    snap.enemy_style.as_str()
-                } else {
-                    snap.player_style.as_str()
-                };
-                target.is_some_and(|s| s == active)
-            }
-            "MelvorBase:CharacterUsingStance" => {
-                let target = data.get("Stance").and_then(serde_json::Value::as_str);
-                let active = if comp_name == Some("Enemy") {
-                    snap.enemy_stance.as_str()
-                } else {
-                    snap.player_stance.as_str()
-                };
-                target.is_some_and(|s| s == active)
-            }
-            "MelvorBase:UsingSpell" => {
-                let target = data.get("Spell").and_then(serde_json::Value::as_str);
-                target.is_some() && snap.player_spell_id.as_deref() == target
-            }
-            "MelvorBase:HasWard" => {
-                let ward = if comp_name == Some("Enemy") {
-                    snap.base_enemy_live.max_ward
-                } else {
-                    snap.base_player_live.max_ward
-                };
-                let min_w = data.get("MinValue").and_then(serde_json::Value::as_i64);
-                let max_w = data.get("MaxValue").and_then(serde_json::Value::as_i64);
-                if let Some(lo) = min_w
-                    && ward < lo
-                {
-                    return false;
-                }
-                if let Some(hi) = max_w
-                    && ward > hi
-                {
-                    return false;
-                }
-                if min_w.is_none() && max_w.is_none() {
-                    ward > 0
-                } else {
-                    true
-                }
-            }
-            _ => true,
-        }
-    };
-    let mut group_met = true;
-    for (idx, cond) in arr.iter().enumerate() {
-        let is_or = cond
-            .get("IsOr")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let met = eval_one(cond);
-        if idx == 0 {
-            group_met = met;
-        } else if is_or {
-            group_met = group_met || met;
-        } else {
-            group_met = group_met && met;
-        }
-    }
-    group_met
-}
-
 fn build_snapshot_and_summary_with_cfg(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -4589,7 +4476,12 @@ fn analytical_combat_loadout_metrics<'a>(
                 .consumes_on
                 .iter()
                 .map(|co| {
-                    if !analytical_trigger_conditions_met(co.data.get("Conditions"), snap) {
+                    if !crate::combat::tick::combat_trigger_conditions_met(
+                        co.data.get("Conditions"),
+                        snap,
+                        snap.base_player_live.base_max_ward,
+                        snap.base_enemy_live.base_max_ward,
+                    ) {
                         return 0.0;
                     }
                     let chance = co
@@ -5503,6 +5395,353 @@ mod tests {
             presets.iter().any(|pr| pr.style_label == "Magic"
                 && pr.loadout.magic_spell.as_deref() == Some("sp:OpenSmall")),
             "Magic preset must select unlocked OpenSmall spell: {presets:?}"
+        );
+    }
+
+    #[test]
+    fn c4_optimizer_analytical_trigger_conditions_lit_lantern_and_wardbreaker() {
+        use mi2_data::{
+            CombatArea, CombatStatsBlock, CurrencyQty, Dungeon, DungeonWave, DungeonWaveEnemy,
+            Enemy, EnemyStanceWeight, Item, ItemCapabilities, ToolbeltCapability, ToolbeltSlot,
+            TypedData,
+        };
+        use serde_json::json;
+
+        let mut c = GameCatalog::default();
+        c.toolbelt_slots.insert(
+            "MelvorBase:CombatUtility1".into(),
+            ToolbeltSlot {
+                id: "MelvorBase:CombatUtility1".into(),
+                display_name: "Util 1".into(),
+                skill_id: Some("MelvorBase:Combat".into()),
+                fits_type: "MelvorBase:CombatUtility".into(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+        c.toolbelt_slots.insert(
+            "MelvorBase:CombatUtility2".into(),
+            ToolbeltSlot {
+                id: "MelvorBase:CombatUtility2".into(),
+                display_name: "Util 2".into(),
+                skill_id: Some("MelvorBase:Combat".into()),
+                fits_type: "MelvorBase:CombatUtility".into(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+        c.items.insert(
+            "test:LitLantern".into(),
+            Item {
+                id: "test:LitLantern".into(),
+                display_name: "Lit Lantern".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1000,
+                },
+                capabilities: ItemCapabilities {
+                    toolbelt: Some(ToolbeltCapability {
+                        fits_in_slot: "MelvorBase:CombatUtility".into(),
+                        requirements: Vec::new(),
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        consumes_on: vec![TypedData {
+                            kind: "MelvorBase:CharacterDefended".into(),
+                            data: json!({
+                                "Chance": 1.0,
+                                "Conditions": [
+                                    { "Type": "MelvorBase:CombatInArea", "Data": { "IsOr": false, "Area": null, "Category": "MelvorBase:DarkAreas" } },
+                                    { "Type": "MelvorBase:CombatInArea", "Data": { "IsOr": true, "Area": "MelvorBase:MurkwoodLair", "Category": null } }
+                                ]
+                            }),
+                        }],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+        c.items.insert(
+            "test:WardBreaker".into(),
+            Item {
+                id: "test:WardBreaker".into(),
+                display_name: "WardBreaker".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1000,
+                },
+                capabilities: ItemCapabilities {
+                    toolbelt: Some(ToolbeltCapability {
+                        fits_in_slot: "MelvorBase:CombatUtility".into(),
+                        requirements: Vec::new(),
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        consumes_on: vec![TypedData {
+                            kind: "MelvorBase:CharacterTurnEnded".into(),
+                            data: json!({
+                                "Chance": 1.0,
+                                "Conditions": [
+                                    { "Type": "MelvorBase:CharacterHasWard", "Data": { "Component": { "Component": "Enemy" }, "MinWard": null, "MaxWard": null } }
+                                ]
+                            }),
+                        }],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+        let mk_enemy = |id: &str, ward: i64| Enemy {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            levels: [("MelvorBase:Hitpoints".into(), 100)].into(),
+            stats: CombatStatsBlock {
+                stats: if ward > 0 {
+                    [("MelvorBase:MaximumWard".into(), ward as f64)].into()
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
+            },
+            damage_type: None,
+            element: None,
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".into(),
+                weight: 1.0,
+            }],
+            drops: Default::default(),
+            attacks: Vec::new(),
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        };
+        c.enemies.insert("e:NoWard".into(), mk_enemy("e:NoWard", 0));
+        c.enemies
+            .insert("e:Warded".into(), mk_enemy("e:Warded", 50));
+        c.combat_areas.insert(
+            "a:Dark".into(),
+            CombatArea {
+                id: "a:Dark".into(),
+                display_name: "Dark".into(),
+                icon: String::new(),
+                category: "MelvorBase:DarkAreas".into(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec!["e:NoWard".into()],
+                passives: Vec::new(),
+                effect: None,
+                rewards: None,
+                unlock_requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        c.combat_areas.insert(
+            "a:Light".into(),
+            CombatArea {
+                id: "a:Light".into(),
+                display_name: "Light".into(),
+                icon: String::new(),
+                category: "MelvorBase:StandardAreas".into(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec!["e:NoWard".into(), "e:Warded".into()],
+                passives: Vec::new(),
+                effect: None,
+                rewards: None,
+                unlock_requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        c.dungeons.insert(
+            "MelvorBase:MurkwoodLair".into(),
+            Dungeon {
+                id: "MelvorBase:MurkwoodLair".into(),
+                display_name: "Murkwood Lair".into(),
+                icon: String::new(),
+                category: "MelvorBase:StandardDungeons".into(),
+                difficulty: None,
+                darkness: 0,
+                waves: vec![DungeonWave {
+                    enemies: vec![DungeonWaveEnemy {
+                        enemy_id: "e:NoWard".into(),
+                        weight: 1.0,
+                    }],
+                    count: 1,
+                }],
+                rewards: Default::default(),
+                passives: Vec::new(),
+                effect: None,
+                unlock_requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        c.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&c);
+
+        let mut profile = PlayerProfile::default();
+        for sid in [
+            "MelvorBase:Attack",
+            "MelvorBase:Strength",
+            "MelvorBase:Defence",
+            "MelvorBase:Hitpoints",
+        ] {
+            profile.set_skill_level(sid, 40);
+        }
+        profile.owned_pool.set_bank_quantity("test:LitLantern", 100);
+        profile
+            .owned_pool
+            .set_consumable_quantity("test:LitLantern", 100);
+        profile
+            .owned_pool
+            .set_bank_quantity("test:WardBreaker", 100);
+        profile
+            .owned_pool
+            .set_consumable_quantity("test:WardBreaker", 100);
+        let lantern_lo = SkillLoadout {
+            toolbelt: [("MelvorBase:CombatUtility1".into(), "test:LitLantern".into())].into(),
+            ..Default::default()
+        };
+        let ward_lo = SkillLoadout {
+            toolbelt: [(
+                "MelvorBase:CombatUtility2".into(),
+                "test:WardBreaker".into(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let cfg = CombatSimConfig::default();
+
+        // Lit Lantern: charged in DarkAreas and MurkwoodLair (via Data.IsOr), NOT in Light area.
+        let light_base = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &SkillLoadout::default(),
+            &CombatTarget::EnemyInArea {
+                enemy_id: "e:NoWard".into(),
+                area_id: "a:Light".into(),
+            },
+            &cfg,
+        );
+        let light_lantern = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &lantern_lo,
+            &CombatTarget::EnemyInArea {
+                enemy_id: "e:NoWard".into(),
+                area_id: "a:Light".into(),
+            },
+            &cfg,
+        );
+        let dark_base = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &SkillLoadout::default(),
+            &CombatTarget::EnemyInArea {
+                enemy_id: "e:NoWard".into(),
+                area_id: "a:Dark".into(),
+            },
+            &cfg,
+        );
+        let dark_lantern = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &lantern_lo,
+            &CombatTarget::EnemyInArea {
+                enemy_id: "e:NoWard".into(),
+                area_id: "a:Dark".into(),
+            },
+            &cfg,
+        );
+        let lair_base = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &SkillLoadout::default(),
+            &CombatTarget::Dungeon("MelvorBase:MurkwoodLair".into()),
+            &cfg,
+        );
+        let lair_lantern = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &lantern_lo,
+            &CombatTarget::Dungeon("MelvorBase:MurkwoodLair".into()),
+            &cfg,
+        );
+        assert!(
+            (light_lantern.net_gp_per_hr - light_base.net_gp_per_hr).abs() < 1e-6,
+            "LitLantern must cost 0 GP in StandardAreas"
+        );
+        assert!(
+            dark_lantern.net_gp_per_hr < dark_base.net_gp_per_hr - 1.0,
+            "LitLantern must burn GP in DarkAreas (base={}, lantern={})",
+            dark_base.net_gp_per_hr,
+            dark_lantern.net_gp_per_hr
+        );
+        assert!(
+            lair_lantern.net_gp_per_hr < lair_base.net_gp_per_hr - 1.0,
+            "LitLantern must burn GP in MurkwoodLair via Data.IsOr (base={}, lantern={})",
+            lair_base.net_gp_per_hr,
+            lair_lantern.net_gp_per_hr
+        );
+
+        // WardBreaker: 0 GP vs 0-ward enemy, >0 GP vs warded enemy.
+        let noward_base = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &SkillLoadout::default(),
+            &CombatTarget::EnemyInArea {
+                enemy_id: "e:NoWard".into(),
+                area_id: "a:Light".into(),
+            },
+            &cfg,
+        );
+        let noward_wb = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &ward_lo,
+            &CombatTarget::EnemyInArea {
+                enemy_id: "e:NoWard".into(),
+                area_id: "a:Light".into(),
+            },
+            &cfg,
+        );
+        let warded_base = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &SkillLoadout::default(),
+            &CombatTarget::EnemyInArea {
+                enemy_id: "e:Warded".into(),
+                area_id: "a:Light".into(),
+            },
+            &cfg,
+        );
+        let warded_wb = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &ward_lo,
+            &CombatTarget::EnemyInArea {
+                enemy_id: "e:Warded".into(),
+                area_id: "a:Light".into(),
+            },
+            &cfg,
+        );
+        assert!(
+            (noward_wb.net_gp_per_hr - noward_base.net_gp_per_hr).abs() < 1e-6,
+            "WardBreaker must cost 0 GP against 0-ward enemy (base={}, wb={})",
+            noward_base.net_gp_per_hr,
+            noward_wb.net_gp_per_hr
+        );
+        assert!(
+            warded_wb.net_gp_per_hr < warded_base.net_gp_per_hr - 1.0,
+            "WardBreaker must burn GP against warded enemy (base={}, wb={})",
+            warded_base.net_gp_per_hr,
+            warded_wb.net_gp_per_hr
         );
     }
 }

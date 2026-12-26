@@ -636,11 +636,22 @@ function isValidBucketValue(bucket: CacheBucketName, value: unknown): boolean {
             isValidChainTarget(r.target) &&
             typeof r.skill_id === "string" &&
             typeof r.target_id === "string" &&
-            typeof r.display_name === "string",
+            typeof r.display_name === "string" &&
+            (r.requirement_status === "Unlocked" ||
+              (isPlainObj(r.requirement_status) && Array.isArray(r.requirement_status.Locked))),
         )
       );
     case "chain":
-      return isPlainObj(value) && isPlainObj(value.root) && isPlainObj(value.xp_by_skill);
+      return (
+        isPlainObj(value) &&
+        isPlainObj(value.root) &&
+        Array.isArray(value.root.children) &&
+        isPlainObj(value.xp_by_skill) &&
+        isPlainObj(value.xp_per_hr_by_skill) &&
+        isPlainObj(value.time_hours_dist) &&
+        isPlainObj(value.net_gp_per_hr_dist) &&
+        Array.isArray(value.warnings)
+      );
     case "roi":
       return isPlainObj(value) && Array.isArray(value.entries);
     case "mastery":
@@ -658,10 +669,20 @@ function isValidBucketValue(bucket: CacheBucketName, value: unknown): boolean {
         typeof value.total_xp_per_hr === "number" &&
         Number.isFinite(value.total_xp_per_hr) &&
         typeof value.kills_per_hr === "number" &&
-        Number.isFinite(value.kills_per_hr)
+        Number.isFinite(value.kills_per_hr) &&
+        isPlainObj(value.kills_per_hr_dist) &&
+        isPlainObj(value.final_stats) &&
+        isPlainObj(value.final_stats.auto_eat_threshold) &&
+        isPlainObj(value.final_stats.auto_eat_limit) &&
+        isPlainObj(value.final_stats.auto_eat_efficiency)
       );
     case "afk":
-      return isPlainObj(value) && Array.isArray(value.blocks);
+      return (
+        isPlainObj(value) &&
+        Array.isArray(value.blocks) &&
+        value.blocks.every((b) => isPlainObj(b) && Array.isArray(b.stock_requirements)) &&
+        Array.isArray(value.p90_shortfall_warnings)
+      );
     case "thieving":
       return isPlainObj(value);
     case "seeds":
@@ -671,7 +692,19 @@ function isValidBucketValue(bucket: CacheBucketName, value: unknown): boolean {
         Array.isArray(value.seed_summaries)
       );
     case "planner":
-      return isPlainObj(value) && isPlainObj(value.report) && isPlainObj(value.balances);
+      return (
+        isPlainObj(value) &&
+        isPlainObj(value.report) &&
+        Array.isArray(value.report.rejected) &&
+        Array.isArray(value.report.warnings) &&
+        Array.isArray(value.report.combat) &&
+        Array.isArray(value.report.alternatives) &&
+        (value.report.guide == null ||
+          (isPlainObj(value.report.guide) &&
+            isPlainObj(value.report.guide.targets) &&
+            isPlainObj(value.report.guide.already_complete))) &&
+        isPlainObj(value.balances)
+      );
   }
 }
 

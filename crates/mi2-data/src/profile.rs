@@ -1526,7 +1526,7 @@ pub fn default_profiles_dir() -> Result<PathBuf, ProfileError> {
     Ok(base.join("melvor-idle-2-calc").join("profiles"))
 }
 
-fn is_windows_reserved_device_name(stem: &str) -> bool {
+pub fn is_windows_reserved_device_name(stem: &str) -> bool {
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),

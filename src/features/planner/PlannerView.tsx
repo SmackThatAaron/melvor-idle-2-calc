@@ -427,6 +427,7 @@ export function PlannerView({
   useEffect(() => {
     if (cancelGeneration !== initialCancel) {
       setStopped(true);
+      setError("");
       setResult((prev) => (prev?.stale ? null : prev));
     }
   }, [cancelGeneration, initialCancel]);
@@ -511,7 +512,8 @@ export function PlannerView({
             pinnedRecord: pinned ?? null,
           });
         } catch (err) {
-          if (live) setError(String(err));
+          const msg = err instanceof Error ? err.message : String(err);
+          if (live && !/cancel/i.test(msg)) setError(msg);
         } finally {
           if (live) {
             setState("");
@@ -607,7 +609,8 @@ export function PlannerView({
           setResult({ report, stale: false, profile, catalog });
         }
       } catch (err) {
-        if (live) setError(String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        if (live && !/cancel/i.test(msg)) setError(msg);
       } finally {
         if (live) setState("");
         busy = false;
@@ -1442,6 +1445,7 @@ export function PlannerView({
                     className="route-link"
                     onClick={() => {
                       setStopped(true);
+                      setError("");
                       setResult((prev) => (prev?.stale ? null : prev));
                     }}
                   >

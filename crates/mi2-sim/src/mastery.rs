@@ -5129,6 +5129,10 @@ fn plan_mastery_with_handoff_cost_and_progress(
                 .owned_pool
                 .bank_quantities
                 .remove(&treat.item_id);
+            working_profile
+                .owned_pool
+                .consumable_quantities
+                .remove(&treat.item_id);
         }
     }
     let mut ranching = initial_ranch.clone();

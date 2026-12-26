@@ -302,6 +302,15 @@ pub(crate) fn simulate_astrology(
     };
     rt.clear_stats_dirty();
 
+    if knowledge_target.is_some_and(|t| !t.is_finite()) {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let final_stats = match std::sync::Arc::try_unwrap(cache) {
+            Ok(c) => c.stats,
+            Err(c) => c.stats.clone(),
+        };
+        return rt.finish(final_stats);
+    }
+
     loop {
         if knowledge_target.is_some_and(|target| current_knowledge >= target) {
             rt.stop_reason = Some(StopReason::ActionsReached);
