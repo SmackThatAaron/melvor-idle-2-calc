@@ -2155,7 +2155,7 @@ describe("W4 frontend audit hardening regressions", () => {
       catalog,
     );
     localStorage.setItem(
-      "mi2.simCache.v44.planner",
+      "mi2.simCache.v45.planner",
       JSON.stringify([{ key: cacheKey, profileId: profile.id, savedAtMs: Date.now(), value: null }]),
     );
     expect(lookupPlanner(cacheKey, profile)).toBeNull();
@@ -2364,7 +2364,7 @@ describe("W4 frontend audit hardening regressions", () => {
     );
     clearSimCache();
     stubMemoryLocalStorage({
-      "mi2.simCache.v44.rankings": JSON.stringify([
+      "mi2.simCache.v45.rankings": JSON.stringify([
         { key: `${rankKey}:obj`, profileId: profile.id, savedAtMs: Date.now(), value: {} },
         {
           key: `${rankKey}:nulltarget`,
@@ -2404,10 +2404,10 @@ describe("W4 frontend audit hardening regressions", () => {
           ],
         },
       ]),
-      "mi2.simCache.v44.chain": JSON.stringify([
+      "mi2.simCache.v45.chain": JSON.stringify([
         { key: chainKey, profileId: profile.id, savedAtMs: Date.now(), value: { bad: true } },
       ]),
-      "mi2.simCache.v44.combat": JSON.stringify([
+      "mi2.simCache.v45.combat": JSON.stringify([
         { key: combatKey, profileId: profile.id, savedAtMs: Date.now(), value: null },
       ]),
     });
@@ -2442,10 +2442,10 @@ describe("W4 frontend audit hardening regressions", () => {
     const validRankKey = `${rankKey}:valid`;
     clearSimCache();
     stubMemoryLocalStorage({
-      "mi2.simCache.v44.combat": JSON.stringify([
+      "mi2.simCache.v45.combat": JSON.stringify([
         { key: combatKey, profileId: profile.id, savedAtMs: 123, value: validCombatReport },
       ]),
-      "mi2.simCache.v44.rankings": JSON.stringify([
+      "mi2.simCache.v45.rankings": JSON.stringify([
         { key: validRankKey, profileId: profile.id, savedAtMs: 123, value: [validRankingRow] },
       ]),
     });
@@ -2455,7 +2455,7 @@ describe("W4 frontend audit hardening regressions", () => {
     // Clear and re-seed corrupt rankings so RankingsView must launch a clean scan instead of wedging
     clearSimCache();
     stubMemoryLocalStorage({
-      "mi2.simCache.v44.rankings": JSON.stringify([
+      "mi2.simCache.v45.rankings": JSON.stringify([
         { key: rankKey, profileId: profile.id, savedAtMs: Date.now(), value: {} },
       ]),
     });
@@ -2793,7 +2793,7 @@ describe("W4 frontend audit hardening regressions", () => {
     const now = Date.now();
     clearSimCache();
     stubMemoryLocalStorage({
-      "mi2.simCache.v44.rankings": JSON.stringify([
+      "mi2.simCache.v45.rankings": JSON.stringify([
         {
           key: "r-bad",
           profileId,
@@ -2810,7 +2810,7 @@ describe("W4 frontend audit hardening regressions", () => {
         },
         { key: "r-ok", profileId, savedAtMs: now, value: validRank },
       ]),
-      "mi2.simCache.v44.chain": JSON.stringify([
+      "mi2.simCache.v45.chain": JSON.stringify([
         {
           key: "c-bad",
           profileId,
@@ -2819,7 +2819,7 @@ describe("W4 frontend audit hardening regressions", () => {
         },
         { key: "c-ok", profileId, savedAtMs: now, value: validChain },
       ]),
-      "mi2.simCache.v44.combat": JSON.stringify([
+      "mi2.simCache.v45.combat": JSON.stringify([
         {
           key: "cb-bad",
           profileId,
@@ -2828,7 +2828,7 @@ describe("W4 frontend audit hardening regressions", () => {
         },
         { key: "cb-ok", profileId, savedAtMs: now, value: validCombat },
       ]),
-      "mi2.simCache.v44.afk": JSON.stringify([
+      "mi2.simCache.v45.afk": JSON.stringify([
         {
           key: "a-bad",
           profileId,
@@ -2837,7 +2837,7 @@ describe("W4 frontend audit hardening regressions", () => {
         },
         { key: "a-ok", profileId, savedAtMs: now, value: validAfk },
       ]),
-      "mi2.simCache.v44.planner": JSON.stringify([
+      "mi2.simCache.v45.planner": JSON.stringify([
         {
           key: "p-bad",
           profileId,

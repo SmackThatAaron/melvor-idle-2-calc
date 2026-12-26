@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "mi2-data"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "dirs 6.0.0",
  "mi2-pck",
@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "mi2-pck"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "dirs 6.0.0",
  "md-5",
@@ -1899,7 +1899,7 @@ dependencies = [
 
 [[package]]
 name = "mi2-save"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "mi2-sim"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "mi2-data",
  "mi2-pck",
@@ -1934,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "mi2-tauri"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "dirs 6.0.0",
  "mi2-data",

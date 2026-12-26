@@ -223,14 +223,14 @@ describe("navigation performance fixes", () => {
 
     setCachedRankings(k1, profile.id, [makeRankingRow(1)]);
     setCachedRankings(k2, p2.id, [makeRankingRow(2)]);
-    const raw = storage.get("mi2.simCache.v44.rankings");
+    const raw = storage.get("mi2.simCache.v45.rankings");
     expect(raw).toBeTruthy();
     const parsed = JSON.parse(raw!) as Array<{ key: string }>;
     expect(parsed.map((e) => e.key)).toEqual([k1, k2]);
 
     // Replace existing slot and ensure serialized JSON reflects new payload.
     setCachedRankings(k1, profile.id, [makeRankingRow(99)]);
-    const replaced = JSON.parse(storage.get("mi2.simCache.v44.rankings")!) as Array<{
+    const replaced = JSON.parse(storage.get("mi2.simCache.v45.rankings")!) as Array<{
       key: string;
       value: SkillRankingRow[];
     }>;

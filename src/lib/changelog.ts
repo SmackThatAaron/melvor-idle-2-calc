@@ -15,6 +15,16 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.21",
+    date: "2026-12-26",
+    title: "3.12x simulator speedup & Cycles 3-4 codebase hardening sweep",
+    highlights: [
+      "Simulator hot-path optimization (3.12x overall speedup): accelerated Rankings (3.36x), Combat Lab (4.08x), Supply Chain (3.60x), Leveling Guide (3.29x), and Mastery Rush (2.02x) with FxHashMap lookup tables, cached combat snapshots and bracket handles, single-pass stat aggregation, provenance gating, and reusable per-plan skill caches — verified bit-exact across golden SHA-256 benchmarks.",
+      "Combat, skills, supply-chain & planner hardening (Cycles 3-4): stripped FightingSlayerTask and SlayerMaster bonuses in Dungeon snapshots, MicroBracketCache, and Combat Lab; unified Combat Auto-Equip trigger conditions (EquipmentSlotEquipped, CharacterHasWard, Data.IsOr) with live combat tick evaluation; fixed TrialStockLedger override visibility in stock funding, boundary replay, and bone burying; applied ItemBurying modifiers across Leveling Guide LP and validation; fixed Hunting access-consumable depletion, live turn-execution interrupts, Astrology non-finite targets/knowledge, Ranching treat consumable stripping when ignoring bank stock, Quest preview skill-level leaks, and Shop GP alias resolution.",
+      "Desktop, DTO, cache, UI & release CI hardening: merged parent FarmingCategory gates into FarmingPlotSummaryDto, added Scaling and Condition clauses to CombatEffect item tooltips, hardened Windows symlink/junction PCK extraction and sim_cache DOS reserved device name and symlink refusal, tightened simCache hydration validation across all buckets, suppressed PlannerView cancel alerts, fixed release.yml CI/Windows NSIS staging with 45m timeouts, and bumped simCache to v45 so cached results from earlier builds invalidate cleanly on upgrade.",
+    ],
+  },
+  {
     version: "0.1.20",
     date: "2026-12-25",
     title: "Ranching DLL parity fix & full-workspace verified hardening release",
