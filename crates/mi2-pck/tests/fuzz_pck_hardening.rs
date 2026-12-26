@@ -335,6 +335,22 @@ fn symlink_in_icon_cache_rejected_by_extract_game_bundle() {
         b"EXTERNAL_KEEP_ME",
         "external directory files must never be pruned or modified"
     );
+
+    // Replacing icons/ with a regular file must reject cache hit and recreate a real directory.
+    fs::remove_dir_all(&icons_dir).expect("remove icons dir");
+    fs::write(&icons_dir, b"NOT_A_DIR").expect("write regular file at icons/");
+    let sixth =
+        extract_game_bundle(&install, &cache_dir).expect("re-extract after icons regular file");
+    let sixth_meta = fs::symlink_metadata(&icons_dir).expect("icons dir metadata");
+    assert!(
+        sixth_meta.file_type().is_dir() && !sixth_meta.file_type().is_symlink(),
+        "icons/ must be recreated as a real directory after regular file replacement"
+    );
+    let sixth_icon = sixth
+        .icon_manifest
+        .get(icon_key)
+        .expect("icon re-extracted into real dir");
+    assert_regular_file_with_bytes(sixth_icon, png_payload);
 }
 
 #[cfg(unix)]

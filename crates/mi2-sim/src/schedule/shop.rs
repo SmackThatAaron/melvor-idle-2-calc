@@ -42,8 +42,20 @@ impl<'a> Offers<'a> {
         offers
     }
 
+    fn lookup(&self, id: &str, canon: &str) -> Option<(&'a str, &'a ShopPurchase)> {
+        self.by_item
+            .get_key_value(id)
+            .or_else(|| self.by_item.get_key_value(canon))
+            .or_else(|| {
+                is_gp_currency(id)
+                    .then(|| self.by_item.iter().find(|&(&k, _)| is_gp_currency(k)))
+                    .flatten()
+            })
+            .map(|(&k, &v)| (k, v))
+    }
+
     pub fn provides(&self, id: &str) -> bool {
-        self.by_item.contains_key(id)
+        self.lookup(id, id).is_some()
     }
 
     /// Continuous balancing works in rates. Demand for two outputs of
@@ -81,8 +93,8 @@ impl<'a> Offers<'a> {
             if rate <= 1e-9 {
                 continue;
             }
-            let canon = currency_balance_key(currencies, id);
-            let Some(&offer) = self.by_item.get(id).or_else(|| self.by_item.get(canon)) else {
+            let canon = gp_key(currencies, id);
+            let Some((matched_key, offer)) = self.lookup(id, canon) else {
                 *inputs.entry(canon.to_owned()).or_default() += rate;
                 continue;
             };
@@ -97,7 +109,7 @@ impl<'a> Offers<'a> {
                     continue;
                 }
             }
-            let size = shop_purchase_yield(offer, id);
+            let size = shop_purchase_yield(offer, matched_key);
             if size == 0 || depth >= self.by_item.len() {
                 continue;
             }
@@ -332,8 +344,16 @@ fn currency(catalog: &GameCatalog, profile: &PlayerProfile, id: &str) -> bool {
         || profile.owned_pool.currencies.contains_key(id)
 }
 
+pub(super) fn gp_key<'a, V>(currencies: &BTreeMap<String, V>, id: &'a str) -> &'a str {
+    if is_gp_currency(id) {
+        currency_balance_key(currencies, "MelvorBase:GoldPieces")
+    } else {
+        currency_balance_key(currencies, id)
+    }
+}
+
 fn key<'a>(profile: &PlayerProfile, id: &'a str) -> &'a str {
-    currency_balance_key(&profile.owned_pool.currencies, id)
+    gp_key(&profile.owned_pool.currencies, id)
 }
 
 fn trade_value(catalog: &GameCatalog, id: &str, delta: i128) -> f64 {
@@ -361,7 +381,10 @@ impl Wallet<'_> {
     fn get(&self, catalog: &GameCatalog, id: &str) -> u64 {
         match self.stock {
             StockView::Replay(_) if currency(catalog, self.profile, id) => {
-                self.profile.owned_pool.currency(id).max(0) as u64
+                self.profile
+                    .owned_pool
+                    .currency(key(self.profile, id))
+                    .max(0) as u64
             }
             StockView::Replay(stock) => stock.get(id).copied().unwrap_or(0),
             StockView::Projected { stock, .. } => {
@@ -406,11 +429,12 @@ impl Quote {
         if missing == 0 {
             return Some(());
         }
-        let deal = *offers.by_item.get(id)?;
+        let canon = key(state.profile, id);
+        let (matched_key, deal) = offers.lookup(id, canon)?;
         if !self.buying.insert(deal.id.clone()) {
             return None;
         }
-        let size = shop_purchase_yield(deal, id);
+        let size = shop_purchase_yield(deal, matched_key);
         if size == 0 {
             return None;
         }
@@ -610,5 +634,108 @@ mod tests {
             "orders={:?}",
             q_even.orders
         );
+
+        // C3-S2-5: currency alias "MelvorBase:GP" vs offer key "MelvorBase:GoldPieces"
+        let mut alias_catalog = GameCatalog::default();
+        alias_catalog.currencies.insert(
+            "MelvorBase:GoldPieces".into(),
+            mi2_data::Currency {
+                id: "MelvorBase:GoldPieces".into(),
+                display_name: "Gold Pieces".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        let gold_offer = ShopPurchase {
+            id: "sp:GoldBundle".into(),
+            display_name: "Gold Bundle".into(),
+            icon: String::new(),
+            description: None,
+            subcategory: String::new(),
+            costs: mi2_data::CostBundle {
+                items: vec![mi2_data::ItemQty {
+                    item_id: "i:Ore".into(),
+                    quantity: 2,
+                }],
+                ..Default::default()
+            },
+            provides: mi2_data::ShopProvides {
+                items: Vec::new(),
+                currencies: vec![mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 5,
+                }],
+                bonuses: None,
+            },
+            allow_bulk_purchase: true,
+            default_buy_limit: 0,
+            requirements: vec![],
+            display_requirements: vec![],
+        };
+        let mut alias_offers = Offers::default();
+        alias_offers
+            .by_item
+            .insert("MelvorBase:GoldPieces", &gold_offer);
+        let inputs = alias_offers.upstream_amounts(
+            [("MelvorBase:GP", 10.0)],
+            None,
+            &BTreeMap::from([("MelvorBase:GoldPieces".into(), 0)]),
+        );
+        assert!(
+            (inputs.get("i:Ore").copied().unwrap_or(0.0) - 4.0).abs() < 1e-9,
+            "expected aliased GP demand (10 / 5 * 2 = 4 i:Ore), got {inputs:?}"
+        );
+        let inputs_empty =
+            alias_offers.upstream_amounts([("MelvorBase:GP", 10.0)], None, &BTreeMap::new());
+        assert!(
+            (inputs_empty.get("i:Ore").copied().unwrap_or(0.0) - 4.0).abs() < 1e-9,
+            "expected aliased GP demand with empty currencies, got {inputs_empty:?}"
+        );
+
+        let inputs_mixed = alias_offers.upstream_amounts(
+            [("MelvorBase:GP", 5.0), ("MelvorBase:GoldPieces", 5.0)],
+            None,
+            &BTreeMap::new(),
+        );
+        assert!(
+            (inputs_mixed.get("i:Ore").copied().unwrap_or(0.0) - 4.0).abs() < 1e-9,
+            "expected combined aliased GP demand (10 / 5 * 2 = 4 i:Ore), got {inputs_mixed:?}"
+        );
+
+        let mut empty_profile = PlayerProfile::default();
+        empty_profile.owned_pool.set_bank_quantity("i:Ore", 10);
+        let empty_state = CycleState::new(&alias_catalog, &empty_profile, &[], true);
+        let empty_wallet = Wallet {
+            profile: &empty_state.profile,
+            stock: StockView::Replay(&empty_state.inventory),
+        };
+        let empty_needs = ScheduleStock::from([("MelvorBase:GP".into(), 10)]);
+        let eq = alias_offers
+            .quote(&alias_catalog, &empty_wallet, &empty_needs, 1)
+            .expect("Quote::reserve must resolve GP alias with empty currencies");
+        assert_eq!(eq.orders.len(), 1);
+        assert_eq!(eq.orders[0].count, 2);
+        let eq_changes = eq.changes(&empty_profile);
+        assert_eq!(eq_changes.get("MelvorBase:GoldPieces").copied(), Some(10));
+        assert!(!eq_changes.contains_key("MelvorBase:GP"));
+
+        let mut alias_profile = PlayerProfile::default();
+        alias_profile.owned_pool.set_bank_quantity("i:Ore", 10);
+        alias_profile
+            .owned_pool
+            .set_currency("MelvorBase:GoldPieces", 0);
+        let alias_state = CycleState::new(&alias_catalog, &alias_profile, &[], true);
+        let alias_wallet = Wallet {
+            profile: &alias_state.profile,
+            stock: StockView::Replay(&alias_state.inventory),
+        };
+        let alias_needs = ScheduleStock::from([("MelvorBase:GP".into(), 10)]);
+        assert!(alias_offers.provides("MelvorBase:GP"));
+        let aq = alias_offers
+            .quote(&alias_catalog, &alias_wallet, &alias_needs, 1)
+            .expect("Quote::reserve must resolve GP alias against GoldPieces offer");
+        assert_eq!(aq.orders.len(), 1);
+        assert_eq!(aq.orders[0].count, 2);
     }
 }

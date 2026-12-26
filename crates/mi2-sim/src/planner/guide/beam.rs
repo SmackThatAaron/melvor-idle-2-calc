@@ -61,6 +61,104 @@ pub struct BeamResult {
     pub evaluated_candidates: usize,
 }
 
+fn beam_should_replace_column(
+    col: &super::matrix::ActivityColumn,
+    u: &CampaignUnlock,
+    only_skills: Option<&BTreeSet<String>>,
+    rebuild_instants: bool,
+    new_detour_skills: &BTreeSet<String>,
+    base_skills_with_cols: &BTreeSet<String>,
+    base_covered_end_by_skill: &BTreeMap<String, u32>,
+) -> bool {
+    let Some(sid) = &col.primary_skill_id else {
+        return only_skills.is_none() || rebuild_instants;
+    };
+    let affects_sid = u.affected_skills.is_empty() || u.affected_skills.contains(sid);
+    let base_covered_end = base_covered_end_by_skill.get(sid).copied().unwrap_or(0);
+    if new_detour_skills.contains(sid)
+        && (col.min_level_required >= base_covered_end || !affects_sid)
+    {
+        return true;
+    }
+    if let Some(&req_lvl) = u.prereq_levels.get(sid)
+        && col.min_level_required < req_lvl
+        && base_skills_with_cols.contains(sid)
+    {
+        return false;
+    }
+    if new_detour_skills.contains(sid) {
+        return true;
+    }
+    if let Some(filter) = only_skills
+        && !filter.contains(sid)
+    {
+        return false;
+    }
+    u.unblocks_deficit || affects_sid
+}
+
+fn splice_beam_columns(
+    base: &ActivityMatrix,
+    rebuilt: &mut ActivityMatrix,
+    u: &CampaignUnlock,
+    only_skills: Option<&BTreeSet<String>>,
+    rebuild_instants: bool,
+    new_detour_skills: &BTreeSet<String>,
+) {
+    let base_skills_with_cols: BTreeSet<String> = base
+        .columns
+        .iter()
+        .filter_map(|c| c.primary_skill_id.clone())
+        .collect();
+    let base_covered_end_by_skill: BTreeMap<String, u32> = base
+        .skill_epochs
+        .iter()
+        .filter_map(|(sid, eps)| {
+            eps.last().map(|e| {
+                let covered_end = if e.end_level <= e.start_level {
+                    e.end_level.saturating_add(1)
+                } else {
+                    e.end_level
+                };
+                (sid.clone(), covered_end)
+            })
+        })
+        .collect();
+    let mut spliced = Vec::with_capacity(base.columns.len() + rebuilt.columns.len());
+    let should_replace = |col: &super::matrix::ActivityColumn| -> bool {
+        beam_should_replace_column(
+            col,
+            u,
+            only_skills,
+            rebuild_instants,
+            new_detour_skills,
+            &base_skills_with_cols,
+            &base_covered_end_by_skill,
+        )
+    };
+    for col in &base.columns {
+        if !should_replace(col) {
+            let mut kept = col.clone();
+            if let Some(sid) = kept.primary_skill_id.as_ref()
+                && new_detour_skills.contains(sid)
+                && let Some(eps) = rebuilt.skill_epochs.get(sid)
+            {
+                kept.epoch_idx = eps
+                    .iter()
+                    .rposition(|e| e.start_level <= kept.min_level_required)
+                    .unwrap_or(0);
+            }
+            spliced.push(kept);
+        }
+    }
+    for col in std::mem::take(&mut rebuilt.columns) {
+        if should_replace(&col) {
+            spliced.push(col);
+        }
+    }
+    rebuilt.columns = spliced;
+}
+
 /// Evaluate applying a single `CampaignUnlock` on top of `base` using an exact
 /// incremental matrix update + `solve_macro_lp`.
 fn evaluate_unlock_step(
@@ -213,9 +311,10 @@ fn evaluate_unlock_step(
         rebuilt.starting_levels = base.matrix.starting_levels.clone();
         rebuilt.starting_bank = base.matrix.starting_bank.clone();
         rebuilt.starting_currencies = base.matrix.starting_currencies.clone();
-        // Keep quest reward gains if this was a Quest unlock.
+        // Keep quest reward gains if this was a Quest unlock not already completed.
         if matches!(u.kind, UnlockKind::Quest)
             && let super::unlocks::UnlockEffect::Quest { ref quest_id, .. } = u.effect
+            && !base.profile.has_completed_quest(quest_id)
             && let Some(q) = catalog.quests.get(quest_id)
         {
             for it in &q.rewards.items {
@@ -239,46 +338,14 @@ fn evaluate_unlock_step(
             || !u.prereq_levels.is_empty()
             || (!u.unblocks_deficit && !u.affected_skills.is_empty());
         if scope_splice {
-            let base_skills_with_cols: BTreeSet<String> = base
-                .matrix
-                .columns
-                .iter()
-                .filter_map(|c| c.primary_skill_id.clone())
-                .collect();
-            let mut spliced = Vec::with_capacity(base.matrix.columns.len() + rebuilt.columns.len());
-            let should_replace = |col: &super::matrix::ActivityColumn| -> bool {
-                let Some(sid) = &col.primary_skill_id else {
-                    return only_skills.is_none() || rebuild_instants;
-                };
-                if let Some(&req_lvl) = u.prereq_levels.get(sid)
-                    && col.min_level_required < req_lvl
-                    && base_skills_with_cols.contains(sid)
-                {
-                    return false;
-                }
-                if new_detour_skills.contains(sid) {
-                    return true;
-                }
-                if let Some(filter) = only_skills
-                    && !filter.contains(sid)
-                {
-                    return false;
-                }
-                u.unblocks_deficit
-                    || u.affected_skills.is_empty()
-                    || u.affected_skills.contains(sid)
-            };
-            for col in &base.matrix.columns {
-                if !should_replace(col) {
-                    spliced.push(col.clone());
-                }
-            }
-            for col in rebuilt.columns {
-                if should_replace(&col) {
-                    spliced.push(col);
-                }
-            }
-            rebuilt.columns = spliced;
+            splice_beam_columns(
+                &base.matrix,
+                &mut rebuilt,
+                u,
+                only_skills,
+                rebuild_instants,
+                &new_detour_skills,
+            );
         }
         rebuilt
     } else {
@@ -1267,5 +1334,203 @@ mod tests {
             order_active_allocations_with_catalog(&catalog, &custom_matrix, &custom_sol);
         assert_eq!(custom_matrix.columns[ordered_cat[0].0].id, "smith");
         assert_eq!(custom_matrix.columns[ordered_cat[1].0].id, "mine");
+    }
+
+    #[test]
+    fn c3_beam_splice_preserves_new_detour_epochs_and_blocks_retroactive_inflation() {
+        use super::super::unlocks::UnlockEffect;
+
+        let mut u = CampaignUnlock {
+            id: "test:HerbloreUnlock".into(),
+            label: "Test Herblore Unlock".into(),
+            kind: UnlockKind::Shop,
+            effect: UnlockEffect::ShopPurchase {
+                purchase_id: "sp:Test".into(),
+                target_count: 1,
+                chain_steps: Vec::new(),
+                shortcut_id: None,
+            },
+            affected_skills: BTreeSet::from(["MelvorBase:Mining".into()]),
+            prereq_levels: BTreeMap::from([("MelvorBase:Herblore".into(), 50)]),
+            item_costs: BTreeMap::new(),
+            currency_costs: BTreeMap::new(),
+            extra_passive_slots: BTreeMap::new(),
+            extra_passive_bucket_slots: BTreeMap::new(),
+            enables_columns: BTreeSet::new(),
+            direct_setup_hours: 0.0,
+            unblocks_deficit: false,
+        };
+        let new_detour = BTreeSet::from(["MelvorBase:Herblore".into()]);
+        let base_skills =
+            BTreeSet::from(["MelvorBase:Herblore".into(), "MelvorBase:Mining".into()]);
+        let base_max_end = BTreeMap::from([
+            ("MelvorBase:Herblore".into(), 1u32),
+            ("MelvorBase:Mining".into(), 99u32),
+        ]);
+        let mk_col = |sid: &str, min_lvl: u32| ActivityColumn {
+            primary_skill_id: Some(sid.into()),
+            min_level_required: min_lvl,
+            ..Default::default()
+        };
+
+        assert!(beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 1),
+            &u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &base_max_end,
+        ));
+        assert!(beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 30),
+            &u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &base_max_end,
+        ));
+
+        u.affected_skills.insert("MelvorBase:Herblore".into());
+        let partial_max_end = BTreeMap::from([("MelvorBase:Herblore".into(), 20u32)]);
+        assert!(!beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 10),
+            &u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &partial_max_end,
+        ));
+        assert!(beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 20),
+            &u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &partial_max_end,
+        ));
+        assert!(beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 35),
+            &u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &partial_max_end,
+        ));
+
+        // Degenerate Epoch-0 (1..1 -> covered_end == 2): affected skill keeps lvl 1 unbuffed.
+        let deg_covered_end = BTreeMap::from([("MelvorBase:Herblore".into(), 2u32)]);
+        assert!(!beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 1),
+            &u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &deg_covered_end,
+        ));
+        assert!(beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 2),
+            &u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &deg_covered_end,
+        ));
+        assert!(beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 30),
+            &u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &deg_covered_end,
+        ));
+
+        // Global unlock (affected_skills empty) respects retroactive-inflation guard.
+        let mut global_u = u.clone();
+        global_u.affected_skills.clear();
+        assert!(!beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 1),
+            &global_u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &deg_covered_end,
+        ));
+        assert!(!beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 1),
+            &global_u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &partial_max_end,
+        ));
+        assert!(!beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 10),
+            &global_u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &partial_max_end,
+        ));
+        assert!(beam_should_replace_column(
+            &mk_col("MelvorBase:Herblore", 20),
+            &global_u,
+            None,
+            true,
+            &new_detour,
+            &base_skills,
+            &partial_max_end,
+        ));
+
+        // splice_beam_columns remaps kept base columns onto re-compacted rebuilt.skill_epochs.
+        let mk_epoch =
+            |idx: usize, start_level: u32, end_level: u32| super::super::matrix::EpochSpec {
+                skill_id: "MelvorBase:Herblore".into(),
+                idx,
+                start_level,
+                end_level,
+                start_xp: 0.0,
+                end_xp: 0.0,
+                delta_xp: 0.0,
+            };
+        let mk_ep_col = |id: &str, min_lvl: u32, epoch_idx: usize| ActivityColumn {
+            id: id.into(),
+            primary_skill_id: Some("MelvorBase:Herblore".into()),
+            min_level_required: min_lvl,
+            epoch_idx,
+            ..Default::default()
+        };
+        let mut base_mat = ActivityMatrix::default();
+        base_mat.skill_epochs.insert(
+            "MelvorBase:Herblore".into(),
+            vec![mk_epoch(0, 1, 10), mk_epoch(1, 10, 20)],
+        );
+        base_mat.columns = vec![mk_ep_col("base_1", 1, 0), mk_ep_col("base_10", 10, 1)];
+        let mut rebuilt_mat = ActivityMatrix::default();
+        rebuilt_mat.skill_epochs.insert(
+            "MelvorBase:Herblore".into(),
+            vec![mk_epoch(0, 1, 25), mk_epoch(1, 25, 50)],
+        );
+        rebuilt_mat.columns = vec![mk_ep_col("rebuilt_1", 1, 0), mk_ep_col("rebuilt_25", 25, 1)];
+        splice_beam_columns(&base_mat, &mut rebuilt_mat, &u, None, true, &new_detour);
+        let mapped: Vec<(&str, usize)> = rebuilt_mat
+            .columns
+            .iter()
+            .map(|c| (c.id.as_str(), c.epoch_idx))
+            .collect();
+        assert_eq!(
+            mapped,
+            vec![("base_1", 0), ("base_10", 0), ("rebuilt_25", 1)]
+        );
     }
 }

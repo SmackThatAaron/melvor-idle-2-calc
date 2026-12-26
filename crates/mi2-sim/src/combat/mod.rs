@@ -30,6 +30,7 @@ pub use tick::{
     modify_power_rating, modify_protection_rating, modify_spawn_interval_ms,
 };
 pub(crate) use tick::{
+    build_worst_snapshot_and_summary_with_cfg, profile_with_combat_loadout,
     resolved_loadout_ammo_depletes, resolved_loadout_ammo_id, resolved_loadout_spell_id,
 };
 

@@ -978,6 +978,15 @@ pub(super) fn simulate_hunting(
                     access.record_after(&mut rt);
 
                     trap_fail_count = 0;
+                    if !access.is_empty()
+                        && rt.is_stats_dirty()
+                        && !rt.entry_unlocked_slice(&effective_reqs)
+                    {
+                        if !rt.should_stop_now() {
+                            rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                        }
+                        break;
+                    }
                     let cache = attempts.get(&mut rt, trap_fail_count);
                     survey_fails = 0;
                     allow_surveying_products = true;

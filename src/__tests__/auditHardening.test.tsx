@@ -3,13 +3,19 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../App";
 import { CalculatorView } from "../features/calculator/CalculatorView";
+import { KpiStrip } from "../features/calculator/KpiStrip";
+import { readPlan } from "../features/calculator/savedPlan";
 import { SkillMethodsWidget } from "../features/calculator/SkillMethodsWidget";
 import { SourceDropdown } from "../features/calculator/SourceDropdown";
 import { CombatLabView } from "../features/combat/CombatLabView";
 import { GuideResults } from "../features/planner/GuideResults";
 import { PlannerView } from "../features/planner/PlannerView";
 import { LoadoutBuilder } from "../features/profile/LoadoutBuilder";
-import { MasteryRushPanel } from "../features/rankings/MasteryRushPanel";
+import {
+  MasteryRushPanel,
+  ScheduledMasteryTime,
+} from "../features/rankings/MasteryRushPanel";
+import { RankingsView } from "../features/rankings/RankingsView";
 import { isMasteryRankSatisfied, syncGuideWithProfile } from "../lib/guideSync";
 import {
   loadPinnedGuide,
@@ -23,6 +29,9 @@ import {
   buildPlannerCacheKey,
   buildRankingsCacheKey,
   clearSimCache,
+  getCachedChainReport,
+  getCachedCombatLab,
+  getCachedRankings,
   lookupPlanner,
   setCachedCombatLab,
   setCachedRankings,
@@ -2121,7 +2130,11 @@ describe("W4 frontend audit hardening regressions", () => {
         max_upgrades: 10,
         setup_hours: 120,
       },
-      report: { guide: { targets: {}, already_complete: {} } },
+      report: {
+        guide: { targets: {}, already_complete: {} },
+        warnings: [],
+        rejected: [],
+      },
       baselineLevels: {},
       baselineBank: {},
     };
@@ -2169,5 +2182,556 @@ describe("W4 frontend audit hardening regressions", () => {
       fireEvent.change(encounterSelect, { target: { value: "{bad-json" } });
     }).not.toThrow();
     expect(encounterSelect).toHaveValue(JSON.stringify({ Enemy: "MelvorBase:Goblin" }));
+  });
+
+  it("C3-FE-1: readPlan rejects corrupt nodeOverrides, mode, and baseline payloads", () => {
+    const catalog = makeCatalog();
+    const profile = createDefaultProfile("c3-plan", "Hero", catalog);
+    stubMemoryLocalStorage();
+    const fp = catalog.fingerprint!.melvor_base_md5;
+    const basePlan = {
+      fingerprint: fp,
+      target: { Item: { item_id: "MelvorBase:CopperOre" } },
+      mode: { TargetQuantity: 5 },
+      objective: "FastestTime",
+      progressionMode: "Dynamic",
+      selfSupply: true,
+      nodeOverrides: {},
+      keepByproducts: [],
+      denominator: "ActiveTime",
+      previewLocked: false,
+      trialDepth: 2000,
+      baseline: null,
+    };
+
+    // Corrupt nodeOverrides value
+    localStorage.setItem(
+      `mi2.plan.v1.${profile.id}`,
+      JSON.stringify({ ...basePlan, nodeOverrides: { root: null } }),
+    );
+    expect(readPlan(profile.id, catalog)).toBeNull();
+
+    // Corrupt mode.TargetXp
+    localStorage.setItem(
+      `mi2.plan.v1.${profile.id}`,
+      JSON.stringify({ ...basePlan, mode: { TargetXp: null } }),
+    );
+    expect(readPlan(profile.id, catalog)).toBeNull();
+
+    // Corrupt baseline.report.target is stripped cleanly while preserving valid plan
+    localStorage.setItem(
+      `mi2.plan.v1.${profile.id}`,
+      JSON.stringify({
+        ...basePlan,
+        baseline: { label: "Old", report: { target: "corrupt" } },
+      }),
+    );
+    const withBadBaseline = readPlan(profile.id, catalog);
+    expect(withBadBaseline).not.toBeNull();
+    expect(withBadBaseline?.baseline).toBeNull();
+
+    // Corrupt baseline.options.nodeOverrides nulls baseline
+    localStorage.setItem(
+      `mi2.plan.v1.${profile.id}`,
+      JSON.stringify({
+        ...basePlan,
+        baseline: {
+          label: "Old",
+          report: {
+            target: { Item: { item_id: "MelvorBase:CopperOre" } },
+            mode: "SteadyState",
+            denominator: "ActiveTime",
+            denominator_hours: 1,
+            true_net_gp_per_hr: 0,
+            effective_target_xp_per_hr: 0,
+            output_gp: 0,
+            byproduct_gp: 0,
+            direct_gp: 0,
+            banked_gp: 0,
+            gp_non_self_farmed_consumables: 0,
+          },
+          options: { ...basePlan, nodeOverrides: null },
+        },
+      }),
+    );
+    const withBadBaselineOpts = readPlan(profile.id, catalog);
+    expect(withBadBaselineOpts).not.toBeNull();
+    expect(withBadBaselineOpts?.baseline).toBeNull();
+
+    // Non-boolean previewLocked is rejected
+    localStorage.setItem(
+      `mi2.plan.v1.${profile.id}`,
+      JSON.stringify({ ...basePlan, previewLocked: "yes" }),
+    );
+    expect(readPlan(profile.id, catalog)).toBeNull();
+
+    // Valid saved plan is preserved
+    localStorage.setItem(`mi2.plan.v1.${profile.id}`, JSON.stringify(basePlan));
+    expect(readPlan(profile.id, catalog)).toEqual(basePlan);
+  });
+
+  it("C3-FE-2: loadPinnedGuide rejects partial corrupt guide strategy and missing baseline fields", () => {
+    const profileId = "c3-guide-validate";
+    stubMemoryLocalStorage();
+    const validSettings = {
+      goal: { Guide: { targets: {}, allow_sell_surplus: true, use_bank_stock: true } },
+      max_upgrades: 10,
+      setup_hours: 120,
+      excluded_skills: [],
+    };
+    const validStrategy = {
+      label: "Fastest",
+      route: { steps: [], final_levels: {}, buffers: [] },
+      macro_phases: [],
+      unlock_summary: [],
+      synergy_highlights: [],
+      passive_summary: [],
+      total_hours: 1,
+      active_hours: 1,
+      passive_hours: 0,
+      is_preview: false,
+    };
+
+    // Missing macro_phases / route fields on fastest
+    localStorage.setItem(
+      `mi2.activeGuide.v1.${profileId}`,
+      JSON.stringify({
+        version: 1,
+        savedAtMs: Date.now(),
+        settings: validSettings,
+        baselineLevels: {},
+        baselineBank: {},
+        report: {
+          warnings: [],
+          rejected: [],
+          guide: { targets: {}, already_complete: {}, fastest: {} },
+        },
+      }),
+    );
+    expect(loadPinnedGuide(profileId)).toBeNull();
+
+    // Missing baselineLevels / baselineBank / report.rejected
+    localStorage.setItem(
+      `mi2.activeGuide.v1.${profileId}`,
+      JSON.stringify({
+        version: 1,
+        savedAtMs: Date.now(),
+        settings: validSettings,
+        report: {
+          warnings: [],
+          guide: { targets: {}, already_complete: {}, fastest: validStrategy },
+        },
+      }),
+    );
+    expect(loadPinnedGuide(profileId)).toBeNull();
+
+    // Complete valid record succeeds
+    const complete = {
+      version: 1,
+      savedAtMs: 123456,
+      settings: validSettings,
+      baselineLevels: { "MelvorBase:Mining": 10 },
+      baselineBank: { "MelvorBase:GoldBar": 2 },
+      report: {
+        warnings: [],
+        rejected: [],
+        guide: {
+          targets: { "MelvorBase:Mining": 20 },
+          already_complete: {},
+          fastest: validStrategy,
+        },
+      },
+    };
+    localStorage.setItem(`mi2.activeGuide.v1.${profileId}`, JSON.stringify(complete));
+    expect(loadPinnedGuide(profileId)).toEqual(complete);
+  });
+
+  it("C3-FE-3: simCache drops corrupt non-planner buckets and RankingsView does not wedge", async () => {
+    const catalog = makeCatalog();
+    const profile = createDefaultProfile("c3-cache", "Hero", catalog);
+    const rankKey = buildRankingsCacheKey({ profile, use_bank_stock: true }, catalog);
+    const chainKey = `chain:fp:${profile.id}:sig`;
+    const combatKey = buildCombatLabCacheKey(
+      {
+        profile,
+        target: { Enemy: "MelvorBase:Goblin" },
+        duration_hours: 1,
+        trials: 100,
+        seed: 1,
+      },
+      catalog,
+    );
+    clearSimCache();
+    stubMemoryLocalStorage({
+      "mi2.simCache.v44.rankings": JSON.stringify([
+        { key: `${rankKey}:obj`, profileId: profile.id, savedAtMs: Date.now(), value: {} },
+        {
+          key: `${rankKey}:nulltarget`,
+          profileId: profile.id,
+          savedAtMs: Date.now(),
+          value: [
+            {
+              skill_id: "MelvorBase:Mining",
+              target_id: "x",
+              display_name: "X",
+              target: null,
+            },
+          ],
+        },
+        {
+          key: `${rankKey}:emptytarget`,
+          profileId: profile.id,
+          savedAtMs: Date.now(),
+          value: [
+            {
+              skill_id: "MelvorBase:Mining",
+              target_id: "x",
+              display_name: "X",
+              target: {},
+            },
+          ],
+        },
+        {
+          key: `${rankKey}:missingfields`,
+          profileId: profile.id,
+          savedAtMs: Date.now(),
+          value: [
+            {
+              skill_id: "MelvorBase:Mining",
+              target: { SkillAction: { Mining: { recipe_id: "MelvorBase:CopperOre" } } },
+            },
+          ],
+        },
+      ]),
+      "mi2.simCache.v44.chain": JSON.stringify([
+        { key: chainKey, profileId: profile.id, savedAtMs: Date.now(), value: { bad: true } },
+      ]),
+      "mi2.simCache.v44.combat": JSON.stringify([
+        { key: combatKey, profileId: profile.id, savedAtMs: Date.now(), value: null },
+      ]),
+    });
+
+    expect(getCachedRankings(`${rankKey}:obj`)).toBeNull();
+    expect(getCachedRankings(`${rankKey}:nulltarget`)).toBeNull();
+    expect(getCachedRankings(`${rankKey}:emptytarget`)).toBeNull();
+    expect(getCachedRankings(`${rankKey}:missingfields`)).toBeNull();
+    expect(getCachedChainReport(chainKey)).toBeNull();
+    expect(getCachedCombatLab(combatKey)).toBeNull();
+
+    // Positive hydration round-trip: valid CombatLabReport and SkillRankingRow survive localStorage reload
+    const validCombatReport = {
+      xp_per_hr: { "MelvorBase:Attack": 1200 },
+      total_xp_per_hr: 1200,
+      kills_per_hr: 45,
+    };
+    const validRankingRow = {
+      target: { SkillAction: { Mining: { recipe_id: "MelvorBase:CopperOre" } } },
+      skill_id: "MelvorBase:Mining",
+      target_id: "MelvorBase:CopperOre",
+      display_name: "Copper Ore",
+    };
+    const validRankKey = `${rankKey}:valid`;
+    clearSimCache();
+    stubMemoryLocalStorage({
+      "mi2.simCache.v44.combat": JSON.stringify([
+        { key: combatKey, profileId: profile.id, savedAtMs: 123, value: validCombatReport },
+      ]),
+      "mi2.simCache.v44.rankings": JSON.stringify([
+        { key: validRankKey, profileId: profile.id, savedAtMs: 123, value: [validRankingRow] },
+      ]),
+    });
+    expect(getCachedCombatLab(combatKey)?.value).toEqual(validCombatReport);
+    expect(getCachedRankings(validRankKey)?.value).toEqual([validRankingRow]);
+
+    // Clear and re-seed corrupt rankings so RankingsView must launch a clean scan instead of wedging
+    clearSimCache();
+    stubMemoryLocalStorage({
+      "mi2.simCache.v44.rankings": JSON.stringify([
+        { key: rankKey, profileId: profile.id, savedAtMs: Date.now(), value: {} },
+      ]),
+    });
+    expect(getCachedRankings(rankKey)).toBeNull();
+
+    // RankingsView must launch a clean scan instead of throwing and wedging on corrupt rankings
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_skill_rankings") return { job_id: 77 };
+      return undefined;
+    });
+    render(
+      <RankingsView
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        onSelectTarget={() => {}}
+        onToggleGlobalKeepItem={() => {}}
+        onOpenAfkSchedule={() => {}}
+      />,
+    );
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "start_skill_rankings",
+        expect.anything(),
+      );
+    });
+  });
+
+  it("C3-FE-4: PlannerView does not attach stale pinnedGuide baseline to Pass-0 preview", async () => {
+    const catalog = makeCatalog();
+    const profile = createDefaultProfile("c3-preview-drift", "Hero", catalog);
+    profile.skills["MelvorBase:Mining"] = { level: 10, xp: 1154 };
+    profile.skills["MelvorBase:Woodcutting"] = { level: 30, xp: 13_363 };
+    const mkStrategy = (isPreview: boolean): GuideStrategy => ({
+      label: "Fastest",
+      route: {
+        label: "Fastest",
+        hours: 1,
+        setup_hours: 0,
+        manual_switches: 0,
+        next_interaction_hours: 1,
+        wait_hours: 0,
+        check_ins: 1,
+        phases: [],
+        steps: [],
+        crafts: [],
+        upgrades: [],
+        buffers: [],
+        completed: 1,
+        trials: 1,
+        p10: 1,
+        p90: 1,
+        warnings: [],
+        final_levels: { "MelvorBase:Mining": 40 },
+      },
+      macro_phases: [],
+      unlock_summary: [],
+      synergy_highlights: [],
+      passive_summary: [],
+      total_hours: 1,
+      active_hours: 1,
+      passive_hours: 0,
+      is_preview: isPreview,
+    });
+    const makeReport = (isPreview: boolean, elapsedMs: number): PlannerReport => ({
+      guide: {
+        targets: { "MelvorBase:Mining": 40 },
+        already_complete: {},
+        allow_sell_surplus: true,
+        use_bank_stock: true,
+        is_preview: isPreview,
+        elapsed_ms: elapsedMs,
+        fastest: mkStrategy(isPreview),
+        fewer_switches: null,
+        synergy_highlights: [],
+        unlock_summary: [],
+        shadow_price_top_items: [],
+      },
+      deep: true,
+      fastest: null,
+      fewer_switches: null,
+      alternatives: [],
+      rejected: [],
+      evaluated: 1,
+      validated: 1,
+      warnings: [],
+      combat: [],
+    });
+    const settings = {
+      goal: {
+        Guide: {
+          targets: { "MelvorBase:Mining": 40 },
+          allow_sell_surplus: true,
+          use_bank_stock: true,
+        },
+      },
+      max_upgrades: 10,
+      setup_hours: 120,
+      excluded_skills: [],
+    };
+    stubMemoryLocalStorage({
+      [`mi2.activeGuide.v1.${profile.id}`]: JSON.stringify({
+        version: 1,
+        savedAtMs: Date.now() - 10_000,
+        settings,
+        baselineLevels: {
+          "MelvorBase:Mining": 10,
+          "MelvorBase:Woodcutting": 10,
+        },
+        baselineBank: {},
+        report: makeReport(false, 500),
+      }),
+    });
+
+    const planDeferred = createDeferred<PlannerReport>();
+    let capturedReqId = "";
+    mockInvoke.mockImplementation(
+      async (cmd: string, args?: { request_id?: string }) => {
+        if (cmd === "plan_route") {
+          capturedReqId = args?.request_id ?? "";
+          return planDeferred.promise;
+        }
+        return undefined;
+      },
+    );
+
+    render(
+      <PlannerView
+        catalog={catalog}
+        profile={profile}
+        activeSkill="MelvorBase:Mining"
+        initialGoal={settings.goal}
+        onSchedule={() => {}}
+        cancelGeneration={0}
+      />,
+    );
+    expect(screen.getByText(/Save progressed off-route/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Re-anchor guide from current save/i }));
+    await waitFor(() => expect(capturedReqId).not.toBe(""));
+    act(() => {
+      emitEvent("planner:preview", {
+        request_id: capturedReqId,
+        report: makeReport(true, 10),
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByText(/Save progressed off-route/i)).not.toBeInTheDocument();
+    });
+    planDeferred.resolve(makeReport(false, 900));
+  });
+
+  it("C3-FE-5: KpiStrip uses rose/amber warning styling for non-oneshot death risk", () => {
+    const mkReport = (deathProb: number, lethal: boolean): ChainSimulationReport =>
+      ({
+        target: { Combat: { Enemy: "MelvorBase:Goblin" } },
+        mode: "SteadyState",
+        denominator: "ActiveTime",
+        denominator_hours: 1,
+        true_net_gp_per_hr: 0,
+        effective_target_xp_per_hr: 0,
+        total_xp_per_hr: 0,
+        total_active_hours: 1,
+        total_wall_clock_hours: 1,
+        output_gp: 0,
+        byproduct_gp: 0,
+        direct_gp: 0,
+        banked_gp: 0,
+        gp_non_self_farmed_consumables: 0,
+        root_actions_per_hr: 100,
+        auto_eat_triggers_per_hr: 5,
+        food_per_hr: 5,
+        death_probability: deathProb,
+        lethal_oneshot_warning: lethal,
+        time_hours_dist: {
+          mean: 1,
+          std_dev: 0,
+          min: 1,
+          p10: 1,
+          p50: 1,
+          p90: 1,
+          max: 1,
+          samples: [],
+          histogram: [],
+        },
+        net_gp_per_hr_dist: {
+          mean: 0,
+          std_dev: 0,
+          min: 0,
+          p10: 0,
+          p50: 0,
+          p90: 0,
+          max: 0,
+          samples: [],
+          histogram: [],
+        },
+        xp_by_skill: {},
+        steps: [],
+        warnings: [],
+        root: {
+          node_id: "root",
+          label: "Goblin",
+          skill_id: "MelvorBase:Combat",
+          target: { Combat: { Enemy: "MelvorBase:Goblin" } },
+          total_hours: 1,
+          children: [],
+        },
+      }) as unknown as ChainSimulationReport;
+
+    const { rerender } = render(
+      <KpiStrip
+        report={mkReport(0.5, false)}
+        denominator="ActiveTime"
+        isStage1Preview={false}
+        onOpenHistogram={() => {}}
+        onOpenStatInspector={() => {}}
+      />,
+    );
+    const highStrip = screen.getByTestId("combat-survival-strip");
+    expect(highStrip.className).toContain("border-rose-500/50");
+    expect(highStrip.querySelector(".text-emerald-400")).toBeNull();
+
+    rerender(
+      <KpiStrip
+        report={mkReport(0.005, false)}
+        denominator="ActiveTime"
+        isStage1Preview={false}
+        onOpenHistogram={() => {}}
+        onOpenStatInspector={() => {}}
+      />,
+    );
+    const warnStrip = screen.getByTestId("combat-survival-strip");
+    expect(warnStrip.className).toContain("border-amber-500/45");
+    expect(warnStrip.querySelector(".text-emerald-400")).toBeNull();
+
+    rerender(
+      <KpiStrip
+        report={mkReport(0, false)}
+        denominator="ActiveTime"
+        isStage1Preview={false}
+        onOpenHistogram={() => {}}
+        onOpenStatInspector={() => {}}
+      />,
+    );
+    const safeStrip = screen.getByTestId("combat-survival-strip");
+    expect(safeStrip.className).toContain("border-emerald-500/35");
+    expect(safeStrip.querySelector(".text-emerald-400")).not.toBeNull();
+  });
+
+  it("C3-FE-6: ScheduledMasteryTime releases foreground slot on unmount and hides cancel errors", async () => {
+    const catalog = makeCatalog();
+    const profile = createDefaultProfile("c3-sched-mastery", "Hero", catalog);
+    profile.afk_schedule = { SingleWindow: { hours: 4, offline_cap_hours: 4 } };
+    const req = {
+      profile,
+      skill_id: "MelvorBase:Mining",
+      target_rank_id: null,
+      max_hours: null,
+      use_bank_stock: true,
+      objective: "FastestTime" as const,
+      trials: 10,
+      seed: 1,
+    };
+
+    // Subtest 1: unmount while plan_route is in flight releases foreground sim slot immediately
+    const pending = createDeferred<PlannerReport>();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_route") return pending.promise;
+      return undefined;
+    });
+    const { unmount } = render(<ScheduledMasteryTime request={req} catalog={catalog} />);
+    fireEvent.click(screen.getByRole("button", { name: "Estimate with my schedule" }));
+    await waitFor(() => expect(hasActiveForegroundSim()).toBe(true));
+    unmount();
+    expect(hasActiveForegroundSim()).toBe(false);
+
+    // Subtest 2: cancellation rejection is suppressed instead of rendered as an alert
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_route") throw new Error("simulation cancelled");
+      return undefined;
+    });
+    render(<ScheduledMasteryTime request={req} catalog={catalog} />);
+    fireEvent.click(screen.getByRole("button", { name: "Estimate with my schedule" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Estimate with my schedule" })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

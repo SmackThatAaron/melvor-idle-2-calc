@@ -1052,13 +1052,13 @@ fn populate_bracket(
         for stance in enemy
             .stances
             .iter()
-            .filter(|stance| stance.weight > 0.0)
+            .filter(|stance| stance.weight.is_finite() && stance.weight > 0.0)
             .map(|stance| stance.stance_id.as_str())
             .chain(
                 enemy
                     .stances
                     .iter()
-                    .all(|stance| stance.weight <= 0.0)
+                    .all(|stance| !stance.weight.is_finite() || stance.weight <= 0.0)
                     .then(|| {
                         enemy
                             .stances

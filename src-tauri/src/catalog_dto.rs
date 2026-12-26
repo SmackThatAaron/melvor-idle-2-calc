@@ -990,7 +990,11 @@ pub fn build_catalog_index(
             .map(|p| p.item_id.clone())
             .chain(r.special_products.iter().map(|p| p.item_id.clone()))
             .collect();
-        if let Some(j) = &r.junk_item {
+        if let Some(j) = &r.junk_item
+            && r.fish_chance.is_finite()
+            && r.fish_chance < 1.0
+            && catalog.items.contains_key(j)
+        {
             products.push(j.clone());
         }
         recipes.push(RecipeSummaryDto {
@@ -1264,7 +1268,13 @@ pub fn build_catalog_index(
             target: ChainTarget::Passive(PassiveTarget::Farming {
                 recipe_id: r.id.clone(),
             }),
-            product_item_ids: vec![r.product.item_id.clone()],
+            product_item_ids: if r.product.quantity > 0
+                && catalog.items.contains_key(&r.product.item_id)
+            {
+                vec![r.product.item_id.clone()]
+            } else {
+                Vec::new()
+            },
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
@@ -1286,7 +1296,13 @@ pub fn build_catalog_index(
             target: ChainTarget::Passive(PassiveTarget::GrainMill {
                 recipe_id: r.id.clone(),
             }),
-            product_item_ids: vec![r.product.item_id.clone()],
+            product_item_ids: if r.product.quantity > 0
+                && catalog.items.contains_key(&r.product.item_id)
+            {
+                vec![r.product.item_id.clone()]
+            } else {
+                Vec::new()
+            },
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),

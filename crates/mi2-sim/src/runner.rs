@@ -26,9 +26,7 @@ use crate::chain::{
     item_opportunity_value_gp, probes::ProbeBook, resolve_dag_plan_with_probes,
     simulate_chain_trial, source_can_produce_item,
 };
-use crate::combat::tick::{
-    ActiveConsumableMask, build_fight_snapshot, find_enemy_area, summarize_snapshot,
-};
+use crate::combat::tick::find_enemy_area;
 use crate::combat::{
     CombatEncounterSummary, CombatSimConfig, CombatStopCondition, CombatTarget, MicroBracketCache,
     SlayerStopCondition, simulate_combat_trial_with_config,
@@ -2208,8 +2206,7 @@ impl SimRunner {
                 if it.quantity <= 0 {
                     continue;
                 }
-                let have = req.profile.owned_pool.bank_quantity(&it.item_id) as i64;
-                if have < it.quantity {
+                if req.profile.owned_pool.bank_quantity(&it.item_id) < it.quantity as u64 {
                     affordable = false;
                 }
                 cost_gp +=
@@ -6384,9 +6381,11 @@ impl SimRunner {
                 0x5C12_EE11_u64.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             );
             if let CombatTarget::SlayerMaster(mid) = ct {
+                let slayer_profile =
+                    crate::combat::profile_with_combat_loadout(profile, loadout, None);
                 let srep = simulate_slayer_master_trial_with_config(
                     &self.catalog,
-                    profile,
+                    slayer_profile.as_ref(),
                     mid,
                     SlayerStopCondition::DurationHours(1.0),
                     Some(&self.cache),
@@ -7070,28 +7069,9 @@ fn build_snapshot_and_summary_with_cfg(
     crate::combat::tick::FightStaticSnapshot,
     CombatEncounterSummary,
 )> {
-    let enemy = catalog.enemies.get(enemy_id)?;
-    let resolved_area = area_id.or_else(|| find_enemy_area(catalog, enemy_id));
-    let is_dungeon = resolved_area.is_some_and(|aid| catalog.dungeons.contains_key(aid));
-    let stance_id = enemy
-        .stances
-        .first()
-        .map(|s| s.stance_id.as_str())
-        .unwrap_or("MelvorBase:Stab");
-    let mask = ActiveConsumableMask::initial(catalog, profile, loadout, cfg);
-    let snap = build_fight_snapshot(
-        catalog,
-        profile,
-        loadout,
-        &mask,
-        enemy,
-        stance_id,
-        resolved_area,
-        is_dungeon,
-        cfg,
-    );
-    let sum = summarize_snapshot(catalog, &snap);
-    Some((snap, sum))
+    crate::combat::build_worst_snapshot_and_summary_with_cfg(
+        catalog, profile, loadout, enemy_id, area_id, cfg,
+    )
 }
 
 fn build_encounter_summary_with_cfg(

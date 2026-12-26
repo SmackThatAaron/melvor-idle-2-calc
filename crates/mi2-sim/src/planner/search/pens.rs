@@ -330,8 +330,14 @@ impl Context<'_> {
 // Allow a flexible empty pen to work the longest job instead of
 // automatically switching every compatible enclosure between herds. The
 // unrestricted plan also competes and wins if sharing is actually faster.
-fn dedicated(ctx: &Context<'_>, path: &Path, land: &str, best: &Path) -> Option<Op> {
-    if !matches!(&ctx.req.goal, Goal::Mastery{skill_id,..} if skill_id==SKILL)
+fn dedicated(
+    catalog: &GameCatalog,
+    goal: &Goal,
+    path: &Path,
+    land: &str,
+    best: &Path,
+) -> Option<Op> {
+    if !matches!(goal, Goal::Mastery{skill_id,..} if skill_id==SKILL)
         || path.ranching.reserved.contains_key(land)
     {
         return None;
@@ -341,7 +347,7 @@ fn dedicated(ctx: &Context<'_>, path: &Path, land: &str, best: &Path) -> Option<
     if pen.animals.iter().any(|a| a.count > 0) {
         return None;
     }
-    let enc = ctx.catalog().ranching_enclosures.get(&pen.enclosure_id)?;
+    let enc = catalog.ranching_enclosures.get(&pen.enclosure_id)?;
     let mut times = BTreeMap::<&String, f64>::new();
     for step in &best.ledger.steps {
         let id = &step.step.activity_id;
@@ -358,16 +364,39 @@ fn dedicated(ctx: &Context<'_>, path: &Path, land: &str, best: &Path) -> Option<
         .ranching
         .reserved
         .insert(land.into(), (*species).clone());
-    if times
-        .keys()
-        .any(|id| capacity(ctx.catalog(), &check, id) == 0)
-    {
+    if times.keys().any(|id| capacity(catalog, &check, id) == 0) {
         return None;
     }
     Some(Op::ReservePen {
         land: land.into(),
         species: (*species).clone(),
     })
+}
+
+fn owned_reservation_ops(
+    catalog: &GameCatalog,
+    goal: &Goal,
+    initial: &Path,
+    best: &Path,
+) -> Vec<Op> {
+    let mut staged = initial.clone();
+    let mut ops = Vec::new();
+    for land in initial.ledger.profile.ranching.enclosures.keys() {
+        if let Some(op) = dedicated(catalog, goal, &staged, land, best) {
+            if let Op::ReservePen {
+                ref land,
+                ref species,
+            } = op
+            {
+                staged
+                    .ranching
+                    .reserved
+                    .insert(land.clone(), species.clone());
+            }
+            ops.push(op);
+        }
+    }
+    ops
 }
 
 pub(super) fn compare_owned(ctx: &Context<'_>, search: &mut Search, initial: &Path) -> Result<()> {
@@ -377,14 +406,7 @@ pub(super) fn compare_owned(ctx: &Context<'_>, search: &mut Search, initial: &Pa
     let Some(best) = search.candidates.iter().min_by(|a, b| path_order(a, b)) else {
         return Ok(());
     };
-    let ops = initial
-        .ledger
-        .profile
-        .ranching
-        .enclosures
-        .keys()
-        .filter_map(|land| dedicated(ctx, initial, land, best))
-        .collect::<Vec<_>>();
+    let ops = owned_reservation_ops(ctx.catalog(), &ctx.req.goal, initial, best);
     if !ops.is_empty()
         && let Some(prefix) = search.take(run_ops(ctx, initial, &ops, SEED))?
     {
@@ -441,7 +463,7 @@ pub(super) fn compare(
                 .candidates
                 .iter()
                 .min_by(|a, b| path_order(a, b))
-                .and_then(|best| dedicated(ctx, &prefix, &land, best))
+                .and_then(|best| dedicated(ctx.catalog(), &ctx.req.goal, &prefix, &land, best))
             && let Some(allocated) = search.take(run_ops(ctx, &prefix, &[assignment], SEED))?
         {
             let start = search.candidates.len();
@@ -484,4 +506,127 @@ pub(super) fn compare(
         next.push((opened, cost));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::ledger::{Ledger, PlanStep, TimedStep};
+    use mi2_data::profile::{AfkSchedule, RanchingEnclosureAssignment, RanchingProfileState};
+    use mi2_data::{CostBundle, RanchingEnclosure, RanchingLand};
+
+    #[test]
+    fn c3_owned_reservation_ops_does_not_reserve_all_symmetric_pens_for_one_species() {
+        let mut catalog = GameCatalog::default();
+        for land_id in ["land:A", "land:B"] {
+            catalog.ranching_lands.insert(
+                land_id.into(),
+                RanchingLand {
+                    id: land_id.into(),
+                    display_name: land_id.into(),
+                    icon: String::new(),
+                    costs: CostBundle::default(),
+                    requirements: Vec::new(),
+                    display_requirements: Vec::new(),
+                },
+            );
+        }
+        catalog.ranching_enclosures.insert(
+            "enc:Barn".into(),
+            RanchingEnclosure {
+                id: "enc:Barn".into(),
+                display_name: "Barn".into(),
+                icon: String::new(),
+                category: None,
+                animals: vec!["animal:S1".into(), "animal:S2".into()],
+                animal_limit: 2,
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        let profile = PlayerProfile {
+            ranching: RanchingProfileState {
+                enclosures: BTreeMap::from([
+                    (
+                        "land:A".into(),
+                        RanchingEnclosureAssignment {
+                            enclosure_id: "enc:Barn".into(),
+                            animals: Vec::new(),
+                            active_upgrades: BTreeSet::new(),
+                            auto_buy_animals: BTreeSet::new(),
+                        },
+                    ),
+                    (
+                        "land:B".into(),
+                        RanchingEnclosureAssignment {
+                            enclosure_id: "enc:Barn".into(),
+                            animals: Vec::new(),
+                            active_upgrades: BTreeSet::new(),
+                            auto_buy_animals: BTreeSet::new(),
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let initial = Path {
+            ledger: Ledger::new(profile.clone(), AfkSchedule::default()),
+            ranching: Default::default(),
+            ops: Vec::new(),
+            phases: Vec::new(),
+            conditions: BTreeSet::new(),
+            warnings: Vec::new(),
+            buffers: Vec::new(),
+            bulk_prep: None,
+            bulk_offset: 0,
+            op_step_starts: Vec::new(),
+            upgrades: BTreeSet::new(),
+            reserved_upgrades: BTreeSet::new(),
+            optional_depth: 0,
+            optional_start: None,
+            acquiring: BTreeSet::new(),
+            setup_hours: 0.0,
+        };
+        let mut best = initial.clone();
+        for (aid, hours) in [("animal:S1", 10.0), ("animal:S2", 2.0)] {
+            best.ledger.steps.push(PlanStep {
+                step: TimedStep {
+                    activity_id: aid.into(),
+                    skill_id: SKILL.into(),
+                    passive_hours: hours,
+                    ..Default::default()
+                },
+                start_hours: 0.0,
+                finish_hours: hours,
+                wait_hours: 0.0,
+                next_interaction_hours: hours,
+                bank_withdrawals: BTreeMap::new(),
+                leftovers: BTreeMap::new(),
+                required_outputs: BTreeMap::new(),
+            });
+        }
+        let goal = Goal::Mastery {
+            skill_id: SKILL.into(),
+            rank_id: None,
+            min_thieving_success_chance: None,
+        };
+        let ops = owned_reservation_ops(&catalog, &goal, &initial, &best);
+        assert_eq!(
+            ops.len(),
+            1,
+            "must reserve only 1 of 2 symmetric empty pens for S1, keeping capacity for S2"
+        );
+        let mut after = initial.clone();
+        if let Op::ReservePen { land, species } = &ops[0] {
+            after
+                .ranching
+                .reserved
+                .insert(land.clone(), species.clone());
+        }
+        assert!(capacity(&catalog, &after, "animal:S1") > 0);
+        assert!(capacity(&catalog, &after, "animal:S2") > 0);
+    }
 }

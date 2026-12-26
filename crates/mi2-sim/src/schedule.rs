@@ -1818,9 +1818,8 @@ fn profile_step_fast(
     let preview_locked = options.preview_locked;
     let inf_lo = make_infinite_consumables_loadout(catalog, &step.loadout);
 
-    let currency_key = |id: &String| {
-        mi2_data::profile::currency_balance_key(&base_profile.owned_pool.currencies, id).to_owned()
-    };
+    let currency_key =
+        |id: &String| shop::gp_key(&base_profile.owned_pool.currencies, id).to_owned();
     let mut fp = FastStepProfile::default();
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xAF4C_0001);
     match &step.target {
@@ -2458,7 +2457,7 @@ fn compute_continuous_balanced_blocks(
                     let mut out = BTreeMap::new();
                     for (id, qty) in items {
                         if qty > 1e-9 {
-                            let key = mi2_data::profile::currency_balance_key(currencies, id);
+                            let key = shop::gp_key(currencies, id);
                             *out.entry(key.to_owned()).or_default() += qty;
                         }
                     }

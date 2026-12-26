@@ -2940,6 +2940,12 @@ fn run_campaign_trial(
                 continue;
             }
             let au = &campaign.unlocks[u_idx];
+            if let UnlockEffect::Quest { ref quest_id, .. } = au.unlock.effect
+                && ledger.profile.has_completed_quest(quest_id)
+            {
+                applied.insert(u_idx);
+                continue;
+            }
             let prereqs_met = au
                 .unlock
                 .prereq_levels

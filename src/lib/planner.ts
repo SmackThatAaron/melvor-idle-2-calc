@@ -549,23 +549,54 @@ export interface PinnedGuideRecord {
 
 const pinnedGuideKey = (profileId: string) => "mi2.activeGuide.v1." + profileId;
 
+function isValidNumberRecord(v: unknown): v is Record<string, number> {
+  return (
+    isRecord(v) &&
+    Object.values(v).every((n) => typeof n === "number" && Number.isFinite(n))
+  );
+}
+
+function isValidGuideStrategy(s: unknown): s is GuideStrategy {
+  if (!isRecord(s)) return false;
+  if (!isRecord(s.route)) return false;
+  return (
+    Array.isArray(s.macro_phases) &&
+    Array.isArray(s.unlock_summary) &&
+    Array.isArray(s.synergy_highlights) &&
+    Array.isArray(s.passive_summary) &&
+    Array.isArray(s.route.steps) &&
+    isValidNumberRecord(s.route.final_levels) &&
+    Array.isArray(s.route.buffers)
+  );
+}
+
 export function loadPinnedGuide(profileId: string): PinnedGuideRecord | null {
   try {
     const raw = localStorage.getItem(pinnedGuideKey(profileId));
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as PinnedGuideRecord;
+    const parsed = JSON.parse(raw) as unknown;
     if (
-      parsed?.version !== 1 ||
+      !isRecord(parsed) ||
+      parsed.version !== 1 ||
+      typeof parsed.savedAtMs !== "number" ||
+      !Number.isFinite(parsed.savedAtMs) ||
+      !isValidNumberRecord(parsed.baselineLevels) ||
+      !isValidNumberRecord(parsed.baselineBank) ||
       !isRecord(parsed.report) ||
+      !Array.isArray(parsed.report.warnings) ||
+      !Array.isArray(parsed.report.rejected) ||
       !isRecord(parsed.report.guide) ||
-      !isRecord(parsed.report.guide.targets) ||
-      !isRecord(parsed.report.guide.already_complete) ||
+      !isValidNumberRecord(parsed.report.guide.targets) ||
+      !isValidNumberRecord(parsed.report.guide.already_complete) ||
+      (parsed.report.guide.fastest != null && !isValidGuideStrategy(parsed.report.guide.fastest)) ||
+      (parsed.report.guide.fewer_switches != null &&
+        !isValidGuideStrategy(parsed.report.guide.fewer_switches)) ||
       !isValidPlannerSettings(parsed.settings) ||
       !("Guide" in parsed.settings.goal)
     ) {
       return null;
     }
-    return parsed;
+    return parsed as unknown as PinnedGuideRecord;
   } catch {
     return null;
   }

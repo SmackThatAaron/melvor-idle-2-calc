@@ -236,6 +236,9 @@ impl CampaignUnlock {
                 }
             }
             UnlockEffect::Quest { quest_id, .. } => {
+                if profile.has_completed_quest(quest_id) {
+                    return true;
+                }
                 if let Some(q) = catalog.quests.get(quest_id) {
                     for it in &q.rewards.items {
                         if it.quantity > 0 {
@@ -547,9 +550,10 @@ impl CampaignUnlock {
                 true
             }
             UnlockEffect::Quest { quest_id, .. } => {
-                if !profile.claimable_quests.contains(quest_id)
-                    && !profile.has_completed_quest(quest_id)
-                {
+                if profile.has_completed_quest(quest_id) {
+                    return true;
+                }
+                if !profile.claimable_quests.contains(quest_id) {
                     return false;
                 }
                 if let Some(q) = catalog.quests.get(quest_id) {
@@ -3340,5 +3344,79 @@ mod tests {
         );
         assert!(!placeholder.contains("Placeholder:Placeholder"));
         assert_eq!(placeholder, relevant);
+    }
+
+    #[test]
+    fn c3_completed_quest_unlock_does_not_double_grant_rewards() {
+        let mut catalog = GameCatalog::default();
+        catalog.quests.insert(
+            "test:Q".into(),
+            mi2_data::Quest {
+                id: "test:Q".into(),
+                display_name: "Test Quest".into(),
+                description: None,
+                category: None,
+                step_count: 1,
+                ignore_completion: false,
+                steps: Vec::new(),
+                visual_required: Default::default(),
+                visual_recommended: Default::default(),
+                rewards: mi2_data::QuestRewards {
+                    items: vec![mi2_data::ItemQty {
+                        item_id: "test:Gem".into(),
+                        quantity: 5,
+                    }],
+                    currencies: vec![mi2_data::CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 100,
+                    }],
+                    custom_rewards: None,
+                },
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        let unlock = CampaignUnlock {
+            id: "quest:test:Q".into(),
+            kind: UnlockKind::Quest,
+            label: "Test Quest".into(),
+            affected_skills: BTreeSet::new(),
+            item_costs: BTreeMap::new(),
+            currency_costs: BTreeMap::new(),
+            prereq_levels: BTreeMap::new(),
+            direct_setup_hours: 0.0,
+            extra_passive_slots: BTreeMap::new(),
+            extra_passive_bucket_slots: BTreeMap::new(),
+            enables_columns: BTreeSet::new(),
+            unblocks_deficit: false,
+            effect: UnlockEffect::Quest {
+                quest_id: "test:Q".into(),
+                required_kills: Vec::new(),
+                claimable_only: true,
+                non_kill_hours: 0.0,
+            },
+        };
+
+        // Verified: uncompleted & not claimable -> rejected
+        let mut unclaimable = PlayerProfile::default();
+        assert!(!unlock.apply_verified_to_profile(&catalog, &mut unclaimable));
+        assert_eq!(unclaimable.owned_pool.bank_quantity("test:Gem"), 0);
+
+        // Verified: claimable -> grants once; second call on completed -> no-op (no double grant)
+        let mut profile = PlayerProfile::default();
+        profile.claimable_quests.insert("test:Q".into());
+        assert!(unlock.apply_verified_to_profile(&catalog, &mut profile));
+        assert_eq!(profile.owned_pool.bank_quantity("test:Gem"), 5);
+        assert_eq!(profile.owned_pool.currency("MelvorBase:GoldPieces"), 100);
+        assert!(profile.has_completed_quest("test:Q"));
+
+        assert!(unlock.apply_verified_to_profile(&catalog, &mut profile));
+        assert_eq!(profile.owned_pool.bank_quantity("test:Gem"), 5);
+        assert_eq!(profile.owned_pool.currency("MelvorBase:GoldPieces"), 100);
+
+        // Preview on already-completed quest -> no-op (no double grant)
+        assert!(unlock.apply_preview_to_profile(&catalog, &mut profile));
+        assert_eq!(profile.owned_pool.bank_quantity("test:Gem"), 5);
+        assert_eq!(profile.owned_pool.currency("MelvorBase:GoldPieces"), 100);
     }
 }

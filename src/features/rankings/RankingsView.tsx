@@ -786,9 +786,11 @@ export function RankingsView({
         }
         releaseForegroundSlot();
         const nextMap = new Map<string, SkillRankingRow>();
-        for (const r of hit.value) {
-          if (isTier1ForbiddenRow(r)) continue;
-          nextMap.set(rankingRowKey(r), r);
+        if (Array.isArray(hit.value)) {
+          for (const r of hit.value) {
+            if (!r || typeof r !== "object" || isTier1ForbiddenRow(r)) continue;
+            nextMap.set(rankingRowKey(r), r);
+          }
         }
         rowMapRef.current = nextMap;
         setRowsKey(cacheKey);
@@ -818,11 +820,16 @@ export function RankingsView({
       setWasCancelled(false);
       setBatchesReceived(0);
       setRankError(null);
-      if (lookup && !(lookup.isPrior && (isTraining || req.schedule_aware || req.objective === "BestAfkSchedule"))) {
+      if (
+        lookup &&
+        Array.isArray(lookup.entry.value) &&
+        !(lookup.isPrior && (isTraining || req.schedule_aware || req.objective === "BestAfkSchedule"))
+      ) {
         // Keep prior computed items displayed while fresh results compute and replace them!
         const priorRows: SkillRankingRow[] = [];
         for (const r of lookup.entry.value) {
-          if (!isTier1ForbiddenRow(r)) priorRows.push(r);
+          if (!r || typeof r !== "object" || isTier1ForbiddenRow(r)) continue;
+          priorRows.push(r);
         }
         const hasPriorRows = priorRows.length > 0;
         showingPriorRowsRef.current = hasPriorRows;
@@ -1005,9 +1012,11 @@ export function RankingsView({
       }
       releaseForegroundSlot();
       const nextMap = new Map<string, SkillRankingRow>();
-      for (const r of hit.value) {
-        if (isTier1ForbiddenRow(r)) continue;
-        nextMap.set(rankingRowKey(r), r);
+      if (Array.isArray(hit.value)) {
+        for (const r of hit.value) {
+          if (!r || typeof r !== "object" || isTier1ForbiddenRow(r)) continue;
+          nextMap.set(rankingRowKey(r), r);
+        }
       }
       rowMapRef.current = nextMap;
       setRowsKey(expectedKey);

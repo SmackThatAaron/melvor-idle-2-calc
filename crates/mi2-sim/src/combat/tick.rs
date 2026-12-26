@@ -1762,7 +1762,7 @@ pub(crate) fn resolved_loadout_ammo_depletes(
     resolved_loadout_ammo_id(catalog, loadout).as_deref() == Some(item_id)
 }
 
-pub(super) fn profile_with_combat_loadout<'a>(
+pub(crate) fn profile_with_combat_loadout<'a>(
     profile: &'a PlayerProfile,
     loadout: &SkillLoadout,
     resolved_stance: Option<&str>,
@@ -4302,6 +4302,94 @@ fn to_char_snapshot(
     }
 }
 
+fn enemy_active_stances(enemy: &Enemy) -> Vec<&str> {
+    let mut stances: Vec<&str> = Vec::new();
+    for stance in &enemy.stances {
+        if stance.weight.is_finite()
+            && stance.weight > 0.0
+            && !stances.contains(&stance.stance_id.as_str())
+        {
+            stances.push(stance.stance_id.as_str());
+        }
+    }
+    if stances.is_empty() {
+        stances.push(
+            enemy
+                .stances
+                .first()
+                .map_or("MelvorBase:Stab", |s| s.stance_id.as_str()),
+        );
+    }
+    stances
+}
+
+pub(crate) fn is_worse_encounter_summary(
+    cand: &CombatEncounterSummary,
+    cur: &CombatEncounterSummary,
+) -> bool {
+    if cand.lethal_oneshot_warning != cur.lethal_oneshot_warning {
+        return cand.lethal_oneshot_warning;
+    }
+    let damage_margin = |summary: &CombatEncounterSummary| {
+        let limit = if summary.auto_eat_safe_max_hit > 0.0 {
+            summary.auto_eat_safe_max_hit
+        } else {
+            summary.player_snapshot.max_hitpoints.saturating_sub(1) as f64
+        };
+        limit - summary.enemy_worst_case_hit as f64
+    };
+    match damage_margin(cand).total_cmp(&damage_margin(cur)) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => {
+            cand.enemy_worst_case_hit
+                .cmp(&cur.enemy_worst_case_hit)
+                .then_with(|| {
+                    cur.enemy_snapshot
+                        .attack_stance
+                        .cmp(&cand.enemy_snapshot.attack_stance)
+                })
+                == std::cmp::Ordering::Greater
+        }
+    }
+}
+
+pub(crate) fn build_worst_snapshot_and_summary_with_cfg(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    enemy_id: &str,
+    area_id: Option<&str>,
+    cfg: &CombatSimConfig,
+) -> Option<(FightStaticSnapshot, CombatEncounterSummary)> {
+    let enemy = catalog.enemies.get(enemy_id)?;
+    let resolved_area = area_id.or_else(|| find_enemy_area(catalog, enemy_id));
+    let is_dungeon = resolved_area.is_some_and(|aid| catalog.dungeons.contains_key(aid));
+    let mask = ActiveConsumableMask::initial(catalog, profile, loadout, cfg);
+    let mut worst: Option<(FightStaticSnapshot, CombatEncounterSummary)> = None;
+    for stance_id in enemy_active_stances(enemy) {
+        let snap = build_fight_snapshot(
+            catalog,
+            profile,
+            loadout,
+            &mask,
+            enemy,
+            stance_id,
+            resolved_area,
+            is_dungeon,
+            cfg,
+        );
+        let sum = summarize_snapshot(catalog, &snap);
+        if worst
+            .as_ref()
+            .is_none_or(|(_, cur)| is_worse_encounter_summary(&sum, cur))
+        {
+            worst = Some((snap, sum));
+        }
+    }
+    worst
+}
+
 /// Builds an analytical [`CombatEncounterSummary`] for `(profile, loadout, enemy_id, area_id)`.
 pub fn build_encounter_summary(
     catalog: &GameCatalog,
@@ -4311,32 +4399,20 @@ pub fn build_encounter_summary(
     area_id: Option<&str>,
     fighting_slayer_task: bool,
 ) -> Option<CombatEncounterSummary> {
-    let enemy = catalog.enemies.get(enemy_id)?;
-    let resolved_area = area_id.or_else(|| find_enemy_area(catalog, enemy_id));
-    let is_dungeon = resolved_area.is_some_and(|aid| catalog.dungeons.contains_key(aid));
-    let stance_id = enemy
-        .stances
-        .first()
-        .map(|s| s.stance_id.as_str())
-        .unwrap_or("MelvorBase:Stab");
     let cfg = CombatSimConfig {
         fighting_slayer_task,
         ..CombatSimConfig::default()
     };
     let synced_profile = profile_with_combat_loadout(profile, loadout, None);
-    let mask = ActiveConsumableMask::initial(catalog, synced_profile.as_ref(), loadout, &cfg);
-    let snap = build_fight_snapshot(
+    build_worst_snapshot_and_summary_with_cfg(
         catalog,
         synced_profile.as_ref(),
         loadout,
-        &mask,
-        enemy,
-        stance_id,
-        resolved_area,
-        is_dungeon,
+        enemy_id,
+        area_id,
         &cfg,
-    );
-    Some(summarize_snapshot(catalog, &snap))
+    )
+    .map(|(_, sum)| sum)
 }
 
 // ==================== Turn Action State Machine (`CharacterComponent`) ====================
@@ -5922,10 +5998,12 @@ pub fn run_enemy_encounter(
                             * (1.0 - res);
                         d -= p_stats.armour as f64;
                         let final_dmg = (d.max(1.0)) as i64;
+                        let mut spawn_enemy_hp = e_stats.max_hitpoints;
+                        let mut spawn_enemy_dying = false;
                         apply_player_damage_with_side_effects(
                             catalog,
                             session,
-                            &snap,
+                            &mut snap,
                             final_dmg,
                             PlayerDamageKind::Effect {
                                 source: CombatSide::Enemy,
@@ -5937,14 +6015,17 @@ pub fn run_enemy_encounter(
                             },
                             &p_stats,
                             &e_stats,
-                            e_stats.max_hitpoints,
+                            &mut spawn_enemy_hp,
                             0,
                             0,
+                            false,
+                            false,
                             0,
                             0,
                             false,
                             false,
                             &mut player_is_dying,
+                            &mut spawn_enemy_dying,
                             &mut lethal_oneshot_death,
                             &mut food_exhaustion_death,
                             &mut spawn_p_turn,
@@ -5954,6 +6035,7 @@ pub fn run_enemy_encounter(
                             &mut sample,
                             &mut snapshot_dirty,
                             rng,
+                            0,
                         );
                     }
                     EffectTickEvent::HealTarget {
@@ -6078,50 +6160,62 @@ pub fn run_enemy_encounter(
     fire_effect_triggers(
         catalog,
         session,
-        &snap,
+        &mut snap,
         CombatSide::Player,
         CombatEffectTriggerKind::AtStartOfFight,
         &p_stats,
         &e_stats,
-        enemy_hp,
+        &mut enemy_hp,
         player_ward,
         enemy_ward,
+        player_armour_broken,
+        enemy_armour_broken,
         player_last_dmg_dealt,
         enemy_last_dmg_dealt,
         false,
         false,
-        false,
-        false,
+        &mut player_is_dying,
+        &mut enemy_is_dying,
+        &mut lethal_oneshot_death,
+        &mut food_exhaustion_death,
         &mut player_turn,
         &mut player_turn_timer,
         &mut enemy_turn,
         &mut enemy_turn_timer,
         &mut sample,
+        &mut snapshot_dirty,
         rng,
+        0,
     );
     fire_effect_triggers(
         catalog,
         session,
-        &snap,
+        &mut snap,
         CombatSide::Enemy,
         CombatEffectTriggerKind::AtStartOfFight,
         &p_stats,
         &e_stats,
-        enemy_hp,
+        &mut enemy_hp,
         player_ward,
         enemy_ward,
+        player_armour_broken,
+        enemy_armour_broken,
         player_last_dmg_dealt,
         enemy_last_dmg_dealt,
         false,
         false,
-        false,
-        false,
+        &mut player_is_dying,
+        &mut enemy_is_dying,
+        &mut lethal_oneshot_death,
+        &mut food_exhaustion_death,
         &mut player_turn,
         &mut player_turn_timer,
         &mut enemy_turn,
         &mut enemy_turn_timer,
         &mut sample,
+        &mut snapshot_dirty,
         rng,
+        0,
     );
 
     let mut stalled_turns: u32 = 0;
@@ -6474,26 +6568,32 @@ pub fn run_enemy_encounter(
             fire_effect_triggers(
                 catalog,
                 session,
-                &snap,
+                &mut snap,
                 CombatSide::Player,
                 CombatEffectTriggerKind::OnDeath,
                 &p_stats,
                 &e_stats,
-                enemy_hp,
+                &mut enemy_hp,
                 player_ward,
                 enemy_ward,
+                player_armour_broken,
+                enemy_armour_broken,
                 player_last_dmg_dealt,
                 enemy_last_dmg_dealt,
                 false,
                 false,
-                false,
-                false,
+                &mut player_is_dying,
+                &mut enemy_is_dying,
+                &mut lethal_oneshot_death,
+                &mut food_exhaustion_death,
                 &mut player_turn,
                 &mut player_turn_timer,
                 &mut enemy_turn,
                 &mut enemy_turn_timer,
                 &mut sample,
+                &mut snapshot_dirty,
                 rng,
+                0,
             );
             unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
             session.player_effects.clear_all();
@@ -6513,27 +6613,76 @@ pub fn run_enemy_encounter(
             fire_effect_triggers(
                 catalog,
                 session,
-                &snap,
+                &mut snap,
                 CombatSide::Enemy,
                 CombatEffectTriggerKind::OnDeath,
                 &p_stats,
                 &e_stats,
-                enemy_hp,
+                &mut enemy_hp,
                 player_ward,
                 enemy_ward,
+                player_armour_broken,
+                enemy_armour_broken,
                 player_last_dmg_dealt,
                 enemy_last_dmg_dealt,
                 false,
                 false,
-                false,
-                false,
+                &mut player_is_dying,
+                &mut enemy_is_dying,
+                &mut lethal_oneshot_death,
+                &mut food_exhaustion_death,
                 &mut player_turn,
                 &mut player_turn_timer,
                 &mut enemy_turn,
                 &mut enemy_turn_timer,
                 &mut sample,
+                &mut snapshot_dirty,
                 rng,
+                0,
             );
+            if player_is_dying {
+                fire_effect_triggers(
+                    catalog,
+                    session,
+                    &mut snap,
+                    CombatSide::Player,
+                    CombatEffectTriggerKind::OnDeath,
+                    &p_stats,
+                    &e_stats,
+                    &mut enemy_hp,
+                    player_ward,
+                    enemy_ward,
+                    player_armour_broken,
+                    enemy_armour_broken,
+                    player_last_dmg_dealt,
+                    enemy_last_dmg_dealt,
+                    false,
+                    false,
+                    &mut player_is_dying,
+                    &mut enemy_is_dying,
+                    &mut lethal_oneshot_death,
+                    &mut food_exhaustion_death,
+                    &mut player_turn,
+                    &mut player_turn_timer,
+                    &mut enemy_turn,
+                    &mut enemy_turn_timer,
+                    &mut sample,
+                    &mut snapshot_dirty,
+                    rng,
+                    0,
+                );
+                unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
+                session.player_effects.clear_all();
+                session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
+                sample.elapsed_ticks = ticks_spent;
+                sample.survived = false;
+                if let Some(tracker) = &mut session.guild {
+                    tracker.risk = Some(summarize_snapshot(catalog, &snap));
+                }
+                sample.lethal_oneshot_death = lethal_oneshot_death;
+                sample.food_exhaustion_death = food_exhaustion_death;
+                return (sample, snap);
+            }
             unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
             session.player_effects.on_fight_ended(CombatSide::Player);
             session.player_effects.clear_side(CombatSide::Enemy);
@@ -7237,8 +7386,6 @@ fn perform_single_attack_hit(
                 *enemy_armour_broken,
                 *player_last_dmg_dealt,
                 *enemy_last_dmg_dealt,
-                player_turn.is_executing(),
-                enemy_turn.is_executing(),
                 attacker == CombatSide::Player,
                 attacker == CombatSide::Enemy,
                 player_is_dying,
@@ -7329,12 +7476,15 @@ fn perform_single_attack_hit(
 
         // 6. ModifyAttackDamage + Apply Damage + Reflect + Ward + Armour Break
         if raw > 0 {
-            let attacker_default_dt = match attacker {
-                CombatSide::Player => snap.player_damage_type.as_str(),
-                CombatSide::Enemy => snap.enemy_damage_type.as_str(),
-            };
-            let attack_dt = attack.damage_type.as_deref().unwrap_or(attacker_default_dt);
-            let defender_res = def_stats.resistance_against(atk_stats, attack_dt);
+            let attack_dt = attack
+                .damage_type
+                .as_deref()
+                .unwrap_or(match attacker {
+                    CombatSide::Player => snap.player_damage_type.as_str(),
+                    CombatSide::Enemy => snap.enemy_damage_type.as_str(),
+                })
+                .to_string();
+            let defender_res = def_stats.resistance_against(atk_stats, &attack_dt);
             let mut d = (raw as f64) * (1.0 + atk_stats.percent_damage_dealt);
             d *= 1.0
                 + def_stats.percent_damage_taken
@@ -7411,14 +7561,17 @@ fn perform_single_attack_hit(
                                 PlayerDamageKind::Reflect,
                                 p_stats,
                                 e_stats,
-                                *enemy_hp,
+                                enemy_hp,
                                 *player_ward,
                                 *enemy_ward,
+                                *player_armour_broken,
+                                *enemy_armour_broken,
                                 *player_last_dmg_dealt,
                                 *enemy_last_dmg_dealt,
                                 true,
                                 false,
                                 player_is_dying,
+                                enemy_is_dying,
                                 lethal_oneshot_death,
                                 food_exhaustion_death,
                                 player_turn,
@@ -7428,6 +7581,7 @@ fn perform_single_attack_hit(
                                 sample,
                                 snapshot_dirty,
                                 rng,
+                                0,
                             );
                             // Character Lifesteal to Enemy on reflected damage (`Health.Damaged`)
                             if def_stats.lifesteal > 0.0 && *enemy_hp > 0 {
@@ -7441,7 +7595,7 @@ fn perform_single_attack_hit(
                 CombatSide::Player => {
                     let attack_damage_kind = PlayerDamageKind::Attack {
                         raw_damage: raw,
-                        damage_type: attack_dt,
+                        damage_type: &attack_dt,
                         player_armour_broken: *player_armour_broken,
                     };
                     if session.player_effects.has_any_effects()
@@ -7478,14 +7632,17 @@ fn perform_single_attack_hit(
                         attack_damage_kind,
                         p_stats,
                         e_stats,
-                        *enemy_hp,
+                        enemy_hp,
                         *player_ward,
                         *enemy_ward,
+                        *player_armour_broken,
+                        *enemy_armour_broken,
                         *player_last_dmg_dealt,
                         *enemy_last_dmg_dealt,
                         false,
                         true,
                         player_is_dying,
+                        enemy_is_dying,
                         lethal_oneshot_death,
                         food_exhaustion_death,
                         player_turn,
@@ -7495,6 +7652,7 @@ fn perform_single_attack_hit(
                         sample,
                         snapshot_dirty,
                         rng,
+                        0,
                     );
                     // Lifesteal to Enemy
                     if actual > 0 && atk_stats.lifesteal > 0.0 && *enemy_hp > 0 {
@@ -7606,8 +7764,6 @@ fn perform_single_attack_hit(
                     *enemy_armour_broken,
                     *player_last_dmg_dealt,
                     *enemy_last_dmg_dealt,
-                    player_turn.is_executing(),
-                    enemy_turn.is_executing(),
                     attacker == CombatSide::Player,
                     attacker == CombatSide::Enemy,
                     player_is_dying,
@@ -8043,19 +8199,22 @@ fn food_restored_prevents_lethal_hit(
 fn apply_player_damage_with_side_effects(
     catalog: &GameCatalog,
     session: &mut CombatSessionState,
-    snap: &FightStaticSnapshot,
+    snap: &mut FightStaticSnapshot,
     raw_damage: i64,
     damage_kind: PlayerDamageKind<'_>,
     p_stats: &LiveCombatantStats,
     e_stats: &LiveCombatantStats,
-    enemy_hp: i64,
+    enemy_hp: &mut i64,
     player_ward: i64,
     enemy_ward: i64,
+    player_armour_broken: bool,
+    enemy_armour_broken: bool,
     player_last_dmg_dealt: i64,
     enemy_last_dmg_dealt: i64,
     player_is_attacking: bool,
     enemy_is_attacking: bool,
     player_is_dying: &mut bool,
+    enemy_is_dying: &mut bool,
     lethal_oneshot_death: &mut bool,
     food_exhaustion_death: &mut bool,
     player_turn: &mut TurnActionState,
@@ -8065,6 +8224,7 @@ fn apply_player_damage_with_side_effects(
     sample: &mut EncounterSample,
     snapshot_dirty: &mut bool,
     rng: &mut Xoshiro256PlusPlus,
+    depth: u8,
 ) {
     let ae_out = apply_player_damage(
         session,
@@ -8131,18 +8291,24 @@ fn apply_player_damage_with_side_effects(
             enemy_hp,
             player_ward,
             enemy_ward,
+            player_armour_broken,
+            enemy_armour_broken,
             player_last_dmg_dealt,
             enemy_last_dmg_dealt,
-            player_turn.is_executing(),
-            enemy_turn.is_executing(),
             player_is_attacking,
             enemy_is_attacking,
+            player_is_dying,
+            enemy_is_dying,
+            lethal_oneshot_death,
+            food_exhaustion_death,
             player_turn,
             player_turn_timer,
             enemy_turn,
             enemy_turn_timer,
             sample,
+            snapshot_dirty,
             rng,
+            depth,
         );
         *snapshot_dirty |= consume_triggers_for_event(
             catalog,
@@ -8554,14 +8720,17 @@ fn process_effect_events_with_depth(
                             },
                             p_stats,
                             e_stats,
-                            *enemy_hp,
+                            enemy_hp,
                             player_ward,
                             enemy_ward,
+                            player_armour_broken,
+                            enemy_armour_broken,
                             player_last_dmg_dealt,
                             enemy_last_dmg_dealt,
                             false,
                             false,
                             player_is_dying,
+                            enemy_is_dying,
                             lethal_oneshot_death,
                             food_exhaustion_death,
                             player_turn,
@@ -8571,6 +8740,7 @@ fn process_effect_events_with_depth(
                             sample,
                             snapshot_dirty,
                             rng,
+                            depth.saturating_add(1),
                         );
                         a
                     }
@@ -8672,8 +8842,6 @@ fn process_effect_events_with_depth(
                     enemy_ward,
                     player_last_dmg_dealt,
                     enemy_last_dmg_dealt,
-                    player_turn.is_executing(),
-                    enemy_turn.is_executing(),
                     false,
                     false,
                     player_turn,
@@ -8772,8 +8940,6 @@ fn apply_single_effect(
     enemy_ward: i64,
     player_last_dmg_dealt: i64,
     enemy_last_dmg_dealt: i64,
-    player_turn_exec: bool,
-    enemy_turn_exec: bool,
     player_is_attacking: bool,
     enemy_is_attacking: bool,
     player_turn: &mut TurnActionState,
@@ -8815,7 +8981,7 @@ fn apply_single_effect(
             p_stats.immunity_from > 0.0,
             snap.player_static_mods
                 .static_effect_avoidance(&spec.effect_id),
-            player_turn_exec,
+            player_turn.is_executing(),
             player_is_attacking,
             enemy_is_attacking,
         ),
@@ -8824,7 +8990,7 @@ fn apply_single_effect(
             e_stats.immunity_from > 0.0,
             snap.enemy_static_mods
                 .static_effect_avoidance(&spec.effect_id),
-            enemy_turn_exec,
+            enemy_turn.is_executing(),
             enemy_is_attacking,
             player_is_attacking,
         ),
@@ -8970,8 +9136,6 @@ fn apply_single_effect_with_interrupt(
     enemy_armour_broken: bool,
     player_last_dmg_dealt: i64,
     enemy_last_dmg_dealt: i64,
-    player_turn_exec: bool,
-    enemy_turn_exec: bool,
     player_is_attacking: bool,
     enemy_is_attacking: bool,
     player_is_dying: &mut bool,
@@ -8985,6 +9149,71 @@ fn apply_single_effect_with_interrupt(
     sample: &mut EncounterSample,
     snapshot_dirty: &mut bool,
     rng: &mut Xoshiro256PlusPlus,
+) {
+    apply_single_effect_with_interrupt_depth(
+        catalog,
+        session,
+        snap,
+        spec,
+        source,
+        target,
+        p_stats,
+        e_stats,
+        enemy_hp,
+        player_ward,
+        enemy_ward,
+        player_armour_broken,
+        enemy_armour_broken,
+        player_last_dmg_dealt,
+        enemy_last_dmg_dealt,
+        player_is_attacking,
+        enemy_is_attacking,
+        player_is_dying,
+        enemy_is_dying,
+        lethal_oneshot_death,
+        food_exhaustion_death,
+        player_turn,
+        player_turn_timer,
+        enemy_turn,
+        enemy_turn_timer,
+        sample,
+        snapshot_dirty,
+        rng,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_single_effect_with_interrupt_depth(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    snap: &mut FightStaticSnapshot,
+    spec: &ConfiguredEffectSpec,
+    source: CombatSide,
+    target: CombatSide,
+    p_stats: &LiveCombatantStats,
+    e_stats: &LiveCombatantStats,
+    enemy_hp: &mut i64,
+    player_ward: i64,
+    enemy_ward: i64,
+    player_armour_broken: bool,
+    enemy_armour_broken: bool,
+    player_last_dmg_dealt: i64,
+    enemy_last_dmg_dealt: i64,
+    player_is_attacking: bool,
+    enemy_is_attacking: bool,
+    player_is_dying: &mut bool,
+    enemy_is_dying: &mut bool,
+    lethal_oneshot_death: &mut bool,
+    food_exhaustion_death: &mut bool,
+    player_turn: &mut TurnActionState,
+    player_turn_timer: &mut CombatTickTimer,
+    enemy_turn: &mut TurnActionState,
+    enemy_turn_timer: &mut CombatTickTimer,
+    sample: &mut EncounterSample,
+    snapshot_dirty: &mut bool,
+    rng: &mut Xoshiro256PlusPlus,
+    depth: u8,
 ) {
     let side_eff = apply_single_effect(
         catalog,
@@ -9000,8 +9229,6 @@ fn apply_single_effect_with_interrupt(
         enemy_ward,
         player_last_dmg_dealt,
         enemy_last_dmg_dealt,
-        player_turn_exec,
-        enemy_turn_exec,
         player_is_attacking,
         enemy_is_attacking,
         player_turn,
@@ -9014,7 +9241,9 @@ fn apply_single_effect_with_interrupt(
     if let Some(unbuf_side) = side_eff.unbuffer_side {
         unbuffer_after_attack_turn(session, snap, unbuf_side, snapshot_dirty);
     }
-    if let Some(ended_side) = side_eff.fire_turn_ended_side {
+    if let Some(ended_side) = side_eff.fire_turn_ended_side
+        && depth < MAX_EFFECT_EVENT_RECURSION_DEPTH
+    {
         let p_roll = FormulaRollInput {
             min_hit: p_stats.min_hit,
             max_hit: p_stats.max_hit,
@@ -9032,7 +9261,7 @@ fn apply_single_effect_with_interrupt(
         let turn_events = session
             .player_effects
             .on_turn_ended(ended_side, p_roll, e_roll, rng);
-        process_effect_events(
+        process_effect_events_with_depth(
             catalog,
             session,
             snap,
@@ -9057,6 +9286,7 @@ fn apply_single_effect_with_interrupt(
             sample,
             snapshot_dirty,
             rng,
+            depth.saturating_add(1),
         );
         if ended_side == CombatSide::Player {
             *snapshot_dirty |= consume_triggers_for_event(
@@ -9077,28 +9307,38 @@ fn apply_single_effect_with_interrupt(
 fn fire_effect_triggers(
     catalog: &GameCatalog,
     session: &mut CombatSessionState,
-    snap: &FightStaticSnapshot,
+    snap: &mut FightStaticSnapshot,
     owner: CombatSide,
     kind: CombatEffectTriggerKind,
     p_stats: &LiveCombatantStats,
     e_stats: &LiveCombatantStats,
-    enemy_hp: i64,
+    enemy_hp: &mut i64,
     player_ward: i64,
     enemy_ward: i64,
+    player_armour_broken: bool,
+    enemy_armour_broken: bool,
     player_last_dmg_dealt: i64,
     enemy_last_dmg_dealt: i64,
-    player_turn_exec: bool,
-    enemy_turn_exec: bool,
     player_is_attacking: bool,
     enemy_is_attacking: bool,
+    player_is_dying: &mut bool,
+    enemy_is_dying: &mut bool,
+    lethal_oneshot_death: &mut bool,
+    food_exhaustion_death: &mut bool,
     player_turn: &mut TurnActionState,
     player_turn_timer: &mut CombatTickTimer,
     enemy_turn: &mut TurnActionState,
     enemy_turn_timer: &mut CombatTickTimer,
     sample: &mut EncounterSample,
+    snapshot_dirty: &mut bool,
     rng: &mut Xoshiro256PlusPlus,
+    depth: u8,
 ) {
-    for b in &snap.combat_effect_triggers {
+    if snap.shared.combat_effect_triggers.is_empty() {
+        return;
+    }
+    let shared = Arc::clone(&snap.shared);
+    for b in &shared.combat_effect_triggers {
         if b.owner != owner {
             continue;
         }
@@ -9120,7 +9360,7 @@ fn fire_effect_triggers(
             RelativeTarget::SelfChar => owner,
             RelativeTarget::TargetChar => owner.opposite(),
         };
-        let _ = apply_single_effect(
+        apply_single_effect_with_interrupt_depth(
             catalog,
             session,
             snap,
@@ -9132,18 +9372,24 @@ fn fire_effect_triggers(
             enemy_hp,
             player_ward,
             enemy_ward,
+            player_armour_broken,
+            enemy_armour_broken,
             player_last_dmg_dealt,
             enemy_last_dmg_dealt,
-            player_turn_exec,
-            enemy_turn_exec,
             player_is_attacking,
             enemy_is_attacking,
+            player_is_dying,
+            enemy_is_dying,
+            lethal_oneshot_death,
+            food_exhaustion_death,
             player_turn,
             player_turn_timer,
             enemy_turn,
             enemy_turn_timer,
             sample,
+            snapshot_dirty,
             rng,
+            depth,
         );
     }
 }
@@ -9180,8 +9426,6 @@ fn fire_attack_and_defend_triggers(
     snapshot_dirty: &mut bool,
     rng: &mut Xoshiro256PlusPlus,
 ) {
-    let p_exec = player_turn.is_executing();
-    let e_exec = enemy_turn.is_executing();
     let p_atk = attacker == CombatSide::Player;
     let e_atk = attacker == CombatSide::Enemy;
     if snap.shared.combat_effect_triggers.is_empty() {
@@ -9227,8 +9471,6 @@ fn fire_attack_and_defend_triggers(
             enemy_armour_broken,
             player_last_dmg_dealt,
             enemy_last_dmg_dealt,
-            p_exec,
-            e_exec,
             p_atk,
             e_atk,
             player_is_dying,

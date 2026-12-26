@@ -200,6 +200,7 @@ export function PlannerView({
     stale: boolean;
     profile: PlayerProfile;
     catalog: CatalogIndexDto;
+    pinnedRecord?: PinnedGuideRecord | null;
   } | null>(null);
   const [state, setState] = useState("");
   const [error, setError] = useState("");
@@ -452,9 +453,15 @@ export function PlannerView({
       const deepKey = buildPlannerCacheKey(deepReq, catalog);
       const cached = lookupPlanner(deepKey, profile);
       if (cached && !cached.stale && cached.report.guide && !cached.report.guide.is_preview) {
-        setResult({ report: cached.report, stale: false, profile, catalog });
         const pinned = savePinnedGuide(profile.id, submitted, cached.report, profile);
         if (pinned) setPinnedGuide(pinned);
+        setResult({
+          report: cached.report,
+          stale: false,
+          profile,
+          catalog,
+          pinnedRecord: pinned ?? null,
+        });
         setState("");
         setProgressEvent(null);
         return;
@@ -478,7 +485,13 @@ export function PlannerView({
           });
           unlistenPreview = await onPlannerPreview((payload) => {
             if (live && payload.request_id === requestId) {
-              setResult({ report: payload.report, stale: false, profile, catalog });
+              setResult({
+                report: payload.report,
+                stale: false,
+                profile,
+                catalog,
+                pinnedRecord: null,
+              });
             }
           });
           if (!live) return;
@@ -490,7 +503,13 @@ export function PlannerView({
           storePlanner(deepKey, profile, report);
           const pinned = savePinnedGuide(profile.id, submitted, report, profile);
           if (pinned) setPinnedGuide(pinned);
-          setResult({ report, stale: false, profile, catalog });
+          setResult({
+            report,
+            stale: false,
+            profile,
+            catalog,
+            pinnedRecord: pinned ?? null,
+          });
         } catch (err) {
           if (live) setError(String(err));
         } finally {
@@ -1501,7 +1520,9 @@ export function PlannerView({
               profile={profile}
               report={view.report}
               guide={view.report.guide}
-              pinnedRecord={pinnedGuide}
+              pinnedRecord={
+                view.report.guide.is_preview ? null : (view.pinnedRecord ?? null)
+              }
               isRefining={Boolean(state)}
               onReanchor={() => start({ ...guideSettings, goal: { Guide: guideGoal } })}
             />

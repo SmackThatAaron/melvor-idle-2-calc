@@ -186,7 +186,7 @@ export function NextRankTime({ catalog, profile, skillId }: {
 }
 
 /** Reuse either pass. Only an explicit request starts a quick foreground replay. */
-function ScheduledMasteryTime({ request, catalog }: {
+export function ScheduledMasteryTime({ request, catalog }: {
   request: MasteryRushRequest;
   catalog: CatalogIndexDto;
 }) {
@@ -197,7 +197,14 @@ function ScheduledMasteryTime({ request, catalog }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const running = useRef(false);
+  const foregroundReleaseRef = useRef<(() => void) | null>(null);
+  const releaseForegroundSlot = () => {
+    const release = foregroundReleaseRef.current;
+    foregroundReleaseRef.current = null;
+    release?.();
+  };
   useEffect(() => () => {
+    releaseForegroundSlot();
     if (running.current) {
       running.current = false;
       void cancelSim("planner").catch(() => {});
@@ -210,16 +217,17 @@ function ScheduledMasteryTime({ request, catalog }: {
     running.current = true;
     setBusy(true);
     setError("");
-    const release = acquireForegroundSim();
+    foregroundReleaseRef.current = acquireForegroundSim();
     try {
       const report = await planRoute({ ...settings, profile, deep });
       if (!running.current) return;
       storePlanner(key, profile, report);
       rememberRoute(profile.id, settings);
     } catch (err) {
-      if (running.current) setError(String(err));
+      const msg = String(err);
+      if (running.current && !/cancel/i.test(msg)) setError(msg);
     } finally {
-      release();
+      releaseForegroundSlot();
       if (running.current) {
         running.current = false;
         setBusy(false);

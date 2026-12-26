@@ -4060,3 +4060,1313 @@ fn c2_schedule_combat_cancellation_returns_cancelled() {
         "cancellation took too long: {elapsed:?}"
     );
 }
+
+#[test]
+fn c3_hunting_access_consumable_depletion_after_successful_trap() {
+    let mut catalog = GameCatalog::default();
+    catalog
+        .items
+        .insert("test:Pelt".into(), make_item("test:Pelt"));
+    catalog.items.insert(
+        "test:Trap".into(),
+        Item {
+            id: "test:Trap".into(),
+            display_name: "Test Trap".into(),
+            capabilities: ItemCapabilities {
+                hunting_trap: Some(HuntingTrapCapability {
+                    trap_type: "snare".into(),
+                    trap_bonuses: Vec::new(),
+                    fail_bonuses: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:Trap")
+        },
+    );
+    catalog.items.insert(
+        "test:Pass".into(),
+        Item {
+            id: "test:Pass".into(),
+            display_name: "Single-Use Hunting Pass".into(),
+            capabilities: ItemCapabilities {
+                toolbelt: Some(ToolbeltCapability {
+                    fits_in_slot: "MelvorBase:HuntingUtility1".into(),
+                    requirements: Vec::new(),
+                    bonuses: None,
+                    can_equip_quantity: false,
+                    consumes_on: vec![TypedData {
+                        kind: "MelvorBase:GlobalActionPerformed".into(),
+                        data: json!({
+                            "Component": { "Entity": "MelvorBase:EventBus", "Component": "Bus" },
+                            "IsSubAction": false
+                        }),
+                    }],
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:Pass")
+        },
+    );
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:HuntingUtility1".into(),
+        ToolbeltSlot {
+            id: "MelvorBase:HuntingUtility1".into(),
+            display_name: "Hunting Utility 1".into(),
+            skill_id: Some("MelvorBase:Hunting".into()),
+            fits_type: "MelvorBase:HuntingUtility".into(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    catalog.hunting_animals.insert(
+        "test:Fox".into(),
+        HuntingAnimal {
+            id: "test:Fox".into(),
+            display_name: "Test Fox".into(),
+            icon: String::new(),
+            location: "test:Forest".into(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: Vec::new(),
+            trap_type: Some("snare".into()),
+            base_experience: 10.0,
+            log_to_journal: false,
+            base_journal_tracking_experience: 0.0,
+            base_journal_trapping_experience: 0.0,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 100.0,
+            base_max_track_interval: 100.0,
+            base_min_trap_interval: 100.0,
+            base_max_trap_interval: 100.0,
+            base_track_success_chance: 1.0,
+            base_trap_success_chance: 1.0,
+            products: vec![ChanceItemQty {
+                item_id: "test:Pelt".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            surveying_products: Vec::new(),
+            rare_species: Vec::new(),
+            base_rare_species_chance: 0.0,
+            enable_trapless: false,
+            trapless_bonuses: Vec::new(),
+            trapless_requirements: Vec::new(),
+            requirements: vec![mi2_data::requirements::Requirement {
+                is_or: false,
+                kind: mi2_data::requirements::RequirementKind::ToolbeltItemEquipped {
+                    skill_id: "MelvorBase:Hunting".into(),
+                    item_id: "test:Pass".into(),
+                    quantity: 1,
+                },
+            }],
+            display_requirements: Vec::new(),
+        },
+    );
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Hunting", 10, 0.0);
+    profile.owned_pool.set_consumable_quantity("test:Pass", 1);
+    profile.owned_pool.set_consumable_quantity("test:Trap", 50);
+    let mut lo = SkillLoadout::default();
+    lo.toolbelt
+        .insert("MelvorBase:HuntingUtility1".into(), "test:Pass".into());
+    lo.extra_consumables.insert(
+        "MelvorBase:HuntingUtility1".into(),
+        ConsumableSlotConfig {
+            item_id: "test:Pass".into(),
+            depletion_mode: DepletionMode::Deplete,
+            enabled: true,
+            quantity_override: None,
+        },
+    );
+    lo.trap = Some(ConsumableSlotConfig {
+        item_id: "test:Trap".into(),
+        depletion_mode: DepletionMode::Deplete,
+        enabled: true,
+        quantity_override: None,
+    });
+    let cfg = SkillSimConfig {
+        stop_condition: StopCondition::Actions(10),
+        max_duration_hours: 1.0,
+        ..SkillSimConfig::default()
+    };
+    let rep = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &lo,
+        &SkillActionTarget::Hunting {
+            animal_id: "test:Fox".into(),
+        },
+        &cfg,
+        &mut Xoshiro256PlusPlus::seed_from_u64(301),
+    );
+    assert_eq!(rep.actions_completed, 1);
+    assert_eq!(
+        rep.stop_reason,
+        mi2_sim::skills::StopReason::RequiredConsumableDepleted
+    );
+}
+
+#[test]
+fn c3_slayer_target_coins_u64_max_no_i64_wrap() {
+    let mut catalog = GameCatalog::default();
+    catalog.attacks.insert(
+        "test:Hit".into(),
+        Attack {
+            id: "test:Hit".into(),
+            display_name: "Hit".into(),
+            damage_type: Some("MelvorBase:Normal".into()),
+            is_avoidable: true,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 0.0,
+                "Damage": [{"Character": "Attacker", "Formula": {"Type": "MelvorBase:StaticDamage", "Data": {"Damage": 100.0}}}]
+            })],
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    catalog.enemies.insert(
+        "test:Weak".into(),
+        Enemy {
+            id: "test:Weak".into(),
+            display_name: "Weak".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 1)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 5000.0)]),
+                ..CombatStatsBlock::default()
+            },
+            damage_type: None,
+            element: None,
+            stances: vec![mi2_data::EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".into(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:Hit".into(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    catalog.combat_areas.insert(
+        "test:Area".into(),
+        CombatArea {
+            id: "test:Area".into(),
+            display_name: "Area".into(),
+            icon: String::new(),
+            category: "MelvorBase:Standard".into(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec!["test:Weak".into()],
+            passives: Vec::new(),
+            effect: None,
+            rewards: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.slayer_masters.insert(
+        "test:Master".into(),
+        SlayerMaster {
+            id: "test:Master".into(),
+            display_name: "Master".into(),
+            icon: String::new(),
+            areas: vec!["test:Area".into()],
+            unlock_requirements: Vec::new(),
+            base_task_length: 3,
+            reroll_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".into(),
+                quantity: 0,
+            },
+            block_slots: Vec::new(),
+            block_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".into(),
+                quantity: 0,
+            },
+            reward_currency: "MelvorBase:SlayerCoins".into(),
+        },
+    );
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Hitpoints", 50, 0.0);
+    profile.set_skill_progress("MelvorBase:Attack", 50, 0.0);
+    profile.set_skill_progress("MelvorBase:Strength", 50, 0.0);
+    profile.set_skill_progress("MelvorBase:Slayer", 50, 0.0);
+    let cfg = CombatSimConfig {
+        max_duration_hours: 0.05,
+        ..CombatSimConfig::default()
+    };
+    let rep = simulate_slayer_master_trial_with_config(
+        &catalog,
+        &profile,
+        "test:Master",
+        SlayerStopCondition::TargetSlayerCoins(u64::MAX),
+        None,
+        &cfg,
+        &mut Xoshiro256PlusPlus::seed_from_u64(302),
+    );
+    assert_ne!(
+        rep.stop_reason,
+        CombatStopReason::TargetCoinsReached,
+        "u64::MAX TargetSlayerCoins must not wrap to -1 i64 and stop immediately"
+    );
+    assert!(rep.total_kills > 0, "expected kills before duration cap");
+}
+
+#[test]
+fn c3_multi_stance_enemy_analytical_safety_detects_second_stance() {
+    let mut catalog = GameCatalog::default();
+    catalog.attacks.insert(
+        "test:Swing".into(),
+        Attack {
+            id: "test:Swing".into(),
+            display_name: "Swing".into(),
+            damage_type: Some("MelvorBase:Normal".into()),
+            is_avoidable: false,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{"Character": "Attacker", "Formula": {"Type": "MelvorBase:Fixed", "Data": {"Damage": 50}}}]
+            })],
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    catalog.enemies.insert(
+        "test:Dual".into(),
+        Enemy {
+            id: "test:Dual".into(),
+            display_name: "Dual Stance".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 10)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([
+                    ("MelvorBase:AttackInterval".into(), 2000.0),
+                    ("MelvorBase:MaxHit".into(), 50.0),
+                ]),
+                ..CombatStatsBlock::default()
+            },
+            damage_type: None,
+            element: None,
+            stances: vec![
+                mi2_data::EnemyStanceWeight {
+                    stance_id: "test:SafeStance".into(),
+                    weight: 0.9,
+                },
+                mi2_data::EnemyStanceWeight {
+                    stance_id: "test:LethalStance".into(),
+                    weight: 0.1,
+                },
+            ],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:Swing".into(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    catalog.attack_stances.insert(
+        "test:SafeStance".into(),
+        mi2_data::AttackStance {
+            id: "test:SafeStance".into(),
+            display_name: "Safe".into(),
+            icon: String::new(),
+            combat_style: "MelvorBase:Melee".into(),
+            evasion_stat: String::new(),
+            accuracy_stat: String::new(),
+            experience_gain: Vec::new(),
+            bonuses: None,
+        },
+    );
+    catalog.attack_stances.insert(
+        "test:LethalStance".into(),
+        mi2_data::AttackStance {
+            id: "test:LethalStance".into(),
+            display_name: "Lethal".into(),
+            icon: String::new(),
+            combat_style: "MelvorBase:Magic".into(),
+            evasion_stat: String::new(),
+            accuracy_stat: String::new(),
+            experience_gain: Vec::new(),
+            bonuses: Some(ModifierBundle {
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:Character".into(),
+                        name: "PercentDamageDealt".into(),
+                    },
+                    value: 2.0,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                ..Default::default()
+            }),
+        },
+    );
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Hitpoints", 10, 0.0); // 100 HP
+    let loadout = SkillLoadout::default();
+    let sum = mi2_sim::combat::build_encounter_summary(
+        &catalog,
+        &profile,
+        &loadout,
+        "test:Dual",
+        None,
+        false,
+    )
+    .expect("summary");
+    assert_eq!(
+        sum.enemy_snapshot.attack_stance, "test:LethalStance",
+        "build_encounter_summary must choose worst-case stance (test:LethalStance), got {} (hit={})",
+        sum.enemy_snapshot.attack_stance, sum.enemy_worst_case_hit
+    );
+    assert!(sum.enemy_worst_case_hit >= 100);
+    assert!(
+        sum.lethal_oneshot_warning,
+        "multi-stance enemy hitting >= max_hp on stance 1 must flag lethal_oneshot_warning"
+    );
+
+    // Control: single-stance enemy with only SafeStance must NOT flag lethal_oneshot_warning
+    let mut safe_enemy = catalog.enemies.get("test:Dual").unwrap().clone();
+    safe_enemy.id = "test:SafeOnly".into();
+    safe_enemy.stances = vec![mi2_data::EnemyStanceWeight {
+        stance_id: "test:SafeStance".into(),
+        weight: 1.0,
+    }];
+    catalog.enemies.insert("test:SafeOnly".into(), safe_enemy);
+    let safe_sum = mi2_sim::combat::build_encounter_summary(
+        &catalog,
+        &profile,
+        &loadout,
+        "test:SafeOnly",
+        None,
+        false,
+    )
+    .expect("safe summary");
+    assert!(
+        !safe_sum.lethal_oneshot_warning,
+        "single-stance control with SafeStance only must not flag lethal_oneshot_warning (hit={}, safe={})",
+        safe_sum.enemy_worst_case_hit, safe_sum.auto_eat_safe_max_hit
+    );
+
+    // Verify runner.run_combat_lab (which uses runner::build_snapshot_and_summary_with_cfg) also detects it
+    let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+    let lab = runner
+        .run_combat_lab(
+            &mi2_sim::runner::CombatLabRequest {
+                profile,
+                target: CombatTarget::Enemy("test:Dual".into()),
+                loadout_override: Some(loadout),
+                duration_hours: 0.05,
+                trials: 5,
+                seed: 304,
+                ..Default::default()
+            },
+            &SimJobToken::new(),
+        )
+        .expect("run_combat_lab");
+    assert!(
+        lab.lethal_oneshot_warning,
+        "run_combat_lab must flag lethal_oneshot_warning for lethal second stance"
+    );
+}
+
+#[test]
+fn c3_food_eaten_stun_interrupt_syncs_turn_and_unbuffers() {
+    let mut catalog = GameCatalog::default();
+    catalog
+        .stun_effects
+        .insert("test:Stun1".into(), make_effect_def("test:Stun1", false));
+    if let Some(def) = catalog.stun_effects.get_mut("test:Stun1") {
+        def.default_turns = Some(1);
+    }
+    catalog.items.insert(
+        "test:Food".into(),
+        Item {
+            id: "test:Food".into(),
+            display_name: "Food".into(),
+            capabilities: ItemCapabilities {
+                food: Some(mi2_data::FoodCapability {
+                    base_healing: 200,
+                    bonuses: None,
+                    bonuses_component: None,
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:Food")
+        },
+    );
+    catalog.items.insert(
+        "test:StunRing".into(),
+        Item {
+            id: "test:StunRing".into(),
+            display_name: "Stun Ring".into(),
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "MelvorBase:Ring".into(),
+                    occupies_slots: vec!["MelvorBase:Ring".into()],
+                    requirements: Vec::new(),
+                    stats: CombatStatsBlock::default(),
+                    bonuses: Some(ModifierBundle {
+                        combat_effect: vec![json!({
+                            "Character": {"Component": "Player"},
+                            "Chance": 1.0,
+                            "Modifier": {
+                                "Effect": {"Type": "MelvorBase:Stun", "Data": {"Effect": "test:Stun1", "Configuration": {"Turns": 1}}},
+                                "AppliesTo": "Target",
+                                "Trigger": {"Type": "MelvorBase:FoodEaten", "Data": {"IsAutoEat": true}}
+                            }
+                        })],
+                        ..Default::default()
+                    }),
+                    can_equip_quantity: false,
+                    attacks: Vec::new(),
+                    ammo_type: None,
+                    consumes_on: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:StunRing")
+        },
+    );
+    catalog.attacks.insert(
+        "test:EHit".into(),
+        Attack {
+            id: "test:EHit".into(),
+            display_name: "EHit".into(),
+            damage_type: Some("MelvorBase:Normal".into()),
+            is_avoidable: false,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{"Character": "Attacker", "Formula": {"Type": "MelvorBase:Fixed", "Data": {"Damage": 180}}}]
+            })],
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    catalog.attacks.insert(
+        "test:PHit".into(),
+        Attack {
+            id: "test:PHit".into(),
+            display_name: "PHit".into(),
+            damage_type: Some("MelvorBase:Normal".into()),
+            is_avoidable: false,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 0.0,
+                "Damage": [{"Character": "Attacker", "Formula": {"Type": "MelvorBase:StaticDamage", "Data": {"Damage": 1.0}}}]
+            })],
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    catalog.enemies.insert(
+        "test:Bruiser".into(),
+        Enemy {
+            id: "test:Bruiser".into(),
+            display_name: "Bruiser".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 500)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 1000.0)]),
+                ..CombatStatsBlock::default()
+            },
+            damage_type: None,
+            element: None,
+            stances: vec![mi2_data::EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".into(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:EHit".into(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    catalog.shop_purchases.insert(
+        "MelvorBase:AutoEatTier1".into(),
+        ShopPurchase {
+            id: "MelvorBase:AutoEatTier1".into(),
+            display_name: "Auto Eat".into(),
+            icon: String::new(),
+            description: None,
+            subcategory: String::new(),
+            costs: CostBundle::default(),
+            provides: ShopProvides {
+                items: Vec::new(),
+                currencies: Vec::new(),
+                bonuses: Some(ModifierBundle {
+                    component: vec![
+                        ComponentModifier {
+                            stat: StatKey {
+                                stats_type: "MelvorBase:AutoEat".into(),
+                                name: "Threshold".into(),
+                            },
+                            value: 0.4,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        },
+                        ComponentModifier {
+                            stat: StatKey {
+                                stats_type: "MelvorBase:AutoEat".into(),
+                                name: "Efficiency".into(),
+                            },
+                            value: 1.0,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        },
+                        ComponentModifier {
+                            stat: StatKey {
+                                stats_type: "MelvorBase:AutoEat".into(),
+                                name: "Limit".into(),
+                            },
+                            value: 1.0,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        },
+                    ],
+                    ..Default::default()
+                }),
+            },
+            allow_bulk_purchase: false,
+            default_buy_limit: 1,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Hitpoints", 20, 0.0); // 200 HP
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEatTier1".into(), 1);
+    let mut loadout = SkillLoadout::default();
+    loadout
+        .equipment
+        .insert("MelvorBase:Ring".into(), "test:StunRing".into());
+    loadout.food = Some(ConsumableSlotConfig {
+        item_id: "test:Food".into(),
+        depletion_mode: DepletionMode::Infinite,
+        enabled: true,
+        quantity_override: None,
+    });
+    let cfg = CombatSimConfig {
+        max_duration_hours: 10.0 / 3600.0,
+        ..CombatSimConfig::default()
+    };
+    let rep = simulate_combat_trial_with_config(
+        &catalog,
+        &profile,
+        &loadout,
+        &CombatTarget::Enemy("test:Bruiser".into()),
+        CombatStopCondition::DurationHours(10.0 / 3600.0),
+        None,
+        &cfg,
+        &mut Xoshiro256PlusPlus::seed_from_u64(305),
+    );
+    assert!(
+        rep.food_consumed >= 4,
+        "1-turn stun applied by FoodEaten must end after 1 skipped turn (>=4 hits in 10s), got food_consumed={}",
+        rep.food_consumed
+    );
+}
+
+#[test]
+fn c3_upgrade_roi_large_u64_bank_quantity_affordable() {
+    let mut catalog = GameCatalog::default();
+    catalog
+        .items
+        .insert("test:Log".into(), make_item("test:Log"));
+    catalog
+        .items
+        .insert("test:Token".into(), make_item("test:Token"));
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:WoodcuttingAxe".into(),
+        ToolbeltSlot {
+            id: "MelvorBase:WoodcuttingAxe".into(),
+            display_name: "Woodcutting Axe".into(),
+            skill_id: Some("MelvorBase:Woodcutting".into()),
+            fits_type: "MelvorBase:WoodcuttingAxe".into(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    catalog.items.insert(
+        "test:Axe".into(),
+        Item {
+            id: "test:Axe".into(),
+            display_name: "Test Axe".into(),
+            capabilities: ItemCapabilities {
+                toolbelt: Some(ToolbeltCapability {
+                    fits_in_slot: "MelvorBase:WoodcuttingAxe".into(),
+                    requirements: Vec::new(),
+                    bonuses: Some(ModifierBundle {
+                        component: vec![ComponentModifier {
+                            stat: StatKey {
+                                stats_type: "MelvorBase:WoodcuttingAction".into(),
+                                name: "PercentXPGained".into(),
+                            },
+                            value: 0.2,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        }],
+                        ..Default::default()
+                    }),
+                    can_equip_quantity: false,
+                    consumes_on: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:Axe")
+        },
+    );
+    catalog.woodcutting_recipes.insert(
+        "test:Chop".into(),
+        mi2_data::WoodcuttingRecipe {
+            id: "test:Chop".into(),
+            display_name: "Chop".into(),
+            icon: String::new(),
+            category: Some("MelvorBase:Trees".into()),
+            subcategory: None,
+            product: ItemQty {
+                item_id: "test:Log".into(),
+                quantity: 1,
+            },
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            base_max_health: 1,
+            random_products_per_hit: Vec::new(),
+            random_products_per_cut: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.shop_purchases.insert(
+        "test:BuyAxe".into(),
+        ShopPurchase {
+            id: "test:BuyAxe".into(),
+            display_name: "Buy Test Axe".into(),
+            icon: String::new(),
+            description: None,
+            subcategory: String::new(),
+            costs: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "test:Token".into(),
+                    quantity: 1,
+                }],
+                ..Default::default()
+            },
+            provides: ShopProvides {
+                items: vec![ItemQty {
+                    item_id: "test:Axe".into(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+                bonuses: Some(ModifierBundle {
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:Experience".into(),
+                            name: "PercentXPGained".into(),
+                        },
+                        value: 0.2,
+                        local_context: None,
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                }),
+            },
+            allow_bulk_purchase: false,
+            default_buy_limit: 1,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Woodcutting", 10, 0.0);
+    profile.owned_pool.set_bank_quantity("test:Token", u64::MAX);
+    let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+    let req = mi2_sim::runner::UpgradeRoiRequest {
+        profile,
+        target: ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
+            recipe_id: "test:Chop".into(),
+        }),
+        objective: ObjectiveMetric::EffectiveTargetXpPerHr,
+        use_bank_stock: true,
+        include_unaffordable: true,
+        max_results: 12,
+        seed: 306,
+    };
+    let rep = runner
+        .evaluate_upgrade_roi(&req, &SimJobToken::new())
+        .expect("upgrade roi");
+    let entry = rep
+        .entries
+        .iter()
+        .find(|e| e.upgrade_id.contains("test:BuyAxe"))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing test:BuyAxe in {:?}",
+                rep.entries
+                    .iter()
+                    .map(|e| &e.upgrade_id)
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert!(
+        entry.affordable_now,
+        "bank_quantity = u64::MAX must be affordable for qty=1 (no i64 wrap)"
+    );
+}
+
+#[test]
+fn c3_screen_combat_candidate_slayer_uses_sanitized_loadout() {
+    let mut catalog = GameCatalog::default();
+    catalog.items.insert(
+        "test:AreaLantern".into(),
+        Item {
+            id: "test:AreaLantern".into(),
+            display_name: "Area Lantern".into(),
+            capabilities: ItemCapabilities {
+                toolbelt: Some(ToolbeltCapability {
+                    fits_in_slot: "MelvorBase:CombatUtility1".into(),
+                    requirements: Vec::new(),
+                    bonuses: None,
+                    can_equip_quantity: false,
+                    consumes_on: vec![TypedData {
+                        kind: "MelvorBase:CharacterAttacked".into(),
+                        data: json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Player" }
+                        }),
+                    }],
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:AreaLantern")
+        },
+    );
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:CombatUtility1".into(),
+        ToolbeltSlot {
+            id: "MelvorBase:CombatUtility1".into(),
+            display_name: "Combat Utility 1".into(),
+            skill_id: Some("MelvorBase:Combat".into()),
+            fits_type: "MelvorBase:CombatUtility".into(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    catalog.attacks.insert(
+        "test:Hit".into(),
+        Attack {
+            id: "test:Hit".into(),
+            display_name: "Hit".into(),
+            damage_type: Some("MelvorBase:Normal".into()),
+            is_avoidable: true,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{"Character": "Attacker", "Formula": {"Type": "MelvorBase:Fixed", "Data": {"Damage": 50}}}]
+            })],
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    catalog.enemies.insert(
+        "test:Goblin".into(),
+        Enemy {
+            id: "test:Goblin".into(),
+            display_name: "Goblin".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 2)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 3000.0)]),
+                ..CombatStatsBlock::default()
+            },
+            damage_type: None,
+            element: None,
+            stances: vec![mi2_data::EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".into(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:Hit".into(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    let mut lantern_mob = catalog.enemies.get("test:Goblin").unwrap().clone();
+    lantern_mob.id = "test:LanternMob".into();
+    catalog
+        .enemies
+        .insert("test:LanternMob".into(), lantern_mob);
+    catalog.combat_areas.insert(
+        "test:LanternArea".into(),
+        CombatArea {
+            id: "test:LanternArea".into(),
+            display_name: "Lantern Area".into(),
+            icon: String::new(),
+            category: "MelvorBase:Standard".into(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec!["test:LanternMob".into()],
+            passives: Vec::new(),
+            effect: None,
+            rewards: None,
+            unlock_requirements: vec![mi2_data::requirements::Requirement {
+                is_or: false,
+                kind: mi2_data::requirements::RequirementKind::ToolbeltItemEquipped {
+                    skill_id: "MelvorBase:Combat".into(),
+                    item_id: "test:AreaLantern".into(),
+                    quantity: 1,
+                },
+            }],
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.combat_areas.insert(
+        "test:SlayerArea".into(),
+        CombatArea {
+            id: "test:SlayerArea".into(),
+            display_name: "Slayer Area".into(),
+            icon: String::new(),
+            category: "MelvorBase:Standard".into(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec!["test:Goblin".into()],
+            passives: Vec::new(),
+            effect: None,
+            rewards: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.slayer_masters.insert(
+        "test:Master".into(),
+        SlayerMaster {
+            id: "test:Master".into(),
+            display_name: "Test Master".into(),
+            icon: String::new(),
+            areas: vec!["test:SlayerArea".into()],
+            unlock_requirements: Vec::new(),
+            base_task_length: 3,
+            reroll_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".into(),
+                quantity: 0,
+            },
+            block_slots: Vec::new(),
+            block_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".into(),
+                quantity: 0,
+            },
+            reward_currency: "MelvorBase:SlayerCoins".into(),
+        },
+    );
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Hitpoints", 50, 0.0);
+    profile.set_skill_progress("MelvorBase:Attack", 50, 0.0);
+    profile.set_skill_progress("MelvorBase:Strength", 50, 0.0);
+    profile.set_skill_progress("MelvorBase:Slayer", 50, 0.0);
+    profile
+        .owned_pool
+        .set_consumable_quantity("test:AreaLantern", 50);
+    let mut combat_lo = SkillLoadout::default();
+    combat_lo.toolbelt.insert(
+        "MelvorBase:CombatUtility1".into(),
+        "test:AreaLantern".into(),
+    );
+    combat_lo.extra_consumables.insert(
+        "MelvorBase:CombatUtility1".into(),
+        ConsumableSlotConfig {
+            item_id: "test:AreaLantern".into(),
+            depletion_mode: DepletionMode::Deplete,
+            enabled: true,
+            quantity_override: None,
+        },
+    );
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), combat_lo);
+
+    let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+    let rows = runner
+        .rank_skill_methods_with_progress(
+            &profile,
+            Some("MelvorBase:Slayer"),
+            ObjectiveMetric::EffectiveTargetXpPerHr,
+            RankingSimOptions {
+                use_bank_stock: false,
+                ..RankingSimOptions::default()
+            },
+            false,
+            &SimJobToken::new(),
+            |_| {},
+            |_, _, _| {},
+        )
+        .expect("rank slayer methods");
+    let master_row = rows
+        .iter()
+        .find(|r| r.target_id == "test:Master")
+        .unwrap_or_else(|| {
+            panic!(
+                "missing test:Master in {:?}",
+                rows.iter().map(|r| &r.target_id).collect::<Vec<_>>()
+            )
+        });
+    assert!(
+        master_row.blocked_reason.is_none(),
+        "sanitized SlayerMaster must not be blocked by stripped AreaLantern: {:?}",
+        master_row.blocked_reason
+    );
+    assert!(
+        master_row.effective_target_xp_per_hr > 0.0,
+        "expected positive Slayer XP/hr for test:Master, got {}",
+        master_row.effective_target_xp_per_hr
+    );
+}
+
+#[test]
+fn c3_enemy_on_death_stun_fatal_end_of_turn_dot_records_player_death() {
+    let mut catalog = GameCatalog::default();
+    let mut stun_def = make_effect_def("test:Stun1", false);
+    stun_def.default_turns = Some(1);
+    catalog.stun_effects.insert("test:Stun1".into(), stun_def);
+
+    let fatal_dot: CombatEffectDef = serde_json::from_value(json!({
+        "id": "test:FatalEndDot",
+        "display_name": "Fatal End Dot",
+        "icon": "",
+        "is_positive": false,
+        "default_turns": 5,
+        "damage_per_turn": {
+            "Character": "Source",
+            "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 500 } }
+        },
+        "modifiers": []
+    }))
+    .expect("fatal dot def");
+    catalog
+        .end_of_turn_damage_effects
+        .insert("test:FatalEndDot".into(), fatal_dot);
+
+    catalog.attacks.insert(
+        "test:DoubleHit".into(),
+        Attack {
+            id: "test:DoubleHit".into(),
+            display_name: "Double Hit".into(),
+            damage_type: Some("MelvorBase:Normal".into()),
+            is_avoidable: false,
+            hits: vec![json!({
+                "Count": 2,
+                "Interval": 2,
+                "Damage": [{"Character": "Attacker", "Formula": {"Type": "MelvorBase:Fixed", "Data": {"Damage": 100}}}]
+            })],
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    catalog.items.insert(
+        "test:DoubleStrikeWeapon".into(),
+        Item {
+            id: "test:DoubleStrikeWeapon".into(),
+            display_name: "Double Strike Weapon".into(),
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "MelvorBase:Weapon".into(),
+                    occupies_slots: vec!["MelvorBase:Weapon".into()],
+                    requirements: Vec::new(),
+                    stats: CombatStatsBlock {
+                        stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 1000.0)]),
+                        ..CombatStatsBlock::default()
+                    },
+                    bonuses: None,
+                    can_equip_quantity: false,
+                    attacks: vec![AttackChance {
+                        attack_id: "test:DoubleHit".into(),
+                        chance: 1.0,
+                    }],
+                    ammo_type: None,
+                    consumes_on: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:DoubleStrikeWeapon")
+        },
+    );
+    catalog.combat_passives.insert(
+        "test:DeathStunPassive".into(),
+        mi2_data::CombatPassive {
+            id: "test:DeathStunPassive".into(),
+            display_name: "Death Stun Passive".into(),
+            modifiers: ModifierBundle {
+                combat_effect: vec![
+                    json!({
+                        "Character": { "Entity": "MelvorBase:Combat", "Component": "Enemy" },
+                        "Chance": 1.0,
+                        "Modifier": {
+                            "Effect": { "Type": "MelvorBase:EndOfTurnDamage", "Data": { "Effect": "test:FatalEndDot" } },
+                            "AppliesTo": "Target",
+                            "Trigger": { "Type": "MelvorBase:AtStartOfFight", "Data": {} }
+                        }
+                    }),
+                    json!({
+                        "Character": { "Entity": "MelvorBase:Combat", "Component": "Enemy" },
+                        "Chance": 1.0,
+                        "Modifier": {
+                            "Effect": { "Type": "MelvorBase:Stun", "Data": { "Effect": "test:Stun1", "Configuration": { "Turns": 1 } } },
+                            "AppliesTo": "Target",
+                            "Trigger": { "Type": "MelvorBase:OnDeath", "Data": {} }
+                        }
+                    }),
+                ],
+                ..Default::default()
+            },
+        },
+    );
+    catalog.enemies.insert(
+        "test:DeathStunMob".into(),
+        Enemy {
+            id: "test:DeathStunMob".into(),
+            display_name: "Death Stun Mob".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 5)]), // 50 HP
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 60000.0)]),
+                ..CombatStatsBlock::default()
+            },
+            damage_type: None,
+            element: None,
+            stances: vec![mi2_data::EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".into(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:DoubleHit".into(),
+                chance: 1.0,
+            }],
+            passives: vec!["test:DeathStunPassive".into()],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Hitpoints", 10, 0.0); // 100 HP
+    let mut loadout = SkillLoadout::default();
+    loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:DoubleStrikeWeapon".into());
+
+    let cfg = CombatSimConfig {
+        stop_on_death: true,
+        ..CombatSimConfig::default()
+    };
+    let rep = simulate_combat_trial_with_config(
+        &catalog,
+        &profile,
+        &loadout,
+        &CombatTarget::Enemy("test:DeathStunMob".into()),
+        CombatStopCondition::Kills(1),
+        None,
+        &cfg,
+        &mut Xoshiro256PlusPlus::seed_from_u64(307),
+    );
+    assert_eq!(
+        rep.stop_reason,
+        CombatStopReason::PlayerDied,
+        "enemy OnDeath stun -> fatal EndOfTurnDamage must record PlayerDied (kills={}, deaths={}, dmg_taken={})",
+        rep.kills,
+        rep.deaths,
+        rep.total_damage_taken_by_player
+    );
+    assert_eq!(rep.deaths, 1);
+    assert_eq!(rep.kills, 0);
+}
+
+#[test]
+fn c3_enemy_on_death_stun_removal_effect_does_not_fire_prematurely() {
+    let mut catalog = GameCatalog::default();
+    let removal_dot: CombatEffectDef = serde_json::from_value(json!({
+        "id": "test:RemovalDot",
+        "display_name": "Removal Dot",
+        "icon": "",
+        "is_positive": false,
+        "proc_interval": 500.0,
+        "proc_count": 5,
+        "damage_per_proc": {
+            "Character": "Source",
+            "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 40 } }
+        },
+        "modifiers": []
+    }))
+    .expect("removal dot def");
+    catalog
+        .damage_over_time_effects
+        .insert("test:RemovalDot".into(), removal_dot);
+
+    let mut stun_def = make_effect_def("test:StunWithRemovalDot", false);
+    stun_def.default_turns = Some(1);
+    stun_def.removal_effect = Some(json!({
+        "Type": "MelvorBase:DamageOverTime",
+        "Data": { "Effect": "test:RemovalDot", "Configuration": { "StacksToAdd": 1 } }
+    }));
+    catalog
+        .stun_effects
+        .insert("test:StunWithRemovalDot".into(), stun_def);
+
+    catalog.attacks.insert(
+        "test:DoubleHit".into(),
+        Attack {
+            id: "test:DoubleHit".into(),
+            display_name: "Double Hit".into(),
+            damage_type: Some("MelvorBase:Normal".into()),
+            is_avoidable: false,
+            hits: vec![json!({
+                "Count": 2,
+                "Interval": 2,
+                "Damage": [{"Character": "Attacker", "Formula": {"Type": "MelvorBase:Fixed", "Data": {"Damage": 100}}}]
+            })],
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    catalog.items.insert(
+        "test:DoubleStrikeWeapon".into(),
+        Item {
+            id: "test:DoubleStrikeWeapon".into(),
+            display_name: "Double Strike Weapon".into(),
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "MelvorBase:Weapon".into(),
+                    occupies_slots: vec!["MelvorBase:Weapon".into()],
+                    requirements: Vec::new(),
+                    stats: CombatStatsBlock {
+                        stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 1000.0)]),
+                        ..CombatStatsBlock::default()
+                    },
+                    bonuses: None,
+                    can_equip_quantity: false,
+                    attacks: vec![AttackChance {
+                        attack_id: "test:DoubleHit".into(),
+                        chance: 1.0,
+                    }],
+                    ammo_type: None,
+                    consumes_on: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            ..make_item("test:DoubleStrikeWeapon")
+        },
+    );
+    catalog.combat_passives.insert(
+        "test:DeathRemovalStunPassive".into(),
+        mi2_data::CombatPassive {
+            id: "test:DeathRemovalStunPassive".into(),
+            display_name: "Death Removal Stun Passive".into(),
+            modifiers: ModifierBundle {
+                combat_effect: vec![json!({
+                    "Character": { "Entity": "MelvorBase:Combat", "Component": "Enemy" },
+                    "Chance": 1.0,
+                    "Modifier": {
+                        "Effect": { "Type": "MelvorBase:Stun", "Data": { "Effect": "test:StunWithRemovalDot", "Configuration": { "Turns": 1 } } },
+                        "AppliesTo": "Target",
+                        "Trigger": { "Type": "MelvorBase:OnDeath", "Data": {} }
+                    }
+                })],
+                ..Default::default()
+            },
+        },
+    );
+    catalog.enemies.insert(
+        "test:DeathRemovalStunMob".into(),
+        Enemy {
+            id: "test:DeathRemovalStunMob".into(),
+            display_name: "Death Removal Stun Mob".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 5)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 60000.0)]),
+                ..CombatStatsBlock::default()
+            },
+            damage_type: None,
+            element: None,
+            stances: vec![mi2_data::EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".into(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:DoubleHit".into(),
+                chance: 1.0,
+            }],
+            passives: vec!["test:DeathRemovalStunPassive".into()],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Hitpoints", 10, 0.0);
+    let mut loadout = SkillLoadout::default();
+    loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:DoubleStrikeWeapon".into());
+
+    let cfg = CombatSimConfig {
+        stop_on_death: true,
+        ..CombatSimConfig::default()
+    };
+    let rep = simulate_combat_trial_with_config(
+        &catalog,
+        &profile,
+        &loadout,
+        &CombatTarget::Enemy("test:DeathRemovalStunMob".into()),
+        CombatStopCondition::Kills(2),
+        None,
+        &cfg,
+        &mut Xoshiro256PlusPlus::seed_from_u64(308),
+    );
+    assert_eq!(
+        rep.stop_reason,
+        CombatStopReason::KillsReached,
+        "OnDeath 1-turn Stun applied mid-multi-hit must not prematurely expire and fire removal_effect (kills={}, deaths={}, dmg_taken={})",
+        rep.kills,
+        rep.deaths,
+        rep.total_damage_taken_by_player
+    );
+    assert_eq!(rep.kills, 2);
+    assert_eq!(rep.deaths, 0);
+    assert_eq!(rep.total_damage_taken_by_player, 0);
+}

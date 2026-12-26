@@ -540,6 +540,141 @@ export function buildThievingAdvisoriesCacheKey(
   return `th:${pf}:${reqSig}`;
 }
 
+function isPlainObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isValidChainTarget(target: unknown): boolean {
+  if (!isPlainObj(target)) return false;
+  if ("Item" in target) {
+    return isPlainObj(target.Item) && typeof target.Item.item_id === "string";
+  }
+  if ("Currency" in target) {
+    return (
+      isPlainObj(target.Currency) && typeof target.Currency.currency_id === "string"
+    );
+  }
+  if ("Combat" in target) {
+    const ct = target.Combat;
+    if (!isPlainObj(ct)) return false;
+    if ("Enemy" in ct) return typeof ct.Enemy === "string";
+    if ("EnemyInArea" in ct) {
+      return (
+        isPlainObj(ct.EnemyInArea) &&
+        typeof ct.EnemyInArea.enemy_id === "string" &&
+        typeof ct.EnemyInArea.area_id === "string"
+      );
+    }
+    if ("Dungeon" in ct) return typeof ct.Dungeon === "string";
+    if ("SlayerMaster" in ct) return typeof ct.SlayerMaster === "string";
+    return false;
+  }
+  if ("SkillAction" in target) {
+    const sa = target.SkillAction;
+    if (!isPlainObj(sa)) return false;
+    for (const k of [
+      "Woodcutting",
+      "Mining",
+      "Fishing",
+      "Cooking",
+      "Herblore",
+      "Firemaking",
+      "Thieving",
+    ] as const) {
+      if (k in sa) return isPlainObj(sa[k]) && typeof sa[k].recipe_id === "string";
+    }
+    if ("Artisan" in sa) {
+      return (
+        isPlainObj(sa.Artisan) &&
+        typeof sa.Artisan.skill_id === "string" &&
+        typeof sa.Artisan.recipe_id === "string"
+      );
+    }
+    if ("Hunting" in sa) {
+      return isPlainObj(sa.Hunting) && typeof sa.Hunting.animal_id === "string";
+    }
+    if ("Agility" in sa) {
+      return (
+        isPlainObj(sa.Agility) &&
+        typeof sa.Agility.course_id === "string" &&
+        typeof sa.Agility.path_id === "string"
+      );
+    }
+    if ("Astrology" in sa) {
+      return (
+        isPlainObj(sa.Astrology) &&
+        typeof sa.Astrology.constellation_id === "string"
+      );
+    }
+    return false;
+  }
+  if ("Passive" in target) {
+    const pa = target.Passive;
+    if (!isPlainObj(pa)) return false;
+    if ("Farming" in pa) {
+      return isPlainObj(pa.Farming) && typeof pa.Farming.recipe_id === "string";
+    }
+    if ("GrainMill" in pa) {
+      return isPlainObj(pa.GrainMill) && typeof pa.GrainMill.recipe_id === "string";
+    }
+    if ("Ranching" in pa) {
+      return isPlainObj(pa.Ranching) && typeof pa.Ranching.animal_id === "string";
+    }
+    return false;
+  }
+  return false;
+}
+
+function isValidBucketValue(bucket: CacheBucketName, value: unknown): boolean {
+  switch (bucket) {
+    case "rankings":
+      return (
+        Array.isArray(value) &&
+        value.every(
+          (r) =>
+            isPlainObj(r) &&
+            isValidChainTarget(r.target) &&
+            typeof r.skill_id === "string" &&
+            typeof r.target_id === "string" &&
+            typeof r.display_name === "string",
+        )
+      );
+    case "chain":
+      return isPlainObj(value) && isPlainObj(value.root) && isPlainObj(value.xp_by_skill);
+    case "roi":
+      return isPlainObj(value) && Array.isArray(value.entries);
+    case "mastery":
+      return (
+        isPlainObj(value) &&
+        Array.isArray(value.recommended_steps) &&
+        Array.isArray(value.all_tasks)
+      );
+    case "quests":
+      return isPlainObj(value) && Array.isArray(value.quests);
+    case "combat":
+      return (
+        isPlainObj(value) &&
+        isPlainObj(value.xp_per_hr) &&
+        typeof value.total_xp_per_hr === "number" &&
+        Number.isFinite(value.total_xp_per_hr) &&
+        typeof value.kills_per_hr === "number" &&
+        Number.isFinite(value.kills_per_hr)
+      );
+    case "afk":
+      return isPlainObj(value) && Array.isArray(value.blocks);
+    case "thieving":
+      return isPlainObj(value);
+    case "seeds":
+      return (
+        isPlainObj(value) &&
+        Array.isArray(value.steps) &&
+        Array.isArray(value.seed_summaries)
+      );
+    case "planner":
+      return isPlainObj(value) && isPlainObj(value.report) && isPlainObj(value.balances);
+  }
+}
+
 function hydrateEntriesIntoMap(
   bucket: CacheBucketName,
   raw: string | null,
@@ -559,7 +694,8 @@ function hydrateEntriesIntoMap(
         typeof item.key === "string" &&
         typeof item.profileId === "string" &&
         typeof item.savedAtMs === "number" &&
-        "value" in item
+        "value" in item &&
+        isValidBucketValue(bucket, item.value)
       ) {
         if (deletedDuringLoad.has(item.profileId)) {
           dirtyDuringLoad.add(bucket);

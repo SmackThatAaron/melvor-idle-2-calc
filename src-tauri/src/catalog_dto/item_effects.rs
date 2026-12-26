@@ -1,5 +1,7 @@
 //! Compact display lines keep the raw attack and modifier trees out of the IPC response.
-use mi2_data::{AttackChance, ComponentModifier, GameCatalog, ModifierBundle, TypedData};
+use mi2_data::{
+    AttackChance, ComponentModifier, GameCatalog, GlobalModifier, ModifierBundle, TypedData,
+};
 use serde_json::Value;
 
 fn label(id: &str) -> String {
@@ -49,6 +51,64 @@ fn context(data: &Value) -> String {
     }
 }
 
+fn scaling_suffix(scaling: &TypedData) -> String {
+    if scaling.kind == "MelvorBase:Level" {
+        if let Some(id) = scaling.data["Experience"]["Entity"]
+            .as_str()
+            .or_else(|| scaling.data["Experience"].as_str())
+            .or_else(|| scaling.data["Skill"].as_str())
+        {
+            return format!(" per {} level", label(id));
+        }
+        return " per level".into();
+    }
+    format!(" per {}{}", label(&scaling.kind), context(&scaling.data))
+}
+
+fn global_modifier(m: &GlobalModifier) -> String {
+    let name = m.stat_group.as_str();
+    let title = match name {
+        "GlobalPercentXpGained" | "GlobalFlatXpGained" => "global XP gained".into(),
+        "GlobalPercentActionInterval" | "GlobalFlatActionInterval" => {
+            "global action interval".into()
+        }
+        "GlobalFlatAutoEatThreshold" => "Auto-Eat threshold".into(),
+        "GlobalFlatAutoEatLimit" => "Auto-Eat HP limit".into(),
+        "GlobalFlatAutoEatEfficiency" => "Auto-Eat efficiency".into(),
+        _ => {
+            let stripped = name.trim_start_matches("Global");
+            format!(
+                "global {}",
+                label(
+                    stripped
+                        .trim_start_matches("Percent")
+                        .trim_start_matches("Flat")
+                )
+            )
+        }
+    };
+    let sign = if m.value > 0. { "+" } else { "" };
+    let amount = if name.contains("Percent")
+        || matches!(
+            name,
+            "GlobalFlatAutoEatThreshold" | "GlobalFlatAutoEatLimit" | "GlobalFlatAutoEatEfficiency"
+        ) {
+        percent(m.value)
+    } else if name.ends_with("Interval") {
+        format!("{}s", m.value / 1000.)
+    } else {
+        m.value.to_string()
+    };
+    let mut line = format!("{sign}{amount} {title}");
+    if let Some(scaling) = &m.scaling {
+        line.push_str(&scaling_suffix(scaling));
+    }
+    if let Some(cond) = &m.condition {
+        line.push_str(&format!(" if {}{}", label(&cond.kind), context(&cond.data)));
+    }
+    line
+}
+
 fn modifier(c: &GameCatalog, m: &ComponentModifier) -> String {
     let name = m.stat.name.as_str();
     let local = m.local_context.as_ref().unwrap_or(&Value::Null);
@@ -79,6 +139,8 @@ fn modifier(c: &GameCatalog, m: &ComponentModifier) -> String {
             name,
             "MinHitBasedOnMaxHit"
                 | "EffectLifesteal"
+                | "FlatAutoEatThreshold"
+                | "FlatAutoEatLimit"
                 | "FlatAutoEatEfficiency"
                 | "FlatCriticalHitMultiplier"
                 | "FlatHappiness"
@@ -99,6 +161,9 @@ fn modifier(c: &GameCatalog, m: &ComponentModifier) -> String {
         m.value.to_string()
     };
     let mut line = format!("{sign}{amount} {title}{}", context(local));
+    if let Some(scaling) = &m.scaling {
+        line.push_str(&scaling_suffix(scaling));
+    }
     if let Some(cond) = &m.condition {
         line.push_str(&format!(" if {}{}", label(&cond.kind), context(&cond.data)));
     }
@@ -213,6 +278,7 @@ pub(super) fn effects(
 ) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(b) = bonuses {
+        lines.extend(b.global.iter().map(global_modifier));
         lines.extend(b.component.iter().map(|m| modifier(c, m)));
         for p in &b.combat_effect {
             let v = &p["Modifier"];
@@ -338,6 +404,118 @@ mod tests {
         assert_eq!(
             line("PercentIncreaseRockBreakChance", 0.08),
             "+8% Increase Rock Break Chance (Mining, Category: Ore)"
+        );
+    }
+
+    #[test]
+    fn formats_global_modifiers_and_component_scaling() {
+        let catalog = GameCatalog::default();
+        let bundle = ModifierBundle {
+            global: vec![
+                GlobalModifier {
+                    stat_group: "GlobalPercentXpGained".into(),
+                    value: 0.05,
+                    condition: None,
+                    scaling: None,
+                },
+                GlobalModifier {
+                    stat_group: "GlobalFlatActionInterval".into(),
+                    value: -250.,
+                    condition: None,
+                    scaling: None,
+                },
+                GlobalModifier {
+                    stat_group: "GlobalFlatAutoEatThreshold".into(),
+                    value: 0.1,
+                    condition: None,
+                    scaling: None,
+                },
+                GlobalModifier {
+                    stat_group: "GlobalFlatAutoEatLimit".into(),
+                    value: 0.2,
+                    condition: Some(TypedData {
+                        kind: "MelvorBase:InCombat".into(),
+                        data: json!({}),
+                    }),
+                    scaling: None,
+                },
+                GlobalModifier {
+                    stat_group: "GlobalFlatAutoEatEfficiency".into(),
+                    value: 0.15,
+                    condition: None,
+                    scaling: Some(TypedData {
+                        kind: "MelvorBase:Level".into(),
+                        data: json!({"Experience": {"Entity": "MelvorBase:Cooking", "Component": "Experience"}}),
+                    }),
+                },
+            ],
+            component: vec![
+                ComponentModifier {
+                    stat: mi2_data::StatKey {
+                        stats_type: "MelvorBase:MiningAction".into(),
+                        name: "FlatXPGained".into(),
+                    },
+                    value: 2.,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: Some(TypedData {
+                        kind: "MelvorBase:Level".into(),
+                        data: json!({"Experience": {"Entity": "MelvorBase:Mining", "Component": "Experience"}}),
+                    }),
+                },
+                ComponentModifier {
+                    stat: mi2_data::StatKey {
+                        stats_type: "MelvorBase:CombatAction".into(),
+                        name: "FlatDamage".into(),
+                    },
+                    value: 1.,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: Some(TypedData {
+                        kind: "MelvorBase:Level".into(),
+                        data: json!({"Skill": "MelvorBase:Strength"}),
+                    }),
+                },
+                ComponentModifier {
+                    stat: mi2_data::StatKey {
+                        stats_type: "MelvorBase:AutoEat".into(),
+                        name: "FlatAutoEatThreshold".into(),
+                    },
+                    value: 0.1,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+                ComponentModifier {
+                    stat: mi2_data::StatKey {
+                        stats_type: "MelvorBase:AutoEat".into(),
+                        name: "FlatAutoEatLimit".into(),
+                    },
+                    value: 0.2,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+            ],
+            combat_effect: vec![],
+        };
+        assert_eq!(
+            effects(&catalog, Some(&bundle), &[]),
+            vec![
+                "+5% global XP gained",
+                "-0.25s global action interval",
+                "+10% Auto-Eat threshold",
+                "+20% Auto-Eat HP limit if In Combat",
+                "+15% Auto-Eat efficiency per Cooking level",
+                "+2 XPGained per Mining level",
+                "+1 Damage per Strength level",
+                "+10% Auto Eat Threshold",
+                "+20% Auto Eat Limit",
+            ]
         );
     }
 

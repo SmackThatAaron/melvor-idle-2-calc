@@ -3324,9 +3324,16 @@ fn build_instant_columns(catalog: &GameCatalog, profile: &PlayerProfile) -> Vec<
     cols
 }
 
-/// Remove strictly dominated columns within the same `(primary_skill_id, epoch_idx, kind, requires_unlock_id)`
-/// bucket. A column with ANY unique output item or strictly lower input usage is ALWAYS preserved!
-type PruneBucketKey = (Option<String>, usize, u8, Option<String>);
+/// Remove strictly dominated columns within the same
+/// `(primary_skill_id, epoch_idx, kind, passive_bucket, requires_unlock_id)` bucket.
+/// A column with ANY unique output item or strictly lower input usage is ALWAYS preserved!
+type PruneBucketKey = (
+    Option<String>,
+    usize,
+    u8,
+    Option<PassiveSlotBucket>,
+    Option<String>,
+);
 
 fn prune_dominated_columns(
     catalog: &GameCatalog,
@@ -3353,6 +3360,7 @@ fn prune_dominated_columns(
             col.primary_skill_id.clone(),
             col.epoch_idx,
             kind_key(col.kind),
+            col.passive_bucket.clone(),
             col.requires_unlock_id.clone(),
         );
         let bucket = by_bucket.entry(bkey).or_default();
@@ -3447,7 +3455,7 @@ fn prune_dominated_columns(
     }
 
     // 3. Per-bucket top XP/hr, zero-input XP/hr, net GP/hr, and multi-skill synergy columns.
-    for ((sid_opt, _, kind_k, _), indices) in &by_bucket {
+    for ((sid_opt, _, kind_k, _, _), indices) in &by_bucket {
         if *kind_k != 0 {
             continue;
         }
@@ -3524,6 +3532,9 @@ fn prune_dominated_columns(
 }
 
 fn dominates(a: &ActivityColumn, b: &ActivityColumn) -> bool {
+    if a.passive_bucket != b.passive_bucket {
+        return false;
+    }
     // `a` dominates `b` only if `a` is >= `b` on EVERY XP, output, and currency,
     // AND <= `b` on EVERY input, with at least one strict advantage.
     for (sid, &b_xp) in &b.xp_per_unit {
@@ -4188,5 +4199,47 @@ mod tests {
             picked2.as_ref().map(|(id, _)| id.as_str()),
             Some("MelvorBase:AncientBlast")
         );
+    }
+
+    #[test]
+    fn c3_prune_dominated_columns_respects_passive_slot_bucket() {
+        let catalog = GameCatalog::default();
+        let make_col = |id: &str,
+                        bucket: PassiveSlotBucket,
+                        inputs: BTreeMap<String, f64>,
+                        xp: f64| ActivityColumn {
+            id: id.into(),
+            label: id.into(),
+            primary_skill_id: Some("MelvorBase:Ranching".into()),
+            epoch_idx: 0,
+            kind: ActivityKind::Passive(bucket.lane()),
+            passive_bucket: Some(bucket),
+            xp_per_unit: BTreeMap::from([("MelvorBase:Ranching".into(), xp)]),
+            inputs_per_unit: inputs,
+            ..Default::default()
+        };
+
+        let col_a = make_col(
+            "fam_a_best",
+            PassiveSlotBucket::RanchingFamily("fam:A".into()),
+            BTreeMap::new(),
+            100.0,
+        );
+        let col_b_disjoint = make_col(
+            "fam_b_disjoint",
+            PassiveSlotBucket::RanchingFamily("fam:B".into()),
+            BTreeMap::from([("test:Feed".into(), 1.0)]),
+            50.0,
+        );
+        let col_a_dominated = make_col(
+            "fam_a_dominated",
+            PassiveSlotBucket::RanchingFamily("fam:A".into()),
+            BTreeMap::from([("test:Feed".into(), 1.0)]),
+            50.0,
+        );
+        let pruned =
+            prune_dominated_columns(&catalog, vec![col_a, col_b_disjoint, col_a_dominated], None);
+        let ids: Vec<&str> = pruned.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["fam_a_best", "fam_b_disjoint"]);
     }
 }

@@ -92,11 +92,7 @@ pub fn extract_game_bundle(
         return Ok(cached);
     }
 
-    if let Ok(meta) = fs::symlink_metadata(&icons_dir)
-        && (meta.file_type().is_symlink() || meta.file_type().is_file())
-    {
-        fs::remove_file(&icons_dir)?;
-    }
+    remove_non_real_icons_dir(&icons_dir)?;
     fs::create_dir_all(&icons_dir)?;
 
     let melvor_base_bytes = archive.read_entry(MELVOR_BASE_ENTRY_PATH)?;
@@ -184,6 +180,41 @@ pub fn extract_game_bundle(
     })
 }
 
+fn is_real_dir(ft: fs::FileType) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        ft.is_dir() && !ft.is_symlink() && !ft.is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        ft.is_dir() && !ft.is_symlink()
+    }
+}
+
+fn remove_non_real_icons_dir(icons_dir: &Path) -> Result<(), PckError> {
+    let Ok(meta) = fs::symlink_metadata(icons_dir) else {
+        return Ok(());
+    };
+    let ft = meta.file_type();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if ft.is_symlink_dir() {
+            fs::remove_dir(icons_dir)?;
+        } else if ft.is_symlink() || ft.is_symlink_file() || ft.is_file() {
+            fs::remove_file(icons_dir)?;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if ft.is_symlink() || ft.is_file() {
+            fs::remove_file(icons_dir)?;
+        }
+    }
+    Ok(())
+}
+
 fn try_load_cached_bundle(
     manifest_path: &Path,
     expected_fp: &GameFingerprint,
@@ -194,7 +225,7 @@ fn try_load_cached_bundle(
     if !fs::symlink_metadata(manifest_path).is_ok_and(|m| m.file_type().is_file())
         || !fs::symlink_metadata(melvor_base_path).is_ok_and(|m| m.file_type().is_file())
         || !fs::symlink_metadata(en_gb_po_path).is_ok_and(|m| m.file_type().is_file())
-        || !fs::symlink_metadata(icons_dir).is_ok_and(|m| m.file_type().is_dir())
+        || !fs::symlink_metadata(icons_dir).is_ok_and(|m| is_real_dir(m.file_type()))
     {
         return None;
     }
@@ -251,7 +282,7 @@ fn collect_referenced_icon_paths(melvor_base_text: &str) -> BTreeSet<String> {
 }
 
 fn prune_orphaned_icons(icons_dir: &Path, active_icons: &HashMap<String, String>) {
-    if !fs::symlink_metadata(icons_dir).is_ok_and(|m| m.file_type().is_dir()) {
+    if !fs::symlink_metadata(icons_dir).is_ok_and(|m| is_real_dir(m.file_type())) {
         return;
     }
     let active_files: HashSet<&str> = active_icons.values().map(String::as_str).collect();

@@ -2589,3 +2589,181 @@ fn test_run_startup_sync_contained_panic_and_passthrough() {
     assert!(loaded_state.get_sync_status_core().synced);
     assert_eq!(loaded_state.get_sync_status_core(), preserved);
 }
+
+#[test]
+fn c3_catalog_dto_filters_impossible_fishing_junk_and_zero_qty_farming_products() {
+    use mi2_data::{
+        CostBundle, CurrencyQty, FarmingRecipe, FishingRecipe, GrainMillRecipe, Item,
+        ItemCapabilities, ItemQty, WeightedItemDrop,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_app_paths(&tmp);
+    let mut catalog = make_synthetic_catalog(Some(&paths.icons_dir()));
+    for id in [
+        "MelvorBase:Shrimp",
+        "MelvorBase:Boot",
+        "MelvorBase:NormalLog",
+        "MelvorBase:Wheat",
+        "MelvorBase:Flour",
+    ] {
+        catalog.items.insert(
+            id.to_string(),
+            Item {
+                id: id.to_string(),
+                display_name: id.to_string(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".to_string(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities::default(),
+                bank_tags: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+    }
+    let fish = |id: &str, fish_chance: f64, junk: &str| FishingRecipe {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        icon: String::new(),
+        location: "MelvorBase:Beach".to_string(),
+        subcategory: None,
+        base_experience: 10.0,
+        base_min_interval: 1000.0,
+        base_max_interval: 1000.0,
+        fish_chance,
+        junk_item: Some(junk.to_string()),
+        random_products: vec![WeightedItemDrop {
+            item_id: "MelvorBase:Shrimp".to_string(),
+            min_quantity: 1,
+            max_quantity: 1,
+            weight: 1.0,
+        }],
+        special_products: Vec::new(),
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+    };
+    catalog.fishing_recipes.insert(
+        "test:GuaranteedFish".to_string(),
+        fish("test:GuaranteedFish", 1.0, "MelvorBase:Boot"),
+    );
+    catalog.fishing_recipes.insert(
+        "test:JunkFish".to_string(),
+        fish("test:JunkFish", 0.8, "MelvorBase:Boot"),
+    );
+    catalog.fishing_recipes.insert(
+        "test:StrippedJunkFish".to_string(),
+        fish("test:StrippedJunkFish", 0.5, "MelvorBase:StrippedJunk"),
+    );
+
+    let farm = |id: &str, category: &str, item_id: &str, quantity: i64| FarmingRecipe {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        icon: String::new(),
+        category: category.to_string(),
+        base_experience: 10.0,
+        base_interval: 60_000.0,
+        product: ItemQty {
+            item_id: item_id.to_string(),
+            quantity,
+        },
+        ingredients: CostBundle::default(),
+        disease_value_adjuster: 0.0,
+        pest_value_adjuster: 0.0,
+        automation_costs: CostBundle::default(),
+        automation_requirements: Vec::new(),
+        free_auto_watering_requirements: Vec::new(),
+        regrows: 0,
+        regrow_interval: 0.0,
+        grown_interval: 0.0,
+        bonuses_when_grown: None,
+        can_water: None,
+        can_compost: None,
+        attracts_disease: None,
+        attracts_pests: None,
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+    };
+    catalog.farming_recipes.insert(
+        "test:BonusOnlyFlower".to_string(),
+        farm(
+            "test:BonusOnlyFlower",
+            "MelvorBase:Flowers",
+            "MelvorBase:NormalLog",
+            0,
+        ),
+    );
+    catalog.farming_recipes.insert(
+        "test:RealCrop".to_string(),
+        farm(
+            "test:RealCrop",
+            "MelvorBase:Allotments",
+            "MelvorBase:Wheat",
+            1,
+        ),
+    );
+    catalog.grain_mill_recipes.insert(
+        "test:ZeroMill".to_string(),
+        GrainMillRecipe {
+            id: "test:ZeroMill".to_string(),
+            display_name: "Zero Mill".to_string(),
+            icon: String::new(),
+            category: None,
+            base_experience: 5.0,
+            product: ItemQty {
+                item_id: "MelvorBase:NormalLog".to_string(),
+                quantity: 0,
+            },
+            ingredients: CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.grain_mill_recipes.insert(
+        "test:RealMill".to_string(),
+        GrainMillRecipe {
+            id: "test:RealMill".to_string(),
+            display_name: "Real Mill".to_string(),
+            icon: String::new(),
+            category: None,
+            base_experience: 5.0,
+            product: ItemQty {
+                item_id: "MelvorBase:Flour".to_string(),
+                quantity: 1,
+            },
+            ingredients: CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    let dto = mi2_tauri::catalog_dto::build_catalog_index(&catalog, None);
+    let products_of = |rid: &str| -> Vec<String> {
+        dto.recipes
+            .iter()
+            .find(|r| r.id == rid)
+            .unwrap_or_else(|| panic!("missing recipe {rid}"))
+            .product_item_ids
+            .clone()
+    };
+
+    assert_eq!(
+        products_of("test:GuaranteedFish"),
+        vec!["MelvorBase:Shrimp"]
+    );
+    assert_eq!(
+        products_of("test:JunkFish"),
+        vec!["MelvorBase:Boot", "MelvorBase:Shrimp"]
+    );
+    assert_eq!(
+        products_of("test:StrippedJunkFish"),
+        vec!["MelvorBase:Shrimp"]
+    );
+    assert!(products_of("test:BonusOnlyFlower").is_empty());
+    assert_eq!(products_of("test:RealCrop"), vec!["MelvorBase:Wheat"]);
+    assert!(products_of("test:ZeroMill").is_empty());
+    assert_eq!(products_of("test:RealMill"), vec!["MelvorBase:Flour"]);
+}

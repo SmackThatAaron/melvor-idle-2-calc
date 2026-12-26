@@ -248,54 +248,67 @@ export function KpiStrip({
       </div>
 
       {/* Conditional Combat / Auto-Eat & Survival Strip */}
-      {showSurvivalStrip && (
-        <div
-          data-testid="combat-survival-strip"
-          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs tabular-nums ${
-            report.lethal_oneshot_warning
-              ? "border-rose-500/50 bg-rose-500/10 text-rose-100"
-              : deathProbability > 0.01
-                ? "border-amber-500/45 bg-amber-500/10 text-amber-100"
-                : "border-emerald-500/35 bg-emerald-500/10 text-emerald-100"
-          }`}
-        >
-          <div className="flex flex-wrap items-center gap-4">
-            <span className="inline-flex items-center gap-1.5 font-semibold">
-              {report.lethal_oneshot_warning ? (
-                <ShieldAlert className="h-4 w-4 text-rose-400" aria-hidden="true" />
-              ) : (
-                <ShieldCheck className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-              )}
-              Survival &amp; Auto-Eat
-            </span>
-            <span className="inline-flex items-center gap-1 text-slate-200">
-              <Activity className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
-              Auto-Eat: <strong>{formatCompact(report.auto_eat_triggers_per_hr)}/hr</strong>
-            </span>
-            <span className="inline-flex items-center gap-1 text-slate-200">
-              <Utensils className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
-              Food: <strong>{formatCompact(report.food_per_hr)}/hr</strong>
-            </span>
-            <span className="text-slate-200">
-              Death Risk:{" "}
-              <strong
-                className={
-                  deathProbability > 0.01 ? "text-rose-300" : "text-emerald-300"
-                }
-              >
-                {formatPercent(report.death_probability, 2)}
-              </strong>
-            </span>
-          </div>
+      {showSurvivalStrip && (() => {
+        const deathRiskHigh =
+          report.lethal_oneshot_warning ||
+          !Number.isFinite(report.death_probability) ||
+          deathProbability > 0.01;
+        const deathRiskWarn = !deathRiskHigh && deathProbability > 0.0001;
+        return (
+          <div
+            data-testid="combat-survival-strip"
+            className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs tabular-nums ${
+              deathRiskHigh
+                ? "border-rose-500/50 bg-rose-500/10 text-rose-100"
+                : deathRiskWarn
+                  ? "border-amber-500/45 bg-amber-500/10 text-amber-100"
+                  : "border-emerald-500/35 bg-emerald-500/10 text-emerald-100"
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-4">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {deathRiskHigh ? (
+                  <ShieldAlert className="h-4 w-4 text-rose-400" aria-hidden="true" />
+                ) : deathRiskWarn ? (
+                  <AlertTriangle className="h-4 w-4 text-amber-400" aria-hidden="true" />
+                ) : (
+                  <ShieldCheck className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                )}
+                Survival &amp; Auto-Eat
+              </span>
+              <span className="inline-flex items-center gap-1 text-slate-200">
+                <Activity className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
+                Auto-Eat: <strong>{formatCompact(report.auto_eat_triggers_per_hr)}/hr</strong>
+              </span>
+              <span className="inline-flex items-center gap-1 text-slate-200">
+                <Utensils className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+                Food: <strong>{formatCompact(report.food_per_hr)}/hr</strong>
+              </span>
+              <span className="text-slate-200">
+                Death Risk:{" "}
+                <strong
+                  className={
+                    deathRiskHigh
+                      ? "text-rose-300"
+                      : deathRiskWarn
+                        ? "text-amber-300"
+                        : "text-emerald-300"
+                  }
+                >
+                  {formatPercent(report.death_probability, 2)}
+                </strong>
+              </span>
+            </div>
 
-          {report.lethal_oneshot_warning && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/60 bg-rose-600/25 px-2 py-0.5 text-[11px] font-bold text-rose-200">
-              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-              Lethal One-Shot Risk (Max hit exceeds Auto-Eat threshold)
-            </span>
-          )}
-        </div>
-      )}
+            {report.lethal_oneshot_warning && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/60 bg-rose-600/25 px-2 py-0.5 text-[11px] font-bold text-rose-200">
+                <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                Lethal One-Shot Risk (Max hit exceeds Auto-Eat threshold)
+              </span>
+            )}
+          </div>
+        );
+      })()}
     </section>
   );
 }

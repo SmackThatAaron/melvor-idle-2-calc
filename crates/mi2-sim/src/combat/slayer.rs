@@ -1523,10 +1523,10 @@ fn check_slayer_stop(
             }
         }
         SlayerStopCondition::TargetSlayerCoins(c) => {
-            let net = out.slayer_coins_gross as i64
-                - out.slayer_coins_spent_rerolls as i64
-                - out.slayer_coins_spent_extensions as i64;
-            if net >= *c as i64 {
+            let net = i128::from(out.slayer_coins_gross)
+                - i128::from(out.slayer_coins_spent_rerolls)
+                - i128::from(out.slayer_coins_spent_extensions);
+            if net >= i128::from(*c) {
                 Some(CombatStopReason::TargetCoinsReached)
             } else {
                 None

@@ -35,13 +35,51 @@ OTA_BASE_URL="${MI2_OTA_BASE_URL:-https://melvor.ardynt.net}"
 OTA_CONTAINER="${MI2_OTA_CONTAINER:-melvor-calc-updater}"
 
 if ! python3 - "$OTA_BASE_URL" <<'PY'
-import re, sys
+import re, sys, urllib.parse
 url = sys.argv[1]
-if not re.fullmatch(r'https?://[^\s;"\'\\{}\x00-\x1f\x7f]+', url):
+if not re.fullmatch(r'https?://[A-Za-z0-9._:-]+(?:/[A-Za-z0-9._~/-]*)?', url):
+    sys.exit(1)
+parsed = urllib.parse.urlsplit(url)
+try:
+    port = parsed.port
+except ValueError:
+    sys.exit(1)
+if (
+    parsed.scheme not in ("http", "https")
+    or not parsed.hostname
+    or not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?', parsed.hostname)
+    or parsed.username is not None
+    or parsed.password is not None
+    or (port is not None and not (1 <= port <= 65535))
+    or any(seg in ('.', '..') for seg in parsed.path.split('/'))
+    or '//' in parsed.path
+    or url.endswith('/')
+):
     sys.exit(1)
 PY
 then
-  echo "ERROR: Invalid OTA_BASE_URL '$OTA_BASE_URL' (must be http(s):// with no whitespace, ';', quotes, backslashes, braces '{}', or control characters)" >&2
+  echo "ERROR: Invalid OTA_BASE_URL '$OTA_BASE_URL' (must be http(s)://host[:port][/path] using safe URL characters with no trailing '/', query, fragment, or nginx variables)" >&2
+  exit 1
+fi
+
+if ! python3 - "$OTA_SSH_HOST" "$OTA_REMOTE_DIR" "$OTA_CONTAINER" <<'PY'
+import posixpath, re, sys
+host, remote_dir, container = sys.argv[1:4]
+if not re.fullmatch(r'[A-Za-z0-9._@:+][A-Za-z0-9._@:+%-]*', host):
+    print(f"ERROR: Invalid OTA_SSH_HOST {host!r}", file=sys.stderr)
+    sys.exit(1)
+if (
+    not re.fullmatch(r'/[A-Za-z0-9._/-]+', remote_dir)
+    or any(seg in ('.', '..') for seg in remote_dir.split('/'))
+    or posixpath.normpath(remote_dir).strip('/') == ''
+):
+    print(f"ERROR: Invalid OTA_REMOTE_DIR {remote_dir!r}", file=sys.stderr)
+    sys.exit(1)
+if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', container):
+    print(f"ERROR: Invalid OTA_CONTAINER {container!r}", file=sys.stderr)
+    sys.exit(1)
+PY
+then
   exit 1
 fi
 
@@ -1012,7 +1050,22 @@ PY
 fi
 
 echo "==> Publishing v${VERSION} to ${OTA_SSH_HOST}:${OTA_REMOTE_DIR}..."
-REMOTE_STAGE="$(ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "mkdir -p '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && chmod 755 '${OTA_REMOTE_DIR}/releases' '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && d=\$(mktemp -d '${OTA_REMOTE_DIR}/.stage-v${VERSION}.XXXXXX') && mkdir -p \"\$d/releases\" \"\$d/root\" \"\$d/assets\" && printf '%s\n' \"\$d\"")"
+_RAW_REMOTE_STAGE="$(ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "mkdir -p '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && chmod 755 '${OTA_REMOTE_DIR}/releases' '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && d=\$(mktemp -d '${OTA_REMOTE_DIR}/.stage-v${VERSION}.XXXXXX') && mkdir -p \"\$d/releases\" \"\$d/root\" \"\$d/assets\" && printf '%s\n' \"\$d\"")"
+if ! python3 - "$_RAW_REMOTE_STAGE" "$OTA_REMOTE_DIR" "$VERSION" <<'PY'
+import re, sys
+stage, remote_dir, version = sys.argv[1:4]
+prefix = f"{remote_dir}/.stage-v{version}."
+if "\n" in stage or "\r" in stage or not stage.startswith(prefix):
+    sys.exit(1)
+suffix = stage[len(prefix):]
+if not re.fullmatch(r'[A-Za-z0-9._-]+', suffix):
+    sys.exit(1)
+PY
+then
+  echo "ERROR: Unexpected REMOTE_STAGE '$_RAW_REMOTE_STAGE' returned from ${OTA_SSH_HOST}" >&2
+  exit 1
+fi
+REMOTE_STAGE="$_RAW_REMOTE_STAGE"
 scp -q "$REPO_ROOT/src-tauri/icons/128x128@2x.png" "${OTA_SSH_HOST}:${REMOTE_STAGE}/assets/icon.png"
 
 UPLOAD_FILES=(

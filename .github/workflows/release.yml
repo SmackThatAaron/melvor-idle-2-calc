@@ -136,7 +136,7 @@ jobs:
       - name: Build Tauri bundles via tauri-action
         uses: tauri-apps/tauri-action@v0
         env:
-          CI: ${{ matrix.platform == 'macos-latest' && 'true' || '' }}
+          CI: "true"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

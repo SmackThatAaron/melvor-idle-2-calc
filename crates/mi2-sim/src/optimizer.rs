@@ -18,9 +18,6 @@ use crate::chain::{
     item_drop_value_gp, item_opportunity_value_gp, resolve_dag_plan_with_probes,
     simulate_chain_trial,
 };
-use crate::combat::tick::{
-    ActiveConsumableMask, build_fight_snapshot, find_enemy_area, summarize_snapshot,
-};
 use crate::combat::{
     CombatEncounterSummary, CombatSimConfig, CombatStopCondition, CombatTarget, MicroBracketCache,
     simulate_combat_trial_with_config,
@@ -127,27 +124,10 @@ fn build_encounter_summary_with_cfg(
     area_id: Option<&str>,
     cfg: &CombatSimConfig,
 ) -> Option<CombatEncounterSummary> {
-    let enemy = catalog.enemies.get(enemy_id)?;
-    let resolved_area = area_id.or_else(|| find_enemy_area(catalog, enemy_id));
-    let is_dungeon = resolved_area.is_some_and(|aid| catalog.dungeons.contains_key(aid));
-    let stance_id = enemy
-        .stances
-        .first()
-        .map(|s| s.stance_id.as_str())
-        .unwrap_or("MelvorBase:Stab");
-    let mask = ActiveConsumableMask::initial(catalog, profile, loadout, cfg);
-    let snap = build_fight_snapshot(
-        catalog,
-        profile,
-        loadout,
-        &mask,
-        enemy,
-        stance_id,
-        resolved_area,
-        is_dungeon,
-        cfg,
-    );
-    Some(summarize_snapshot(catalog, &snap))
+    crate::combat::build_worst_snapshot_and_summary_with_cfg(
+        catalog, profile, loadout, enemy_id, area_id, cfg,
+    )
+    .map(|(_, sum)| sum)
 }
 
 fn normalize_loadout_skill_id(skill_id: String) -> String {
@@ -4371,28 +4351,9 @@ fn build_snapshot_and_summary_with_cfg(
     crate::combat::tick::FightStaticSnapshot,
     CombatEncounterSummary,
 )> {
-    let enemy = catalog.enemies.get(enemy_id)?;
-    let resolved_area = area_id.or_else(|| find_enemy_area(catalog, enemy_id));
-    let is_dungeon = resolved_area.is_some_and(|aid| catalog.dungeons.contains_key(aid));
-    let stance_id = enemy
-        .stances
-        .first()
-        .map(|s| s.stance_id.as_str())
-        .unwrap_or("MelvorBase:Stab");
-    let mask = ActiveConsumableMask::initial(catalog, profile, loadout, cfg);
-    let snap = build_fight_snapshot(
-        catalog,
-        profile,
-        loadout,
-        &mask,
-        enemy,
-        stance_id,
-        resolved_area,
-        is_dungeon,
-        cfg,
-    );
-    let sum = summarize_snapshot(catalog, &snap);
-    Some((snap, sum))
+    crate::combat::build_worst_snapshot_and_summary_with_cfg(
+        catalog, profile, loadout, enemy_id, area_id, cfg,
+    )
 }
 
 pub(crate) use crate::combat::scaled_effective_min_hit;
