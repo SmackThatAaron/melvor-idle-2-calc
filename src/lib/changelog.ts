@@ -15,6 +15,16 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.22",
+    date: "2026-12-27",
+    title: "Mastery Guild & Leveling Guide mechanics parity, route optimization & upgrade search",
+    highlights: [
+      "Mastery Guild mechanics parity against live game data: enforced parent skill access gates before listing ready tasks (0 false-ready tasks across locked skills); separated Fishing qualifying catches from junk casts and applied Skilled Angler Priority Fishing; credited Beastcrafting nominal steps on recipe completion with Station skips; enabled multi-guild combat observation across linked counters; preserved item-value credit on Sacrificial Anvil and Astral Offerings alternative rewards; persisted Woodcutting Bush Overgrowth stacks per receiver across switches; and carried Hunting Journal progression and finite bait caps into long supply quotes.",
+      "Smarter Mastery Rush & Leveling Guide routing: added joint multi-task overlap scoring, rare-drop fallback recovery on replay, reachable production level-bridge comparisons (including ItemStatistic, GP item-value, and preserved-ingredient goals), and expanded permanent rank-upgrade search covering shop stations/tools, Farming plots via discrete wave ceilings and full mastery replans, cross-stage supplier unlocks, Ranching pens, and stance-legal weapon upgrades within the setup budget.",
+      "Slayer, Herblore, Farming & UI accuracy: screened full eligible Slayer pools for lethal hits, carried saved Slayer assignments and resume preferences cleanly across re-imports, fixed multi-potency Herblore restocking and shared-supply passive overlap inside growing windows, updated Slayer/pet/Hunting fingerprints, and bumped simCache to v48 so cached forecasts from earlier builds invalidate cleanly on upgrade.",
+    ],
+  },
+  {
     version: "0.1.21",
     date: "2026-12-26",
     title: "3.12x simulator speedup & Cycles 3-4 codebase hardening sweep",
