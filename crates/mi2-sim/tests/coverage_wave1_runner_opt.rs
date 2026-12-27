@@ -1323,6 +1323,25 @@ fn runner_real_catalog_fishing_and_artisan_alt_modes_synthetic_profile() {
         .expect("real catalog smithing");
     assert!(!smith_rows.is_empty());
 
+    // Levels and purchases alone cannot replace the first Bushland Rabbit.
+    assert!(
+        runner
+            .rank_skill_methods_with_config(
+                &profile,
+                Some("MelvorBase:Beastcrafting"),
+                ObjectiveMetric::TrueNetGpPerHr,
+                opts,
+                &token,
+                |_| {},
+            )
+            .unwrap()
+            .is_empty()
+    );
+    profile
+        .hunting_animal_statistics
+        .entry("MelvorBase:HuntingAnimalTrapped".into())
+        .or_default()
+        .insert("MelvorBase:BushlandRabbit".into(), 1.);
     let beast_rows = runner
         .rank_skill_methods_with_config(
             &profile,

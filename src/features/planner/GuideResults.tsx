@@ -23,6 +23,16 @@ import type { CatalogIndexDto, PlayerProfile } from "../../lib/types";
 
 type Amounts = Record<string, number>;
 
+function TrialRange({ route }: Pick<GuideStrategy, "route">) {
+  if (route.trials <= 1) return null;
+  return (
+    <small>
+      P10–P90 {formatHours(route.p10)}–{formatHours(route.p90)} (
+      {route.completed}/{route.trials} trials)
+    </small>
+  );
+}
+
 export function GuideResults({
   catalog,
   profile,
@@ -243,25 +253,14 @@ export function GuideResults({
             aria-pressed={strategy === guide.fastest}
             onClick={() => setPreferFewerSwitches(false)}
           >
-            <span>
-              {guide.fewer_switches
-                ? "Fastest Leveling Guide"
-                : "Fastest Leveling Guide · Optimal Switches"}
-            </span>
+            <span>Fastest Leveling Guide</span>
             <b>{formatHours(guide.fastest.total_hours)}</b>
             <span>
               {guide.fastest.route.manual_switches} switches ·{" "}
               {guide.fastest.unlock_summary.length} unlocks ·{" "}
               {guide.fastest.macro_phases.length} phases
             </span>
-            {guide.fastest.route.trials > 1 && (
-              <small>
-                P10–P90: {formatHours(guide.fastest.route.p10)}–
-                {formatHours(guide.fastest.route.p90)} (
-                {guide.fastest.route.completed}/{guide.fastest.route.trials}{" "}
-                trials)
-              </small>
-            )}
+            <TrialRange route={guide.fastest.route} />
           </button>
 
           {guide.fewer_switches && (
@@ -294,6 +293,7 @@ export function GuideResults({
                 )}{" "}
                 fewer switches
               </small>
+              <TrialRange route={guide.fewer_switches.route} />
             </button>
           )}
         </div>
@@ -330,6 +330,7 @@ export function GuideResults({
                     <span className="route-tag">{u.kind}</span>{" "}
                     <strong>{u.label}</strong> — setup{" "}
                     {formatHours(u.setup_hours)}
+                    {u.budget_exempt && " · outside the optional upgrade budget"}
                     {u.net_hours > 0.01 && (
                       <>
                         {" "}
@@ -381,7 +382,7 @@ export function GuideResults({
             Active time <b>{formatHours(strategy.active_hours)}</b>
           </span>
           <span>
-            Concurrent passive <b>{formatHours(strategy.passive_hours)}</b>
+            Passive time <b>{formatHours(strategy.passive_hours)}</b>
           </span>
           <span>
             Surplus sales{" "}

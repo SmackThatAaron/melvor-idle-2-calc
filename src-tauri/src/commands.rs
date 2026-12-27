@@ -607,25 +607,10 @@ impl AppState {
                 existing.ranching.displace_global_buffs;
             imported.profile.ranching.manual_checkin_lag_hours =
                 existing.ranching.manual_checkin_lag_hours;
-            imported.profile.slayer_preferences.global_skip_enemies =
-                existing.slayer_preferences.global_skip_enemies;
-            imported.profile.slayer_preferences.enemy_loadouts =
-                existing.slayer_preferences.enemy_loadouts;
-            for (master_id, existing_master) in existing.slayer_preferences.masters {
-                if existing_master.skipped_enemies.is_empty()
-                    && existing_master.extended_enemies.is_empty()
-                {
-                    continue;
-                }
-                let entry = imported
-                    .profile
-                    .slayer_preferences
-                    .masters
-                    .entry(master_id)
-                    .or_default();
-                entry.skipped_enemies = existing_master.skipped_enemies;
-                entry.extended_enemies = existing_master.extended_enemies;
-            }
+            restore_slayer_preferences(
+                &mut imported.profile.slayer_preferences,
+                existing.slayer_preferences,
+            );
         }
         if save_to_profiles {
             save_profile_atomic(&self.paths.profiles_dir, &imported.profile)
@@ -1628,10 +1613,53 @@ pub async fn delete_sim_cache_bucket(
     run_blocking(move || st.delete_sim_cache_bucket_core(&bucket)).await
 }
 
+// Only copy calculator preferences. The new save owns the assignment,
+// progress, block slots and Auto Slayer state.
+fn restore_slayer_preferences(
+    imported: &mut mi2_data::profile::SlayerPreferences,
+    existing: mi2_data::profile::SlayerPreferences,
+) {
+    imported.global_skip_enemies = existing.global_skip_enemies;
+    imported.enemy_loadouts = existing.enemy_loadouts;
+    for (master_id, existing_master) in existing.masters {
+        if existing_master.skipped_enemies.is_empty()
+            && existing_master.extended_enemies.is_empty()
+            && !existing_master.resume_current_task
+        {
+            continue;
+        }
+        let entry = imported.masters.entry(master_id).or_default();
+        entry.resume_current_task = existing_master.resume_current_task;
+        entry.skipped_enemies = existing_master.skipped_enemies;
+        entry.extended_enemies = existing_master.extended_enemies;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn reimport_preserves_resume_preference_but_uses_the_new_assignment() {
+        use mi2_data::profile::SlayerPreferences;
+        let mut prior = SlayerPreferences::default();
+        let old = prior.masters.entry("Easy".into()).or_default();
+        old.resume_current_task = true;
+        old.current_task_enemy = Some("Old".into());
+        old.current_task_progress = 20;
+        let mut imported = SlayerPreferences::default();
+        let new = imported.masters.entry("Easy".into()).or_default();
+        new.current_task_enemy = Some("New".into());
+        new.current_task_progress = 3;
+        new.blocked_enemies.insert("Blocked".into());
+        restore_slayer_preferences(&mut imported, prior);
+        let m = &imported.masters["Easy"];
+        assert!(m.resume_current_task);
+        assert_eq!(m.current_task_enemy.as_deref(), Some("New"));
+        assert_eq!(m.current_task_progress, 3);
+        assert!(m.blocked_enemies.contains("Blocked"));
+    }
 
     #[test]
     fn independent_foreground_commands_use_distinct_sim_channels() {

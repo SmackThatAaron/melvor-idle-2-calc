@@ -347,6 +347,203 @@ fn synthetic_slayer_fixture(starting_food: u64) -> (GameCatalog, PlayerProfile) 
 }
 
 #[test]
+fn finite_slayer_blocks_resume_once_without_rebuying_an_extension() {
+    use mi2_sim::combat::{
+        CombatSimConfig, CombatStopReason, SlayerStopCondition,
+        simulate_slayer_master_trial_with_config,
+    };
+    use rand_core::SeedableRng;
+    use rand_xoshiro::Xoshiro256PlusPlus;
+    let (catalog, mut profile) = synthetic_slayer_fixture(1_000);
+    profile.owned_pool.set_currency(SC, 10_000);
+    let cfg = profile.slayer_preferences.masters.get_mut(MASTER).unwrap();
+    cfg.resume_current_task = true;
+    cfg.current_task_enemy = Some(ATTACKER.into());
+    cfg.current_task_length = 42;
+    cfg.current_task_progress = 40;
+    cfg.blocked_enemies.insert(ATTACKER.into());
+    cfg.skipped_enemies.insert(ATTACKER.into());
+    profile.slayer_current_task_extended.insert(MASTER.into());
+    let run = |p: &PlayerProfile, stop, fresh| {
+        simulate_slayer_master_trial_with_config(
+            &catalog,
+            p,
+            MASTER,
+            stop,
+            None,
+            &CombatSimConfig {
+                fresh_slayer_tasks: fresh,
+                ..Default::default()
+            },
+            &mut Xoshiro256PlusPlus::seed_from_u64(99),
+        )
+    };
+    let first = run(&profile, SlayerStopCondition::Kills(1), false);
+    assert_eq!(first.stop_reason, CombatStopReason::KillsReached);
+    assert_eq!(first.per_enemy[ATTACKER].kills, 1);
+    assert_eq!(
+        (
+            first.tasks_assigned,
+            first.tasks_skipped,
+            first.tasks_extended
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(first.slayer_coins_spent_extensions, 0);
+    let update = first.slayer_task_update.unwrap();
+    assert!(update.extended);
+    assert_eq!((update.progress, update.length), (41, 42));
+    update.apply(&mut profile);
+
+    let probe = run(&profile, SlayerStopCondition::Kills(1), true);
+    assert!(!probe.per_enemy.contains_key(ATTACKER));
+    assert!(probe.slayer_task_update.is_none());
+    let second = run(&profile, SlayerStopCondition::Tasks(1), false);
+    assert_eq!(second.stop_reason, CombatStopReason::TasksReached);
+    assert_eq!(second.total_kills, 1);
+    assert_eq!(second.slayer_coins_spent_extensions, 0);
+    assert_eq!(second.per_enemy[ATTACKER].tasks_completed, 1);
+    second.slayer_task_update.unwrap().apply(&mut profile);
+    assert_eq!(
+        profile.slayer_preferences.masters[MASTER]
+            .current_task_enemy
+            .as_deref(),
+        Some(SKIPPED)
+    );
+    assert!(profile.slayer_preferences.masters[MASTER].pending_assignment);
+    assert!(!profile.is_slayer_current_task_extended(MASTER));
+    let fresh = run(&profile, SlayerStopCondition::Kills(1), false);
+    assert_eq!(fresh.tasks_assigned, 1);
+    assert_eq!(fresh.per_enemy[SKIPPED].kills, 1);
+    assert!(!fresh.per_enemy.contains_key(ATTACKER));
+}
+
+#[test]
+fn a_visible_new_offer_can_be_rerolled_once_before_a_paid_block() {
+    use mi2_sim::combat::{
+        CombatSimConfig, SlayerStopCondition, simulate_slayer_master_trial_with_config,
+    };
+    use rand_core::SeedableRng;
+    use rand_xoshiro::Xoshiro256PlusPlus;
+    let (catalog, mut profile) = synthetic_slayer_fixture(1000);
+    profile.owned_pool.set_currency(SC, 10_000);
+    let cfg = profile.slayer_preferences.masters.get_mut(MASTER).unwrap();
+    cfg.resume_current_task = true;
+    cfg.current_task_enemy = Some(SKIPPED.into());
+    cfg.current_task_length = 20;
+    cfg.pending_assignment = true;
+    cfg.skipped_enemies.insert(SKIPPED.into());
+    cfg.extended_enemies.clear();
+    let run = |p: &PlayerProfile| {
+        simulate_slayer_master_trial_with_config(
+            &catalog,
+            p,
+            MASTER,
+            SlayerStopCondition::Kills(1),
+            None,
+            &CombatSimConfig::default(),
+            &mut Xoshiro256PlusPlus::seed_from_u64(42),
+        )
+    };
+    let paid = run(&profile);
+    assert!(paid.tasks_skipped >= 1);
+    assert_eq!(
+        paid.slayer_coins_spent_rerolls,
+        paid.tasks_skipped * paid.effective_reroll_cost
+    );
+    assert_eq!(paid.per_enemy[ATTACKER].kills, 1);
+    paid.slayer_task_update.unwrap().apply(&mut profile);
+    assert!(!profile.slayer_preferences.masters[MASTER].pending_assignment);
+    assert_eq!(run(&profile).slayer_coins_spent_rerolls, 0);
+}
+
+#[test]
+fn fixed_enemy_fights_advance_only_matching_opted_in_slayer_assignments() {
+    use mi2_sim::combat::{
+        CombatSimConfig, CombatStopCondition, SlayerStopCondition,
+        simulate_combat_trial_with_config, simulate_slayer_master_trial_with_config,
+    };
+    use rand_core::SeedableRng;
+    use rand_xoshiro::Xoshiro256PlusPlus;
+    let (catalog, mut profile) = synthetic_slayer_fixture(1000);
+    let prefs = profile.slayer_preferences.masters.get_mut(MASTER).unwrap();
+    prefs.current_task_enemy = Some(ATTACKER.into());
+    prefs.current_task_length = 42;
+    prefs.current_task_progress = 40;
+    prefs.blocked_enemies.insert(ATTACKER.into());
+    prefs.skipped_enemies.clear();
+    prefs.extended_enemies.clear();
+    let run = |p: &PlayerProfile, enemy: &str, kills, fresh| {
+        simulate_combat_trial_with_config(
+            &catalog,
+            p,
+            &p.loadout_for_skill("MelvorBase:Combat"),
+            &CombatTarget::EnemyInArea {
+                enemy_id: enemy.into(),
+                area_id: AREA.into(),
+            },
+            CombatStopCondition::Kills(kills),
+            None,
+            &CombatSimConfig {
+                fresh_slayer_tasks: fresh,
+                ..Default::default()
+            },
+            &mut Xoshiro256PlusPlus::seed_from_u64(99),
+        )
+    };
+    const SKILL: &str = "MelvorBase:Slayer";
+    assert!(
+        run(&profile, ATTACKER, 1, false)
+            .slayer_task_update
+            .is_none()
+    );
+    profile
+        .slayer_preferences
+        .masters
+        .get_mut(MASTER)
+        .unwrap()
+        .resume_current_task = true;
+    for trial in [
+        run(&profile, SKIPPED, 1, false),
+        run(&profile, ATTACKER, 1, true),
+    ] {
+        assert!(trial.slayer_task_update.is_none());
+        assert_eq!(trial.xp_gained.get(SKILL).copied().unwrap_or_default(), 0.);
+    }
+    let explicit = simulate_slayer_master_trial_with_config(
+        &catalog,
+        &profile,
+        MASTER,
+        SlayerStopCondition::Tasks(1),
+        None,
+        &CombatSimConfig::default(),
+        &mut Xoshiro256PlusPlus::seed_from_u64(99),
+    );
+    let first = run(&profile, ATTACKER, 1, false);
+    let step = first.slayer_task_update.unwrap();
+    assert_eq!(step.progress, 41);
+    step.apply(&mut profile);
+    let rest = run(&profile, ATTACKER, 2, false);
+    assert_eq!(rest.kills, 2);
+    assert_eq!(rest.dungeon_clears, 0);
+    assert_eq!(rest.slayer_per_enemy[ATTACKER].tasks_completed, 1);
+    assert_eq!(
+        first.xp_gained[SKILL] + rest.xp_gained[SKILL],
+        explicit.slayer_xp_gained
+    );
+    assert_eq!(
+        first.currency_looted[SC] + rest.currency_looted[SC],
+        explicit.slayer_coins_gross
+    );
+    // The completed assignment rolls its successor even with Auto-Slayer
+    // off. The user stays on the chosen enemy and earns no third reward.
+    let next = rest.slayer_task_update.unwrap();
+    assert_eq!(next.enemy_id.as_deref(), Some(SKIPPED));
+    assert_eq!(next.progress, 0);
+    assert!(next.length > 0);
+}
+
+#[test]
 fn earlier_food_drops_reduce_the_bank_order_and_the_surplus_together() {
     let (catalog, profile) = synthetic_slayer_fixture(10);
     let mut with_food = catalog.clone();

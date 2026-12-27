@@ -472,6 +472,7 @@ pub(super) fn measure(
         .unwrap_or(1.0)
         .clamp(0.05, 720.0);
     let cfg = CombatSimConfig {
+        fresh_slayer_tasks: true,
         mastery_skill_id: Some(skill_id.into()),
         cancel_token: Some(token.clone()),
         progression_mode: ProgressionMode::FrozenSnapshot,
@@ -497,6 +498,46 @@ pub(super) fn measure(
     };
     match target {
         CombatTarget::EnemyInArea { enemy_id, area_id } => inspect(enemy_id, area_id),
+        CombatTarget::SlayerMaster(id) => {
+            // A short rate pilot may never draw the most dangerous enemy.
+            // Price only masters whose eligible pool (including a resumed
+            // task) clears the single-hit check. A paid skip can run out.
+            let Some(master) = catalog.slayer_masters.get(id) else {
+                return Ok(None);
+            };
+            let pool = crate::combat::slayer::slayer_supply_pool(catalog, profile, master, false);
+            let task_cfg = CombatSimConfig {
+                fighting_slayer_task: true,
+                slayer_master_id: Some(id.clone()),
+                ..cfg.clone()
+            };
+            for (enemy, area) in pool {
+                if token.is_cancelled() {
+                    return Err(SimError::Cancelled);
+                }
+                let specific = profile
+                    .slayer_preferences
+                    .enemy_loadouts
+                    .get(&enemy)
+                    .map(|kit| make_infinite_consumables_loadout(catalog, kit));
+                let kit = specific.as_ref().unwrap_or(&loadout);
+                let synced = crate::combat::profile_with_combat_loadout(profile, kit, None);
+                let Some((_, summary)) = crate::combat::build_worst_snapshot_and_summary_with_cfg(
+                    catalog,
+                    &synced,
+                    kit,
+                    &enemy,
+                    Some(&area),
+                    &task_cfg,
+                ) else {
+                    return Ok(None);
+                };
+                if summary.lethal_oneshot_warning {
+                    rate.encounters.push(Encounter::new(catalog, summary));
+                    break;
+                }
+            }
+        }
         CombatTarget::Dungeon(id) => {
             if let Some(d) = catalog.dungeons.get(id) {
                 for enemy in dungeon_enemies(d).collect::<BTreeSet<_>>() {
@@ -547,6 +588,16 @@ pub(super) fn measure(
         } as f64;
         rate.steps_per_hr += out.player_attacks_performed as f64;
         rate.xp_per_hr += out.xp_gained.get(skill_id).copied().unwrap_or_default();
+        for (id, &xp) in &out.xp_gained {
+            if id != skill_id && xp > 0. {
+                *rate.other_xp_per_hr.entry(id.clone()).or_default() += xp;
+            }
+        }
+        for event in out.completions() {
+            if let crate::combat::CombatCompletion::Kills(id, n) = event {
+                *rate.enemy_kills_per_hr.entry(id).or_default() += n as f64;
+            }
+        }
         for (id, n) in out.mastery_increments {
             *rate.combat_counters.entry(id).or_default() += n as f64;
         }
@@ -577,6 +628,8 @@ pub(super) fn measure(
     for value in rate
         .combat_counters
         .values_mut()
+        .chain(rate.enemy_kills_per_hr.values_mut())
+        .chain(rate.other_xp_per_hr.values_mut())
         .chain(rate.inputs.per_hour.values_mut())
         .chain(rate.items_per_hr.values_mut())
     {
@@ -612,6 +665,38 @@ pub(super) fn measure(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn slayer_quotes_check_the_whole_assignment_pool_before_the_pilot() {
+        let Some(c) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let mut p = PlayerProfile::default();
+        let id = "MelvorBase:Allevia";
+        let sid = "MelvorBase:Slayer";
+        p.set_skill_progress(sid, 32, standard_xp_for_level(32));
+        p.set_skill_progress("MelvorBase:Hitpoints", 10, standard_xp_for_level(10));
+        let pool = crate::combat::slayer::slayer_supply_pool(c, &p, &c.slayer_masters[id], false);
+        assert!(pool.len() > 1);
+        let danger = |seed| {
+            let rate = measure(
+                c,
+                &p,
+                sid,
+                &CombatTarget::SlayerMaster(id.into()),
+                None,
+                seed,
+                None,
+                &SimJobToken::new(),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!rate.is_safe_combat);
+            assert!(rate.encounters[0].lethal && !rate.encounters[0].death);
+            rate.encounters[0].enemy.clone()
+        };
+        assert_eq!(danger(1), danger(354));
+    }
 
     fn example(catalog: &GameCatalog) -> ActivityRate {
         let mut summary = crate::combat::CombatEncounterSummary {
@@ -751,7 +836,9 @@ mod tests {
     fn installed_combat_filters_and_boss_access() {
         let data = std::fs::read_to_string(std::env::var("MI2_BASE_JSON").unwrap()).unwrap();
         let c = mi2_data::load_catalog_from_str(&data, "", Default::default()).unwrap();
-        let p = PlayerProfile::default();
+        let mut p = PlayerProfile::default();
+        p.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+        p.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
         let mut a = example(&c);
         a.encounters[0].level = 100;
         let rates = precompute_skill_activity_rates(
@@ -759,6 +846,7 @@ mod tests {
             &p,
             "MelvorBase:Attack",
             0.,
+            &Default::default(),
             None,
             &SimJobToken::new(),
         )

@@ -4330,8 +4330,11 @@ impl SimRunner {
         }
         if want("MelvorBase:Slayer") {
             for m in self.catalog.slayer_masters.values() {
-                let status =
-                    evaluate_requirements_with_lookup(&m.unlock_requirements, profile, lookup);
+                let status = evaluate_requirements_with_lookup(
+                    &self.catalog.effective_slayer_master_requirements(m),
+                    profile,
+                    lookup,
+                );
                 push_if_allowed(RankingCandidate {
                     target: ChainTarget::Combat(CombatTarget::SlayerMaster(m.id.clone())),
                     skill_id: "MelvorBase:Slayer".to_string(),
@@ -5841,6 +5844,7 @@ impl SimRunner {
         };
 
         let cfg = CombatSimConfig {
+            fresh_slayer_tasks: true,
             cancel_token: Some(token.clone()),
             progression_mode: ProgressionMode::FrozenSnapshot,
             stop_on_death: true,
@@ -6918,7 +6922,7 @@ fn analyze_chain_sustainability(
             || (if let SourceKind::SlayerMaster { master_id } = &node.source_kind
                 && let Some(master) = catalog.slayer_masters.get(master_id)
             {
-                let (_, pool) = crate::combat::slayer::slayer_master_available_enemies(
+                let pool = crate::combat::slayer::slayer_supply_pool(
                     catalog,
                     profile,
                     master,

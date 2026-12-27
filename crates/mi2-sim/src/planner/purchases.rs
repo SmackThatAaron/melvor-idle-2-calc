@@ -509,6 +509,55 @@ pub(super) fn discover(
     discover_including(catalog, profile, max_upgrades, &BTreeSet::new())
 }
 
+/// A rank detour owns the setup budget and pays for exactly one new tier.
+/// Keep the inner purchase and any training together on that paid path.
+pub(super) fn rank_bonuses(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+) -> Vec<Purchase> {
+    let d = Discovery {
+        catalog,
+        profile,
+        limit: 1,
+    };
+    let mut orders = Vec::new();
+    let action = format!("{skill}Action");
+    for shop in catalog.shop_purchases.values() {
+        let Some(bundle) = &shop.provides.bonuses else {
+            continue;
+        };
+        if !bundle
+            .component
+            .iter()
+            .any(|m| m.stat.stats_type == action && upgrades::beneficial_modifier_value(m) > 0.)
+            || upgrades::scoped_bundle_weight(catalog, bundle, skill) <= 0.
+        {
+            continue;
+        }
+        let Some(n) = profile.shop_purchase_count(&shop.id).checked_add(1) else {
+            continue;
+        };
+        let mut seed = Purchase::new(
+            format!("Buy {}", shop.display_name),
+            &Entry::Shop(shop.id.clone(), n),
+        );
+        seed.required = true;
+        // Train side skills when profitable, but let the guild order itself
+        // reach the next tier of the skill being trained.
+        orders.extend(
+            d.shop_plans(seed, &shop.id, n, &mut vec![])
+                .into_iter()
+                .filter(|o| {
+                    o.levels
+                        .get(skill)
+                        .is_none_or(|&v| v <= profile.skill_level(skill))
+                }),
+        );
+    }
+    orders
+}
+
 pub(super) fn discover_including(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -621,9 +670,9 @@ pub(super) fn invest(
 ) -> Result<()> {
     let nested = p.optional_depth > 0;
     let optional = !required || nested;
-    let before = p.ready();
     let catalog = ctx.catalog();
     let start = p.ledger.steps.len();
+    let before = p.ready();
     let mut keys = vec![order.id.clone()];
     if order.count == 2 {
         keys.push(format!("ranch:land:{}", order.land));
@@ -677,7 +726,8 @@ pub(super) fn invest(
     if order.keeps_animals()
         && let Some(assignment) = p.ledger.profile.ranching.enclosures.get(&order.land)
     {
-        p.ranching
+        p.ledger
+            .ranching
             .upgrade_pen(&order.land, &assignment.enclosure_id);
     }
     if optional {

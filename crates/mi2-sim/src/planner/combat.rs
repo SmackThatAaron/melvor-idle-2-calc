@@ -170,6 +170,9 @@ pub(super) fn plan_until(
     };
     let fights = target_fights(catalog, profile, &req.target)?;
     let cfg = CombatSimConfig {
+        // An average block has no saved assignment to settle. Paid goals
+        // calibrate against the same assignment as the finite replay.
+        fresh_slayer_tasks: goal.is_none(),
         mastery_skill_id: goal.as_ref().map(|(skill, _, _)| (*skill).to_owned()),
         cancel_token: Some(token.clone()),
         progression_mode: req.progression_mode,
@@ -361,6 +364,16 @@ pub(super) fn plan_until(
                 wider = wider.max_union(&demand);
             }
             check_cancel(token)?;
+            // A finite run can exhaust the last arrow without recording
+            // how many more would have been needed. Reserve part of the
+            // observed high-tail spread before checking a fresh holdout.
+            // Never widen a fixed cost or reuse the holdout to score it.
+            if (validation.stalled > 0 || validation.food_deaths > 0)
+                && calibration.stalled == 0
+                && calibration.deaths == 0
+            {
+                wider.expand_variable_demand(&mean_stock, &stock);
+            }
             if wider == stock {
                 break;
             }
@@ -461,6 +474,7 @@ fn draw_goal(
     );
     let cfg = CombatSimConfig {
         mastery_skill_id: Some(skill.into()),
+        observe_all_combat_guilds: stock.is_some(),
         cancel_token: Some(token.clone()),
         progression_mode: req.progression_mode,
         stop_on_death: true,
@@ -534,6 +548,12 @@ pub(super) fn goal_demand(
     Ok(trial.demand())
 }
 
+pub(super) struct ReplayedFight {
+    pub step: super::TimedStep,
+    pub mastery: BTreeMap<String, u64>,
+    pub completions: Vec<crate::combat::CombatCompletion>,
+}
+
 /// Re-run the actual funded setup to the remaining goal. Per-seed receipts
 /// must come from one fight stream, including the drops that caused the stop.
 pub(super) fn replay_goal(
@@ -544,7 +564,7 @@ pub(super) fn replay_goal(
     checked: &CombatBlockCandidate,
     skill: &str,
     stop: CombatStopCondition,
-) -> Result<(super::TimedStep, BTreeMap<String, u64>, u64), SimError> {
+) -> Result<ReplayedFight, SimError> {
     let loadout = &checked.loadout;
     let stock = &checked.recommended_stock;
     if stock.additional(profile).units() > 0 {
@@ -630,7 +650,11 @@ pub(super) fn replay_goal(
         complete: true,
         ..Default::default()
     };
-    Ok((step, trial.mastery, trial.clears))
+    Ok(ReplayedFight {
+        step,
+        mastery: trial.mastery,
+        completions: trial.completions,
+    })
 }
 
 fn check_cancel(token: &SimJobToken) -> Result<(), SimError> {
@@ -779,7 +803,13 @@ fn target_fights<'a>(
                 .slayer_masters
                 .get(id)
                 .ok_or_else(|| SimError::InvalidTarget(format!("Unknown Slayer master {id}")))?;
-            if !evaluate_requirements(&master.unlock_requirements, profile, catalog).is_unlocked() {
+            if !evaluate_requirements(
+                &catalog.effective_slayer_master_requirements(master),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
+            {
                 return Err(SimError::InvalidTarget(format!(
                     "Requirements for {} are unmet",
                     master.display_name
@@ -863,6 +893,35 @@ fn collect_stock_scope(catalog: &GameCatalog, loadout: &SkillLoadout, ids: &mut 
     {
         ids.insert(cost.item_id.clone());
     }
+}
+
+/// Only for ranking encounter rates. Paid combat uses the unmodified ledger
+/// and a separately calibrated finite order.
+pub(super) fn projected_stock(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    slayer: bool,
+) -> PlayerProfile {
+    let mut scope = BTreeSet::new();
+    collect_stock_scope(catalog, loadout, &mut scope);
+    if slayer {
+        for kit in profile.slayer_preferences.enemy_loadouts.values() {
+            collect_stock_scope(catalog, kit, &mut scope);
+        }
+    }
+    let mut projected = profile.clone();
+    // The pool guard resolves each enemy's override or, by default, the
+    // proposed kit. Never evaluate a new two-hander with the old shield.
+    projected
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), loadout.clone());
+    set_stock(
+        &mut projected,
+        &scope,
+        &CombatSupplyVector::calibration(&scope),
+    );
+    projected
 }
 
 fn set_stock(profile: &mut PlayerProfile, scope: &BTreeSet<String>, stock: &CombatSupplyVector) {
@@ -1091,6 +1150,7 @@ impl BlockSim<'_> {
                 rng,
             )
             .into_inventory();
+            let completions = result.completions();
             let mut consumed = CombatSupplyVector {
                 items: result.consumables_consumed,
                 prayer_points: result.prayer_points_consumed,
@@ -1133,6 +1193,7 @@ impl BlockSim<'_> {
                 consumed,
                 minimum,
                 stop: result.stop_reason,
+                completions,
                 mastery: result.mastery_increments,
                 elapsed: result.elapsed_hours,
                 kills: result.total_kills,
@@ -1163,6 +1224,7 @@ impl BlockSim<'_> {
                 )
             }
             .into_inventory();
+            let completions = result.completions();
             let mut consumed = CombatSupplyVector {
                 items: result.consumables_consumed,
                 prayer_points: result.prayer_points_consumed,
@@ -1185,6 +1247,7 @@ impl BlockSim<'_> {
                 consumed,
                 minimum,
                 stop: result.stop_reason,
+                completions,
                 mastery: result.mastery_increments,
                 elapsed: result.elapsed_hours,
                 kills: result.kills,
@@ -1242,6 +1305,7 @@ struct BlockTrial {
     minimum: CombatSupplyVector,
     stop: CombatStopReason,
     mastery: BTreeMap<String, u64>,
+    completions: Vec<crate::combat::CombatCompletion>,
     elapsed: f64,
     kills: u64,
     attacks: u64,
@@ -1390,6 +1454,26 @@ impl CombatSupplyVector {
             .prayer_points
             .max(self.prayer_points.saturating_add(extra));
         proposed
+    }
+
+    fn expand_variable_demand(&mut self, mean: &Self, previous: &Self) {
+        let widen = |high: &mut u64, avg: u64, old: u64| {
+            if *high > old && *high > avg {
+                *high = high.saturating_add((*high - avg).div_ceil(2));
+            }
+        };
+        for (id, q) in &mut self.items {
+            widen(
+                q,
+                mean.items.get(id).copied().unwrap_or(0),
+                previous.items.get(id).copied().unwrap_or(0),
+            );
+        }
+        widen(
+            &mut self.prayer_points,
+            mean.prayer_points,
+            previous.prayer_points,
+        );
     }
 
     fn plus(&self, other: &Self) -> Self {
@@ -1895,6 +1979,28 @@ fn pick_food<'a>(food: &[&'a Item], statistic: &str, base: &SkillLoadout) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slayer_projection_uses_candidate_gear_and_keeps_enemy_overrides() {
+        let mut profile = PlayerProfile::default();
+        let combat = "MelvorBase:Combat";
+        let shield = "MelvorBase:Shield";
+        let mut old = SkillLoadout::default();
+        old.equipment.insert(shield.into(), "test:shield".into());
+        profile.skill_loadouts.insert(combat.into(), old.clone());
+        profile
+            .slayer_preferences
+            .enemy_loadouts
+            .insert("test:boss".into(), old.clone());
+        let mut candidate = SkillLoadout::default();
+        candidate
+            .equipment
+            .insert("MelvorBase:Weapon".into(), "test:twoHanded".into());
+        let now = projected_stock(&GameCatalog::default(), &profile, &candidate, true);
+        assert_eq!(now.loadout_for_enemy("test:normal"), candidate);
+        assert_eq!(now.loadout_for_enemy("test:boss"), old);
+        assert_eq!(profile.loadout_for_enemy("test:normal"), old);
+    }
 
     fn stock(food: u64, ammo: u64) -> CombatSupplyVector {
         CombatSupplyVector {

@@ -26,15 +26,42 @@ use crate::runner::{SimError, SimJobToken, SimRunner};
 #[derive(Clone)]
 pub struct AcceptedUnlock {
     pub unlock: CampaignUnlock,
+    /// A candidate tagged as a possible unblock must actually reduce
+    /// the deficit before it may bypass the optional limits.
+    required: bool,
     pub setup_hours: f64,
     pub saved_hours: f64,
     pub net_hours: f64,
 }
 
 impl AcceptedUnlock {
+    pub(super) fn exempt(&self) -> bool {
+        self.required || self.unlock.free_change()
+    }
+
+    pub(super) fn paid_milestone(
+        &self,
+        elapsed: f64,
+        remaining: super::access::SetupBudget,
+    ) -> Option<UnlockMilestone> {
+        let mut m = self.to_milestone();
+        // Inputs already produced by the LP have a cost even when the
+        // final shop click is instant. A guild rush is entirely replayed.
+        m.setup_hours = if self.unlock.kind == UnlockKind::MasteryGuild {
+            elapsed
+        } else {
+            elapsed.max(self.setup_hours)
+        };
+        // No setup may be hidden behind a zero-hour equipment quote.
+        m.budget_exempt = self.required || (self.unlock.free_change() && elapsed == 0.);
+        m.net_hours = m.saved_hours - m.setup_hours;
+        (m.budget_exempt || remaining.allows(m.setup_hours)).then_some(m)
+    }
+
     pub fn to_milestone(&self) -> UnlockMilestone {
         UnlockMilestone {
             id: self.unlock.id.clone(),
+            budget_exempt: self.exempt(),
             kind: self.unlock.kind.as_str().into(),
             label: self.unlock.label.clone(),
             affected_skills: self.unlock.affected_skills.iter().cloned().collect(),
@@ -49,6 +76,11 @@ impl AcceptedUnlock {
 
 #[derive(Clone)]
 pub struct CampaignState {
+    pub(super) setup_budget: super::access::SetupBudget,
+    /// Prerequisite operations chosen before the LP. Replayed from the original profile.
+    pub(super) access: Vec<crate::planner::Op>,
+    /// A direct, finite training candidate has no LP allocations or free unlocks.
+    pub(super) training: Vec<crate::planner::Op>,
     pub profile: PlayerProfile,
     pub matrix: ActivityMatrix,
     pub overlay: LpOverlay,
@@ -59,6 +91,7 @@ pub struct CampaignState {
 
 pub struct BeamResult {
     pub fastest: CampaignState,
+    pub before_training: Vec<CampaignState>,
     pub fewer_switches: Option<CampaignState>,
     pub evaluated_candidates: usize,
 }
@@ -291,7 +324,10 @@ fn evaluate_unlock_step(
             rebuild_skills.extend(new_detour_skills.iter().cloned());
         }
         let only_skills = (!rebuild_skills.is_empty()).then_some(&rebuild_skills);
-        let rebuild_instants = matches!(u.kind, UnlockKind::Shop | UnlockKind::Quest);
+        let rebuild_instants = matches!(
+            u.kind,
+            UnlockKind::Shop | UnlockKind::Quest | UnlockKind::MasteryGuild
+        );
 
         let mut rebuilt = build_activity_matrix_for_skills(
             runner,
@@ -400,20 +436,15 @@ fn evaluate_unlock_step(
         return None;
     }
 
-    let setup_hours = u.direct_setup_hours
-        + u.item_costs
-            .iter()
-            .map(|(k, &q)| q * base.lp.item_shadow_hours.get(k).copied().unwrap_or(0.0))
-            .sum::<f64>()
-        + u.currency_costs
-            .iter()
-            .map(|(k, &q)| q * base.lp.currency_shadow_hours.get(k).copied().unwrap_or(0.0))
-            .sum::<f64>();
+    let setup_hours = u
+        .setup_estimate(&base.matrix, &base.lp, &base.overlay)
+        .max(u.setup_estimate(&next_matrix, &base.lp, &base.overlay));
     let saved_hours = (net_saved + setup_hours).max(0.0);
 
     let mut unlocks = base.unlocks.clone();
     unlocks.push(AcceptedUnlock {
         unlock: u.clone(),
+        required: u.unblocks_deficit && solved_deficit,
         setup_hours,
         saved_hours,
         net_hours: net_saved,
@@ -422,6 +453,9 @@ fn evaluate_unlock_step(
     applied_ids.insert(u.id.clone());
 
     Some(CampaignState {
+        setup_budget: Default::default(),
+        access: base.access.clone(),
+        training: base.training.clone(),
         profile: next_profile,
         matrix: next_matrix,
         overlay: next_overlay,
@@ -452,6 +486,9 @@ where
     FP: FnMut(GuideProgressEvent),
 {
     let mut current = CampaignState {
+        setup_budget: Default::default(),
+        access: vec![],
+        training: vec![],
         profile: profile.clone(),
         matrix: base_matrix,
         overlay: LpOverlay::default(),
@@ -459,6 +496,7 @@ where
         unlocks: vec![],
         applied_ids: BTreeSet::new(),
     };
+    let mut before_training = Vec::new();
     let mut evaluated_candidates = 0usize;
 
     let max_rounds = if max_upgrades == 0 {
@@ -525,21 +563,25 @@ where
             cached_candidates = Some(fresh.clone());
             fresh
         };
-        if max_upgrades == 0 {
-            candidates.retain(|u| {
-                u.unblocks_deficit
-                    || (u.direct_setup_hours <= 0.0
-                        && u.item_costs.is_empty()
-                        && u.currency_costs.is_empty()
-                        && u.prereq_levels.is_empty())
-            });
+        // Each guild path already includes every lower rank. Repricing a
+        // second path from that preview would reuse its starting stock.
+        let mut remaining = super::access::SetupBudget {
+            count: max_upgrades,
+            hours: setup_hours_budget,
+        };
+        for accepted in &current.unlocks {
+            remaining.charge(&accepted.to_milestone());
         }
-        if setup_hours_budget.is_finite() {
-            let spent = current.overlay.fixed_setup_hours;
-            candidates.retain(|u| {
-                u.unblocks_deficit || spent + u.direct_setup_hours <= setup_hours_budget + 1e-6
-            });
-        }
+        candidates.retain(|candidate| {
+            if let super::unlocks::UnlockEffect::MasteryGuild {skill_id,points_needed,..}=&candidate.effect
+                && ((*points_needed>0 && !remaining.active()) ||
+                    current.unlocks.iter().any(|u|matches!(&u.unlock.effect,
+                        super::unlocks::UnlockEffect::MasteryGuild{skill_id:prior,..} if prior==skill_id))) {
+                return false;
+            }
+            candidate.unblocks_deficit || candidate.free_change()
+                || remaining.allows(candidate.setup_estimate(&current.matrix,&current.lp,&current.overlay))
+        });
         if candidates.is_empty() {
             break;
         }
@@ -571,6 +613,7 @@ where
             &current.profile,
             &current.matrix,
             &current.lp,
+            &current.overlay,
             candidates,
             shortlist_cap,
             token,
@@ -621,7 +664,10 @@ where
             let results: Vec<Option<CampaignState>> = batch
                 .par_iter()
                 .map(|s| {
-                    evaluate_unlock_step(
+                    // Guild training adds a fixed, nonnegative duration to
+                    // the LP. First test the optimistic, free rank. A rank
+                    // that loses even then cannot improve by pricing its tasks.
+                    let mut next = evaluate_unlock_step(
                         runner,
                         &current,
                         &s.unlock,
@@ -629,7 +675,36 @@ where
                         allow_sell_surplus,
                         use_bank_stock,
                         token,
-                    )
+                    )?;
+                    if s.unlock.kind == UnlockKind::MasteryGuild {
+                        let accepted = next.unlocks.last_mut()?;
+                        let prior = accepted.unlock.direct_setup_hours;
+                        let mut limit = remaining.hours;
+                        if next.lp.deficits.len() >= current.lp.deficits.len() {
+                            limit = limit.min(accepted.net_hours + prior);
+                        }
+                        super::unlocks::guild::price(
+                            runner,
+                            &current.profile,
+                            &mut accepted.unlock,
+                            excluded,
+                            use_bank_stock,
+                            token,
+                            limit,
+                        )?;
+                        let extra = accepted.unlock.direct_setup_hours - prior;
+                        next.overlay.fixed_setup_hours += extra;
+                        next.lp.total_hours += extra;
+                        accepted.setup_hours += extra;
+                        accepted.net_hours -= extra;
+                        if next.lp.deficits.len() >= current.lp.deficits.len()
+                            && accepted.net_hours <= 0.05
+                        {
+                            return None;
+                        }
+                    }
+                    let accepted = next.unlocks.last()?;
+                    (accepted.exempt() || remaining.allows(accepted.setup_hours)).then_some(next)
                 })
                 .collect();
             if token.is_cancelled() {
@@ -667,6 +742,28 @@ where
                 {
                     cached_candidates = None;
                 }
+                // If an extra skill proves too costly on the paid timeline,
+                // keep the last campaign without that optional training.
+                if let Some(added) = improved.unlocks.last()
+                    && !added.exempt()
+                    && added.unlock.prereq_levels.iter().any(|(sid, &level)| {
+                        level
+                            > current
+                                .profile
+                                .skill_level(sid)
+                                .max(current.matrix.target_levels.get(sid).copied().unwrap_or(1))
+                                .max(
+                                    current
+                                        .overlay
+                                        .extra_skill_targets
+                                        .get(sid)
+                                        .copied()
+                                        .unwrap_or(1),
+                                )
+                    })
+                {
+                    before_training.push(current);
+                }
                 current = improved;
             }
             None => break,
@@ -678,6 +775,7 @@ where
 
     Ok(BeamResult {
         fastest: current,
+        before_training,
         fewer_switches,
         evaluated_candidates,
     })
@@ -772,8 +870,11 @@ fn build_fewer_switches_variant(fastest: &CampaignState) -> Option<CampaignState
             + fastest.overlay.fixed_setup_hours,
     );
 
-    if alt_lp.total_hours <= fastest.lp.total_hours * 1.12 {
+    if alt_lp.total_hours <= fastest.lp.total_hours * super::super::SWITCH_TIME_FACTOR {
         Some(CampaignState {
+            setup_budget: Default::default(),
+            access: fastest.access.clone(),
+            training: fastest.training.clone(),
             profile: fastest.profile.clone(),
             matrix: fastest.matrix.clone(),
             overlay: alt_overlay,
@@ -912,7 +1013,7 @@ fn collect_column_cross_skill_prereqs(
                     }
                     CombatTarget::SlayerMaster(mid) => {
                         if let Some(m) = cat.slayer_masters.get(mid) {
-                            record(&m.unlock_requirements);
+                            record(&cat.effective_slayer_master_requirements(m));
                         }
                     }
                 }
@@ -1158,6 +1259,94 @@ mod tests {
     use crate::planner::guide::matrix::{ActivityColumn, ColumnAction};
     use crate::skills::SkillActionTarget;
     use mi2_data::Skill;
+
+    #[test]
+    fn setup_budget_prices_shared_inputs_extension_and_paid_replay() {
+        use super::super::{GuidePhase, access::SetupBudget, unlocks::UnlockEffect};
+        let mut candidate = AcceptedUnlock {
+            required: false,
+            setup_hours: 0.,
+            net_hours: 2.,
+            saved_hours: 2.,
+            unlock: CampaignUnlock {
+                id: "axe".into(),
+                label: "Owned axe".into(),
+                kind: UnlockKind::Gear,
+                effect: UnlockEffect::GearEquip {
+                    skill_id: "wc".into(),
+                    item_id: "axe".into(),
+                    slot_id: "hand".into(),
+                    is_toolbelt: false,
+                    is_food: false,
+                },
+                affected_skills: Default::default(),
+                prereq_levels: Default::default(),
+                item_costs: Default::default(),
+                currency_costs: Default::default(),
+                extra_passive_slots: Default::default(),
+                extra_passive_bucket_slots: Default::default(),
+                enables_columns: Default::default(),
+                direct_setup_hours: 0.,
+                unblocks_deficit: false,
+            },
+        };
+        let zero = SetupBudget::default();
+        let gear = candidate.paid_milestone(0., zero).unwrap();
+        assert!(gear.budget_exempt);
+        assert!(candidate.paid_milestone(0.1, zero).is_none());
+        candidate.unlock.item_costs.insert("bar".into(), 5.);
+        candidate.unlock.currency_costs.insert("gold".into(), 10.);
+        candidate.unlock.prereq_levels.insert("wc".into(), 3);
+        candidate.unlock.direct_setup_hours = 0.01;
+        let matrix = ActivityMatrix {
+            target_levels: BTreeMap::from([("wc".into(), 2)]),
+            starting_bank: BTreeMap::from([("bar".into(), 4.)]),
+            use_bank_stock: true,
+            ..Default::default()
+        };
+        let lp = LpSolution {
+            item_shadow_hours: BTreeMap::from([("bar".into(), 0.2)]),
+            currency_shadow_hours: BTreeMap::from([("gold".into(), 0.01)]),
+            skill_xp_shadow_hours: BTreeMap::from([("wc".into(), 0.001)]),
+            ..Default::default()
+        };
+        let mut overlay = LpOverlay::default();
+        let quote = candidate.unlock.setup_estimate(&matrix, &lp, &overlay);
+        assert!(
+            (quote
+                - (0.31
+                    + (crate::skills::standard_xp_for_level(3)
+                        - crate::skills::standard_xp_for_level(2))
+                        * 0.001))
+                .abs()
+                < 1e-9
+        );
+        overlay.extra_skill_targets.insert("wc".into(), 3);
+        overlay.extra_item_costs.insert("bar".into(), 1.);
+        assert!((candidate.unlock.setup_estimate(&matrix, &lp, &overlay) - 0.51).abs() < 1e-9);
+        let budget = SetupBudget {
+            count: 2,
+            hours: 0.25,
+        };
+        candidate.setup_hours = quote;
+        assert!(candidate.paid_milestone(0.01, budget).is_none());
+        candidate.setup_hours = 0.01;
+        assert!(candidate.paid_milestone(0.26, budget).is_none());
+        let paid = candidate.paid_milestone(0.2, budget).unwrap();
+        assert_eq!(paid.setup_hours, 0.2);
+        let remaining = budget.after(&[GuidePhase {
+            kind: "Unlock".into(),
+            unlocks_gained: vec![gear, paid],
+            ..Default::default()
+        }]);
+        assert_eq!(remaining.count, 1);
+        assert!(candidate.paid_milestone(0.05, remaining).is_some());
+        assert!(candidate.paid_milestone(0.051, remaining).is_none());
+        candidate.unlock.kind = UnlockKind::MasteryGuild;
+        assert!(candidate.paid_milestone(1.8, budget).is_none());
+        candidate.required = true;
+        assert!(candidate.paid_milestone(1.8, zero).unwrap().budget_exempt);
+    }
 
     #[test]
     fn order_active_allocations_respects_cross_skill_gates_and_herblore_supply() {

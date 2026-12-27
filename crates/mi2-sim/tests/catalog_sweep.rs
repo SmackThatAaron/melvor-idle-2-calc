@@ -10,6 +10,8 @@
 
 #[path = "support/real_catalog.rs"]
 mod game;
+#[path = "support/skill_access.rs"]
+mod skill_access;
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -37,6 +39,7 @@ fn synthetic_profile(catalog: &GameCatalog, level: u32) -> PlayerProfile {
         profile.set_skill_level(skill, level);
     }
     if level >= 99 {
+        skill_access::earn_skill_access(&mut profile);
         profile.farming.unlocked_plots = catalog.farming_plots.keys().cloned().collect();
         profile.ranching.unlocked_lands = catalog.ranching_lands.keys().cloned().collect();
     }

@@ -159,6 +159,7 @@ impl Counter {
 struct Active {
     snapshot: Weak<FightSnapshotShared>,
     cost: i64,
+    slayer: bool,
     groups: [Vec<usize>; EVENTS],
 }
 
@@ -179,8 +180,9 @@ impl Tracker {
         catalog: &GameCatalog,
         skill: Option<&str>,
         required: Option<&[(String, u64)]>,
+        observe_all: bool,
     ) -> Result<Option<Box<Self>>, ()> {
-        if skill.is_none() && required.is_none() {
+        if !observe_all && skill.is_none() && required.is_none() {
             return Ok(None);
         }
         let mut targets = BTreeMap::<&str, u64>::new();
@@ -196,7 +198,12 @@ impl Tracker {
             .values()
             .filter_map(|task| {
                 let target = targets.get(task.id.as_str()).copied().unwrap_or_default();
-                if target == 0 && (skill.is_none() || task.skill_id.as_deref() != skill) {
+                // Only explicit targets stop the fight. Observers receive events
+                // without changing the duration or the number of remaining goals.
+                if !observe_all
+                    && target == 0
+                    && (skill.is_none() || task.skill_id.as_deref() != skill)
+                {
                     return None;
                 }
                 let counter = Counter::new(&task.id, task.goal.as_ref()?, target)?;
@@ -224,7 +231,9 @@ impl Tracker {
             .map(|p| p.base_cost)
             .sum();
         let matches = |entry: &Active| {
-            entry.cost == cost && std::ptr::eq(entry.snapshot.as_ptr(), Arc::as_ptr(&snap.shared))
+            entry.cost == cost
+                && entry.slayer == snap.fighting_slayer_task
+                && std::ptr::eq(entry.snapshot.as_ptr(), Arc::as_ptr(&snap.shared))
         };
         if matches(&self.active) {
             return;
@@ -243,6 +252,7 @@ impl Tracker {
         }
         self.active.snapshot = Arc::downgrade(&snap.shared);
         self.active.cost = cost;
+        self.active.slayer = snap.fighting_slayer_task;
         let summary = summarize_snapshot(catalog, snap);
         if summary.lethal_oneshot_warning && self.risk.is_none() {
             self.risk = Some(summary.clone());
@@ -361,7 +371,7 @@ mod tests {
             );
         }
         let required = [("wolf".into(), 1), ("wolf".into(), 2), ("other".into(), 0)];
-        let mut tracker = Tracker::new(&catalog, None, Some(&required))
+        let mut tracker = Tracker::new(&catalog, None, Some(&required), false)
             .unwrap()
             .unwrap();
         tracker.active.groups[Event::Kill as usize].push(0);
@@ -371,15 +381,15 @@ mod tests {
         assert!(tracker.done());
         assert_eq!(tracker.finish()["wolf"], 2);
         for id in ["ore", "other"] {
-            assert!(Tracker::new(&catalog, None, Some(&[(id.into(), 1)])).is_err());
+            assert!(Tracker::new(&catalog, None, Some(&[(id.into(), 1)]), false).is_err());
         }
         assert!(
-            Tracker::new(&catalog, None, Some(&[]))
+            Tracker::new(&catalog, None, Some(&[]), false)
                 .unwrap()
                 .unwrap()
                 .done()
         );
-        assert!(Tracker::new(&catalog, None, None).unwrap().is_none());
+        assert!(Tracker::new(&catalog, None, None, false).unwrap().is_none());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Guild conditions which need a sequence of studies, laps or one-time actions.
 //! Score the full sequence, then give the planner the actual stopping rules.
 use super::*;
+pub(super) mod brews;
 mod discoveries;
 use crate::planner::upgrades::{self, UpgradeSlot};
 use crate::skills::agility_technique_level_from_xp;

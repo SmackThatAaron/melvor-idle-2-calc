@@ -16,7 +16,13 @@
 //!    by active steps), enforces 0% Combat/Thieving death safety, and runs
 //!    Monte Carlo validation trials.
 
+pub(in crate::planner) mod access;
+#[cfg(test)]
+mod access_tests;
 pub(crate) mod beam;
+#[cfg(test)]
+#[path = "../../../tests/support/real_catalog.rs"]
+pub(crate) mod game;
 pub mod lp;
 pub mod matrix;
 pub(crate) mod passive_lane;
@@ -52,6 +58,10 @@ pub struct PassiveDirective {
     pub activity_id: String,
     pub label: String,
     pub slots: usize,
+    /// Absolute start before aggregation. Merged display summaries cover
+    /// several disjoint windows and cannot expose one meaningful start.
+    #[serde(skip)]
+    pub(crate) start_hours: f64,
     pub duration_hours: f64,
     pub supplies_needed: BTreeMap<String, u64>,
     pub expected_outputs: BTreeMap<String, u64>,
@@ -66,6 +76,10 @@ pub struct UnlockMilestone {
     /// `"Shop" | "MasteryGuild" | "Astrology" | "Gear" | "Quest" | "Ranching" | "Farming" | "Combat"`
     pub kind: String,
     pub label: String,
+    /// Required access and already-owned changes remain visible in the
+    /// timeline, but do not consume an optional upgrade.
+    #[serde(default)]
+    pub budget_exempt: bool,
     pub affected_skills: Vec<String>,
     pub setup_hours: f64,
     pub saved_hours: f64,
@@ -354,8 +368,8 @@ where
 
     // When all targeted skill levels are already reached (`targets.is_empty()`) but Mastery
     // Guild ranks remain (`!mastery_targets.is_empty()`), bypass the LP/beam stages cleanly
-    // and execute Phase E directly on the validated Ledger!
-    let (beam_res, shadow_top) = if targets.is_empty() {
+    // and compare mastery orders on the funded ledger in validation.
+    let (mut beam_res, shadow_top) = if targets.is_empty() {
         let empty_matrix = ActivityMatrix {
             target_levels: BTreeMap::new(),
             starting_levels: catalog
@@ -377,6 +391,9 @@ where
         };
         let empty_lp = lp::LpSolution::default();
         let state = beam::CampaignState {
+            setup_budget: Default::default(),
+            access: vec![],
+            training: vec![],
             profile: req.profile.clone(),
             matrix: empty_matrix,
             overlay: lp::LpOverlay::default(),
@@ -387,6 +404,7 @@ where
         (
             beam::BeamResult {
                 fastest: state,
+                before_training: Vec::new(),
                 fewer_switches: None,
                 evaluated_candidates: 0,
             },
@@ -405,14 +423,52 @@ where
             elapsed_ms: started.elapsed().as_millis() as u64,
         });
 
+        // An inaccessible skill has no LP columns. Choose and fund its actual
+        // prerequisites first. A failed branch cannot spend another goal's bank.
+        let mut opening = req.clone();
+        opening.profile =
+            validate::opening_profile(catalog, &req.profile, use_bank_stock, &req.excluded_skills);
+        let ctx = super::Context {
+            runner,
+            req: &opening,
+            token,
+            plans: super::ledger::Plans::for_guide(&req.goal, token, &req.excluded_skills),
+        };
+        let mut access = access::fund_plots(&ctx, &targets)?;
+        for skill in targets.keys() {
+            if crate::mastery::locked_skill(catalog, &access.ledger.profile, skill).is_some()
+                || matches!(
+                    skill.as_str(),
+                    "MelvorBase:Farming"
+                        | "MelvorBase:Ranching"
+                        | "MelvorBase:Magic"
+                        | "MelvorBase:Ranged"
+                )
+            {
+                match ctx.open_training(&access, skill) {
+                    Ok(opened) => access = opened,
+                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                    Err(_) => {} // Retain the locked target for explicit deficit reporting.
+                }
+            }
+        }
+        // Any bank left when initial stock is disabled was earned by this pilot.
+        if access::has_window(&ctx, &access.ops) {
+            match access::replay(&ctx, &access.ops, super::SEED) {
+                Ok(opened) => access = opened,
+                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                Err(_) => {}
+            }
+        }
+        let pilot_bank = use_bank_stock || !access.ops.is_empty();
         let matrix = build_activity_matrix(
             runner,
-            &req.profile,
+            &access.ledger.profile,
             &targets,
             &req.excluded_skills,
             allow_sell_surplus,
-            use_bank_stock,
-            req.max_upgrades > 0,
+            pilot_bank,
+            req.max_upgrades > access.upgrade_count(),
             token,
         )?;
 
@@ -437,8 +493,9 @@ where
             &matrix,
             &base_lp,
             "Baseline LP Preview".into(),
-            vec![],
-            true,
+            access::milestones(&access),
+            &access,
+            &opening.profile,
         );
 
         let shadow_top = top_shadow_items(catalog, &base_lp);
@@ -479,25 +536,40 @@ where
 
         // Stage 2: Multi-pass unlock & synergy beam search (Shop, Mastery Guild, Astrology,
         // Gear/Synergy Tools, Quests, Farming Plots, Ranching Lands/Enclosures, Combat Kits).
-        let res = beam::run_campaign_beam(
+        let mut res = beam::run_campaign_beam(
             runner,
-            &req.profile,
+            &access.ledger.profile,
             matrix,
             base_lp,
             &req.excluded_skills,
             allow_sell_surplus,
-            use_bank_stock,
-            req.max_upgrades,
-            req.setup_hours,
+            pilot_bank,
+            req.max_upgrades.saturating_sub(access.upgrade_count()),
+            (req.setup_hours - access.current_setup_hours()).max(0.),
             req.deep,
             started,
             token,
             &mut on_progress,
         )?;
+        for state in std::iter::once(&mut res.fastest)
+            .chain(res.fewer_switches.iter_mut())
+            .chain(res.before_training.iter_mut())
+        {
+            state.access = access.ops.clone();
+            state.matrix.use_bank_stock = use_bank_stock;
+        }
         (res, shadow_top)
     };
     let _ = shadow_top;
-
+    for state in std::iter::once(&mut beam_res.fastest)
+        .chain(beam_res.fewer_switches.iter_mut())
+        .chain(beam_res.before_training.iter_mut())
+    {
+        state.setup_budget = access::SetupBudget {
+            count: req.max_upgrades,
+            hours: req.setup_hours,
+        };
+    }
     if token.is_cancelled() {
         return Err(SimError::Cancelled);
     }
@@ -516,37 +588,52 @@ where
     });
 
     // Stage 3: Exact two-lane stateful Ledger rollout & Monte Carlo validation.
-    let (fastest_strategy, combat_setups) = validate::validate_campaign(
-        runner,
-        &req.profile,
-        &beam_res.fastest,
-        &req.excluded_skills,
-        &mastery_targets,
-        "Fastest Leveling Guide".into(),
-        req.deep,
-        started,
-        token,
-        &mut on_progress,
-    )?;
+    let (mut fastest_strategy, mut combat_setups, mut final_shadow_top) =
+        validate::validate_campaign(
+            runner,
+            &req.profile,
+            &beam_res.fastest,
+            &beam_res.before_training,
+            &req.excluded_skills,
+            &mastery_targets,
+            "Fastest Leveling Guide".into(),
+            req.deep,
+            true,
+            started,
+            token,
+            &mut on_progress,
+        )?;
 
+    let mut validated = fastest_strategy.route.trials;
     let fewer_strategy = if let Some(ref alt_state) = beam_res.fewer_switches {
         match validate::validate_campaign(
             runner,
             &req.profile,
             alt_state,
+            &beam_res.before_training,
             &req.excluded_skills,
             &mastery_targets,
             "Fewer Switches / AFK-Friendly".into(),
             req.deep,
+            false,
             started,
             token,
             &mut on_progress,
         ) {
-            Ok((s, _))
-                if s.route.completed > 0
-                    && s.route.manual_switches < fastest_strategy.route.manual_switches =>
-            {
-                Some(s)
+            Ok((mut s, alt_setups, alt_shadow)) => {
+                validated += s.route.trials;
+                // Batch rounding and supply orders can reverse the LP order.
+                // Keep each strategy's timeline and combat kit together.
+                if s.route.completed > 0 && s.route.fastest_order(&fastest_strategy.route).is_lt() {
+                    std::mem::swap(&mut fastest_strategy, &mut s);
+                    std::mem::swap(&mut fastest_strategy.label, &mut s.label);
+                    std::mem::swap(&mut fastest_strategy.route.label, &mut s.route.label);
+                    combat_setups = alt_setups;
+                    final_shadow_top = alt_shadow;
+                }
+                s.route
+                    .fewer_switches_than(&fastest_strategy.route)
+                    .then_some(s)
             }
             Err(SimError::Cancelled) => return Err(SimError::Cancelled),
             _ => None,
@@ -555,7 +642,6 @@ where
         None
     };
 
-    let final_shadow_top = top_shadow_items(catalog, &beam_res.fastest.lp);
     let mut final_warnings = fastest_strategy.route.warnings.clone();
     final_warnings.sort();
     final_warnings.dedup();
@@ -591,8 +677,6 @@ where
     });
 
     let evaluated = beam_res.fastest.matrix.columns.len() + beam_res.evaluated_candidates;
-    let validated =
-        fastest_strategy.route.trials + fewer_strategy.as_ref().map_or(0, |f| f.route.trials);
 
     Ok(PlannerReport {
         deep: req.deep,
@@ -607,6 +691,20 @@ where
         warnings: final_warnings,
         combat: combat_setups,
     })
+}
+
+fn setup_milestones(phases: &[GuidePhase]) -> impl Iterator<Item = &UnlockMilestone> {
+    phases.iter().flat_map(|phase| {
+        phase.unlocks_gained.iter().filter(move |m| {
+            phase.kind == "Unlock"
+                || phase.id == "prerequisites"
+                || (phase.kind == "Mastery" && m.kind != "MasteryGuild")
+        })
+    })
+}
+
+fn optional_upgrades(unlocks: &[UnlockMilestone]) -> impl Iterator<Item = &UnlockMilestone> {
+    unlocks.iter().filter(|u| !u.budget_exempt)
 }
 
 pub(super) fn top_shadow_items(
@@ -638,8 +736,10 @@ pub(super) fn strategy_from_lp(
     sol: &lp::LpSolution,
     label: String,
     unlock_summary: Vec<UnlockMilestone>,
-    is_preview: bool,
+    access: &super::Path,
+    opening: &mi2_data::profile::PlayerProfile,
 ) -> GuideStrategy {
+    let is_preview = true;
     // Separate active steps and concurrent passive directives.
     let mut active_allocs: Vec<(usize, f64)> = Vec::new();
     let mut passive_directives: Vec<PassiveDirective> = Vec::new();
@@ -674,6 +774,7 @@ pub(super) fn strategy_from_lp(
                     activity_id: col.id.clone(),
                     label: col.label.clone(),
                     slots: slots.round() as usize,
+                    start_hours: 0.,
                     duration_hours: wall_h,
                     supplies_needed,
                     expected_outputs,
@@ -704,11 +805,18 @@ pub(super) fn strategy_from_lp(
             .then_with(|| ca.id.cmp(&cb.id))
     });
 
-    let mut steps: Vec<PlanStep> = Vec::new();
-    let mut phases: Vec<Phase> = Vec::new();
+    let mut steps = access.ledger.steps.clone();
+    let mut phases = access.phases.clone();
     let mut macro_phases: Vec<GuidePhase> = Vec::new();
+    if !steps.is_empty() {
+        let mut phase = validate::access_phase(catalog, opening, &access.ledger);
+        phase.unlocks_gained = access::milestones(access);
+        macro_phases.push(phase);
+    }
     let mut synergy_highlights: Vec<String> = Vec::new();
-    let mut cursor_h = 0.0;
+    let total_hours = access.ledger.elapsed_hours + sol.total_hours;
+    let active_hours = steps.iter().map(|s| s.step.active_hours).sum::<f64>() + sol.active_hours;
+    let mut cursor_h = access.ledger.elapsed_hours;
     let mut running_xp = matrix.starting_xp.clone();
 
     for (idx, (col_idx, hours)) in active_allocs.into_iter().enumerate() {
@@ -778,6 +886,7 @@ pub(super) fn strategy_from_lp(
 
         let step_idx = steps.len();
         steps.push(PlanStep {
+            passive_slots: 0,
             step: TimedStep {
                 activity_id: col.id.clone(),
                 skill_id: col.primary_skill_id.clone().unwrap_or_default(),
@@ -877,7 +986,11 @@ pub(super) fn strategy_from_lp(
             .map(|(k, &v)| (k.clone(), v))
             .collect(),
         collect_required: first.required_outputs.clone(),
-        passive_directives: passive_directives.clone(),
+        passive_directives: if access.ledger.steps.is_empty() {
+            passive_directives.clone()
+        } else {
+            vec![]
+        },
         upcoming_unlock: unlock_summary.first().map(|u| u.label.clone()),
         reason: if is_preview {
             "Fast macro preview — deep unlock search & Monte Carlo validation running.".into()
@@ -893,14 +1006,20 @@ pub(super) fn strategy_from_lp(
 
     let route = Route {
         label: label.clone(),
-        hours: sol.total_hours,
-        next_interaction_hours: sol.total_hours,
-        wait_hours: (sol.total_hours - sol.active_hours).max(0.0),
+        hours: total_hours,
+        next_interaction_hours: steps
+            .first()
+            .map_or(total_hours, |s| s.next_interaction_hours),
+        wait_hours: (total_hours - active_hours).max(0.0),
         manual_switches: steps.len().saturating_sub(1) as u64,
         check_ins: steps.len() as u64,
-        setup_hours: unlock_summary.iter().map(|u| u.setup_hours).sum(),
-        upgrade_count: unlock_summary.len(),
-        upgrades: unlock_summary.iter().map(|u| u.label.clone()).collect(),
+        setup_hours: optional_upgrades(&unlock_summary)
+            .map(|u| u.setup_hours)
+            .sum(),
+        upgrade_count: optional_upgrades(&unlock_summary).count(),
+        upgrades: optional_upgrades(&unlock_summary)
+            .map(|u| u.label.clone())
+            .collect(),
         phases,
         steps,
         crafts: vec![],
@@ -913,8 +1032,8 @@ pub(super) fn strategy_from_lp(
         bulk_prep: None,
         completed: 1,
         trials: 1,
-        p10: sol.total_hours,
-        p90: sol.total_hours,
+        p10: total_hours,
+        p90: total_hours,
         final_levels,
     };
 
@@ -925,9 +1044,11 @@ pub(super) fn strategy_from_lp(
         what_to_do_next,
         unlock_summary,
         synergy_highlights,
-        passive_summary: passive_directives,
-        total_hours: sol.total_hours,
-        active_hours: sol.active_hours,
+        passive_summary: access::harvests(&access.ledger.steps)
+            .chain(passive_directives)
+            .collect(),
+        total_hours,
+        active_hours,
         passive_hours,
         is_preview,
         final_mastery_ranks: BTreeMap::new(),

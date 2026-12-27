@@ -192,6 +192,7 @@ export interface PassiveDirective {
 
 export interface UnlockMilestone {
   id: string;
+  budget_exempt?: boolean;
   kind: string;
   label: string;
   affected_skills: string[];

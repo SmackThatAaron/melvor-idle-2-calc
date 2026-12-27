@@ -76,6 +76,40 @@ fn remaining(
     })
 }
 
+/// Use the same goal and event stop as a standalone guild batch. The rush
+/// estimate is an average and cannot determine the time of a real harvest.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::planner) fn overlap_trial(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    plan: &mut crate::passive::SlotPartitionPlan,
+    row: &MasteryRushTaskRow,
+    seed: u64,
+    token: &SimJobToken,
+    start: f64,
+    wall: f64,
+) -> Option<PassiveTrialOutcome> {
+    let demand = &mut plan.allocations.first_mut()?.demand;
+    let needed = remaining(catalog, profile, demand.target.skill_id(), row).ok()?;
+    if needed <= 0. {
+        return None;
+    }
+    demand.use_treats = row.supply_bill.supplied_treats.is_some();
+    demand.supplied_treats = row.supply_bill.supplied_treats.clone();
+    replay_passive_batch(
+        catalog,
+        profile,
+        plan,
+        goal(catalog, row),
+        needed,
+        seed,
+        token,
+        start,
+        None,
+        Some(wall),
+    )
+}
+
 // Each Rush stage quotes only the residual work left by the preceding
 // stage. Restore the live gap when deciding which stop to try first. The
 // actual event counters decide whether another batch is needed.
@@ -114,6 +148,7 @@ fn continues(
                 enclosure_id,
                 ..
             } => path
+                .ledger
                 .ranching
                 .continues(land_id, target.target_id(), enclosure_id),
             _ => false,
@@ -181,10 +216,11 @@ impl Context<'_> {
                     ..PassiveDemand::farming("", 1)
                 };
                 let mut plan = training_slots(catalog, profile, demand);
-                plan.ranching = candidate.ranching.clone();
+                plan.ranching = candidate.ledger.ranching.clone();
                 if let Some(alloc) = plan.allocations.first_mut() {
                     alloc.assigned_slots.retain(|s| match &s.slot {
                         PassiveSlotRef::RanchingEnclosure { land_id, .. } => candidate
+                            .ledger
                             .ranching
                             .can_stock(profile, land_id, target.target_id()),
                         _ => true,
@@ -258,6 +294,7 @@ impl Context<'_> {
                     self.token,
                     start,
                     combined,
+                    None,
                 );
                 self.check()?;
                 let res = result
@@ -433,21 +470,10 @@ impl Context<'_> {
         // Credit by finish time so the global minute clock follows the last
         // event. No earlier sibling's products can fund a simultaneous launch.
         rewards.sort_by(|a, b| a.0.passive_wall_hours.total_cmp(&b.0.passive_wall_hours));
-        for (res, increments) in rewards {
-            let profile = &mut p.ledger.profile;
-            crate::mastery::register_pen_updates(catalog, profile, &res);
-            ledger::credit_tasks(catalog, profile, &increments);
-            for (animal, minutes) in res.ranching_animal_minutes_alive {
-                *profile
-                    .ranching_animal_statistics
-                    .entry(ALIVE.into())
-                    .or_default()
-                    .entry(animal)
-                    .or_default() += minutes as f64 / 60.;
-            }
-            profile.farming.plot_assignments.extend(res.successor_plots);
-            p.ranching.apply(res.successor_ranching, profile);
-            p.warnings.extend(res.warnings);
+        for (mut res, increments) in rewards {
+            ledger::credit_tasks(catalog, &mut p.ledger.profile, &increments);
+            p.warnings.append(&mut res.warnings);
+            p.ledger.credit_passive(catalog, res);
         }
         let label = if labels.len() > 1 {
             format!("Run together · {}", labels.join(" + "))

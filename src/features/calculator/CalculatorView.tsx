@@ -20,6 +20,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { GameIcon } from "../../components/GameIcon";
 import { WidgetGrid } from "../../components/WidgetGrid";
 import { formatCompact, formatGp, formatNumber, formatSignedDelta } from "../../lib/format";
+import { defaultHuntingLoadout } from "../../lib/hunting";
 import { getGameUiIcon } from "../../lib/gameIcons";
 import {
   cancelSim,
@@ -1130,7 +1131,8 @@ export function CalculatorView({
     const traplessEval = animal.enable_trapless
       ? evaluateRequirementsLocal(animal.trapless_requirements ?? [], profile, catalog)
       : { unlocked: false, reasons: [] };
-    const huntingLoadout = chainRequest?.profile.skill_loadouts["MelvorBase:Hunting"];
+    const huntingLoadout = chainRequest?.node_overrides?.[animal_id]?.loadout ??
+      defaultHuntingLoadout(catalog, chainRequest?.profile ?? profile, animal_id);
     const bankQtys = profile.owned_pool.bank_quantities;
     const consQtys = profile.owned_pool.consumable_quantities;
     const compatibleTraps = animal.trap_type
@@ -1149,7 +1151,8 @@ export function CalculatorView({
       : null;
     return {
       animal,
-      traplessEnabled: Boolean(huntingLoadout?.trapless_enabled),
+      huntingLoadout,
+      traplessEnabled: Boolean(huntingLoadout.trapless_enabled),
       traplessUnlocked: animal.enable_trapless && traplessEval.unlocked,
       traplessLockReason: animal.enable_trapless
         ? traplessEval.reasons.join(" · ")
@@ -1165,23 +1168,8 @@ export function CalculatorView({
 
   const handleUpdateHuntingSetup = useCallback(
     (patch: { trapless?: boolean; trapItemId?: string }) => {
-      const prevLoadout = profile.skill_loadouts["MelvorBase:Hunting"] ?? {
-        equipment: {},
-        toolbelt: {},
-        food: null,
-        potion: null,
-        bait: null,
-        trap: null,
-        ammo: null,
-        extra_consumables: {},
-        attack_stance: null,
-        magic_spell: null,
-        magic_imbuement: null,
-        prayers: {},
-        rune_depletion_mode: "Deplete" as const,
-        prayer_depletion_mode: "Deplete" as const,
-        trapless_enabled: false,
-      };
+      if (!huntingActivityControls) return;
+      const { animal, huntingLoadout: prevLoadout } = huntingActivityControls;
       const nextLoadout = { ...prevLoadout };
       if (patch.trapless !== undefined) {
         nextLoadout.trapless_enabled = patch.trapless;
@@ -1202,15 +1190,30 @@ export function CalculatorView({
           };
         }
       }
+      // An explicit Auto Equip or ranked root owns its kit, including its
+      // other equipment. Adjust that pin without copying it onto the profile.
+      if (nodeOverrides[animal.id]?.loadout) {
+        updateNodeOverride(animal.id, (prev) => ({ ...prev, loadout: nextLoadout }));
+        return;
+      }
       onChangeProfile({
         ...profile,
+        hunting_selected_animal: animal.id,
+        hunting_animal_configs: {
+          ...profile.hunting_animal_configs,
+          [animal.id]: {
+            selected_trap: nextLoadout.trap?.enabled ? nextLoadout.trap.item_id : null,
+            use_bait: !!nextLoadout.bait?.enabled && nextLoadout.bait.item_id === animal.preferred_bait,
+            trapless_enabled: !!nextLoadout.trapless_enabled,
+          },
+        },
         skill_loadouts: {
           ...profile.skill_loadouts,
           "MelvorBase:Hunting": nextLoadout,
         },
       });
     },
-    [profile, onChangeProfile],
+    [profile, onChangeProfile, huntingActivityControls, nodeOverrides, updateNodeOverride],
   );
 
   const artisanRewardModeControls = useMemo(() => {

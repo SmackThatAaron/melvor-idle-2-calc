@@ -609,8 +609,9 @@ impl AcquisitionIndex {
                             );
                         }
                     } else {
-                        let mut sp_reqs = reqs.clone();
-                        append_condition_group(&mut sp_reqs, &sp.requirements);
+                        // Preserve the existing species-specific source ID for pins.
+                        // ActiveHuntingAnimal rolls the full table; only the
+                        // animal and location gate this gathering source.
                         for ep in &sp.extra_products {
                             push_item(
                                 &ep.item_id,
@@ -628,7 +629,7 @@ impl AcquisitionIndex {
                                     expected_quantity_per_action: Some(
                                         sp_prob * sanitize_chance(ep.chance) * ep.quantity as f64,
                                     ),
-                                    requirements: sp_reqs.clone(),
+                                    requirements: reqs.clone(),
                                     any_of_requirement_groups: Vec::new(),
                                 },
                             );
@@ -1482,7 +1483,7 @@ impl AcquisitionIndex {
                     label: format!("Slayer Master: {}", master.display_name),
                     skill_id: Some("MelvorBase:Slayer".to_string()),
                     expected_quantity_per_action: None,
-                    requirements: master.unlock_requirements.clone(),
+                    requirements: catalog.effective_slayer_master_requirements(master),
                     any_of_requirement_groups: Vec::new(),
                 },
             );

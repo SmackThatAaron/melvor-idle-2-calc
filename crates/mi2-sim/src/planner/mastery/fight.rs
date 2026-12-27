@@ -244,7 +244,6 @@ impl Task {
             return Ok(Default::default());
         };
         inherit_progress(ctx.catalog(), &mut path.ledger.profile, &self.skill);
-        ctx.refresh_statistics(path, &self.skill);
         let profile = &path.ledger.profile;
         let Some(stop) = self.remaining(ctx.catalog(), profile)? else {
             return Ok(Default::default());
@@ -311,7 +310,6 @@ impl Task {
         };
         let mut paid = path.clone();
         ctx.procure(&mut paid, order, seed)?;
-        ctx.refresh_statistics(&mut paid, &self.skill);
         let profile = &paid.ledger.profile;
         let Some(stop) = self.remaining(ctx.catalog(), profile)? else {
             return Ok(None);
@@ -334,6 +332,130 @@ impl Task {
         })
     }
 
+    // A small arrow drop may win a short pilot. If the full order would
+    // require hunting for refills, try a compatible craftable ammunition.
+    fn renewable_ammo(
+        &mut self,
+        ctx: &Context<'_>,
+        profile: &PlayerProfile,
+        order: Option<&Stock>,
+    ) -> bool {
+        let Some(ChainTarget::Combat(target)) = self.execution() else {
+            return false;
+        };
+        let base = crate::mastery::projections::combat_setup(
+            profile,
+            &target,
+            self.rows.first().and_then(|r| r.supply_bill.setup.as_ref()),
+        );
+        let catalog = ctx.catalog();
+        let Some((old, id)) =
+            renewable_arrow(catalog, profile, &base, &ctx.plans.probes.excluded_skills)
+        else {
+            return false;
+        };
+        let need = order.and_then(|v| v.get(&old).copied()).unwrap_or_else(|| {
+            self.rows
+                .iter()
+                .map(|r| r.supply_bill.needs.get(&old).copied().unwrap_or(0))
+                .fold(0u64, u64::saturating_add)
+        });
+        if need <= ctx.balance(profile, &old) {
+            return false;
+        }
+        for row in &mut self.rows {
+            let kit = row.supply_bill.setup.get_or_insert_with(|| base.clone());
+            if kit.equipment.get("MelvorBase:Ammo") == Some(&old) {
+                kit.equipment.insert("MelvorBase:Ammo".into(), id.clone());
+                kit.extra_consumables.remove("MelvorBase:Ammo");
+                kit.ammo = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                    &id,
+                    mi2_data::profile::DepletionMode::Deplete,
+                ));
+            }
+        }
+        let from = &catalog.items[&old].display_name;
+        let to = &catalog.items[&id].display_name;
+        if self.label.contains(from) {
+            self.label = self.label.replace(from, to);
+        } else {
+            self.label.push_str(&format!(" · {to}"));
+        }
+        true
+    }
+
+    fn renew_supplies(
+        &mut self,
+        ctx: &Context<'_>,
+        profile: &PlayerProfile,
+        order: Option<&Stock>,
+    ) -> bool {
+        let changed = self.renewable_ammo(ctx, profile, order);
+        self.renewable_food(ctx, profile, order) || changed
+    }
+
+    // An incidental drop can win the owned gear shortlist yet require the
+    // same combat chain to restock it. Switch only a generated kit whose
+    // projected bill exceeds the stack. Recalibrate with the replacement.
+    fn renewable_food(
+        &mut self,
+        ctx: &Context<'_>,
+        profile: &PlayerProfile,
+        order: Option<&Stock>,
+    ) -> bool {
+        use guide::matrix::{pick_best_probe_food, simple_fast_food_score};
+        let Some(ChainTarget::Combat(target)) = self.execution() else {
+            return false;
+        };
+        let base = crate::mastery::projections::combat_setup(
+            profile,
+            &target,
+            self.rows.first().and_then(|r| r.supply_bill.setup.as_ref()),
+        );
+        let Some(food) = base.food.as_ref().filter(|f| f.enabled) else {
+            return false;
+        };
+        let id = food.item_id.clone();
+        let balance = ctx.balance(profile, &id);
+        let need = order.and_then(|v| v.get(&id).copied()).unwrap_or_else(|| {
+            self.rows
+                .iter()
+                .map(|r| r.supply_bill.needs.get(&id).copied().unwrap_or(0))
+                .fold(0u64, u64::saturating_add)
+        });
+        let catalog = ctx.catalog();
+        let excluded = &ctx.plans.probes.excluded_skills;
+        if need <= balance || simple_fast_food_score(catalog, profile, &id, excluded).is_some() {
+            return false;
+        }
+        let Some(alt) = pick_best_probe_food(catalog, profile, excluded).filter(|alt| {
+            *alt != id && simple_fast_food_score(catalog, profile, alt, excluded).is_some()
+        }) else {
+            return false;
+        };
+        let (Some(old), Some(new)) = (catalog.items.get(&id), catalog.items.get(&alt)) else {
+            return false;
+        };
+        for row in &mut self.rows {
+            let lo = row.supply_bill.setup.get_or_insert_with(|| base.clone());
+            if lo.food.as_ref().is_some_and(|f| f.item_id == id) {
+                lo.food = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                    &alt,
+                    mi2_data::profile::DepletionMode::Deplete,
+                ));
+            }
+        }
+        let hint = format!("eat {}", old.display_name);
+        if self.label.contains(&hint) {
+            self.label = self
+                .label
+                .replace(&hint, &format!("eat {}", new.display_name));
+        } else {
+            self.label.push_str(&format!(" · eat {}", new.display_name));
+        }
+        true
+    }
+
     pub(in crate::planner) fn check_fight(
         &mut self,
         ctx: &Context<'_>,
@@ -345,8 +467,41 @@ impl Task {
         if !matches!(self.execution(), Some(ChainTarget::Combat(_))) {
             return Ok(());
         }
+        // A failed alternate kit is evidence about that kit only. Check
+        // the original on the same pilots before rejecting it. Never retry
+        // a death or change loadouts after observing a paid combat roll.
+        let mut candidate = self.clone();
+        match candidate.check_kit(ctx, path, seed, planned_blocks, prefixes, true) {
+            Ok(()) => {
+                *self = candidate;
+                Ok(())
+            }
+            Err(SimError::InvalidTarget(_))
+                if self.rows.first().and_then(|r| r.supply_bill.setup.as_ref())
+                    != candidate
+                        .rows
+                        .first()
+                        .and_then(|r| r.supply_bill.setup.as_ref()) =>
+            {
+                self.check_kit(ctx, path, seed, planned_blocks, prefixes, false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn check_kit(
+        &mut self,
+        ctx: &Context<'_>,
+        path: &mut Path,
+        seed: u64,
+        planned_blocks: usize,
+        prefixes: &mut [(u64, Path)],
+        allow_replacement: bool,
+    ) -> Result<()> {
+        if allow_replacement && self.renew_supplies(ctx, &path.ledger.profile, None) {
+            self.combat = None;
+        }
         inherit_progress(ctx.catalog(), &mut path.ledger.profile, &self.skill);
-        ctx.refresh_statistics(path, &self.skill);
         let mut limit = self.remaining(ctx.catalog(), &path.ledger.profile)?;
         let measured: Vec<_> = prefixes
             .par_iter_mut()
@@ -373,8 +528,22 @@ impl Task {
             let Some(checked) = self.combat.as_deref() else {
                 return Ok(());
             };
-            let stock = &checked.candidate.recommended_stock;
+            let stock = checked.candidate.recommended_stock.clone();
             let order = stock.order();
+            // A stack can cover the average but fall short on the high
+            // demand tail. Resize the kit before procurement in that case.
+            // An incidental stack may cover the mean yet fall short of the
+            // calibrated order on one pilot. Reprice all pilots with one kit.
+            if allow_replacement
+                && (self.renew_supplies(ctx, &path.ledger.profile, Some(&order))
+                    || prefixes.iter().any(|(_, prefix)| {
+                        self.renew_supplies(ctx, &prefix.ledger.profile, Some(&order))
+                    }))
+            {
+                self.combat = None;
+                minimum = Default::default();
+                continue;
+            }
             let measured: Vec<_> = (0..=prefixes.len())
                 .into_par_iter()
                 .map(|i| {
@@ -546,15 +715,9 @@ impl Context<'_> {
         })?;
         let mut limit = order.limit.clone();
         extend_limit(&mut limit, &live)?;
-        let mut adjusted;
-        let checked = if limit == order.limit {
-            &order.candidate
-        } else {
-            // At the check-in we know the progress already earned. Never
-            // look ahead at this replay's fight or reroll after a failure.
-            // A larger gap gets an independent block quote and real prep.
-            adjusted = t.clone();
-            let quote_seed = order.seed.wrapping_add(0x6368_6563_6b69_6e00);
+        let mut adjusted = t.clone();
+        let quote_seed = order.seed.wrapping_add(0x6368_6563_6b69_6e00);
+        if limit != order.limit {
             adjusted.quote_fight(
                 self,
                 p,
@@ -566,15 +729,43 @@ impl Context<'_> {
             p.conditions.insert(format!(
                 "Before {}, check remaining progress. If earlier tasks earned less than planned, resize the supply order before starting. The estimate includes this extra prep when needed.", t.label
             ));
-            &adjusted.combat.as_deref().unwrap().candidate
-        };
+        }
+        let stock = adjusted
+            .combat
+            .as_ref()
+            .unwrap()
+            .candidate
+            .recommended_stock
+            .order();
+        let mut replacement = adjusted.clone();
+        if replacement.renew_supplies(self, &p.ledger.profile, Some(&stock)) {
+            // An independent replay may have fewer incidental drops than
+            // the pilots. Requote before preparing anything or rolling combat.
+            match replacement.quote_fight(
+                self,
+                p,
+                quote_seed.wrapping_add(1),
+                order.blocks,
+                &live,
+                &Default::default(),
+            ) {
+                Ok(()) => {
+                    adjusted = replacement;
+                    p.conditions.insert(format!("Before {}, check food and ammo stocks and restock with the selected supplies if needed.",t.label));
+                }
+                // Only the proposed substitution failed its quote. The
+                // original order still has to fund and survive its replay.
+                Err(SimError::InvalidTarget(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let checked = &adjusted.combat.as_ref().unwrap().candidate;
         self.prepare_combat(p, checked, seed)?;
-        self.refresh_statistics(p, &t.skill);
         let Some(stop) = t.remaining(self.catalog(), &p.ledger.profile)? else {
             return Ok(());
         };
-        let req = t.request(target, self.req.deep, seed);
-        let (step, increments, clears) = combat::replay_goal(
+        let req = adjusted.request(target, self.req.deep, seed);
+        let fight = combat::replay_goal(
             self.catalog(),
             &p.ledger.profile,
             &req,
@@ -588,36 +779,193 @@ impl Context<'_> {
                 self.reject_fight(&p.ledger.profile, &req);
             }
         })?;
+        self.note_slayer_start(p, target);
         let start = p.ledger.steps.len();
-        if !p
-            .ledger
-            .apply_verified_combat(self.catalog(), target, step)?
-        {
+        if !p.ledger.apply_observed_combat(
+            self.catalog(),
+            target,
+            fight.step,
+            fight.completions,
+            &fight.mastery,
+        )? {
             return Err(invalid("Combat supplies unavailable after prep"));
         }
-        let profile = &mut p.ledger.profile;
-        ledger::credit_tasks(self.catalog(), profile, &increments);
-        if let CombatTarget::SlayerMaster(id) = target {
-            *profile
-                .slayer_master_statistics
-                .entry(COMPLETIONS.into())
-                .or_default()
-                .entry(id.clone())
-                .or_default() += clears as f64;
-            p.warnings.push(
-                "Slayer starts with a new assignment and uses the profile’s task preferences."
-                    .into(),
+        // Price later fights against the ration actually equipped in this
+        // paid replay. Do not replace unrelated enemy-specific overrides.
+        if let Some(food) = checked.loadout.food.as_ref().filter(|f| f.enabled) {
+            retain_ration(
+                self.catalog(),
+                &mut p.ledger.profile,
+                target,
+                food,
+                &self.plans.probes.excluded_skills,
             );
         }
-        self.refresh_statistics(p, &t.skill);
-        p.phase(start, "Execute", t.label.clone());
+        p.phase(start, "Execute", adjusted.label);
         Ok(())
+    }
+}
+
+fn renewable_arrow(
+    c: &GameCatalog,
+    p: &PlayerProfile,
+    kit: &SkillLoadout,
+    excluded: &BTreeSet<String>,
+) -> Option<(String, String)> {
+    let old = kit.equipment.get("MelvorBase:Ammo")?;
+    if kit
+        .ammo
+        .as_ref()
+        .is_some_and(|a| !a.enabled || a.quantity_override.is_some())
+        || p.preferred_sources.contains_key(old)
+    {
+        return None;
+    }
+    let ty = c
+        .items
+        .get(old)?
+        .capabilities
+        .equipment
+        .as_ref()?
+        .ammo_type
+        .as_ref()?;
+    if crate::optimizer::ammo::refill(c, p, old, excluded).is_some_and(|s| s.ready) {
+        return None;
+    }
+    let slot = upgrades::UpgradeSlot::Equipment("MelvorBase:Ammo".into());
+    let (_, alt) = c
+        .items
+        .values()
+        .filter(|it| {
+            it.capabilities
+                .equipment
+                .as_ref()
+                .and_then(|e| e.ammo_type.as_ref())
+                == Some(ty)
+                && it.capabilities.weapon.is_none()
+                && upgrades::gear_requirements_met(c, p, "MelvorBase:Combat", it, &slot)
+        })
+        .filter_map(|it| {
+            crate::optimizer::ammo::refill(c, p, &it.id, excluded)
+                .filter(|s| s.ready)
+                .map(|s| (s.tier, it))
+        })
+        .max_by(|(ta, a), (tb, b)| {
+            crate::optimizer::ammo::strength(a)
+                .total_cmp(&crate::optimizer::ammo::strength(b))
+                .then_with(|| tb.cmp(ta))
+        })?;
+    Some((old.clone(), alt.id.clone()))
+}
+
+// A later row in the same batch may still use some leftover Shrimp.
+// Keep the stronger sustainable ration for the next round of pricing.
+fn retain_ration(
+    catalog: &GameCatalog,
+    profile: &mut PlayerProfile,
+    target: &CombatTarget,
+    food: &mi2_data::profile::ConsumableSlotConfig,
+    excluded: &BTreeSet<String>,
+) {
+    let Some(score) =
+        guide::matrix::simple_fast_food_score(catalog, profile, &food.item_id, excluded)
+    else {
+        return;
+    };
+    let enemy = match target {
+        CombatTarget::Enemy(id) | CombatTarget::EnemyInArea { enemy_id: id, .. } => Some(id),
+        _ => None,
+    };
+    let current = enemy
+        .and_then(|id| profile.slayer_preferences.enemy_loadouts.get(id))
+        .or_else(|| profile.skill_loadouts.get("MelvorBase:Combat"));
+    if let Some(old) = current.and_then(|k| k.food.as_ref()).filter(|f| f.enabled)
+        && guide::matrix::simple_fast_food_score(catalog, profile, &old.item_id, excluded)
+            .is_some_and(|s| s >= score)
+    {
+        return;
+    }
+    if let Some(kit) = enemy.and_then(|id| profile.slayer_preferences.enemy_loadouts.get_mut(id)) {
+        kit.food = Some(food.clone());
+    } else {
+        profile
+            .skill_loadouts
+            .entry("MelvorBase:Combat".into())
+            .or_default()
+            .food = Some(food.clone());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finite_quiver_can_use_the_best_craftable_tier_but_must_respect_pins() {
+        let Some(c) = guide::game::real_catalog() else {
+            return;
+        };
+        let mut p = PlayerProfile::default();
+        for (skill, level) in [
+            ("Ranged", 60),
+            ("Fletching", 40),
+            ("Mining", 35),
+            ("Smithing", 35),
+            ("Woodcutting", 35),
+        ] {
+            p.set_skill_progress(
+                format!("MelvorBase:{skill}"),
+                level,
+                crate::skills::standard_xp_for_level(level),
+            );
+        }
+        p.enemy_statistics
+            .entry("MelvorBase:CombatEnemyKilled".into())
+            .or_default()
+            .insert("MelvorBase:Golbin".into(), 1.);
+        p.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+        p.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
+        let old = "MelvorBase:RuneArrows";
+        p.owned_pool.set_bank_quantity(old, 10);
+        let mut kit = SkillLoadout::default();
+        kit.equipment.insert("MelvorBase:Ammo".into(), old.into());
+        kit.equipment
+            .insert("MelvorBase:Weapon".into(), "MelvorBase:OakBow".into());
+        assert_eq!(
+            renewable_arrow(c, &p, &kit, &Default::default()),
+            Some((old.to_owned(), "MelvorBase:MithrilArrows".to_owned()))
+        );
+        p.preferred_sources.insert(
+            old.into(),
+            "recipe:MelvorBase:Fletching:MelvorBase:RuneArrows".into(),
+        );
+        assert!(renewable_arrow(c, &p, &kit, &Default::default()).is_none());
+    }
+
+    #[test]
+    fn leftover_shrimp_cannot_downgrade_a_new_fishing_tier() {
+        use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+        let Some(c) = guide::game::real_catalog() else {
+            return;
+        };
+        let mut p = PlayerProfile::default();
+        for sid in ["Woodcutting", "Cooking", "Fishing"] {
+            p.set_skill_progress(format!("MelvorBase:{sid}"), 65, 500000.);
+        }
+        p.set_item_statistic("MelvorBase:FishingItemGained", "MelvorBase:RawShrimp", 20.);
+        let target = CombatTarget::Enemy("MelvorBase:Golbin".into());
+        for id in ["MelvorBase:Perch", "MelvorBase:Shrimp"] {
+            let slot = ConsumableSlotConfig::new(id, DepletionMode::Deplete);
+            retain_ration(c, &mut p, &target, &slot, &BTreeSet::new());
+            assert_eq!(
+                p.loadout_for_skill("MelvorBase:Combat")
+                    .food
+                    .unwrap()
+                    .item_id,
+                "MelvorBase:Perch"
+            );
+        }
+    }
 
     #[test]
     fn order_covers_each_distinct_progress_gap_without_summing_alternatives() {

@@ -27,7 +27,6 @@ use rayon::prelude::*;
 use super::lp::LpSolution;
 use super::matrix::{ActivityKind, ActivityMatrix, ColumnAction, PassiveLane, PassiveSlotBucket};
 use crate::chain::ChainTarget;
-use crate::mastery::{MasteryRushRequest, plan_mastery_rush};
 use crate::optimizer::{equip_item_safely, equip_toolbelt_safely};
 use crate::planner::upgrades::{UpgradeCandidate, UpgradePrep, UpgradeSetup};
 use crate::planner::{purchases, ranch, upgrades};
@@ -36,6 +35,8 @@ use crate::runner::{SimError, SimJobToken, SimRunner};
 use crate::skills::{
     ProgressionMode, SkillSimConfig, StopCondition, simulate_skill_trial, standard_xp_for_level,
 };
+
+pub(super) mod guild;
 
 const SCREEN_SEED: u64 = 0x4755_4944_554E_0001;
 const SCREEN_ACTIONS: u64 = 16;
@@ -85,6 +86,8 @@ pub(crate) enum UnlockEffect {
         skill_id: String,
         rank_id: String,
         bonus_ids: Vec<String>,
+        points_needed: i64,
+        opens_access: bool,
     },
     Upgrade(Box<UpgradeCandidate>),
     GearEquip {
@@ -138,6 +141,98 @@ pub(crate) struct CampaignUnlock {
 }
 
 impl CampaignUnlock {
+    pub(super) fn free_change(&self) -> bool {
+        self.direct_setup_hours <= 0.
+            && self.item_costs.is_empty()
+            && self.currency_costs.is_empty()
+            && self.prereq_levels.is_empty()
+            && match &self.effect {
+                UnlockEffect::MasteryGuild { points_needed, .. } => *points_needed == 0,
+                UnlockEffect::GearEquip { .. } | UnlockEffect::GearSet { .. } => true,
+                UnlockEffect::Upgrade(u) => u.prep.is_empty(),
+                UnlockEffect::Quest { claimable_only, .. } => *claimable_only,
+                _ => false,
+            }
+    }
+
+    /// Price only *additional* materials and XP. The LP also schedules
+    /// this work, so this amount is for the setup limit and payback, not
+    /// another fixed delay in the elapsed-time objective.
+    pub(super) fn setup_estimate(
+        &self,
+        matrix: &ActivityMatrix,
+        sol: &LpSolution,
+        overlay: &super::lp::LpOverlay,
+    ) -> f64 {
+        let mut cost = self.direct_setup_hours;
+        for (id, &qty) in &self.item_costs {
+            let stock = if matrix.use_bank_stock {
+                matrix.starting_bank.get(id).copied().unwrap_or(0.)
+            } else {
+                0.
+            };
+            let available =
+                (stock - overlay.extra_item_costs.get(id).copied().unwrap_or(0.)).max(0.);
+            cost += (qty - available).max(0.)
+                * sol
+                    .item_shadow_hours
+                    .get(id)
+                    .copied()
+                    .unwrap_or(0.005)
+                    .max(0.);
+        }
+        for (id, &qty) in &self.currency_costs {
+            let stock = matrix.starting_currencies.get(id).copied().unwrap_or(0.);
+            let available =
+                (stock - overlay.extra_currency_costs.get(id).copied().unwrap_or(0.)).max(0.);
+            cost += (qty - available).max(0.)
+                * sol
+                    .currency_shadow_hours
+                    .get(id)
+                    .copied()
+                    .unwrap_or(1e-5)
+                    .max(0.);
+        }
+        for (sid, &level) in &self.prereq_levels {
+            let floor = matrix
+                .target_levels
+                .get(sid)
+                .copied()
+                .unwrap_or(1)
+                .max(matrix.starting_levels.get(sid).copied().unwrap_or(1))
+                .max(overlay.extra_skill_targets.get(sid).copied().unwrap_or(1));
+            if level > floor {
+                let covered = standard_xp_for_level(floor)
+                    .max(matrix.starting_xp.get(sid).copied().unwrap_or(0.));
+                cost += (standard_xp_for_level(level) - covered).max(0.)
+                    * sol
+                        .xp_shadow_for_target_extension(sid)
+                        .unwrap_or_else(|| {
+                            // A side skill can have no shadow price before it
+                            // joins the LP. Use a real available training rate
+                            // and recheck the expanded matrix before accepting.
+                            let xp_h = matrix
+                                .columns
+                                .iter()
+                                .filter(|col| {
+                                    col.primary_skill_id.as_deref() == Some(sid)
+                                        && col.min_level_required <= floor
+                                        && col
+                                            .requires_unlock_id
+                                            .as_ref()
+                                            .is_none_or(|id| overlay.enabled_unlocks.contains(id))
+                                        && col.kind == ActivityKind::Active
+                                })
+                                .filter_map(|col| col.xp_per_unit.get(sid).copied())
+                                .fold(0.0, f64::max);
+                            if xp_h > 0. { xp_h.recip() } else { 0. }
+                        })
+                        .max(0.);
+            }
+        }
+        cost
+    }
+
     /// Item IDs that prove ownership/completion of this unlock in a live `.sav`.
     pub fn check_items(&self) -> Vec<String> {
         match &self.effect {
@@ -266,10 +361,23 @@ impl CampaignUnlock {
                 skill_id,
                 rank_id,
                 bonus_ids,
+                ..
             } => {
-                profile.unlock_mastery_guild_rank(skill_id, rank_id);
+                let Some(target) = catalog.mastery_guild_ranks.get(rank_id) else {
+                    return false;
+                };
+                for rank in catalog.mastery_guild_ranks.values().filter(|rank| {
+                    rank.skill_id.as_ref() == Some(skill_id)
+                        && rank.point_percent_required <= target.point_percent_required
+                }) {
+                    profile.unlock_mastery_guild_rank(skill_id, &rank.id);
+                }
                 for bid in bonus_ids {
-                    profile.mastery_guild_bonuses.insert(bid.clone());
+                    if let Some(b) = catalog.mastery_guild_bonuses.get(bid)
+                        && evaluate_requirements(&b.requirements, profile, catalog).is_unlocked()
+                    {
+                        profile.mastery_guild_bonuses.insert(bid.clone());
+                    }
                 }
                 true
             }
@@ -456,6 +564,7 @@ impl CampaignUnlock {
                 skill_id,
                 rank_id,
                 bonus_ids,
+                ..
             } => {
                 if !profile.has_mastery_guild_rank(skill_id, rank_id) {
                     return false;
@@ -583,7 +692,14 @@ impl CampaignUnlock {
                 let Some(plot) = catalog.farming_plots.get(plot_id) else {
                     return false;
                 };
-                if !evaluate_requirements(&plot.requirements, profile, catalog).is_unlocked() {
+                if profile.is_farming_plot_unlocked(plot_id)
+                    || !evaluate_requirements(
+                        &catalog.effective_farming_plot_requirements(plot),
+                        profile,
+                        catalog,
+                    )
+                    .is_unlocked()
+                {
                     return false;
                 }
                 profile.farming.unlocked_plots.insert(plot_id.clone());
@@ -663,14 +779,45 @@ fn add_scaled_cost_bundle(
     }
 }
 
+fn add_supply_requirements(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    sol: &LpSolution,
+    excluded: &BTreeSet<String>,
+    items: &BTreeMap<String, f64>,
+    levels: &mut BTreeMap<String, u32>,
+) -> bool {
+    for (id, &qty) in items {
+        if profile.owned_pool.bank_quantity(id) as f64 >= qty {
+            continue;
+        }
+        let Some((_, _, _, prereqs)) =
+            estimate_item_acquisition_hours(catalog, profile, id, qty, sol, excluded)
+        else {
+            return false;
+        };
+        for (sid, level) in prereqs {
+            if upgrades::excludes_training(catalog, excluded, &sid)
+                && profile.skill_level(&sid) < level
+            {
+                return false;
+            }
+            let need = levels.entry(sid).or_default();
+            *need = (*need).max(level);
+        }
+    }
+    true
+}
+
 fn estimate_item_acquisition_hours(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     item_id: &str,
     qty: f64,
     sol: &LpSolution,
+    excluded: &BTreeSet<String>,
 ) -> Option<AcquisitionEstimate> {
-    estimate_item_acquisition_hours_inner(catalog, profile, item_id, qty, sol, 0)
+    estimate_item_acquisition_hours_inner(catalog, profile, item_id, qty, sol, excluded, 0)
 }
 
 fn estimate_item_acquisition_hours_inner(
@@ -679,6 +826,7 @@ fn estimate_item_acquisition_hours_inner(
     item_id: &str,
     qty: f64,
     sol: &LpSolution,
+    excluded: &BTreeSet<String>,
     depth: u8,
 ) -> Option<AcquisitionEstimate> {
     if depth > 2 {
@@ -689,7 +837,9 @@ fn estimate_item_acquisition_hours_inner(
     {
         return Some((0.0, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()));
     }
-    if sol.item_shadow_hours.contains_key(item_id) {
+    if sol.item_shadow_hours.contains_key(item_id)
+        && (excluded.is_empty() || sol.produced_items.get(item_id).is_some_and(|q| *q > 0.))
+    {
         return Some((
             0.0,
             BTreeMap::from([(item_id.to_string(), qty)]),
@@ -702,6 +852,18 @@ fn estimate_item_acquisition_hours_inner(
         .sources_for_item(item_id, profile, true);
     let mut best: Option<(f64, AcquisitionEstimate)> = None;
     for s in sources {
+        if crate::chain::probes::source_uses_excluded_skill(
+            catalog,
+            profile,
+            excluded,
+            &s.source_id,
+        ) || s
+            .skill_id
+            .as_deref()
+            .is_some_and(|sid| upgrades::excludes_training(catalog, excluded, sid))
+        {
+            continue;
+        }
         let mut prereqs: BTreeMap<String, u32> = BTreeMap::new();
         let mut blocked_hard = false;
         for unmet in s.status.unmet() {
@@ -970,6 +1132,7 @@ fn estimate_item_acquisition_hours_inner(
                     container_item_id,
                     need_containers,
                     sol,
+                    excluded,
                     depth + 1,
                 ) else {
                     continue;
@@ -1070,6 +1233,7 @@ fn estimate_item_acquisition_hours_inner(
                     bone_id,
                     need_bones,
                     sol,
+                    excluded,
                     depth + 1,
                 ) else {
                     continue;
@@ -1350,18 +1514,15 @@ pub(crate) fn discover_campaign_unlocks(
         // Also propagate skill-level prerequisites from acquiring required shop item costs
         // (e.g., Dragonite Bars require Mining/Smithing ~80+) so F7 never projects late-tier
         // upgrades onto Epoch 0!
-        for (iid, &qty) in &item_costs {
-            if profile.owned_pool.bank_quantity(iid) as f64 >= qty {
-                continue;
-            }
-            if let Some((_, _, _, item_prereqs)) =
-                estimate_item_acquisition_hours(catalog, profile, iid, qty, sol)
-            {
-                for (sid, lvl) in item_prereqs {
-                    let e = prereq_levels.entry(sid).or_default();
-                    *e = (*e).max(lvl);
-                }
-            }
+        if !add_supply_requirements(
+            catalog,
+            profile,
+            sol,
+            excluded,
+            &item_costs,
+            &mut prereq_levels,
+        ) {
+            continue;
         }
         let target_count = cur + 1;
         let id = format!("shop:{}:{target_count}", shop.id);
@@ -1462,163 +1623,11 @@ pub(crate) fn discover_campaign_unlocks(
 
     // ==================== 2. Mastery Guild Ranks & Bonuses ====================
     on_stage("Mastery Guild ranks & bonuses");
-    // Group unowned bonuses by (skill_id, immediate next rank_id).
-    let mut bonuses_by_rank: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for bonus in catalog.mastery_guild_bonuses.values() {
-        if bonus.rewards.bonuses.is_none() || profile.mastery_guild_bonuses.contains(&bonus.id) {
-            continue;
-        }
-        for req in &bonus.requirements {
-            if let RequirementKind::MasteryGuildRank { skill_id, rank_id } = &req.kind
-                && all_relevant_skills.contains(skill_id)
-                && !profile.has_mastery_guild_rank(skill_id, rank_id)
-                && let Some(rank) = catalog.mastery_guild_ranks.get(rank_id)
-            {
-                // Offer immediate next unowned rank for each skill first.
-                let has_earlier_unowned = catalog.mastery_guild_ranks.values().any(|other| {
-                    other.skill_id.as_ref() == Some(skill_id)
-                        && other.point_percent_required < rank.point_percent_required
-                        && !profile.has_mastery_guild_rank(skill_id, &other.id)
-                });
-                if !has_earlier_unowned {
-                    bonuses_by_rank
-                        .entry((skill_id.clone(), rank_id.clone()))
-                        .or_default()
-                        .push(bonus.id.clone());
-                }
-            }
-        }
+    if token.is_cancelled() {
+        return Err(SimError::Cancelled);
     }
-    // Prioritize top bottleneck skills; use exact `plan_mastery_rush` on focused (<= 4 skill)
-    // non-combat guides and a fast task-completion analytical model on large full-account runs
-    // so 25-skill discovery completes in milliseconds instead of running 25 full MC rush planners.
-    let mut skill_hours: BTreeMap<String, f64> = BTreeMap::new();
-    for &(col_idx, h) in &sol.column_allocations {
-        if let Some(sid) = &matrix.columns[col_idx].primary_skill_id {
-            *skill_hours.entry(sid.clone()).or_default() += h;
-        }
-    }
-    let use_full_rush_sim = all_relevant_skills.len() <= 4;
-    let mut guild_entries: Vec<((String, String), Vec<String>)> =
-        bonuses_by_rank.into_iter().collect();
-    guild_entries.sort_by(|a, b| {
-        let ha = skill_hours.get(&a.0.0).copied().unwrap_or(0.0);
-        let hb = skill_hours.get(&b.0.0).copied().unwrap_or(0.0);
-        hb.total_cmp(&ha).then_with(|| a.0.cmp(&b.0))
-    });
-    if use_full_rush_sim {
-        guild_entries.truncate(4);
-    }
-    let guild_unlocks: Vec<CampaignUnlock> = guild_entries
-        .into_par_iter()
-        .map(
-            |((skill_id, rank_id), bonus_ids)| -> Result<Option<CampaignUnlock>, SimError> {
-                if token.is_cancelled() {
-                    return Err(SimError::Cancelled);
-                }
-                let Some(rank) = catalog.mastery_guild_ranks.get(&rank_id) else {
-                    return Ok(None);
-                };
-                let is_combat = catalog.skills.get(&skill_id).is_some_and(|s| s.is_combat);
-                let hours = if use_full_rush_sim && !is_combat {
-                    let mut projected = profile.clone();
-                    if let Some(&planned_xp) = sol.total_xp_by_skill.get(&skill_id) {
-                        let start_xp = matrix.starting_xp.get(&skill_id).copied().unwrap_or(0.0);
-                        let mid_xp = start_xp + planned_xp * 0.4;
-                        let mid_lvl =
-                            crate::skills::standard_level_from_xp(mid_xp, MAX_LIVE_SKILL_LEVEL);
-                        projected.set_skill_progress(&skill_id, mid_lvl, mid_xp);
-                    }
-                    let req = MasteryRushRequest {
-                        profile: projected,
-                        skill_id: skill_id.clone(),
-                        target_rank_id: Some(rank_id.clone()),
-                        include_locked: false,
-                        use_bank_stock: matrix.use_bank_stock,
-                        min_thieving_success_chance: None,
-                    };
-                    let rush = match plan_mastery_rush(catalog, &req, Some(runner.cache()), token) {
-                        Ok(r) => r,
-                        Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-                        Err(_) => return Ok(None),
-                    };
-                    if !rush.can_reach_target {
-                        return Ok(None);
-                    }
-                    rush.total_rush_hours
-                } else {
-                    let total_tasks = catalog
-                        .mastery_guild_tasks
-                        .values()
-                        .filter(|t| t.skill_id.as_deref() == Some(skill_id.as_str()))
-                        .count()
-                        .max(1);
-                    let completed_tasks = profile
-                        .mastery_guild_task_progress
-                        .get(&skill_id)
-                        .map(|m| m.values().filter(|p| p.completed).count())
-                        .unwrap_or(0);
-                    let cur_frac = (completed_tasks as f64 / total_tasks as f64).clamp(0.0, 1.0);
-                    let missing_frac = (rank.point_percent_required - cur_frac).max(0.0);
-                    if missing_frac <= 1e-6 {
-                        0.05
-                    } else {
-                        let missing_tasks = (missing_frac * total_tasks as f64).ceil();
-                        (missing_tasks * 0.45).clamp(0.25, 120.0)
-                    }
-                };
-                if !hours.is_finite() || hours > 200.0 {
-                    return Ok(None);
-                }
-                let rank_name = rank.display_name.as_str();
-                let skill_name = catalog
-                    .skills
-                    .get(&skill_id)
-                    .map_or(skill_id.as_str(), |s| s.display_name.as_str());
-                let mut affected = BTreeSet::new();
-                for bid in &bonus_ids {
-                    if let Some(b) = catalog.mastery_guild_bonuses.get(bid) {
-                        affected.extend(infer_modifier_skills(
-                            catalog,
-                            b.rewards.bonuses.as_ref(),
-                            &all_relevant_skills,
-                        ));
-                    }
-                }
-                affected.insert(skill_id.clone());
-                let mut prereq_levels = BTreeMap::new();
-                let est_lvl = ((rank.point_percent_required * 85.0).round() as u32)
-                    .clamp(1, MAX_LIVE_SKILL_LEVEL);
-                if est_lvl > profile.skill_level(&skill_id) {
-                    prereq_levels.insert(skill_id.clone(), est_lvl);
-                }
-                Ok(Some(CampaignUnlock {
-                    id: format!("guild:{rank_id}"),
-                    kind: UnlockKind::MasteryGuild,
-                    label: format!("Mastery Guild · {skill_name} {rank_name}"),
-                    affected_skills: affected,
-                    item_costs: BTreeMap::new(),
-                    currency_costs: BTreeMap::new(),
-                    prereq_levels,
-                    direct_setup_hours: hours.max(0.05),
-                    extra_passive_slots: BTreeMap::new(),
-                    extra_passive_bucket_slots: BTreeMap::new(),
-                    enables_columns: BTreeSet::new(),
-                    unblocks_deficit: false,
-                    effect: UnlockEffect::MasteryGuild {
-                        skill_id,
-                        rank_id,
-                        bonus_ids,
-                    },
-                }))
-            },
-        )
-        .collect::<Result<Vec<_>, SimError>>()?
-        .into_iter()
-        .flatten()
-        .collect();
-    for u in guild_unlocks {
-        push_unique(u);
+    for candidate in guild::candidates(catalog, profile, &all_relevant_skills) {
+        push_unique(candidate);
     }
 
     // ==================== 3. Astrology & Account Gear Upgrades ====================
@@ -1670,9 +1679,9 @@ pub(crate) fn discover_campaign_unlocks(
                     target: ChainTarget::Item { item_id },
                     ..
                 } => {
-                    let Some((dh, ic, cc, pl)) =
-                        estimate_item_acquisition_hours(catalog, profile, item_id, 1.0, sol)
-                    else {
+                    let Some((dh, ic, cc, pl)) = estimate_item_acquisition_hours(
+                        catalog, profile, item_id, 1.0, sol, excluded,
+                    ) else {
                         unobtainable = true;
                         break;
                     };
@@ -1764,7 +1773,7 @@ pub(crate) fn discover_campaign_unlocks(
         };
         let is_toolbelt = catalog.toolbelt_slots.contains_key(&slot_id);
         let Some((direct_h, item_costs, currency_costs, mut prereq_levels)) =
-            estimate_item_acquisition_hours(catalog, profile, &item_id, 1.0, sol)
+            estimate_item_acquisition_hours(catalog, profile, &item_id, 1.0, sol, excluded)
         else {
             continue;
         };
@@ -1853,7 +1862,7 @@ pub(crate) fn discover_campaign_unlocks(
                 extract_level_prereqs(&eq.requirements, profile, &mut prereq_levels);
             }
             let Some((dh, ic, cc, pl)) =
-                estimate_item_acquisition_hours(catalog, profile, item_id, 1.0, sol)
+                estimate_item_acquisition_hours(catalog, profile, item_id, 1.0, sol, excluded)
             else {
                 pieces.clear();
                 break;
@@ -2044,8 +2053,21 @@ pub(crate) fn discover_campaign_unlocks(
                     if !verifiable_tasks {
                         continue;
                     }
-                    if !required_kills.is_empty()
-                        && upgrades::excludes_training(catalog, excluded, COMBAT)
+                    if (!required_kills.is_empty()
+                        && (upgrades::excludes_training(catalog, excluded, COMBAT)
+                            || upgrades::excludes_training(
+                                catalog,
+                                excluded,
+                                "MelvorBase:Hitpoints",
+                            )))
+                        || !add_supply_requirements(
+                            catalog,
+                            profile,
+                            sol,
+                            excluded,
+                            &item_costs,
+                            &mut prereq_levels,
+                        )
                     {
                         continue;
                     }
@@ -2147,7 +2169,7 @@ pub(crate) fn discover_campaign_unlocks(
                     continue;
                 };
                 let Some((dh, ic, cc, mut pl)) =
-                    estimate_item_acquisition_hours(catalog, profile, item_id, 1.0, sol)
+                    estimate_item_acquisition_hours(catalog, profile, item_id, 1.0, sol, excluded)
                 else {
                     continue;
                 };
@@ -2212,7 +2234,13 @@ pub(crate) fn discover_campaign_unlocks(
         });
         for plot in plots.into_iter().take(6) {
             let mut prereq_levels = BTreeMap::new();
-            if !extract_level_prereqs(&plot.requirements, profile, &mut prereq_levels) {
+            let requirements = catalog.effective_farming_plot_requirements(plot);
+            if evaluate_requirements(&requirements, profile, catalog)
+                .unmet()
+                .iter()
+                .any(|r| r.kind != "Level")
+                || !extract_level_prereqs(&requirements, profile, &mut prereq_levels)
+            {
                 continue;
             }
             let mut item_costs = BTreeMap::new();
@@ -2339,7 +2367,14 @@ pub(crate) fn discover_campaign_unlocks(
             let acquired = if *owned {
                 Some((0.0, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()))
             } else {
-                estimate_item_acquisition_hours(catalog, profile, &food_item.id, 50.0, sol)
+                estimate_item_acquisition_hours(
+                    catalog,
+                    profile,
+                    &food_item.id,
+                    50.0,
+                    sol,
+                    excluded,
+                )
             };
             if let Some((dh, ic, cc, pl)) = acquired {
                 for sid in needs_food_skills {
@@ -2490,13 +2525,14 @@ fn infer_modifier_skills(
 }
 
 /// Fast shadow-priced screening of all discovered `CampaignUnlock`s in parallel.
-/// Guarantees top candidates from EVERY unlock family (Shop, Mastery Guild, Astrology,
-/// Gear/Synergy, Quests, Farming, Ranching, Combat) survive for true LP evaluation!
+/// Reserve guild candidates for a real rush quote before comparing net hours.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn screen_unlocks(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     matrix: &ActivityMatrix,
     sol: &LpSolution,
+    overlay: &super::lp::LpOverlay,
     candidates: Vec<CampaignUnlock>,
     max_total: usize,
     token: &SimJobToken,
@@ -2534,30 +2570,13 @@ pub(crate) fn screen_unlocks(
         }
     }
 
-    let mut screened: Vec<ScreenedUnlock> = candidates
+    let screened: Vec<ScreenedUnlock> = candidates
         .into_par_iter()
         .filter_map(|u| {
             if token.is_cancelled() {
                 return None;
             }
-            let mut cost_h = u.direct_setup_hours;
-            for (iid, &qty) in &u.item_costs {
-                cost_h += sol.item_shadow_hours.get(iid).copied().unwrap_or(0.005) * qty;
-            }
-            for (cid, &qty) in &u.currency_costs {
-                cost_h += sol.currency_shadow_hours.get(cid).copied().unwrap_or(1e-5) * qty;
-            }
-            for (sid, &lvl) in &u.prereq_levels {
-                if profile.skill_level(sid) < lvl {
-                    let need_xp = (standard_xp_for_level(lvl)
-                        - matrix.starting_xp.get(sid).copied().unwrap_or(0.0))
-                    .max(0.0);
-                    // Only charge prereq XP if this skill isn't already targeted to >= lvl!
-                    if matrix.target_levels.get(sid).copied().unwrap_or(0) < lvl {
-                        cost_h += need_xp * sol.xp_shadow_for_target_extension(sid).unwrap_or(1e-5);
-                    }
-                }
-            }
+            let cost_h = u.setup_estimate(matrix, sol, overlay);
 
             // Estimate gross hours saved across affected active columns & synergies.
             let mut saved_h = 0.0;
@@ -2931,49 +2950,119 @@ pub(crate) fn screen_unlocks(
                 }
             }
 
-            let net = saved_h - cost_h;
-            if net <= 0.01 && !u.unblocks_deficit {
-                return None;
-            }
+            // New access has no existing column to reprice. Time spent on
+            // affected activities orders access ranks only, never estimated savings.
+            let exposure = || {
+                u.affected_skills
+                    .iter()
+                    .filter_map(|s| chosen_by_skill.get(s))
+                    .flatten()
+                    .map(|(_, h)| *h)
+                    .sum::<f64>()
+            };
+            let score = screen_score(&u, saved_h, cost_h, exposure)?;
             Some(ScreenedUnlock {
                 unlock: u,
-                priority_score: net,
+                priority_score: score,
             })
         })
         .collect();
+    shortlist(screened, max_total)
+}
 
-    screened.sort_by(|a, b| {
-        b.unlock
-            .unblocks_deficit
-            .cmp(&a.unlock.unblocks_deficit)
-            .then_with(|| b.priority_score.total_cmp(&a.priority_score))
-            .then_with(|| a.unlock.id.cmp(&b.unlock.id))
-    });
+fn screen_score(
+    u: &CampaignUnlock,
+    saved: f64,
+    cost: f64,
+    exposure: impl FnOnce() -> f64,
+) -> Option<f64> {
+    let net = saved - cost;
+    match &u.effect {
+        UnlockEffect::MasteryGuild {
+            points_needed,
+            opens_access,
+            ..
+        } => {
+            // The threshold is in total hours. The points denominator is
+            // only a ranking heuristic within one group of unpriced ranks.
+            if net <= 0.01 && !u.unblocks_deficit && !opens_access {
+                return None;
+            }
+            let benefit = if *opens_access {
+                net.max(exposure())
+            } else {
+                net
+            };
+            Some(benefit / (*points_needed).max(1) as f64)
+        }
+        _ => (net > 0.01 || u.unblocks_deficit).then_some(net),
+    }
+}
 
-    // Reserve family slots so Shop, Mastery Guild, Astrology, Gear/Synergy, Quests,
-    // Farming, Ranching, and Combat all compete fairly!
-    let mut per_family: BTreeMap<UnlockKind, usize> = BTreeMap::new();
-    let mut kept = Vec::with_capacity(max_total);
-    let mut overflow = Vec::new();
+fn shortlist(screened: Vec<ScreenedUnlock>, max_total: usize) -> Vec<ScreenedUnlock> {
+    let mut ordinary = Vec::new();
+    let mut access = Vec::new();
+    let mut modifiers = Vec::new();
     for item in screened {
+        match &item.unlock.effect {
+            UnlockEffect::MasteryGuild {
+                opens_access: true, ..
+            } => access.push(item),
+            UnlockEffect::MasteryGuild { .. } => modifiers.push(item),
+            _ => ordinary.push(item),
+        }
+    }
+    for group in [&mut ordinary, &mut access, &mut modifiers] {
+        group.sort_by(|a, b| {
+            b.unlock
+                .unblocks_deficit
+                .cmp(&a.unlock.unblocks_deficit)
+                .then_with(|| b.priority_score.total_cmp(&a.priority_score))
+                .then_with(|| a.unlock.id.cmp(&b.unlock.id))
+        });
+    }
+
+    let mut per_family: BTreeMap<UnlockKind, usize> = BTreeMap::new();
+    let mut kept = Vec::new();
+    let mut overflow = Vec::new();
+    for item in ordinary {
         let cap = match item.unlock.kind {
             UnlockKind::Shop | UnlockKind::Gear | UnlockKind::Astrology => 6,
-            UnlockKind::MasteryGuild | UnlockKind::Farming | UnlockKind::Ranching => 4,
-            UnlockKind::Quest | UnlockKind::Combat => 4,
+            _ => 4,
         };
         let count = per_family.entry(item.unlock.kind).or_default();
-        if *count < cap && kept.len() < max_total {
+        if *count < cap || item.unlock.unblocks_deficit {
             *count += 1;
             kept.push(item);
         } else {
             overflow.push(item);
         }
     }
-    for item in overflow {
-        if kept.len() >= max_total {
+    kept.extend(overflow);
+    kept.truncate(max_total);
+
+    // Keep deficit fixes first. Interleave at most four guild proposals
+    // with ordinary upgrades, so early time limits cannot systematically
+    // skip guilds. Both access and modifier ranks get a chance at pricing.
+    let urgent = kept
+        .iter()
+        .take_while(|s| s.unlock.unblocks_deficit)
+        .count();
+    let mut modifiers = modifiers.into_iter();
+    let mut access = access.into_iter();
+    for i in 0..4 {
+        let next = if i % 2 == 0 {
+            modifiers.next().or_else(|| access.next())
+        } else {
+            access.next().or_else(|| modifiers.next())
+        };
+        let Some(item) = next else { break };
+        let at = (2 * i + 1).max(urgent + i).min(kept.len());
+        if at >= max_total {
             break;
         }
-        kept.push(item);
+        kept.insert(at, item);
+        kept.truncate(max_total);
     }
     kept
 }
@@ -2989,6 +3078,74 @@ mod tests {
         MasteryGuildRank, ShopProvides, ShopPurchase, Skill,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn guild_screen_keeps_total_hour_wins_and_shares_slots_with_access() {
+        let candidate = |id: &str, saved: f64, rank: Option<(i64, bool)>| {
+            let (kind, effect) = match rank {
+                None => (
+                    UnlockKind::Shop,
+                    UnlockEffect::ShopPurchase {
+                        purchase_id: id.into(),
+                        target_count: 1,
+                        chain_steps: vec![],
+                        shortcut_id: None,
+                    },
+                ),
+                Some((points_needed, opens_access)) => (
+                    UnlockKind::MasteryGuild,
+                    UnlockEffect::MasteryGuild {
+                        skill_id: "skill".into(),
+                        rank_id: id.into(),
+                        bonus_ids: vec![],
+                        points_needed,
+                        opens_access,
+                    },
+                ),
+            };
+            let unlock = CampaignUnlock {
+                id: id.into(),
+                kind,
+                label: id.into(),
+                affected_skills: Default::default(),
+                item_costs: Default::default(),
+                currency_costs: Default::default(),
+                prereq_levels: Default::default(),
+                direct_setup_hours: 0.,
+                extra_passive_slots: Default::default(),
+                extra_passive_bucket_slots: Default::default(),
+                enables_columns: Default::default(),
+                unblocks_deficit: false,
+                effect,
+            };
+            let priority_score = screen_score(&unlock, saved, 0., || 1000.)?;
+            Some(ScreenedUnlock {
+                unlock,
+                priority_score,
+            })
+        };
+        assert!(candidate("negligible", 0.005, Some((1, false))).is_none());
+        let mut candidates: Vec<_> = (0..10)
+            .map(|i| candidate(&format!("shop{i}"), 0.5, None).unwrap())
+            .collect();
+        candidates.push(candidate("apprentice", 5., Some((19, false))).unwrap());
+        candidates.push(candidate("skilled", 0.95, Some((100, false))).unwrap());
+        for i in 0..7 {
+            candidates.push(candidate(&format!("access{i}"), 0., Some((200, true))).unwrap());
+        }
+        let selected = shortlist(candidates, 10);
+        assert_eq!(selected.len(), 10);
+        assert_eq!(selected[0].unlock.kind, UnlockKind::Shop);
+        assert_eq!(selected[1].unlock.id, "apprentice");
+        assert!(selected.iter().any(|s| s.unlock.id == "skilled"));
+        assert_eq!(
+            selected
+                .iter()
+                .filter(|s| s.unlock.id.starts_with("access"))
+                .count(),
+            2
+        );
+    }
 
     #[test]
     fn cancel_swallow_discover_campaign_unlocks_propagates_cancelled() {
@@ -3041,7 +3198,7 @@ mod tests {
         matrix.target_levels.insert("MelvorBase:Mining".into(), 10);
         let sol = LpSolution::default();
 
-        // Case 1: cancelled right when entering Mastery Guild stage (exercises par_iter path)
+        // Cancel before the first guild is screened.
         let token = SimJobToken::new();
         let token_cb = token.clone();
         let res = discover_campaign_unlocks(

@@ -631,6 +631,9 @@ fn land_requirements_met(
     profile: &PlayerProfile,
     land: &RanchingLand,
 ) -> bool {
+    if crate::mastery::locked_skill(catalog, profile, "MelvorBase:Ranching").is_some() {
+        return false;
+    }
     let mut reqs = Vec::new();
     append_condition_group(&mut reqs, &land.requirements);
     append_condition_group(&mut reqs, &land.display_requirements);
@@ -642,7 +645,8 @@ fn enclosure_requirements_met(
     profile: &PlayerProfile,
     enc: &RanchingEnclosure,
 ) -> bool {
-    requirements_ok(&enclosure_requirements(catalog, enc), profile, catalog)
+    crate::mastery::locked_skill(catalog, profile, "MelvorBase:Ranching").is_none()
+        && requirements_ok(&enclosure_requirements(catalog, enc), profile, catalog)
 }
 
 fn enclosure_requirements(catalog: &GameCatalog, enc: &RanchingEnclosure) -> Vec<Requirement> {

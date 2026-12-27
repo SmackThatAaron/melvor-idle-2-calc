@@ -43,7 +43,7 @@ mod order;
 pub(crate) use order::OrderProbe;
 pub(crate) mod probes;
 mod root_access;
-mod sales;
+pub(crate) mod sales;
 pub(crate) mod slots;
 mod stock;
 pub(crate) use stock::{
@@ -1166,6 +1166,7 @@ fn run_cached_skill_trial(
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedDagPlan {
+    pub(crate) observe_mastery: bool,
     pub order_probe: Option<OrderProbe>,
     pub cancel_token: Option<crate::runner::SimJobToken>,
     /// Any candidate, including a losing one, could change price when the
@@ -2322,7 +2323,7 @@ impl ReachableSourceCache {
             if let SourceKind::SlayerMaster { master_id } = &src.kind
                 && let Some(master) = catalog.slayer_masters.get(master_id)
             {
-                let (_, pool) = crate::combat::slayer::slayer_master_available_enemies(
+                let pool = crate::combat::slayer::slayer_supply_pool(
                     catalog,
                     profile,
                     master,
@@ -3430,6 +3431,12 @@ fn effective_loadout_for_source(
         ov
     } else {
         match kind {
+            SourceKind::Gathering {
+                skill_id,
+                recipe_id,
+            } if skill_id == "MelvorBase:Hunting" => {
+                crate::skills::hunting::default_loadout(catalog, profile, recipe_id)
+            }
             SourceKind::CombatDrop { enemy_id, .. } => profile.loadout_for_enemy(enemy_id),
             SourceKind::DungeonReward { .. }
             | SourceKind::CombatAreaReward { .. }
@@ -3653,7 +3660,7 @@ fn collect_self_sustain_consumables(
         && let Some(prof) = profile
         && let Some(master) = catalog.slayer_masters.get(master_id)
     {
-        let (_, available_pool) = crate::combat::slayer::slayer_master_available_enemies(
+        let available_pool = crate::combat::slayer::slayer_supply_pool(
             catalog,
             prof,
             master,
@@ -4246,7 +4253,7 @@ fn self_sustain_passive_foods_for_source(
     if let SourceKind::SlayerMaster { master_id } = kind
         && let Some(master) = catalog.slayer_masters.get(master_id)
     {
-        let (_, pool) = crate::combat::slayer::slayer_master_available_enemies(
+        let pool = crate::combat::slayer::slayer_supply_pool(
             catalog,
             &req.profile,
             master,
@@ -5459,6 +5466,7 @@ fn estimate_source_unit_standalone(
     // this exact fixed-seed fight, independently of the encounter pool.
     if let Some(combat_target) = source_kind_to_combat_target(catalog, profile, kind) {
         let cfg = CombatSimConfig {
+            fresh_slayer_tasks: true,
             cancel_token: probes.and_then(probes::Scope::token).cloned(),
             progression_mode: ProgressionMode::FrozenSnapshot,
             stop_on_death: true,
@@ -9174,7 +9182,50 @@ pub(crate) fn resolve_order(
     probes: Option<&probes::ProbeBook>,
     pricing: Option<&mut OrderPrices>,
 ) -> Result<ResolvedDagPlan, String> {
-    price_order(catalog, req, probes, pricing, true)
+    let plan = price_order(catalog, req, probes, pricing, true)?;
+    if !plan.any_cycle_detected || !access::is_goal_procurement_mode(&req.mode) {
+        return Ok(plan);
+    }
+    // A partially banked container can look cheap until its actual
+    // consumables are expanded. For example, opening survey findings for
+    // sticks to craft a snare can require another snare. Requote automatic
+    // branches before rolling anything. Keep a funded bank break or user pin.
+    let empty_bank = |n: &ResolvedDagNode| {
+        matches!(n.source_kind, SourceKind::UseBankStock)
+            && available_stock(&req.profile, &n.item_id, n.is_currency) == 0
+    };
+    let mut tried = BTreeSet::new();
+    for leaf in plan
+        .nodes
+        .iter()
+        .filter(|n| n.cycle_detected && empty_bank(n))
+    {
+        let mut parent = leaf.parent_idx;
+        while let Some(idx) = parent {
+            let node = &plan.nodes[idx];
+            parent = node.parent_idx;
+            if node.item_id == leaf.item_id {
+                break;
+            }
+            if node.selection_reason != SourceSelectionReason::AutoOptimized
+                || !tried.insert(&node.source_id)
+            {
+                continue;
+            }
+            let mut alternate = probes.cloned().unwrap_or_default();
+            alternate.avoided_sources.insert(node.source_id.clone());
+            if let Ok(repriced) = price_order(catalog, req, Some(&alternate), None, true)
+                && !repriced.any_cycle_detected
+                && !repriced.nodes.iter().any(empty_bank)
+            {
+                return Ok(repriced);
+            }
+            if tried.len() >= 4 || alternate.is_cancelled() {
+                return Ok(plan);
+            }
+        }
+    }
+    Ok(plan)
 }
 
 pub(crate) fn replenishment_candidate(
@@ -9429,6 +9480,7 @@ fn price_order(
     let any_cycle_detected = nodes.iter().any(|n| n.cycle_detected);
 
     let mut plan = ResolvedDagPlan {
+        observe_mastery: false,
         order_probe: None,
         cancel_token: probes.and_then(|book| book.cancel_token.clone()),
         quantity_sensitive: optimizer.quantity_sensitive,
@@ -10118,6 +10170,10 @@ fn expand_dag_node(
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ChainSkillProgress {
+    pub(crate) passive: Vec<crate::passive::PassiveTrialOutcome>,
+    pub(crate) combat: Vec<crate::combat::CombatCompletion>,
+    pub(crate) overgrowth: Option<mi2_data::profile::OvergrowthStacks>,
+    pub(crate) events: Vec<crate::skills::BonusUpdate>,
     pub(crate) mastery_increments: BTreeMap<String, u64>,
     pub(crate) hunting_journal_xp: BTreeMap<String, f64>,
     pub(crate) hunting_species: BTreeMap<String, u64>,
@@ -10152,6 +10208,7 @@ pub(crate) struct NodeTrialSample {
     pub(crate) replay_passive_start_hours: Option<f64>,
     pub(crate) replay_passive_wave: usize,
     pub(crate) replay_passive_consumables: BTreeMap<String, u64>,
+    /// Earlier nodes whose side drops or skill effects this node used.
     pub(crate) replay_side_sources: BTreeSet<usize>,
     pub(crate) replay_skill_progress: Option<Box<ChainSkillProgress>>,
     pub active_hours: f64,
@@ -10237,6 +10294,7 @@ struct TrialStockLedger {
     /// Incidental byproducts pooled across the DAG for cross-branch crediting before surplus GP valuation.
     byproduct_pool: BTreeMap<String, Vec<(usize, u64)>>,
     byproduct_credits: Vec<ByproductCredit>,
+    last_woodcutting: Option<(usize, bool)>,
     deferred_passive_surplus: Vec<DeferredPassiveSurplus>,
     shop_buys: BTreeMap<String, u64>,
     one_time_rewards_claimed: BTreeSet<String>,
@@ -10250,9 +10308,39 @@ impl TrialStockLedger {
             stock_overrides: BTreeMap::new(),
             byproduct_pool: BTreeMap::new(),
             byproduct_credits: Vec::new(),
+            last_woodcutting: None,
             deferred_passive_surplus: Vec::new(),
             shop_buys: BTreeMap::new(),
             one_time_rewards_claimed: BTreeSet::new(),
+        }
+    }
+
+    // A tree and a bush can be siblings in the supply graph. A boost affects
+    // XP and time as well as the final stack count, so replay their actual
+    // order when overgrowth is in play. Without an effect the jobs are free
+    // to move around other preparation work.
+    fn record_overgrowth(
+        &mut self,
+        index: usize,
+        stacks: &mi2_data::profile::OvergrowthStacks,
+        sample: &mut NodeTrialSample,
+    ) {
+        let changed = self.active.woodcutting_overgrowth != *stacks;
+        let affected = changed || !stacks.is_empty();
+        if let Some((previous, was_affected)) = self.last_woodcutting
+            && previous != index
+            && (affected || was_affected)
+        {
+            sample.replay_side_sources.insert(previous);
+        }
+        self.last_woodcutting = Some((index, affected));
+        if changed {
+            self.active.woodcutting_overgrowth.clone_from(stacks);
+            self.active_mutated = true;
+            sample
+                .replay_skill_progress
+                .get_or_insert_with(Default::default)
+                .overgrowth = Some(stacks.clone());
         }
     }
 
@@ -10286,6 +10374,20 @@ impl TrialStockLedger {
             *entry = next;
         } else {
             self.stock_overrides.insert(id.to_owned(), next);
+        }
+    }
+
+    fn apply_slayer_task(&mut self, update: Option<&crate::combat::SlayerTaskUpdate>) {
+        if let Some(update) = update {
+            update.apply(&mut self.active);
+            self.active_mutated = true;
+        }
+    }
+
+    fn apply_bonus_updates(&mut self, events: &[crate::skills::BonusUpdate]) {
+        for event in events {
+            event.apply(&mut self.active);
+            self.active_mutated = true;
         }
     }
 
@@ -10610,6 +10712,7 @@ fn supports_fixed_duration_leaf(
 /// Wall-clock start schedule for passive nodes when replaying a chain against a live clock.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PassiveStartSchedule<'a> {
+    pub(crate) ranching: Option<&'a crate::passive::RanchContinuation>,
     pub(crate) base_hours: f64,
     pub(crate) by_node: Option<&'a BTreeMap<usize, f64>>,
 }
@@ -10752,6 +10855,7 @@ pub(crate) fn simulate_chain_trial_presanitized(
             PassiveStartSchedule {
                 base_hours: 0.,
                 by_node: seen.last(),
+                ranching: None,
             },
             false,
         );
@@ -11104,7 +11208,7 @@ fn execute_leaf_duration_node(
         );
         demand.loadout_override = Some(sim_loadout);
         let schedule = req.effective_afk_schedule();
-        let pplan = partition_supply_slots(
+        let mut pplan = partition_supply_slots(
             catalog,
             &passive_profile,
             &[demand],
@@ -11112,6 +11216,9 @@ fn execute_leaf_duration_node(
             req.displace_global_buffs,
             false,
         );
+        if let Some(pens) = passive_starts.ranching {
+            pplan.ranching = pens.clone();
+        }
         let res = crate::passive::simulate_passive_trial_at(
             catalog,
             &passive_profile,
@@ -11148,6 +11255,8 @@ fn execute_leaf_duration_node(
         source_kind_to_combat_target(catalog, &ledger.active, &node.source_kind)
     {
         let cfg = CombatSimConfig {
+            fresh_slayer_tasks: matches!(req.mode, CalcMode::SteadyState),
+            observe_all_combat_guilds: plan.observe_mastery,
             cancel_token: plan.cancel_token.clone(),
             progression_mode: prog,
             stop_on_death: true,
@@ -11631,14 +11740,46 @@ fn execute_dag_node_demand(
             if let Some(it) = catalog.items.get(container_item_id)
                 && let Some(op) = &it.capabilities.openable
             {
-                let Some(batch) = openables::roll(
-                    op,
-                    &node.item_id,
-                    Some(remaining),
-                    u64::MAX,
-                    plan.cancel_token.as_ref(),
-                    rng,
-                ) else {
+                // A frozen order can ask for millions of drops from an
+                // unavailable container. Roll at most the packs this branch
+                // can actually draw. Keep renewable sources, paid replays
+                // and stock-window estimates on their normal paths.
+                let available = node
+                    .child_for_item
+                    .get(container_item_id)
+                    .filter(|&idx| !pre_executed_qty.contains_key(idx))
+                    .map(|&idx| &plan.nodes[idx])
+                    .filter(|child| {
+                        plan.order_probe.is_some_and(|p| !p.check_survival)
+                            && !plan.observe_mastery
+                            && matches!(child.source_kind, SourceKind::UseBankStock)
+                    })
+                    .map_or(u64::MAX, |child| {
+                        let bank = if child.use_bank_first {
+                            ledger.available_item(container_item_id)
+                        } else {
+                            0
+                        };
+                        bank.saturating_add(ledger.available_byproducts(plan, child))
+                    });
+                let estimate = if available == u64::MAX
+                    && plan.order_probe.is_some_and(|p| !p.check_survival)
+                    && !plan.observe_mastery
+                {
+                    openables::project_large(op, &node.item_id, remaining)
+                } else {
+                    None
+                };
+                let Some(batch) = estimate.or_else(|| {
+                    openables::roll(
+                        op,
+                        &node.item_id,
+                        Some(remaining),
+                        available,
+                        plan.cancel_token.as_ref(),
+                        rng,
+                    )
+                }) else {
                     return;
                 };
                 batch.credit(node_idx, &mut samples[node_idx], ledger);
@@ -11931,7 +12072,18 @@ fn execute_dag_node_demand(
                     loop {
                         // The lifetime estimate uses the same trap rolls as
                         // the displayed order, including catch size and XP.
-                        let sampled = if node_idx == plan.root_idx
+                        let hunt = match &st {
+                            SkillActionTarget::Hunting { animal_id }
+                                if !by_actions && !by_traps =>
+                            {
+                                plan.hunting_sample(catalog, node, animal_id, ledger, need)
+                            }
+                            _ => None,
+                        };
+                        let sampled = if let Some((units, _)) = hunt {
+                            units
+                        } else if !plan.observe_mastery
+                            && node_idx == plan.root_idx
                             && plan.hunt_sample.is_some()
                             && plan.order_probe.is_some()
                         {
@@ -11958,7 +12110,18 @@ fn execute_dag_node_demand(
                         let cfg = SkillSimConfig {
                             cancel_token: plan.cancel_token.clone(),
                             stop_condition: stop,
-                            progression_mode: prog,
+                            // Progress the animal's journal, keeping the underlying
+                            // skill frozen like other provisional order prices.
+                            skill_level_cap: if hunt.is_some() {
+                                ledger.active.skill_level("MelvorBase:Hunting")
+                            } else {
+                                mi2_data::requirements::MAX_LIVE_SKILL_LEVEL
+                            },
+                            progression_mode: if hunt.is_some() {
+                                ProgressionMode::Dynamic
+                            } else {
+                                prog
+                            },
                             max_duration_hours: max_sim_duration_hours,
                             enforce_ingredient_stock: false,
                             stop_on_death: true,
@@ -11966,7 +12129,6 @@ fn execute_dag_node_demand(
                             ignore_unlock_requirements: req.preview_locked,
                             evaluate_mastery_hints: eval_mastery_hints,
                             collect_stat_provenance: capture_stats && need == remaining,
-                            ..SkillSimConfig::default()
                         };
                         let mut res = run_cached_skill_trial(
                             catalog,
@@ -11986,7 +12148,13 @@ fn execute_dag_node_demand(
                         let split = !by_duration
                             && sampled < need
                             && res.deaths == 0
-                            && if by_traps {
+                            && if hunt.is_some_and(|(_, growing)| growing)
+                                && res.hunting_journal_xp_gained.values().any(|&xp| xp > 0.)
+                            {
+                                // Simulate journal unlocks in full. Only the capped
+                                // tail can use a constant catch rate.
+                                res.stop_reason == crate::skills::StopReason::TargetItemReached
+                            } else if by_traps {
                                 projection.project_traps(&mut res, need, sampled, &mut sim_loadout)
                             } else {
                                 !by_actions
@@ -12006,6 +12174,16 @@ fn execute_dag_node_demand(
                             &mut item_child_demands,
                             &mut cons_child_demands,
                         );
+                        if hunt.is_some() {
+                            for (animal, &xp) in &res.hunting_journal_xp_gained {
+                                crate::skills::hunting::credit_journal(
+                                    &mut ledger.active,
+                                    animal,
+                                    xp,
+                                );
+                                ledger.active_mutated = true;
+                            }
+                        }
                         if !split || plan.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
                             break;
                         }
@@ -12023,6 +12201,12 @@ fn execute_dag_node_demand(
                         if made == 0 || made >= need {
                             break;
                         }
+                        if hunt.is_some() {
+                            // Only this forecast uses repeated whole leveling
+                            // samples. Honor both the paid stock ledger and
+                            // finite per-slot overrides across those samples.
+                            sim_loadout = loadout_for_batch(ledger, &samples[node_idx]);
+                        }
                         need -= made;
                     }
                 }
@@ -12030,10 +12214,20 @@ fn execute_dag_node_demand(
                 source_kind_to_combat_target(catalog, &ledger.active, &node.source_kind)
             {
                 let cfg = CombatSimConfig {
+                    fresh_slayer_tasks: matches!(req.mode, CalcMode::SteadyState)
+                        || plan.order_probe.is_some_and(|p| !p.check_survival),
+                    observe_all_combat_guilds: plan.observe_mastery,
                     cancel_token: plan.cancel_token.clone(),
                     progression_mode: prog,
                     stop_on_death: true,
-                    max_duration_hours: max_sim_duration_hours,
+                    // A self-fed but ineffective kit can otherwise fight one
+                    // enemy for the entire 10,000-hour quantity guard on each
+                    // provisional quote. Never truncate a paid or safety run.
+                    max_duration_hours: if plan.probes_drop(node) {
+                        max_sim_duration_hours.min(2.)
+                    } else {
+                        max_sim_duration_hours
+                    },
                     time_weather: req.time_weather.clone(),
                     ignore_unlock_requirements: req.preview_locked,
                     collect_stat_provenance: capture_stats,
@@ -12063,6 +12257,10 @@ fn execute_dag_node_demand(
                         }
                     }
                     samples[node_idx].active_hours += res.elapsed_hours;
+                    ledger.apply_bonus_updates(&res.bonus_updates);
+                    ledger.apply_slayer_task(res.slayer_task_update.as_ref());
+                    samples[node_idx]
+                        .record_combat_progress(res.completions(), &res.mastery_increments);
                     samples[node_idx].actions_completed += res.total_kills as f64;
                     samples[node_idx].replay_sub_actions += res.player_attacks_performed;
                     samples[node_idx].record_slayer_currency(&res);
@@ -12338,7 +12536,11 @@ fn execute_dag_node_demand(
                         let mut need = remaining;
                         loop {
                             let sampled = plan.probe_units(catalog, node, need);
-                            let stop = if by_actions {
+                            let drop_probe =
+                                plan.drop_probe(catalog, node, &sim_loadout, &ct, need);
+                            let stop = if let Some((_, kills)) = drop_probe {
+                                CombatStopCondition::Kills(kills)
+                            } else if by_actions {
                                 match &ct {
                                     CombatTarget::Dungeon(_) => {
                                         CombatStopCondition::DungeonClears(need)
@@ -12363,7 +12565,22 @@ fn execute_dag_node_demand(
                             )
                             .into_inventory();
                             slayer_fought_enemies.extend(res.slayer_fought_enemies.iter().cloned());
+                            if let Some((total, sample)) = drop_probe {
+                                order::Projection {
+                                    catalog,
+                                    node,
+                                    ledger,
+                                }
+                                .project_drop_order(
+                                    &mut res,
+                                    &sim_loadout,
+                                    total,
+                                    sample,
+                                    need,
+                                );
+                            }
                             let split = !by_actions
+                                && drop_probe.is_none()
                                 && sampled < need
                                 && res.deaths == 0
                                 && (order::Projection {
@@ -12886,6 +13103,23 @@ fn apply_passive_batch_outcome(
         }
         samples[nidx].passive_wall_hours = samples[nidx].passive_wall_hours.max(wall_h);
         samples[nidx].passive_slots_allocated = slots_len;
+        if let Some(target) = source_kind_to_passive_target(&node.source_kind, Some(&node.item_id))
+        {
+            let part = res.replay_progress(&target, demand_id, &samples[nidx].replay_passive_slots);
+            let progress = samples[nidx]
+                .replay_skill_progress
+                .get_or_insert_with(Default::default);
+            if plan.observe_mastery {
+                let earned = crate::mastery::passive_goal_increments(
+                    catalog,
+                    target.skill_id(),
+                    target.target_id(),
+                    &part,
+                );
+                crate::stock::add(&mut progress.mastery_increments, &earned);
+            }
+            progress.passive.push(part);
+        }
         samples[nidx].active_hours += res.active_overhead_hours / total_demands;
         samples[nidx].actions_completed +=
             res.harvests_completed.get(demand_id).copied().unwrap_or(0) as f64;
@@ -13412,7 +13646,7 @@ fn resolve_pending_passive_nodes(
             &used_lands,
         );
         let schedule = req.effective_afk_schedule();
-        let pplan = partition_supply_slots(
+        let mut pplan = partition_supply_slots(
             catalog,
             &passive_profile,
             &demands,
@@ -13420,6 +13654,9 @@ fn resolve_pending_passive_nodes(
             req.displace_global_buffs,
             req.funds_gold(),
         );
+        if let Some(pens) = passive_starts.ranching {
+            pplan.ranching = pens.clone();
+        }
         let mut demand_starts = BTreeMap::new();
         if let Some(by_node) = passive_starts.by_node {
             for (demand_id, &(nidx, _)) in &idx_by_demand_id {
@@ -13738,6 +13975,18 @@ fn record_skill_outcome(
     if !counts_actions {
         *primary += res.total_produced(&node.item_id);
     }
+    if let Some(stacks) = &res.final_overgrowth {
+        ledger.record_overgrowth(node.idx, stacks, out_sample);
+    }
+    let events = crate::skills::events::after_skill(&ledger.active, res);
+    if !events.is_empty() {
+        ledger.apply_bonus_updates(&events);
+        out_sample
+            .replay_skill_progress
+            .get_or_insert_with(Default::default)
+            .events
+            .extend(events);
+    }
     if !res.mastery_increments.is_empty()
         || !res.hunting_journal_xp_gained.is_empty()
         || !res.hunting_traps_by_species.is_empty()
@@ -13888,6 +14137,24 @@ impl NodeTrialSample {
     }
 }
 
+impl NodeTrialSample {
+    fn record_combat_progress(
+        &mut self,
+        combat: Vec<crate::combat::CombatCompletion>,
+        earned: &BTreeMap<String, u64>,
+    ) {
+        if !combat.is_empty() || !earned.is_empty() {
+            let progress = self
+                .replay_skill_progress
+                .get_or_insert_with(Default::default);
+            progress.combat.extend(combat);
+            for (id, amount) in earned {
+                *progress.mastery_increments.entry(id.clone()).or_default() += amount;
+            }
+        }
+    }
+}
+
 fn record_combat_outcome(
     catalog: &GameCatalog,
     node: &ResolvedDagNode,
@@ -13896,6 +14163,9 @@ fn record_combat_outcome(
     out_sample: &mut NodeTrialSample,
     capture_stats: bool,
 ) {
+    ledger.apply_bonus_updates(&res.bonus_updates);
+    ledger.apply_slayer_task(res.slayer_task_update.as_ref());
+    out_sample.record_combat_progress(res.completions(), &res.mastery_increments);
     out_sample.duration_capped |=
         res.stop_reason == crate::combat::CombatStopReason::MaxDurationSafetyCap;
     for (id, &quantity) in &res.currency_looted {
@@ -15624,7 +15894,7 @@ fn run_stock_trial(
             }
             demand.loadout_override = Some(sim_loadout);
             let schedule = req.effective_afk_schedule();
-            let pplan = partition_supply_slots(
+            let mut pplan = partition_supply_slots(
                 catalog,
                 &passive_profile,
                 &[demand],
@@ -15632,6 +15902,9 @@ fn run_stock_trial(
                 req.displace_global_buffs,
                 false,
             );
+            if let Some(pens) = passive_starts.ranching {
+                pplan.ranching = pens.clone();
+            }
             let planned_start = passive_starts.node_start(node_idx);
             let delayed = (planned_start > passive_starts.base_hours)
                 .then(|| BTreeMap::from([(node.node_path_key.clone(), planned_start)]));
@@ -15758,6 +16031,7 @@ fn run_stock_trial(
                 source_kind_to_combat_target(catalog, &ledger.active, &node.source_kind)
         {
             let cfg = CombatSimConfig {
+                fresh_slayer_tasks: matches!(req.mode, CalcMode::SteadyState),
                 cancel_token: plan.cancel_token.clone(),
                 progression_mode: prog,
                 stop_on_death: true,
@@ -16278,7 +16552,7 @@ pub(crate) fn aggregate_chain_trials(
                         req.preview_locked,
                     );
                     if let Some(master) = catalog.slayer_masters.get(master_id) {
-                        let (_, pool) = crate::combat::slayer::slayer_master_available_enemies(
+                        let pool = crate::combat::slayer::slayer_supply_pool(
                             catalog,
                             working_profile,
                             master,
@@ -16319,7 +16593,7 @@ pub(crate) fn aggregate_chain_trials(
                     && let SourceKind::SlayerMaster { master_id } = &node.source_kind
                     && let Some(master) = catalog.slayer_masters.get(master_id)
                 {
-                    let (_, pool) = crate::combat::slayer::slayer_master_available_enemies(
+                    let pool = crate::combat::slayer::slayer_supply_pool(
                         catalog,
                         working_profile,
                         master,
@@ -16863,6 +17137,32 @@ pub(crate) fn find_plan_node_by_path<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consuming_overgrowth_depends_on_the_paid_tree_and_no_idle_snapshot_is_restored() {
+        let mut ledger = TrialStockLedger::from_profile(&PlayerProfile::default());
+        let mut tree = NodeTrialSample::default();
+        let mut bush = NodeTrialSample::default();
+        let mut idle = NodeTrialSample::default();
+        let stacks = BTreeMap::from([(
+            "FlaxBush".into(),
+            BTreeMap::from([("BushOvergrowth".into(), 3)]),
+        )]);
+        // Consumer index 0 would otherwise be replayed before producer 1.
+        ledger.record_overgrowth(1, &stacks, &mut tree);
+        ledger.record_overgrowth(1, &stacks, &mut tree);
+        assert!(tree.replay_side_sources.is_empty());
+        assert_eq!(tree.replay_skill_progress.unwrap().overgrowth, Some(stacks));
+        ledger.record_overgrowth(0, &Default::default(), &mut bush);
+        assert_eq!(bush.replay_side_sources, BTreeSet::from([1]));
+        assert_eq!(
+            bush.replay_skill_progress.unwrap().overgrowth,
+            Some(BTreeMap::new())
+        );
+        ledger.record_overgrowth(2, &Default::default(), &mut idle);
+        assert!(idle.replay_skill_progress.is_none());
+        assert!(ledger.active.woodcutting_overgrowth.is_empty());
+    }
 
     #[test]
     fn wall_clock_rates_average_each_trials_bottleneck() {

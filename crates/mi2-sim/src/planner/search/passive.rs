@@ -22,7 +22,7 @@ pub(super) fn score(
     };
     let mut plan = training_slots(catalog, profile, demand);
     if let PassiveTarget::Ranching { animal_id, .. } = target {
-        plan.ranching = path.ranching.clone();
+        plan.ranching = path.ledger.ranching.clone();
         plan.allocations.first_mut()?.assigned_slots.retain(|s| {
             let PassiveSlotRef::RanchingEnclosure { land_id, .. } = &s.slot else {
                 return false;

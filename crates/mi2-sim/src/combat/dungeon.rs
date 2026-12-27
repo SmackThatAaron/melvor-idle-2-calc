@@ -96,6 +96,9 @@ pub fn run_dungeon_clear(
             );
             ticks_used += wave_sample.elapsed_ticks;
             merge_wave_sample(&mut agg, &wave_sample);
+            if wave_sample.kills > 0 {
+                *agg.dungeon_enemy_kills.entry(enemy_id.into()).or_default() += wave_sample.kills;
+            }
             last_snap = Some(snap);
 
             if !wave_sample.survived {

@@ -510,6 +510,14 @@ pub struct SlayerMasterConfig {
     pub extended_enemies: BTreeSet<String>,
     #[serde(default)]
     pub auto_slayer: bool,
+    /// Opt in to the saved assignment for finite runs. Steady-state rate
+    /// probes always use the full pool of prospective assignments.
+    #[serde(default)]
+    pub resume_current_task: bool,
+    /// Just assigned by a prior simulated kill. Apply the user's skip or
+    /// extension policy once when they next choose this master.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_assignment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_task_enemy: Option<String>,
     #[serde(default)]
@@ -840,6 +848,8 @@ pub struct HuntingAnimalConfig {
     #[serde(default)]
     pub trapless_enabled: bool,
 }
+/// Receiver recipe ID -> effect ID -> remaining full cuts.
+pub type OvergrowthStacks = BTreeMap<String, BTreeMap<String, u32>>;
 
 /// Complete player progression, unlocks, owned-item pool, per-skill loadouts, and schedule profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -926,6 +936,8 @@ pub struct PlayerProfile {
     /// Scalar simple statistics keyed by statistic ID (e.g. `ValueStatistic` counters).
     #[serde(default)]
     pub simple_statistics: HashMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub woodcutting_overgrowth: OvergrowthStacks,
     /// Per-animal Hunting Journal state.
     #[serde(default)]
     pub hunting_journal: HashMap<String, HuntingAnimalProgress>,
@@ -963,6 +975,9 @@ pub struct PlayerProfile {
     /// (e.g. `"MelvorBase:Combat"` -> `MelvorBase:CombatAurora`, `"MelvorBase:Mining"` -> `MelvorBase:MiningAurora`).
     #[serde(default)]
     pub active_rare_bonus_events: BTreeMap<String, ActiveRareBonusEvent>,
+    /// Elapsed 60 Hz ticks in each skill's 60-second RareEvents timer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rare_bonus_timer_ticks: BTreeMap<String, u32>,
     /// Unlocked Farming plot IDs (mirrored with `farming.unlocked_plots`).
     #[serde(default)]
     pub unlocked_farming_plots: BTreeSet<String>,
@@ -1058,6 +1073,7 @@ impl Default for PlayerProfile {
             currency_statistics: Shared::default(),
             ranching_animal_statistics: Shared::default(),
             simple_statistics: HashMap::new(),
+            woodcutting_overgrowth: BTreeMap::new(),
             hunting_journal: HashMap::new(),
             hunting_selected_animal: None,
             hunting_animal_configs: BTreeMap::new(),
@@ -1070,6 +1086,7 @@ impl Default for PlayerProfile {
             astrology_constellations: HashMap::new(),
             active_astrology_bonus_event: None,
             active_rare_bonus_events: BTreeMap::new(),
+            rare_bonus_timer_ticks: BTreeMap::new(),
             unlocked_farming_plots: BTreeSet::new(),
             unlocked_ranching_lands: BTreeSet::new(),
             unlocked_ranching_enclosures: HashMap::new(),

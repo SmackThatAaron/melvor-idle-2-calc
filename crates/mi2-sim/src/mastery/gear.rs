@@ -184,19 +184,46 @@ fn label(c: &GameCatalog, base: &SkillLoadout, lo: &SkillLoadout) -> String {
     changes.join(" · ")
 }
 
+#[cfg(test)]
 pub(super) fn alternatives(
     c: &GameCatalog,
     profile: &PlayerProfile,
     skill: &str,
 ) -> Vec<(String, SkillLoadout)> {
+    permitted_alternatives(c, profile, skill, &Default::default())
+}
+
+pub(super) fn permitted_alternatives(
+    c: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+    excluded: &std::collections::BTreeSet<String>,
+) -> Vec<(String, SkillLoadout)> {
     let base = profile.loadout_for_skill(COMBAT);
     // Refill candidates must not crowd a cheaper owned stack out of
     // the search. Score both sets in a stance that can earn this skill.
-    let eligible = |stance: &AttackStance| qualifies(skill, stance);
+    let legal = |s: &AttackStance| {
+        !crate::planner::guide::matrix::stance_trains_excluded_skill(c, excluded, &s.id)
+    };
+    let eligible = |stance: &AttackStance| legal(stance) && qualifies(skill, stance);
     let owned_inv = crate::optimizer::CombatPresetInventory::build(c, profile, false);
-    let refill_inv = crate::optimizer::CombatPresetInventory::build(c, profile, true);
+    let mut refill_inv = crate::optimizer::CombatPresetInventory::build(c, profile, true);
+    refill_inv.prefer_refills(c, profile, excluded);
     let mut presets = owned_inv.presets_for(c, eligible);
-    for preset in refill_inv.presets_for(c, eligible) {
+    for preset in &mut presets {
+        if preset.is_equipped_baseline {
+            owned_inv.supply_owned_food(&mut preset.loadout);
+        }
+    }
+    for preset in refill_inv.refill_presets(c, profile, excluded, eligible) {
+        if !presets.iter().any(|p| p.loadout == preset.loadout) {
+            presets.push(preset);
+        }
+    }
+    for mut preset in refill_inv.presets_for(c, eligible) {
+        if preset.is_equipped_baseline {
+            refill_inv.supply_owned_food(&mut preset.loadout);
+        }
         if !presets.iter().any(|p| p.loadout == preset.loadout) {
             presets.push(preset);
         }
@@ -244,12 +271,7 @@ pub(super) fn alternatives(
         .chain(focused)
         .enumerate()
     {
-        let first = seen.insert(preset.style_label);
-        let mut lo = if preset.is_equipped_baseline {
-            base.clone()
-        } else {
-            preset.loadout
-        };
+        let mut lo = preset.loadout;
         // The optimizer inherits untouched slots from the equipped profile.
         if !lo.equipment.iter().all(|(slot, id)| {
             let Some(eq) = c
@@ -280,7 +302,9 @@ pub(super) fn alternatives(
         let mut choices = allowed
             .iter()
             .filter_map(|id| c.attack_stances.get(id))
-            .filter(|s| style.map_or_else(|| qualifies(skill, s), |id| s.combat_style == id))
+            .filter(|s| {
+                legal(s) && style.map_or_else(|| qualifies(skill, s), |id| s.combat_style == id)
+            })
             .collect::<Vec<_>>();
         choices.sort_by_key(|s| (stance_priority(skill, s), Some(&s.id) != current));
         if choices.is_empty() {
@@ -374,6 +398,9 @@ pub(super) fn alternatives(
                 lo.magic_spell = Some(sp.id.clone());
             }
         }
+        if crate::chain::probes::excludes_skill(c, excluded, "MelvorBase:Prayer") {
+            lo.prayers.clear();
+        }
         lo.prayers
             .retain(|s, p| prayer_is_eligible(c, profile, s, p, false));
         if prayer_goal
@@ -382,6 +409,17 @@ pub(super) fn alternatives(
         {
             lo.prayers.clone_from(cheapest);
         }
+        let renewable = lo.food.as_ref().is_some_and(|f| {
+            f.enabled
+                && crate::planner::guide::matrix::simple_fast_food_score(
+                    c, profile, &f.item_id, excluded,
+                )
+                .is_some()
+        }) && lo
+            .equipment
+            .get(AMMO)
+            .is_none_or(|id| has_refill(c, profile, id));
+        let first = seen.insert((preset.style_label, renewable));
         for (index, s) in choices.into_iter().enumerate() {
             let mut candidate = lo.clone();
             if base.attack_stance.is_none()
@@ -397,7 +435,13 @@ pub(super) fn alternatives(
                 break;
             }
             if index == 0 {
-                let priority = if first { 1 } else { 3 };
+                let priority = if first && renewable {
+                    1
+                } else if first {
+                    2
+                } else {
+                    3
+                };
                 candidates.push((priority, candidate.clone()));
                 if prayer_goal {
                     // A guild item drop does not require spending prayer.
@@ -433,7 +477,10 @@ pub(super) fn alternatives(
     candidates.sort_by_key(|(priority, _)| *priority);
     let mut results = Vec::new();
     for (_, lo) in candidates {
-        if lo == base || results.iter().any(|(_, other)| other == &lo) {
+        if lo == base
+            || results.iter().any(|(_, other)| other == &lo)
+            || crate::chain::probes::combat_setup_excluded(c, &lo, excluded)
+        {
             continue;
         }
         let description = label(c, &base, &lo);

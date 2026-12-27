@@ -26,6 +26,9 @@ use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde_json::json;
 
+#[path = "support/skill_access.rs"]
+mod skill_access;
+
 fn make_item(id: &str, name: &str, sell_gp: i64) -> Item {
     Item {
         id: id.to_string(),
@@ -1504,6 +1507,98 @@ fn hunting_journal_keeps_partial_xp_and_unlocks_multiple_bonuses_on_one_catch() 
 }
 
 #[test]
+fn hunting_only_stops_early_for_unfinishable_bait_tasks() {
+    let (mut catalog, profile, mut kit, target) = hunting_fixture();
+    let id = "MelvorBase:BaitTask".to_string();
+    catalog.mastery_guild_tasks.insert(
+        id.clone(),
+        MasteryGuildTask {
+            id: id.clone(),
+            skill_id: Some("MelvorBase:Hunting".into()),
+            category: String::new(),
+            goal: Some(serde_json::json!({"Type":"MelvorBase:HuntingTrapAnimal",
+            "Data":{"Animal":"MelvorBase:Rabbit","UsingBait":true,"MaxProgress":20}})),
+            custom_description: None,
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+    let bait = kit.bait.as_mut().unwrap();
+    bait.depletion_mode = DepletionMode::Deplete;
+    bait.quantity_override = Some(5);
+    let run = |kit: &SkillLoadout, stop| {
+        simulate_skill_trial(
+            &catalog,
+            &profile,
+            kit,
+            &target,
+            &default_cfg(stop),
+            &mut Xoshiro256PlusPlus::seed_from_u64(123),
+        )
+    };
+    let task = |n| StopCondition::MasteryTasks([(id.clone(), n)].into());
+    let batch = run(&kit, task(20));
+    assert_eq!(batch.stop_reason, StopReason::RequiredConsumableDepleted);
+    assert_eq!(batch.consumables_consumed["MelvorBase:CarrotBait"], 5);
+    // Failed traps also use bait. No successful unbaited catches may be counted.
+    assert!((1..5).contains(&batch.hunting_traps_with_bait));
+    assert_eq!(batch.actions_completed, batch.hunting_traps_with_bait);
+    assert_eq!(
+        run(&kit, task(batch.hunting_traps_with_bait)).stop_reason,
+        StopReason::ActionsReached
+    );
+    let unbounded = run(&kit, StopCondition::Actions(20));
+    assert_eq!(
+        unbounded.hunting_traps_with_bait,
+        batch.hunting_traps_with_bait
+    );
+    assert_eq!(unbounded.actions_completed, 20);
+    kit.bait.as_mut().unwrap().item_id = "MelvorBase:RabbitMeat".into();
+    let wrong_bait = run(&kit, task(1));
+    assert_eq!(
+        wrong_bait.stop_reason,
+        StopReason::RequiredConsumableDepleted
+    );
+    assert_eq!(wrong_bait.actions_completed, 0);
+}
+
+#[test]
+fn hunting_species_requirements_do_not_reweight_the_live_roll() {
+    let (mut catalog, profile, kit, target) = hunting_fixture();
+    let animal = catalog
+        .hunting_animals
+        .get_mut("MelvorBase:Rabbit")
+        .unwrap();
+    animal.base_rare_species_chance = 1.;
+    animal.rare_species[0].weight = 20.;
+    animal.rare_species.push(WeightedSpeciesRef {
+        species_id: "MelvorBase:Dreamtail".into(),
+        weight: 80.,
+    });
+    let mut species = catalog.hunting_animal_species["MelvorBase:GoldenRabbit"].clone();
+    species.id = "MelvorBase:Dreamtail".into();
+    species
+        .requirements
+        .push(level_gate("MelvorBase:Smithing", 99));
+    catalog
+        .hunting_animal_species
+        .insert(species.id.clone(), species);
+    let mut config = default_cfg(StopCondition::Actions(2_000));
+    config.max_duration_hours = 100.;
+    let out = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &kit,
+        &target,
+        &config,
+        &mut Xoshiro256PlusPlus::seed_from_u64(123),
+    );
+    assert_eq!(out.actions_completed, 2_000);
+    assert!((1_500..1_700).contains(&out.hunting_traps_by_species["MelvorBase:Dreamtail"]));
+}
+
+#[test]
 fn hunting_retry_bonus_resets_and_cached_stats_expire_with_bait() {
     let (mut catalog, profile, mut loadout, target) = hunting_fixture();
     let animal = catalog
@@ -2812,6 +2907,7 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
     for skill_id in catalog.skills.keys() {
         profile.set_skill_level(skill_id, 50);
     }
+    skill_access::earn_skill_access(&mut profile);
     profile.set_skill_level("MelvorBase:Hitpoints", 50);
 
     // Find highest-healing food item in the live catalog so non-oneshot tests survive cleanly
@@ -4092,6 +4188,7 @@ fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
     for skill_id in catalog.skills.keys() {
         profile.set_skill_level(skill_id, 50);
     }
+    skill_access::earn_skill_access(&mut profile);
     // Unlock HerbloreCatalyst's Astrology prerequisite so SpikemossLeaf is genuinely active.
     profile
         .astrology_constellations

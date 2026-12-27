@@ -31,6 +31,8 @@ use crate::skills::{
     ProgressionMode, SkillActionTarget, SkillSimConfig, StopCondition, simulate_skill_trial,
 };
 
+pub(crate) mod ammo;
+
 const DISABLED_SLOT_IDS: &[&str] = &["MelvorBase:RingSlot2", "MelvorBase:UniqueCombatSlot"];
 const MAX_CANDIDATES_PER_SLOT: usize = 12;
 const EVAL_SEED: u64 = 0xAE01_2026_0001;
@@ -1288,6 +1290,7 @@ fn evaluate_loadout_for_target(
     match target {
         AutoEquipTarget::Combat(ct) => {
             let cfg = CombatSimConfig {
+                fresh_slayer_tasks: true,
                 progression_mode: ProgressionMode::FrozenSnapshot,
                 stop_on_death: true,
                 max_duration_hours: match ct {
@@ -3646,7 +3649,11 @@ fn accuracy_bonus(item: &Item, stance: Option<&mi2_data::AttackStance>) -> f64 {
         .unwrap_or_default()
 }
 
-fn style_offense_score(item: &Item, style: &str, stance: Option<&mi2_data::AttackStance>) -> f64 {
+pub(crate) fn style_offense_score(
+    item: &Item,
+    style: &str,
+    stance: Option<&mi2_data::AttackStance>,
+) -> f64 {
     let Some(eq) = &item.capabilities.equipment else {
         return 0.0;
     };
@@ -3728,6 +3735,7 @@ pub fn precompute_owned_combat_presets(
 /// A profile can use a bow or staff after obtaining its next
 /// consumable. In a funded search the entire order is priced and validated
 /// later. The equipped-only Rankings scan still requires stock on hand.
+#[derive(Clone)]
 pub(crate) struct CombatPresetInventory<'a> {
     base_loadout: SkillLoadout,
     owned_by_slot: BTreeMap<String, Vec<&'a Item>>,
@@ -3906,6 +3914,61 @@ impl<'a> CombatPresetInventory<'a> {
         }
     }
 
+    // The equipped preset stays unchanged. Stance-only and weapon-change
+    // alternatives should both be allowed to eat stocked food.
+    /// Mastery also evaluates a separate, finite owned-inventory pass.
+    /// A handful of powerful drops must not displace arrows we can produce
+    /// throughout a long order in this second pass.
+    pub(crate) fn prefer_refills(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        excluded: &std::collections::BTreeSet<String>,
+    ) {
+        if let Some(ammo) = self.owned_by_slot.get_mut("MelvorBase:Ammo") {
+            ammo.retain(|item| {
+                catalog
+                    .acquisition_index
+                    .sources_for_item(&item.id, profile, false)
+                    .iter()
+                    .any(|s| {
+                        matches!(
+                            s.kind,
+                            SourceKind::Recipe { .. }
+                                | SourceKind::ShopPurchase { .. }
+                                | SourceKind::Gathering { .. }
+                        ) && profile
+                            .preferred_sources
+                            .get(&item.id)
+                            .is_none_or(|pin| pin == &s.source_id)
+                            && !crate::chain::probes::source_uses_excluded_skill(
+                                catalog,
+                                profile,
+                                excluded,
+                                &s.source_id,
+                            )
+                    })
+            });
+        }
+        if let Some(food) =
+            crate::planner::guide::matrix::best_renewable_food(catalog, profile, excluded)
+        {
+            self.best_food = Some(food);
+            self.base_food_usable = false;
+        }
+    }
+
+    pub(crate) fn supply_owned_food(&self, lo: &mut SkillLoadout) {
+        if !self.base_food_usable
+            && let Some(id) = &self.best_food
+        {
+            lo.food = Some(ConsumableSlotConfig::new(
+                id.clone(),
+                DepletionMode::Deplete,
+            ));
+        }
+    }
+
     pub(crate) fn presets_for(
         &self,
         catalog: &GameCatalog,
@@ -3913,7 +3976,6 @@ impl<'a> CombatPresetInventory<'a> {
     ) -> Vec<OwnedCombatPreset> {
         let base_loadout = &self.base_loadout;
         let owned_by_slot = &self.owned_by_slot;
-        let best_food = &self.best_food;
         let spells = &self.spells;
         let mut presets: Vec<OwnedCombatPreset> = vec![OwnedCombatPreset {
             style_label: "Equipped",
@@ -4170,14 +4232,7 @@ impl<'a> CombatPresetInventory<'a> {
                 if style == "Magic" {
                     lo.magic_spell = spell_for(chosen_w).map(|sp| sp.id.clone());
                 }
-                if !self.base_food_usable
-                    && let Some(fid) = best_food
-                {
-                    lo.food = Some(ConsumableSlotConfig::new(
-                        fid.clone(),
-                        DepletionMode::Deplete,
-                    ));
-                }
+                self.supply_owned_food(&mut lo);
 
                 if !presets.iter().any(|p| p.loadout == lo) {
                     let swaps = count_loadout_swaps(base_loadout, &lo);

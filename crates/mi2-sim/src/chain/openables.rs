@@ -8,7 +8,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 /// Visit the mean items from one opening with the same valid weights and
 /// quantity bounds as `roll`. Fixed drops and weighted drops are additive.
-pub(super) fn expected(packs: &OpenableCapability, mut visit: impl FnMut(&str, f64)) {
+pub(super) fn expected<'a>(packs: &'a OpenableCapability, mut visit: impl FnMut(&'a str, f64)) {
     for row in &packs.always_drops {
         if row.quantity > 0 {
             visit(&row.item_id, row.quantity as f64);
@@ -81,6 +81,48 @@ impl Batch<'_> {
             *sample.byproducts_produced.entry(item.into()).or_default() += count as f64;
         }
     }
+}
+
+/// Quote large, replenishable orders from the same table that prices the
+/// source. Small lots and finite inventories still roll individual packs.
+/// Only the preliminary guild screen uses this estimate.
+pub(super) fn project_large<'a>(
+    packs: &'a OpenableCapability,
+    item: &str,
+    target: u64,
+) -> Option<Batch<'a>> {
+    if packs.drop_table.is_empty() || target == 0 {
+        return None;
+    }
+    let mut yield_per_pack = 0.;
+    expected(packs, |id, rate| {
+        if id == item {
+            yield_per_pack += rate;
+        }
+    });
+    if yield_per_pack <= 0. || !yield_per_pack.is_finite() {
+        return None;
+    }
+    let opened = (target as f64 / yield_per_pack).ceil() as u64;
+    if opened <= 4096 {
+        return None;
+    }
+    let mut batch = Batch {
+        opened,
+        made: if fixed(packs, item) {
+            opened.saturating_mul(yield_per_pack.round() as u64)
+        } else {
+            target
+        },
+        extras: Vec::new(),
+    };
+    expected(packs, |id, rate| {
+        let qty = (rate * opened as f64).floor() as u64;
+        if id != item && qty > 0 {
+            batch.extras.push((id, qty));
+        }
+    });
+    Some(batch)
 }
 
 fn quantity(min: i64, max: i64, rng: &mut Xoshiro256PlusPlus) -> u64 {
@@ -251,6 +293,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn large_pack_screen_uses_weighted_yields_and_keeps_guaranteed_drops() {
+        let packs = OpenableCapability {
+            always_drops: vec![mi2_data::ItemQty {
+                item_id: "bone".into(),
+                quantity: 2,
+            }],
+            drop_table: vec![row("beef", 1, 1, 1.), row("feather", 1, 3, 3.)],
+            requirements: vec![],
+        };
+        let q = project_large(&packs, "beef", 12_000).unwrap();
+        assert_eq!((q.opened, q.made), (48_000, 12_000));
+        assert!(q.extras.contains(&("bone", 96_000)));
+        assert!(q.extras.contains(&("feather", 72_000)));
+        let q = project_large(&packs, "bone", 10_001).unwrap();
+        assert_eq!((q.opened, q.made), (5_001, 10_002));
+        assert!(project_large(&packs, "beef", 500).is_none());
+        assert!(project_large(&packs, "missing", 20_000).is_none());
     }
 
     #[test]

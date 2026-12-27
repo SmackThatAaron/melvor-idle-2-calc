@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -13,12 +13,11 @@ use crate::chain::{
     ResolvedDagNode, ResolvedDagPlan, is_gp_currency, probes::ProbeBook,
     resolve_dag_plan_with_probes, simulate_chain_trial_at,
 };
-use crate::combat::MicroBracketCache;
+use crate::combat::{CombatCompletion, MicroBracketCache};
 use crate::runner::{SimError, SimJobToken};
 use crate::schedule::effective_offline_cap_hours;
 use crate::skills::{
-    HUNTING_JOURNAL_LEVEL_CAP, agility_technique_level_from_xp, agility_technique_xp_for_level,
-    hunting_journal_level_from_xp, hunting_journal_xp_for_level, standard_level_from_xp,
+    agility_technique_level_from_xp, agility_technique_xp_for_level, standard_level_from_xp,
     standard_xp_for_level,
 };
 
@@ -61,6 +60,8 @@ pub struct PlanStep {
     pub wait_hours: f64,
     pub next_interaction_hours: f64,
     pub bank_withdrawals: Stock,
+    #[serde(skip)]
+    pub(crate) passive_slots: usize,
     /// Balances of items handled by this step at the time it finishes.
     pub leftovers: Stock,
     /// Technical downstream material requirement before any built-in supply buffer,
@@ -84,6 +85,8 @@ pub struct ChainExecution {
 #[derive(Clone, Debug)]
 pub struct Ledger {
     pub profile: PlayerProfile,
+    /// Paid pen clocks belong to the same transaction as their food and XP.
+    pub(super) ranching: crate::passive::RanchContinuation,
     pub steps: Vec<PlanStep>,
     pub elapsed_hours: f64,
     pub next_interaction_hours: f64,
@@ -93,6 +96,22 @@ pub struct Ledger {
     check_in_indices: CheckIns,
     last_setup: Option<(String, String, f64)>,
     last_switch_time: Option<f64>,
+    harvest: HarvestCapture,
+}
+
+// An access gate or ingredient order can leave the active lane free.
+// At capture, all inputs have been spent and no harvest has been credited.
+#[derive(Clone, Debug, Default)]
+enum HarvestCapture {
+    #[default]
+    Off,
+    Armed,
+    Planted(Box<(Ledger, QueuedStep)>),
+}
+
+pub(super) struct PendingHarvest {
+    entry: QueuedStep,
+    report: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -339,11 +358,15 @@ pub(super) struct Plans {
     pub(super) fight_checks: super::mastery::fight::Checks,
     // Only inspected after all candidates and their validation trials finish.
     hazards: Mutex<BTreeSet<String>>,
+    // Unsafe pilot branches are reported separately from paid replay deaths.
+    pub(super) screened_hazards: Arc<Mutex<BTreeSet<String>>>,
     optional: OnceLock<Box<Plans>>,
     pub(super) failed_fights: Mutex<Vec<crate::mastery::projections::Fight>>,
     entries: std::sync::RwLock<PlanStore>,
     calibrations: Mutex<rustc_hash::FxHashMap<u64, Vec<(CalibKey, CalibValue)>>>,
     next_step: bool,
+    pub(super) screen_supplies: bool,
+    observe_mastery: bool,
 }
 impl Plans {
     pub(super) fn for_job_with_probes(goal: &super::Goal, probes: ProbeBook) -> Self {
@@ -352,12 +375,29 @@ impl Plans {
             ..Self::for_goal(goal)
         }
     }
+    pub(super) fn for_guide(
+        goal: &super::Goal,
+        token: &SimJobToken,
+        excluded: &BTreeSet<String>,
+    ) -> Self {
+        Self::for_job_with_probes(
+            goal,
+            ProbeBook::for_job(token).with_excluded_skills(excluded.clone()),
+        )
+    }
     pub(super) fn for_job(goal: &super::Goal, token: &SimJobToken) -> Self {
         Self::for_job_with_probes(goal, ProbeBook::for_job(token))
     }
     pub(super) fn for_goal(goal: &super::Goal) -> Self {
         Self {
             next_step: matches!(goal, super::Goal::Next {}),
+            screen_supplies: matches!(
+                goal,
+                super::Goal::Guide { .. } | super::Goal::Mastery { .. }
+            ),
+            observe_mastery: matches!(goal, super::Goal::Mastery { .. })
+                || matches!(goal, super::Goal::Guide { mastery_targets, max_all_masteries, .. }
+                    if *max_all_masteries || !mastery_targets.is_empty()),
             ..Default::default()
         }
     }
@@ -371,7 +411,10 @@ impl Plans {
         let plans = self.optional.get_or_init(|| {
             Box::new(Self {
                 probes: self.probes.with_excluded_skills(excluded.clone()),
+                screened_hazards: self.screened_hazards.clone(),
                 next_step: self.next_step,
+                screen_supplies: self.screen_supplies,
+                observe_mastery: self.observe_mastery,
                 ..Default::default()
             })
         });
@@ -435,6 +478,9 @@ impl Plans {
         probes.avoided_sources = avoided_sources;
         Self {
             probes,
+            screened_hazards: self.screened_hazards.clone(),
+            observe_mastery: self.observe_mastery,
+            screen_supplies: self.screen_supplies,
             next_step: self.next_step,
             ..Default::default()
         }
@@ -496,6 +542,74 @@ impl Plans {
         cell
     }
 
+    /// Price hazardous supply branches on a separate pilot stream. The
+    /// winner is fixed before drawing the requested replay. A paid death
+    /// must not be an opportunity to switch to a new source or seed.
+    fn resolve_supplies(
+        &self,
+        catalog: &GameCatalog,
+        req: &ChainRequest,
+        cache: Option<&MicroBracketCache>,
+    ) -> Result<ResolvedDagPlan, String> {
+        let mut retry = None;
+        for _ in 0..4 {
+            let plans = retry.as_ref().unwrap_or(self);
+            let mut plan = resolve_dag_plan_with_probes(catalog, req, cache, Some(&plans.probes))?;
+            plan.nodes[plan.root_idx].use_bank_first = false;
+            if !self.screen_supplies
+                || !matches!(
+                    req.target,
+                    crate::chain::ChainTarget::Item { .. }
+                        | crate::chain::ChainTarget::Currency { .. }
+                )
+                || !plan
+                    .nodes
+                    .iter()
+                    .any(|n| crate::chain::can_take_damage(&n.source_kind))
+            {
+                return Ok(plan);
+            }
+            let mut avoided = plans.probes.avoided_sources.clone();
+            for i in 0..4u64 {
+                if plans.probes.is_cancelled() {
+                    return Err("Cancelled".into());
+                }
+                let draw = simulate_chain_trial_at(
+                    catalog,
+                    req,
+                    &plan,
+                    cache,
+                    0x7361_6665_7479_0000 + i,
+                    false,
+                    PassiveStartSchedule::default(),
+                );
+                if !draw.died && !draw.lethal_oneshot_warning {
+                    continue;
+                }
+                for (node, sample) in plan.nodes.iter().zip(&draw.node_samples) {
+                    if sample.died || sample.lethal_oneshot_warning {
+                        if node.selection_reason
+                            != crate::chain::SourceSelectionReason::AutoOptimized
+                        {
+                            return Err(format!("{} failed the safety check", node.source_label));
+                        }
+                        avoided.insert(node.source_id.clone());
+                        self.screened_hazards
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(node.source_label.clone());
+                    }
+                }
+                break;
+            }
+            if avoided == plans.probes.avoided_sources {
+                return Ok(plan);
+            }
+            retry = Some(self.with_avoided_sources(avoided));
+        }
+        Err("No safe supply source found".into())
+    }
+
     pub(super) fn get(
         &self,
         catalog: &GameCatalog,
@@ -512,7 +626,8 @@ impl Plans {
             return cached.clone().map_err(SimError::InvalidTarget);
         }
         let computed = (|| {
-            let mut plan = resolve_dag_plan_with_probes(catalog, req, cache, Some(&self.probes))?;
+            let mut plan = self.resolve_supplies(catalog, req, cache)?;
+            plan.observe_mastery = self.observe_mastery;
             // A combat drop as an ingredient has no independently checked
             // block or stock order. Only a validated Op::Block may recommend
             // a fight, including when it would be the first preparation step.
@@ -532,7 +647,6 @@ impl Plans {
                     node.source_label
                 ));
             }
-            plan.nodes[plan.root_idx].use_bank_first = false;
             Ok(Arc::new(plan))
         })();
         if cancelled() {
@@ -647,6 +761,7 @@ impl Ledger {
         profile.afk_schedule = schedule.clone();
         Self {
             profile,
+            ranching: Default::default(),
             steps: Vec::new(),
             elapsed_hours: 0.0,
             next_interaction_hours: 0.0,
@@ -656,11 +771,58 @@ impl Ledger {
             check_in_indices: CheckIns::default(),
             last_setup: None,
             last_switch_time: None,
+            harvest: HarvestCapture::Off,
         }
     }
 
     /// Apply an external outcome to the same inventory and clock used for production.
     /// A funded partial outcome commits its actual work and returns false.
+    pub(super) fn can_record_planting(&self) -> bool {
+        matches!(self.harvest, HarvestCapture::Off)
+    }
+    pub(super) fn record_planting(&mut self) {
+        self.harvest = HarvestCapture::Armed;
+    }
+
+    pub(super) fn take_planting(&mut self) -> Option<(Self, PendingHarvest)> {
+        let HarvestCapture::Planted(snapshot) = std::mem::take(&mut self.harvest) else {
+            return None;
+        };
+        let (opening, entry) = *snapshot;
+        let report = opening.steps.len().checked_sub(1)?;
+        if opening.steps.len() != self.steps.len()
+            || (self.steps[report].finish_hours - self.elapsed_hours).abs() > TIME_EPSILON
+        {
+            return None;
+        }
+        Some((opening, PendingHarvest { entry, report }))
+    }
+
+    pub(super) fn finish_planting(
+        &mut self,
+        catalog: &GameCatalog,
+        mut pending: PendingHarvest,
+    ) -> Result<bool, SimError> {
+        let report = pending.report;
+        let finish = self.steps[report].finish_hours;
+        if self.steps[report + 1..].iter().any(|s| {
+            s.step.passive_hours > 0.
+                || s.step.skill_id == "MelvorBase:Farming"
+                    && !s.step.activity_id.starts_with("farming_plot:")
+        }) {
+            return Ok(false);
+        }
+        self.credit_completion(catalog, report, &mut pending.entry)?;
+        // The independent action may outlast the crop. Neither completion
+        // may move the other lane's clock backward.
+        self.elapsed_hours = self.elapsed_hours.max(finish);
+        self.next_interaction_hours = self
+            .next_interaction_hours
+            .max(self.steps[report].next_interaction_hours);
+        self.check_ins = self.check_in_indices.count();
+        Ok(true)
+    }
+
     pub fn apply_timed(
         &mut self,
         catalog: &GameCatalog,
@@ -674,6 +836,24 @@ impl Ledger {
         };
         let result = self.replay(catalog, vec![queued], None)?;
         Ok(complete && result.completed.contains(&0))
+    }
+
+    /// Only a funded replay can earn unlocks. Forecast averages and rejected
+    /// supply orders have no combat events to settle.
+    pub(super) fn apply_observed_combat(
+        &mut self,
+        catalog: &GameCatalog,
+        target: &crate::combat::CombatTarget,
+        step: TimedStep,
+        completions: Vec<CombatCompletion>,
+        mastery: &Stock,
+    ) -> Result<bool, SimError> {
+        if !self.apply_verified_combat(catalog, target, step)? {
+            return Ok(false);
+        }
+        credit_combat(&mut self.profile, completions);
+        credit_tasks(catalog, &mut self.profile, mastery);
+        Ok(true)
     }
 
     /// Apply a verified combat replay whose simulator enforced chronological
@@ -713,6 +893,31 @@ impl Ledger {
         };
         let result = self.replay(catalog, vec![queued], None)?;
         Ok(complete && result.completed.contains(&0))
+    }
+
+    /// Apply the non-inventory events of a funded plot or pen. Mastery
+    /// increments and harvest history are credited by the step itself.
+    pub(super) fn credit_passive(
+        &mut self,
+        catalog: &GameCatalog,
+        res: crate::passive::PassiveTrialOutcome,
+    ) {
+        crate::mastery::register_pen_updates(catalog, &mut self.profile, &res);
+        for (animal, minutes) in res.ranching_animal_minutes_alive {
+            *self
+                .profile
+                .ranching_animal_statistics
+                .entry("MelvorBase:RanchingAnimalTimeSpentAliveStatistic".into())
+                .or_default()
+                .entry(animal)
+                .or_default() += minutes as f64 / 60.;
+        }
+        self.profile
+            .farming
+            .plot_assignments
+            .extend(res.successor_plots);
+        self.ranching
+            .apply(res.successor_ranching, &mut self.profile);
     }
 
     /// Commit a single launch atomically. A concurrent quote is only valid
@@ -798,6 +1003,18 @@ impl Ledger {
         {
             use_finite_supplies(loadout);
         }
+        if plans.screen_supplies
+            && let crate::chain::ChainTarget::Item { item_id: id }
+            | crate::chain::ChainTarget::Currency { currency_id: id } = &req.target
+            && super::guide::matrix::needs_supply_kit(catalog, &req.profile, id)
+        {
+            super::guide::matrix::prepare_supply_kit(
+                catalog,
+                &mut req.profile,
+                &plans.probes.excluded_skills,
+                id,
+            );
+        }
         let plan = plans.get(catalog, &req, cache)?;
         let root = plan.root_idx;
 
@@ -824,6 +1041,7 @@ impl Ledger {
             loop {
                 check_cancel(Some(token))?;
                 let schedule_starts = PassiveStartSchedule {
+                    ranching: Some(&self.ranching),
                     base_hours: base_passive_start,
                     by_node: (!passive_starts.is_empty()).then_some(&passive_starts),
                 };
@@ -1036,6 +1254,40 @@ impl Ledger {
         Ok(result)
     }
 
+    fn credit_completion(
+        &mut self,
+        catalog: &GameCatalog,
+        report: usize,
+        queued: &mut QueuedStep,
+    ) -> Result<(), SimError> {
+        let step = &self.steps[report];
+        if let Some(id) = queued.quest_claim.take() {
+            if self.profile.has_completed_quest(&id) || !self.profile.claimable_quests.contains(&id)
+            {
+                return Err(SimError::InvalidTarget(format!(
+                    "{} is no longer claimable",
+                    step.step.label
+                )));
+            }
+            self.profile.complete_quest(id);
+        }
+        let deferred = std::mem::take(&mut queued.deferred_currency_fees);
+        credit_outputs(catalog, &mut self.profile, &step.step, deferred);
+        if let Some(id) = queued.purchase_id.take() {
+            let count = self.profile.shop_purchases.entry(id).or_default();
+            *count = count.saturating_add(step.step.actions.min(u32::MAX as u64) as u32);
+        }
+        if let Some(mut progress) = queued.progress.take() {
+            for res in std::mem::take(&mut progress.passive) {
+                self.credit_passive(catalog, res);
+            }
+            credit_skill_progress(catalog, &mut self.profile, *progress);
+        }
+        let step = &mut self.steps[report];
+        step.leftovers = balances(&self.profile, &step.step);
+        Ok(())
+    }
+
     fn simulate_replay(
         &self,
         catalog: &GameCatalog,
@@ -1074,28 +1326,8 @@ impl Ledger {
                 let (node, report) = running[index];
                 let step = &mut working.steps[report];
                 if step.finish_hours <= time + TIME_EPSILON {
-                    if let Some(id) = queued[node].quest_claim.take() {
-                        if working.profile.has_completed_quest(&id)
-                            || !working.profile.claimable_quests.contains(&id)
-                        {
-                            return Err(SimError::InvalidTarget(format!(
-                                "{} is no longer claimable",
-                                step.step.label
-                            )));
-                        }
-                        working.profile.complete_quest(id);
-                    }
-                    let deferred = std::mem::take(&mut queued[node].deferred_currency_fees);
-                    credit_outputs(catalog, &mut working.profile, &step.step, deferred);
-                    if let Some(id) = queued[node].purchase_id.take() {
-                        let count = working.profile.shop_purchases.entry(id).or_default();
-                        *count =
-                            count.saturating_add(step.step.actions.min(u32::MAX as u64) as u32);
-                    }
-                    if let Some(progress) = queued[node].progress.take() {
-                        credit_skill_progress(catalog, &mut working.profile, *progress);
-                    }
-                    step.leftovers = balances(&working.profile, &step.step);
+                    working.credit_completion(catalog, report, &mut queued[node])?;
+                    let step = &working.steps[report];
                     completed_at[node] = step.finish_hours;
                     committed_elapsed = committed_elapsed.max(step.finish_hours);
                     result.completed.insert(node);
@@ -1316,9 +1548,28 @@ impl Ledger {
                     wait_hours: wait,
                     next_interaction_hours: clock.interaction(finish).0,
                     bank_withdrawals: std::mem::take(&mut queued[index].bank_withdrawals),
+                    passive_slots: queued[index].slots.len(),
                     leftovers: Stock::new(),
                     required_outputs: Stock::new(),
                 });
+                if matches!(working.harvest, HarvestCapture::Armed)
+                    && is_passive
+                    // Already banked leaves can remain as dependency
+                    // markers. They have no action, timer or later payout.
+                    && pending.iter().all(|&i| queued[i].step.is_none())
+                    && running.is_empty()
+                    && working.steps.last().is_some_and(|s| {
+                        matches!(s.step.skill_id.as_str(), "MelvorBase:Farming" | "MelvorBase:Ranching") && s.step.passive_hours > 0.
+                    })
+                {
+                    let mut opening = working.clone();
+                    opening.harvest = HarvestCapture::Off;
+                    opening.elapsed_hours = time;
+                    opening.next_interaction_hours = clock.interaction(time).0;
+                    opening.check_ins = opening.check_in_indices.count();
+                    working.harvest =
+                        HarvestCapture::Planted(Box::new((opening, queued[index].clone())));
+                }
                 running.push((index, working.steps.len() - 1));
                 continue;
             }
@@ -1419,7 +1670,7 @@ pub(super) fn currency_balance_key<'a>(profile: &PlayerProfile, id: &'a str) -> 
     mi2_data::profile::currency_balance_key(&profile.owned_pool.currencies, id)
 }
 
-fn resolve_currency_keys(profile: &PlayerProfile, currencies: &mut Stock) {
+pub(super) fn resolve_currency_keys(profile: &PlayerProfile, currencies: &mut Stock) {
     let gold_key = currency_balance_key(profile, GOLD);
     let gp = "MelvorBase:GP";
     if gold_key != GOLD {
@@ -1495,12 +1746,99 @@ fn spend_inputs(
     deferred_currency_fees
 }
 
+/// Record events once at settlement, including paid partial batches. Recounting
+/// displayed steps misses concurrent harvests and can overwrite imported history.
+fn add_stat(
+    stats: &mut HashMap<String, HashMap<String, f64>>,
+    statistic: &str,
+    target: &str,
+    amount: u64,
+) {
+    if amount > 0 && !target.is_empty() {
+        *stats
+            .entry(statistic.into())
+            .or_default()
+            .entry(target.into())
+            .or_default() += amount as f64;
+    }
+}
+
+pub(super) fn credit_harvests(
+    catalog: &GameCatalog,
+    profile: &mut PlayerProfile,
+    recipe: &str,
+    harvests: u64,
+) {
+    // The Grain Mill shares the Farming skill but a craft is not a harvest.
+    if catalog.farming_recipes.contains_key(recipe) {
+        add_stat(
+            &mut profile.farming_recipe_statistics,
+            "MelvorBase:FarmingRecipeHarvested",
+            recipe,
+            harvests,
+        );
+    }
+}
+
+fn credit_activity(catalog: &GameCatalog, profile: &mut PlayerProfile, step: &TimedStep) {
+    let id = step.activity_id.as_str();
+    match step.skill_id.as_str() {
+        "MelvorBase:Agility" if catalog.agility_courses.contains_key(id) => add_stat(
+            &mut profile.agility_course_statistics,
+            "MelvorBase:AgilityCourseCompleted",
+            id,
+            step.actions,
+        ),
+        // Hunting actions count successful catches. Attempts are sub-actions.
+        "MelvorBase:Hunting" if catalog.hunting_animals.contains_key(id) => add_stat(
+            &mut profile.hunting_animal_statistics,
+            "MelvorBase:HuntingAnimalTrapped",
+            id,
+            step.actions,
+        ),
+        "MelvorBase:Farming" => credit_harvests(catalog, profile, id, step.actions),
+        "MelvorBase:Firemaking" => {
+            if let Some(recipe) = catalog.firemaking_recipes.get(id) {
+                for ingredient in &recipe.ingredients.items {
+                    let item = &ingredient.item_id;
+                    if let Some(&spent) = step.inputs.get(item) {
+                        let stat = "MelvorBase:FiremakingItemSpent";
+                        profile.set_item_statistic(
+                            stat,
+                            item,
+                            profile.item_statistic(stat, item) + spent as f64,
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    // The two sale producers use canonical sell:* activity IDs. Ordinary
+    // drops, starting cash and change from another operation do not qualify.
+    if id.starts_with("sell:") && !step.inputs.is_empty() {
+        for (currency, &amount) in &step.currencies_gained {
+            add_stat(
+                &mut profile.currency_statistics,
+                "MelvorBase:BankCurrencyFromSale",
+                if is_gp_currency(currency) {
+                    GOLD
+                } else {
+                    currency
+                },
+                amount,
+            );
+        }
+    }
+}
+
 fn credit_outputs(
     catalog: &GameCatalog,
     profile: &mut PlayerProfile,
     step: &TimedStep,
     mut deferred_currency_fees: Stock,
 ) {
+    credit_activity(catalog, profile, step);
     // Skill item goals track actual additions, including byproducts and
     // excess output. Later spending, initial holdings and other sources do
     // not affect this cumulative counter.
@@ -1571,6 +1909,17 @@ fn credit_outputs(
 }
 
 pub(super) fn credit_tasks(catalog: &GameCatalog, profile: &mut PlayerProfile, earned: &Stock) {
+    // Seed all affected guilds before applying any events. A parent and
+    // child can both receive the same hit in this batch.
+    let linked: std::collections::BTreeSet<_> = earned
+        .keys()
+        .filter_map(|id| catalog.mastery_guild_tasks.get(id))
+        .filter(|t| t.linked_task.is_some())
+        .filter_map(|t| t.skill_id.as_deref())
+        .collect();
+    for skill in linked {
+        super::mastery::inherit_progress(catalog, profile, skill);
+    }
     for (id, &amount) in earned {
         let Some(task) = catalog.mastery_guild_tasks.get(id) else {
             continue;
@@ -1599,22 +1948,62 @@ pub(super) fn credit_tasks(catalog: &GameCatalog, profile: &mut PlayerProfile, e
     }
 }
 
+fn credit_combat(profile: &mut PlayerProfile, completions: Vec<CombatCompletion>) {
+    for event in completions {
+        let (stats, stat, id, amount) = match event {
+            CombatCompletion::Bonus(event) => {
+                event.apply(profile);
+                continue;
+            }
+            CombatCompletion::Assignment(task) => {
+                task.apply(profile);
+                continue;
+            }
+            CombatCompletion::Kills(id, n) => (
+                &mut profile.enemy_statistics,
+                "MelvorBase:CombatEnemyKilled",
+                id,
+                n,
+            ),
+            CombatCompletion::Dungeon(id, n) => (
+                &mut profile.dungeon_statistics,
+                "MelvorBase:CombatDungeonCompleted",
+                id,
+                n,
+            ),
+            CombatCompletion::Master(id, n) => (
+                &mut profile.slayer_master_statistics,
+                "MelvorBase:SlayerMasterTasksCompleted",
+                id,
+                n,
+            ),
+            CombatCompletion::EnemyTasks(id, n) => (
+                &mut profile.enemy_statistics,
+                "MelvorBase:EnemyTasksCompleted",
+                id,
+                n,
+            ),
+        };
+        add_stat(stats, stat, &id, amount);
+    }
+}
+
 fn credit_skill_progress(
     catalog: &GameCatalog,
     profile: &mut PlayerProfile,
     progress: ChainSkillProgress,
 ) {
+    if let Some(stacks) = progress.overgrowth {
+        profile.woodcutting_overgrowth = stacks;
+    }
+    for event in progress.events {
+        event.apply(profile);
+    }
+    credit_combat(profile, progress.combat);
     credit_tasks(catalog, profile, &progress.mastery_increments);
     crate::skills::hunting::credit_species(profile, &progress.hunting_species);
     for (id, gained) in progress.hunting_journal_xp {
-        let journal = profile.hunting_journal.entry(id).or_default();
-        journal.journal_xp = journal
-            .journal_xp
-            .max(hunting_journal_xp_for_level(journal.journal_level))
-            + gained;
-        journal.journal_level =
-            hunting_journal_level_from_xp(journal.journal_xp, HUNTING_JOURNAL_LEVEL_CAP)
-                .max(journal.journal_level);
+        crate::skills::hunting::credit_journal(profile, &id, gained);
     }
     for (id, gained) in progress.agility_technique_xp {
         let cap = catalog
@@ -1905,6 +2294,233 @@ mod tests {
             complete: true,
             ..TimedStep::default()
         }
+    }
+
+    #[test]
+    fn paid_actions_count_once_and_only_sales_unlock_ranching() {
+        let mut ledger = Ledger::new(PlayerProfile::default(), AfkSchedule::Continuous);
+        let mut catalog = GameCatalog::default();
+        catalog.agility_courses.insert(
+            "course".into(),
+            mi2_data::AgilityCourse {
+                id: "course".into(),
+                display_name: "Course".into(),
+                icon: String::new(),
+                location: String::new(),
+                paths: vec![],
+                entry_cost: None,
+                completion_rewards: None,
+                timed_completion_rewards: vec![],
+                gives_technique_xp: false,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let sold = "MelvorBase:BankCurrencyFromSale";
+        let laps = "MelvorBase:AgilityCourseCompleted";
+        ledger.profile.owned_pool.set_currency(GOLD, 20_000);
+        add_stat(
+            &mut ledger.profile.agility_course_statistics,
+            laps,
+            "course",
+            3,
+        );
+        for skill in ["MelvorBase:Agility", "MelvorBase:Hunting"] {
+            let mut equip = operation("food:Shrimp", 0., 0.);
+            equip.skill_id = skill.into();
+            equip.actions = 1;
+            assert!(ledger.apply_timed(&catalog, equip).unwrap());
+        }
+        assert_eq!(
+            ledger.profile.agility_course_statistic(laps, "food:Shrimp"),
+            0.
+        );
+        assert!(ledger.profile.hunting_animal_statistics.is_empty());
+        let mut lap = operation("course", 1., 0.);
+        lap.skill_id = "MelvorBase:Agility".into();
+        lap.actions = 2;
+        lap.sub_actions = 17;
+        lap.outputs.insert("reward".into(), 1);
+        lap.currencies_gained.insert(GOLD.into(), 250);
+        assert!(ledger.apply_timed(&catalog, lap).unwrap());
+        assert_eq!(ledger.profile.agility_course_statistic(laps, "course"), 5.);
+        assert_eq!(ledger.profile.currency_statistic(sold, GOLD), 0.);
+        let mut sale = operation("sell:surplus", 0., 0.);
+        sale.inputs.insert("reward".into(), 1);
+        sale.currencies_gained.insert("MelvorBase:GP".into(), 400);
+        assert!(ledger.apply_timed(&catalog, sale.clone()).unwrap());
+        assert!(!ledger.apply_timed(&catalog, sale).unwrap());
+        assert_eq!(ledger.profile.currency_statistic(sold, GOLD), 400.);
+        assert_eq!(
+            ledger
+                .profile
+                .item_statistic("MelvorBase:BankItemFound", "reward"),
+            1.
+        );
+    }
+
+    #[test]
+    fn ordinary_kills_and_incidental_slayer_completions_are_each_credited_once() {
+        use crate::combat::{
+            CombatTarget, CombatTrialOutcome, SlayerEnemyBreakdown, SlayerTaskUpdate,
+        };
+        let out = CombatTrialOutcome {
+            target: CombatTarget::Enemy("first".into()),
+            kills: 3,
+            slayer_per_enemy: BTreeMap::from([(
+                "first".into(),
+                SlayerEnemyBreakdown {
+                    kills: 2,
+                    tasks_completed: 1,
+                    ..Default::default()
+                },
+            )]),
+            slayer_task_update: Some(SlayerTaskUpdate {
+                master_id: "master".into(),
+                enemy_id: Some("second".into()),
+                length: 11,
+                progress: 0,
+                extended: false,
+                pending_assignment: true,
+            }),
+            ..Default::default()
+        };
+        let mut profile = PlayerProfile::default();
+        credit_combat(&mut profile, out.completions());
+        assert_eq!(
+            profile.enemy_statistic("MelvorBase:CombatEnemyKilled", "first"),
+            3.
+        );
+        assert_eq!(
+            profile.enemy_statistic("MelvorBase:EnemyTasksCompleted", "first"),
+            1.
+        );
+        assert_eq!(
+            profile.slayer_master_statistics["MelvorBase:SlayerMasterTasksCompleted"]["master"],
+            1.
+        );
+        let next = &profile.slayer_preferences.masters["master"];
+        assert_eq!(next.current_task_enemy.as_deref(), Some("second"));
+        assert!(next.resume_current_task && next.pending_assignment);
+    }
+
+    #[test]
+    fn combat_unlocks_follow_funded_enemies_and_tasks_not_attempts() {
+        use crate::combat::{
+            CombatTarget, CombatTrialOutcome, SlayerEnemyBreakdown, SlayerTaskOutcome,
+            project_slayer_outcome,
+        };
+        let mut ledger = Ledger::new(PlayerProfile::default(), AfkSchedule::Continuous);
+        let catalog = GameCatalog::default();
+        let kills = "MelvorBase:CombatEnemyKilled";
+        let tasks = "MelvorBase:EnemyTasksCompleted";
+        let clears = "MelvorBase:CombatDungeonCompleted";
+        let master = "MelvorBase:SlayerMasterTasksCompleted";
+        let mut step = operation("fight", 1., 0.);
+        step.skill_id = "MelvorBase:Combat".into();
+        step.inputs.insert("food".into(), 1);
+        let out = CombatTrialOutcome {
+            target: CombatTarget::EnemyInArea {
+                enemy_id: "golbin".into(),
+                area_id: "area".into(),
+            },
+            kills: 1,
+            ..Default::default()
+        };
+        assert!(
+            !ledger
+                .apply_observed_combat(
+                    &catalog,
+                    &out.target,
+                    step.clone(),
+                    out.completions(),
+                    &Stock::new()
+                )
+                .unwrap()
+        );
+        assert_eq!(ledger.profile.enemy_statistic(kills, "golbin"), 0.);
+        ledger.profile.owned_pool.set_bank_quantity("food", 2);
+        assert!(
+            ledger
+                .apply_observed_combat(
+                    &catalog,
+                    &out.target,
+                    step.clone(),
+                    out.completions(),
+                    &Stock::new()
+                )
+                .unwrap()
+        );
+        let dungeon = CombatTrialOutcome {
+            target: CombatTarget::Dungeon("cave".into()),
+            kills: 8,
+            dungeon_clears: 2,
+            dungeon_enemy_kills: Stock::from([("golbin".into(), 6), ("boss".into(), 2)]),
+            ..Default::default()
+        };
+        assert!(
+            ledger
+                .apply_observed_combat(
+                    &catalog,
+                    &dungeon.target,
+                    step,
+                    dungeon.completions(),
+                    &Stock::new()
+                )
+                .unwrap()
+        );
+        assert_eq!(ledger.profile.dungeon_statistic(clears, "cave"), 2.);
+        assert_eq!(ledger.profile.enemy_statistic(kills, "golbin"), 7.);
+        assert_eq!(ledger.profile.enemy_statistic(kills, "boss"), 2.);
+        let slayer = SlayerTaskOutcome {
+            master_id: "master".into(),
+            tasks_completed: 1,
+            total_kills: 5,
+            per_enemy: BTreeMap::from([
+                (
+                    "wolf".into(),
+                    SlayerEnemyBreakdown {
+                        kills: 5,
+                        tasks_completed: 1,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "dragon".into(),
+                    SlayerEnemyBreakdown {
+                        tasks_skipped: 1,
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        let combat = slayer.completions();
+        assert_eq!(project_slayer_outcome(slayer).completions(), combat);
+        credit_skill_progress(
+            &catalog,
+            &mut ledger.profile,
+            ChainSkillProgress {
+                combat,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ledger.profile.enemy_statistic(kills, "wolf"), 5.);
+        assert_eq!(ledger.profile.enemy_statistic(tasks, "wolf"), 1.);
+        assert_eq!(ledger.profile.enemy_statistic(tasks, "dragon"), 0.);
+        assert_eq!(ledger.profile.slayer_master_statistic(master, "master"), 1.);
+        assert_eq!(ledger.profile.dungeon_statistic(clears, "master"), 0.);
+    }
+
+    #[test]
+    fn avoiding_a_hazard_keeps_the_mastery_observer() {
+        let plans = Plans {
+            observe_mastery: true,
+            ..Default::default()
+        };
+        let retry = plans.with_avoided_sources(BTreeSet::from(["hazard".into()]));
+        assert!(retry.observe_mastery);
+        assert!(retry.probes.avoided_sources.contains("hazard"));
     }
 
     #[test]

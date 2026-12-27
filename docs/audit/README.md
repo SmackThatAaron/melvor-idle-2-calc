@@ -24,7 +24,7 @@ Start with the [latest checks and reproductions](2026-12-20-planner-checks.md). 
 
 ## Compare a forecast with your own game
 
-Production forecasts and UI always use the single current save. The in-session **Between imports** comparison panel and its import-comparison history have been removed from the UI and request state. Performance caches persist versioned snapshots (`v35`) in `localStorage` and `<cache_dir>/sim_cache/`; exact-match lookups key on save and catalog fingerprints, and views that briefly display prior-save placeholders while refreshing clear them on cancellation or error (while Combat Lab, Quests, and Upgrade ROI require exact same-profile cache matches). To compare a forecast manually against real play, note the skill XP and equipment before training one method, then check the gain after a timed session with the same buffs and supplies. Counter-delta helpers remain in test-only code for synthetic checks.
+Production forecasts and UI always use the single current save. The in-session **Between imports** comparison panel and its import-comparison history have been removed from the UI and request state. Performance caches persist versioned snapshots (`v48`) in `localStorage` and `<cache_dir>/sim_cache/`; exact-match lookups key on save and catalog fingerprints, and views that briefly display prior-save placeholders while refreshing clear them on cancellation or error (while Combat Lab, Quests, and Upgrade ROI require exact same-profile cache matches). To compare a forecast manually against real play, note the skill XP and equipment before training one method, then check the gain after a timed session with the same buffs and supplies. Counter-delta helpers remain in test-only code for synthetic checks.
 
 ## Two examples
 
@@ -35,6 +35,8 @@ Production forecasts and UI always use the single current save. The in-session *
 
 | Question | Evidence |
 | --- | --- |
+| Where can the mastery planner miss progress or choose extra work? | [Guild mechanics, accessible content and route reproductions](2026-12-26-mastery-review.md) |
+| How does the Leveling Guide price guild ranks and order mastery work? | [Rank costs, skill order and passive overlap](2026-12-26-mastery-review.md#leveling-guide-on-0121) |
 | Which items and sources were tested? | [Every installed item](2026-12-20-item-execution.csv), [base yields and conditional drops](2026-12-19-live-sources.csv), [independent catalog checks](2026-12-19-live-catalog-audit.md) |
 | What happened to the Sandwich and Bee routes? | [Timed orders and controls](2026-12-20-planner-checks.md#rechecking-the-two-reported-orders), [source comparison](2026-12-20-planner-checks.md#source-comparison) |
 | Why did the ingredient route change? | [Material comparisons, trap pins and farm bonuses](2026-12-20-planner-checks.md#ingredient-routes-and-bonuses) |

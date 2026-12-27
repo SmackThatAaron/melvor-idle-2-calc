@@ -6,6 +6,7 @@ use mi2_data::requirements::{MAX_LIVE_SKILL_LEVEL, RequirementStatus};
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+pub(super) mod access;
 #[cfg(test)]
 mod guild_replays;
 mod next;
@@ -14,6 +15,19 @@ mod pens;
 mod shop;
 
 impl Context<'_> {
+    pub(super) fn rank_purchase(&self, prefix: &Path, order: purchases::Purchase) -> Result<Path> {
+        let mut path = prefix.rank_preview();
+        for (skill, &level) in &order.levels {
+            if path.ledger.profile.skill_level(skill) < level {
+                if upgrades::excludes_training(self.catalog(), &self.req.excluded_skills, skill) {
+                    return Err(invalid(format!("{} training is excluded", short(skill))));
+                }
+                path = self.open_skill(&path, skill)?;
+            }
+        }
+        Search::default().prepare_unlock(self, &path, order.levels.clone(), Some(order), true)
+    }
+
     // Rankings reflect immediate access. A funded plan can also prepare a
     // configured tool through an unlocked source before training starts.
     fn training_candidates(
@@ -71,7 +85,7 @@ fn message(e: SimError) -> String {
         other => other.to_string(),
     }
 }
-fn reason(status: &RequirementStatus) -> String {
+pub(super) fn reason(status: &RequirementStatus) -> String {
     status
         .unmet()
         .iter()
@@ -117,6 +131,7 @@ fn train_mode(skill: &str, level: u32) -> CalcMode {
 }
 fn op_target(op: &Op) -> Option<ChainTarget> {
     match op {
+        Op::Earn(order) => Some(order.target.clone()),
         Op::Chain { target, .. } => Some(target.clone()),
         Op::Skill(b) => Some(ChainTarget::SkillAction(b.target.clone())),
         Op::Block { target, .. } => Some(ChainTarget::Combat(target.clone())),
@@ -168,11 +183,7 @@ fn cover_guild_level_gap(
     prior.buffer = None;
     prior.guard_hours = None;
     prior.label = format!("Continue {previous_label} to level {level} for {next_label}");
-    if !profile.afk_schedule.is_continuous()
-        || matches!(prior.target, SkillActionTarget::Hunting { .. })
-    {
-        prior.calibrate(ctx, profile)?;
-    }
+    prior.calibrate(ctx, profile)?;
     let action = Op::Gate {
         skill: skill.into(),
         level,
@@ -187,16 +198,25 @@ fn cover_guild_level_gap(
     Ok(())
 }
 
+// Calibration prefixes and holdouts must follow the same recovery policy.
+// Neither can spend incidental progress from the pilot.
+fn replay_op(ctx: &Context<'_>, path: &mut Path, op: &Op, seed: u64) -> Result<()> {
+    if matches!(ctx.req.goal, Goal::Mastery { .. })
+        && let Op::Skill(next) = op
+    {
+        cover_guild_level_gap(ctx, path, next, seed.wrapping_add(0x627269646765))?;
+    }
+    if let Op::Task(task) = op {
+        ctx.cover_guild_point_gap(path, task, seed.wrapping_add(0x6775696c64))?;
+    }
+    ctx.advance(path, op, seed)
+}
+
 pub(super) fn run_ops(ctx: &Context<'_>, prefix: &Path, ops: &[Op], seed: u64) -> Result<Path> {
     let mut path = prefix.clone();
     for op in ops {
         let seed = seed.wrapping_add(path.ops.len().saturating_sub(path.bulk_offset) as u64);
-        if matches!(ctx.req.goal, Goal::Mastery { .. })
-            && let Op::Skill(next) = op
-        {
-            cover_guild_level_gap(ctx, &mut path, next, seed.wrapping_add(0x627269646765))?;
-        }
-        ctx.advance(&mut path, op, seed)?;
+        replay_op(ctx, &mut path, op, seed)?;
     }
     if matches!(ctx.req.goal, Goal::Next {}) {
         path.ledger.check_next_window()?;
@@ -332,12 +352,6 @@ fn method(
         },
     }
 }
-// Ticks are substantially coarser than this (3.6 microseconds). Use a
-// transitive key rather than a pairwise epsilon comparator for sorting.
-fn time_key(hours: f64) -> f64 {
-    (hours * 1e9).round()
-}
-
 fn path_order(a: &Path, b: &Path) -> std::cmp::Ordering {
     time_key(a.cost())
         .total_cmp(&time_key(b.cost()))
@@ -354,13 +368,43 @@ impl Context<'_> {
     ) -> Result<Option<Path>> {
         let mut best: Option<Path> = None;
         for group in blocked.iter().take(if self.req.deep { 6 } else { 2 }) {
+            // A recipe can look unlocked while one of its inputs is still
+            // gated. Establish a real supply route with a small, paid order
+            // before falling back to training a single gate in isolation.
+            let needs = group
+                .iter()
+                .filter(|id| self.catalog().items.contains_key(*id))
+                .map(|id| {
+                    (
+                        id.clone(),
+                        self.balance(&path.ledger.profile, id).saturating_add(1),
+                    )
+                })
+                .collect::<Stock>();
+            if !needs.is_empty() {
+                let op = Op::BulkRaw {
+                    items: needs.keys().cloned().collect(),
+                    target: needs,
+                };
+                match run_ops(self, path, &[op], SEED) {
+                    Ok(p) if p.ledger.steps.len() > path.ledger.steps.len() => {
+                        if best.as_ref().is_none_or(|b| p.cost() < b.cost()) {
+                            best = Some(p);
+                        }
+                        continue;
+                    }
+                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                    _ => {}
+                }
+            }
             let mut trial = path.clone();
             for id in group {
                 self.check()?;
-                let sources = self
+                let mut sources = self
                     .catalog()
                     .acquisition_index
                     .planning_sources_for_item(id, &trial.ledger.profile);
+                sources.retain(|s| self.source_permitted(&trial, &s.source_id));
                 if sources
                     .iter()
                     .any(|s| !matches!(s.kind, SourceKind::UseBankStock) && s.status.is_unlocked())
@@ -400,6 +444,84 @@ impl Context<'_> {
         }
         Ok(best)
     }
+    fn prepare_recipe(
+        &self,
+        prefix: &Path,
+        source: &mi2_data::acquisition::CandidateSource,
+        target: &ChainTarget,
+        count: u64,
+        seed: u64,
+    ) -> Result<Path> {
+        let costs = crate::chain::source_direct_costs(self.catalog(), &source.kind);
+        let (mut inputs, _) = purchases::quantities(&costs.items, &costs.currencies)?;
+        let yield_per_action = source.expected_quantity_per_action.unwrap_or(1.);
+        if inputs.is_empty() || !yield_per_action.is_finite() || yield_per_action <= 0. {
+            return Err(invalid("No actionable recipe inputs"));
+        }
+        let actions = (count as f64 / yield_per_action).ceil() as u64;
+        for qty in inputs.values_mut() {
+            *qty = qty
+                .checked_mul(actions)
+                .ok_or_else(|| invalid("Recipe input overflow"))?;
+        }
+        if inputs
+            .iter()
+            .all(|(id, n)| self.balance(&prefix.ledger.profile, id) >= *n)
+        {
+            return Err(invalid("Recipe ingredients already available"));
+        }
+        let mut trial = prefix.clone();
+        self.procure(&mut trial, &inputs, seed.wrapping_add(0x696e707574))?;
+        let remaining =
+            count.saturating_sub(self.balance(&trial.ledger.profile, target_key(target)));
+        if remaining > 0 {
+            self.chain(
+                &mut trial,
+                target,
+                &CalcMode::TargetQuantity(remaining),
+                Some(&source.source_id),
+                None,
+                seed,
+            )?;
+        }
+        Ok(trial)
+    }
+
+    fn finish_supply(
+        &self,
+        path: &mut Path,
+        source: &mi2_data::acquisition::CandidateSource,
+        target: &ChainTarget,
+        count: u64,
+        seed: u64,
+    ) -> Result<()> {
+        let remaining =
+            count.saturating_sub(self.balance(&path.ledger.profile, target_key(target)));
+        if remaining == 0 {
+            return Ok(());
+        }
+        if matches!(
+            source.kind,
+            SourceKind::Recipe { .. } | SourceKind::ShopPurchase { .. }
+        ) && crate::chain::source_direct_costs(self.catalog(), &source.kind)
+            .items
+            .iter()
+            .any(|c| self.balance(&path.ledger.profile, &c.item_id) < c.quantity.max(0) as u64)
+        {
+            *path = self.prepare_recipe(path, source, target, count, seed)?;
+            Ok(())
+        } else {
+            self.chain(
+                path,
+                target,
+                &CalcMode::TargetQuantity(remaining),
+                Some(&source.source_id),
+                None,
+                seed,
+            )
+        }
+    }
+
     /// Resolve a locked mandatory supply using the same training search as a
     /// level goal. Keep the unlock on the timeline inside this prep phase.
     pub(super) fn supply_chain(
@@ -411,6 +533,7 @@ impl Context<'_> {
     ) -> Result<()> {
         let mode = CalcMode::TargetQuantity(count);
         let id = target_key(target);
+
         let catalog = self.catalog();
         let index = &catalog.acquisition_index;
         let profile = &p.ledger.profile;
@@ -419,16 +542,7 @@ impl Context<'_> {
             ChainTarget::Currency { .. } => index.sources_for_currency(id, profile, true),
             _ => return self.chain(p, target, &mode, None, None, seed),
         };
-        if p.optional_depth > 0 && !self.req.excluded_skills.is_empty() {
-            sources.retain(|source| {
-                !crate::chain::probes::source_uses_excluded_skill(
-                    catalog,
-                    profile,
-                    &self.req.excluded_skills,
-                    &source.source_id,
-                )
-            });
-        }
+        sources.retain(|source| self.source_permitted(p, &source.source_id));
         // Count outstanding supplies, excluding shop and training cycle guards.
         if p.acquiring.contains(id)
             || p.acquiring
@@ -456,22 +570,164 @@ impl Context<'_> {
                 Err(invalid(format!("No unlocked source for {}", short(id))))
             };
         }
+        let recipes = sources
+            .iter()
+            .filter(|s| {
+                s.status.is_unlocked()
+                    && matches!(
+                        s.kind,
+                        SourceKind::Recipe { .. } | SourceKind::ShopPurchase { .. }
+                    )
+                    && profile
+                        .preferred_sources
+                        .get(id)
+                        .is_none_or(|pin| pin == &s.source_id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if self.plans.screen_supplies
+            && !recipes.is_empty()
+            && let Some(selected) =
+                guide::matrix::ammo_source(catalog, profile, id, &self.plans.probes.excluded_skills)
+            && let Some(recipe) = recipes.iter().find(|s| s.source_id == selected)
+        {
+            let mut prepared = p.clone();
+            prepared.acquiring.insert(id.to_owned());
+            self.finish_supply(&mut prepared, recipe, target, count, seed)?;
+            prepared.acquiring.remove(id);
+            *p = prepared;
+            return Ok(());
+        }
+        let safe_gather = |s: &mi2_data::acquisition::CandidateSource| {
+            matches!(s.kind, SourceKind::Gathering { .. })
+                && !crate::chain::can_take_damage(&s.kind)
+                && !s.status.is_unlocked()
+                && s.status.unmet().iter().all(|r| {
+                    r.kind == "Level"
+                        && r.required
+                            .zip(r.current)
+                            .is_some_and(|(goal, now)| goal - now <= 5.)
+                })
+        };
+        let nearby = |item: &str, choices: &[mi2_data::acquisition::CandidateSource]| {
+            !profile.preferred_sources.contains_key(item)
+                && choices.iter().any(safe_gather)
+                && choices
+                    .iter()
+                    .filter(|s| s.status.is_unlocked())
+                    .all(|s| match &s.kind {
+                        SourceKind::UseBankStock | SourceKind::Openable { .. } => true,
+                        kind => crate::chain::can_take_damage(kind),
+                    })
+        };
+        let screen =
+            self.plans.screen_supplies && open && matches!(target, ChainTarget::Item { .. });
+        let try_gathering = screen && nearby(id, &sources);
+        // An open parent recipe can otherwise hide the same choice one
+        // level down, e.g. cutting gems from incidental geodes instead of
+        // opening the vein. Let the ingredient planner make that decision.
+        let prepare_inputs = screen
+            && recipes.iter().any(|recipe| {
+                let actions = (count as f64 / recipe.expected_quantity_per_action.unwrap_or(1.))
+                    .ceil() as u64;
+                crate::chain::source_direct_costs(catalog, &recipe.kind)
+                    .items
+                    .iter()
+                    .any(|cost| {
+                        if self.balance(profile, &cost.item_id)
+                            >= (cost.quantity.max(0) as u64).saturating_mul(actions)
+                        {
+                            return false;
+                        }
+                        let mut options = index.planning_sources_for_item(&cost.item_id, profile);
+                        options.retain(|s| self.source_permitted(p, &s.source_id));
+                        nearby(&cost.item_id, &options)
+                    })
+            });
+        // Open only the containers already paid for. The expected value
+        // is not a promise: preserve any partial payout and train the
+        // nearby gathering method for the actual residual quantity.
+        let mut count = count;
+        if try_gathering {
+            for s in sources.iter().filter(|s| s.status.is_unlocked()) {
+                let SourceKind::Openable { container_item_id } = &s.kind else {
+                    continue;
+                };
+                let here = &p.ledger.profile;
+                let stock = self.balance(here, container_item_id);
+                if stock == 0
+                    || here
+                        .preferred_sources
+                        .get(container_item_id)
+                        .is_some_and(|pin| pin != "bank_stock")
+                {
+                    continue;
+                }
+                let old = self.balance(here, id);
+                let mut trial = p.clone();
+                let prior = trial
+                    .ledger
+                    .profile
+                    .preferred_sources
+                    .insert(container_item_id.clone(), "bank_stock".into());
+                let opened = self.chain(
+                    &mut trial,
+                    target,
+                    &CalcMode::TargetQuantity(count),
+                    Some(&s.source_id),
+                    None,
+                    seed,
+                );
+                match opened {
+                    Ok(()) | Err(SimError::InvalidTarget(_)) => {}
+                    Err(e) => return Err(e),
+                }
+                if prior.is_none() {
+                    trial
+                        .ledger
+                        .profile
+                        .preferred_sources
+                        .remove(container_item_id);
+                }
+                if self.balance(&trial.ledger.profile, container_item_id) >= stock {
+                    continue;
+                }
+                count = count
+                    .saturating_sub(self.balance(&trial.ledger.profile, id).saturating_sub(old));
+                *p = trial;
+                if count == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        let mode = CalcMode::TargetQuantity(count);
+        let profile = &p.ledger.profile;
         let mut locked = sources
             .into_iter()
             .filter(|s| {
                 !matches!(s.kind, SourceKind::UseBankStock)
                     && !s.status.is_unlocked()
-                    && plannable_gates(&s.status, profile)
+                    && profile
+                        .preferred_sources
+                        .get(id)
+                        .is_none_or(|pin| pin == &s.source_id)
+                    && (plannable_gates(&s.status, profile) || self.locked_producer(p, s).is_some())
             })
             .collect::<Vec<_>>();
-        if locked.is_empty() || (open && p.ledger.profile.preferred_sources.contains_key(id)) {
+        if recipes.is_empty()
+            && (locked.is_empty() || (open && p.ledger.profile.preferred_sources.contains_key(id)))
+        {
             return self.chain(p, target, &mode, None, None, seed);
         }
-        if open {
-            // A nominal starter can depend on an unavailable ingredient.
-            // Probe on a private clone so failed attempts never mutate `p`, and
-            // only retry a plan that never started. A death, unsafe fight,
-            // cancellation or even a partially run batch remains a failure.
+        // A nominal drop is not necessarily a practical source. When
+        // none of the visible producers is safe, price a nearby gathering
+        // unlock before committing to self-fed combat for the whole order.
+        // The training and the actual delivery are still both paid.
+        if open && !try_gathering && !prepare_inputs {
+            // A failed acquisition may have prepared food or other inputs
+            // before discovering a locked ingredient. These belong to the
+            // discarded order. Never seed the fallback with its side effects.
+            // A paid target attempt, death or lethal risk cannot be rerolled.
             let mut trial = p.clone();
             let start = trial.ledger.steps.len();
             match self.chain(&mut trial, target, &mode, None, None, seed) {
@@ -479,47 +735,89 @@ impl Context<'_> {
                     *p = trial;
                     return Ok(());
                 }
-                Err(SimError::InvalidTarget(_)) if trial.ledger.steps.len() == start => (),
+                Err(SimError::InvalidTarget(_))
+                    if trial.ledger.steps[start..].iter().all(|s| {
+                        s.step.complete
+                            && !s.step.outputs.contains_key(id)
+                            && !s.step.currencies_gained.contains_key(id)
+                    }) => {}
                 outcome => return outcome,
             }
         }
+        // An unlocked combat zone says nothing about safe killability.
+        // Do not let multiple lethal drops crowd a gatherer out of the search.
         locked.sort_by_key(|s| {
-            s.status
-                .unmet()
-                .iter()
-                .filter_map(|r| r.required.map(|v| v as u32))
-                .sum::<u32>()
+            (
+                try_gathering && !safe_gather(s),
+                crate::chain::can_take_damage(&s.kind),
+                s.status
+                    .unmet()
+                    .iter()
+                    .filter_map(|r| r.required.map(|v| v as u32))
+                    .fold(0_u32, u32::saturating_add),
+            )
         });
-        let mut why = format!("{} requires {}", short(id), reason(&locked[0].status));
+        let mut why = locked.first().map_or_else(
+            || format!("Could not fund {}", short(id)),
+            |s| format!("{} requires {}", short(id), reason(&s.status)),
+        );
         let mut start = p.clone();
         start.acquiring.insert(id.to_owned());
         let required = start.optional_depth == 0;
         let mut best: Option<Path> = None;
-        for option in locked.into_iter().take(if self.req.deep { 3 } else { 1 }) {
+        let mut source = None;
+        // An unlocked recipe may still depend on a locked producer. Fund a
+        // measured batch of its inputs, including any mandatory level gates,
+        // before resorting to higher-level alternative sources.
+        for recipe in recipes {
             self.check()?;
-            let mut search = Search::default();
-            let mut acquired =
-                match search.train_gates(self, &start, &option.status, required, None) {
-                    Ok(trained) => trained,
-                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-                    Err(_) => continue,
-                };
-            let remaining = count.saturating_sub(self.balance(&acquired.ledger.profile, id));
-            if remaining > 0 {
-                match self.chain(
-                    &mut acquired,
-                    target,
-                    &CalcMode::TargetQuantity(remaining),
-                    Some(&option.source_id),
-                    None,
-                    seed,
-                ) {
-                    Ok(()) => (),
-                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-                    Err(e) => {
-                        why = message(e);
-                        continue;
+            let result = self.prepare_recipe(&start, &recipe, target, count, SEED);
+            match result {
+                Ok(candidate) => {
+                    if best.as_ref().is_none_or(|b| candidate.cost() < b.cost()) {
+                        source = Some((recipe, true));
+                        best = Some(candidate);
                     }
+                }
+                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                Err(e) => why = message(e),
+            }
+        }
+        if best.is_some() || profile.preferred_sources.contains_key(id) && open {
+            locked.clear();
+        }
+        for (i, option) in locked.into_iter().enumerate() {
+            if try_gathering && !safe_gather(&option) && best.is_some() {
+                break;
+            }
+            if best.is_some()
+                && (i >= if self.req.deep { 4 } else { 2 }
+                    || crate::chain::can_take_damage(&option.kind))
+            {
+                break;
+            }
+            self.check()?;
+            let mut acquired = match self.open_source(&start, id, &option, required) {
+                Ok(trained) => trained,
+                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                Err(err) => {
+                    why = format!(
+                        "{} requires {} ({})",
+                        short(id),
+                        reason(&option.status),
+                        message(err)
+                    );
+                    continue;
+                }
+            };
+            // Opening the producer may expose another locked ingredient.
+            // Price and repeat that bill after paying the producer's own gate.
+            match self.finish_supply(&mut acquired, &option, target, count, SEED) {
+                Ok(()) => (),
+                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                Err(e) => {
+                    why = message(e);
+                    continue;
                 }
             }
             if !required && acquired.current_setup_hours() > self.req.setup_hours + 1e-9 {
@@ -527,10 +825,35 @@ impl Context<'_> {
                 continue;
             }
             if best.as_ref().is_none_or(|old| acquired.cost() < old.cost()) {
+                source = Some((option, false));
                 best = Some(acquired);
             }
         }
-        let mut funded = best.ok_or_else(|| invalid(why))?;
+        if (try_gathering || prepare_inputs) && best.is_none() {
+            return self.chain(p, target, &mode, None, None, seed);
+        }
+        let pilot = best.ok_or_else(|| invalid(why))?;
+        // Choose on independent pilots. The live draw must fund the same
+        // prerequisite sequence and may have a different residual order.
+
+        let mut funded = if seed == SEED {
+            pilot
+        } else if let Some((chosen, recipe)) = source {
+            if recipe {
+                self.prepare_recipe(&start, &chosen, target, count, seed)?
+            } else {
+                let mut paid = run_ops(
+                    self,
+                    &start,
+                    &pilot.ops[start.ops.len()..],
+                    seed.wrapping_add(0x67617465),
+                )?;
+                self.finish_supply(&mut paid, &chosen, target, count, seed)?;
+                paid
+            }
+        } else {
+            return Err(invalid("Missing supply source"));
+        };
         funded.acquiring.remove(id);
         funded.phases.truncate(p.phases.len());
         funded.ops.truncate(p.ops.len());
@@ -681,6 +1004,13 @@ impl Search {
                     short(&skill)
                 )));
             }
+            if upgrades::excludes_training(ctx.catalog(), &ctx.plans.probes.excluded_skills, &skill)
+            {
+                return Err(invalid(format!(
+                    "Prerequisite {} is excluded",
+                    short(&skill)
+                )));
+            }
             let key = format!("train:{skill}:{level}");
             if !path.acquiring.insert(key.clone()) {
                 return Err(invalid(format!(
@@ -716,16 +1046,29 @@ impl Search {
                 .min_by(path_order)
                 .ok_or_else(|| {
                     invalid(format!(
-                        "Could not train {} to level {level}",
-                        short(&skill)
+                        "Could not train {} to level {level}{}",
+                        short(&skill),
+                        inner
+                            .rejected
+                            .first()
+                            .map(|why| format!(" ({why})"))
+                            .unwrap_or_default()
                     ))
                 })?;
+            // The pilot has already paid for this training, including
+            // its supplies. Do not calibrate dozens of full-length orders
+            // for a proposal which is already outside the setup window.
+            // The return to the next check-in is outside the paid setup
+            // once the final action has finished.
+            let best = best.checked_rank_setup()?;
             let mut actions = best
                 .ops
                 .into_iter()
                 .skip(path.ops.len())
                 .collect::<Vec<_>>();
-            if !path.ledger.profile.afk_schedule.is_continuous() {
+            if !path.ledger.profile.afk_schedule.is_continuous()
+                || matches!(ctx.req.goal, Goal::Mastery { .. } | Goal::Guide { .. })
+            {
                 let mut preview = path.clone();
                 if !required {
                     if preview.optional_depth == 0 {
@@ -734,11 +1077,17 @@ impl Search {
                     preview.optional_depth += 1;
                     preview.reserved_upgrades.insert(key);
                 }
-                for action in &mut actions {
+                let seed = SEED.wrapping_add(path.ops.len() as u64);
+                let actions_len = actions.len();
+                for (i, action) in actions.iter_mut().enumerate() {
                     if let Op::Skill(b) = action {
                         b.calibrate(ctx, &preview.ledger.profile)?;
                     }
-                    ctx.advance(&mut preview, action, SEED)?;
+                    // Price later actions against the same paid pilot prefix
+                    // as the actual Gate. Do not add a second random veto.
+                    if i + 1 < actions_len {
+                        ctx.advance(&mut preview, action, seed.wrapping_add(i as u64))?;
+                    }
                 }
             }
             let op = Op::Gate {
@@ -749,6 +1098,7 @@ impl Search {
             };
             let seed = SEED + path.ops.len() as u64;
             ctx.advance(&mut path, &op, seed)?;
+            path = path.checked_rank_setup()?;
         }
         for k in purchase_reserved {
             path.reserved_upgrades.remove(&k);
@@ -757,7 +1107,7 @@ impl Search {
             let seed = SEED + path.ops.len() as u64;
             ctx.advance(&mut path, &Op::Purchase(Box::new(order)), seed)?;
         }
-        Ok(path)
+        path.checked_rank_setup()
     }
     fn items(
         &mut self,
@@ -981,6 +1331,20 @@ impl Search {
             self.candidates.push(prefix.clone());
             return Ok(());
         }
+        let prepared;
+        let prefix = if crate::mastery::locked_skill(catalog, &prefix.ledger.profile, skill)
+            .is_some()
+            || skill == "MelvorBase:Farming"
+        {
+            prepared = ctx.open_training(prefix, skill)?;
+            if prepared.ledger.profile.skill_level(skill) >= goal {
+                self.candidates.push(prepared);
+                return Ok(());
+            }
+            &prepared
+        } else {
+            prefix
+        };
         let methods = ctx.training_candidates(&prefix.ledger.profile, Some(skill), true);
         if let Some(pin) = pin
             && let Some(row) = methods
@@ -1137,51 +1501,7 @@ impl Search {
                             // A high-tier trap with no source is not a mandatory
                             // training detour when another legal setup is available.
                             // Keep one low-gate starter kit if everything is locked.
-                            let gap = [lo.trap.as_ref(), lo.bait.as_ref()]
-                                .into_iter()
-                                .flatten()
-                                .map(|slot| {
-                                    *access.entry(slot.item_id.clone()).or_insert_with(|| {
-                                        if profile.owned_pool.consumable_quantity(&slot.item_id) > 0
-                                        {
-                                            return 0u64;
-                                        }
-                                        catalog
-                                            .acquisition_index
-                                            .sources_for_item(&slot.item_id, profile, true)
-                                            .into_iter()
-                                            .filter(|s| {
-                                                !matches!(
-                                                    s.kind,
-                                                    SourceKind::UseBankStock
-                                                        | SourceKind::QuestReward { .. }
-                                                        | SourceKind::MasteryGuildReward { .. }
-                                                )
-                                            })
-                                            .map(|s| {
-                                                if s.status.is_unlocked() {
-                                                    0
-                                                } else {
-                                                    s.status
-                                                        .unmet()
-                                                        .iter()
-                                                        .map(|r| {
-                                                            r.required
-                                                                .zip(r.current)
-                                                                .filter(|_| r.kind == "Level")
-                                                                .map_or(1_000_000, |(n, v)| {
-                                                                    (n - v).max(1.) as u64
-                                                                })
-                                                        })
-                                                        .sum::<u64>()
-                                                        .max(1)
-                                                }
-                                            })
-                                            .min()
-                                            .unwrap_or(1_000_000)
-                                    })
-                                })
-                                .sum::<u64>();
+                            let gap = ctx.hunting_setup_gap(path, &lo, &mut access);
                             let method = (
                                 target.clone(),
                                 Some(lo),
@@ -1216,6 +1536,7 @@ impl Search {
                         catalog,
                         profile,
                         skill,
+                        &ctx.plans.probes.excluded_skills,
                         Some(ctx.token),
                     ) {
                         raw.push((
@@ -1226,6 +1547,29 @@ impl Search {
                         ));
                     }
                 }
+                // The first dangerous skill may start without a saved food.
+                // Measure a viable food setup and let the batch order its
+                // finite requirements through the same supply ledger.
+                if matches!(skill, "MelvorBase:Thieving" | "MelvorBase:Agility") {
+                    let mut kit = profile.loadout_for_skill(skill);
+                    if !kit.food.as_ref().is_some_and(|f| f.enabled)
+                        && let Some(food) = guide::matrix::pick_best_probe_food(
+                            catalog,
+                            profile,
+                            &ctx.plans.probes.excluded_skills,
+                        )
+                    {
+                        kit.food = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                            food,
+                            mi2_data::profile::DepletionMode::Deplete,
+                        ));
+                    }
+                    if kit.food.as_ref().is_some_and(|f| f.enabled) {
+                        for (_, setup, _, _) in &mut raw {
+                            setup.get_or_insert_with(|| kit.clone());
+                        }
+                    }
+                }
                 // Short frozen probes order the frontier. Every retained edge is
                 // separately simulated to the real XP crossing with dynamic stats.
                 let need_xp = standard_xp_for_level(goal)
@@ -1233,6 +1577,11 @@ impl Search {
                         .skills
                         .get(skill)
                         .map_or(0., |s| s.xp.max(standard_xp_for_level(s.level)));
+                // Start prerequisite searches with materials already in the
+                // bank or directly obtainable. Pure XP ordering can expand
+                // a hide -> Hunting -> trap -> Crafting cycle before trying
+                // a simple flax recipe. Keep every detour as a fallback.
+                let gate = !path.acquiring.is_empty();
                 let mut scored: Vec<_> = raw
                     .into_par_iter()
                     .filter_map(|(target, setup, label, preset_xp_hr)| {
@@ -1241,10 +1590,16 @@ impl Search {
                         }
                         let mut score = preset_xp_hr.unwrap_or(0.);
                         let mut funded = true;
+                        let mut direct = true;
                         if let ChainTarget::SkillAction(t) = &target {
                             let mut lo = setup
                                 .clone()
                                 .unwrap_or_else(|| profile.loadout_for_skill(skill));
+                            if matches!(skill, "MelvorBase:Thieving" | "MelvorBase:Agility")
+                                && let Some(food) = &mut lo.food
+                            {
+                                food.depletion_mode = mi2_data::profile::DepletionMode::Infinite;
+                            }
                             crate::chain::access::promote_skill_for_probe(
                                 catalog, profile, &mut lo, t, false,
                             );
@@ -1277,6 +1632,26 @@ impl Search {
                                     profile.owned_pool.consumable_quantity(id) as f64
                                         >= (*n as f64 * need_xp / xp).ceil()
                                 });
+                            if gate && !funded {
+                                direct = out.ingredients_consumed.iter().all(|(id, n)| {
+                                    let want = (*n as f64 * need_xp / xp).ceil() as u64;
+                                    ctx.balance(profile, id) >= want
+                                        || catalog
+                                            .acquisition_index
+                                            .sources_for_item(id, profile, false)
+                                            .iter()
+                                            .any(|s| {
+                                                s.status.is_unlocked()
+                                                    && ctx.source_permitted(path, &s.source_id)
+                                                    && !crate::chain::can_take_damage(&s.kind)
+                                                    && matches!(
+                                                        s.kind,
+                                                        SourceKind::Gathering { .. }
+                                                            | SourceKind::ShopPurchase { .. }
+                                                    )
+                                            })
+                                });
+                            }
                         } else if let ChainTarget::Passive(t) = &target {
                             (score, funded) = passive::score(ctx, path, t, skill, need_xp)?;
                         } else if preset_xp_hr.is_none()
@@ -1289,6 +1664,7 @@ impl Search {
                                 crate::combat::SlayerStopCondition::DurationHours(0.25),
                                 None,
                                 &crate::combat::CombatSimConfig {
+                                    fresh_slayer_tasks: true,
                                     cancel_token: Some(ctx.token.clone()),
                                     progression_mode: ProgressionMode::FrozenSnapshot,
                                     stop_on_death: true,
@@ -1310,10 +1686,15 @@ impl Search {
                             }
                             score = xp / srep.elapsed_hours;
                         }
-                        Some((target, setup, label, score, funded))
+                        Some((target, setup, label, score, funded, direct))
                     })
                     .collect();
-                scored.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.2.cmp(&b.2)));
+                scored.sort_by(|a, b| {
+                    b.5.cmp(&a.5)
+                        .then_with(|| b.3.total_cmp(&a.3))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                let has_direct = scored.first().is_some_and(|s| s.5);
                 // Probe only the best starting method, keeping the uninterrupted
                 // route and action-unlock frontier independent of gear detours.
                 if deep
@@ -1354,7 +1735,10 @@ impl Search {
                         }
                     }
                 }
-                let breadth = if !path.acquiring.is_empty() {
+                // A fast raw crafting rate can hide a long detour for hides,
+                // ore or thread. Compare the funded cost of cheaper starters
+                // even when the first high-rate recipe is technically reachable.
+                let breadth = if gate {
                     2
                 } else if !deep {
                     4
@@ -1365,14 +1749,19 @@ impl Search {
                 };
                 let previous = path.ops.iter().rev().find_map(op_target);
                 let mut funded_count = 0;
-                for (i, (target, setup, label, _, funded)) in scored.into_iter().enumerate() {
+                let mut fallback = vec![];
+                for (i, (target, setup, label, _, funded, direct)) in scored.into_iter().enumerate()
+                {
                     if funded {
                         funded_count += 1;
                     }
-                    if i >= breadth
+                    if (i >= breadth || (gate && has_direct && !direct))
                         && !(funded && funded_count <= 3)
                         && previous.as_ref() != Some(&target)
                     {
+                        if !stop_at_pin {
+                            fallback.push(method(target, setup, label, skill, goal, profile));
+                        }
                         continue;
                     }
                     if i < 3 {
@@ -1393,9 +1782,12 @@ impl Search {
                     }
                     if next_unlock < goal
                         && (stop_at_pin
-                            || (deep
-                                && path.acquiring.is_empty()
-                                && depth < if upgraded { 2 } else { 6 }))
+                            || (gate
+                                && depth < 2
+                                && direct
+                                && i == 0
+                                && matches!(skill, "MelvorBase:Cooking" | "MelvorBase:Crafting"))
+                            || (deep && !gate && depth < if upgraded { 2 } else { 6 }))
                         && (i < 4 || previous.as_ref() == Some(&target))
                     {
                         methods.push((
@@ -1410,9 +1802,18 @@ impl Search {
                         short(skill)
                     ));
                 }
+                let found_before = self.candidates.len();
                 let results: Vec<_> = methods
                     .into_par_iter()
-                    .map(|(op, finish)| {
+                    .map(|(mut op, finish)| {
+                        // Hunting consumes a random number of traps to reach a level.
+                        // A single low quote must not discard the only legal starter.
+                        if let Op::Skill(batch) = &mut op
+                            && matches!(batch.target, SkillActionTarget::Hunting { .. })
+                            && let Err(err) = batch.calibrate(ctx, profile)
+                        {
+                            return (Err(err), None, finish);
+                        }
                         // The uninterrupted finish was already tried at the
                         // previous level. Only intermediate gates add a new edge.
                         let merged = if finish {
@@ -1435,6 +1836,20 @@ impl Search {
                             self.candidates.push(p);
                         } else if !finish && lvl > current {
                             next.push(p);
+                        }
+                    }
+                }
+                // Fast raw XP does not imply fundable inputs. If every shortlisted
+                // method failed, keep trying slower starters before declaring a
+                // skill inaccessible (e.g. Bowstring before access to hides).
+                if self.candidates.len() == found_before && next.is_empty() {
+                    for method in fallback {
+                        ctx.check()?;
+                        if let Some(p) = self.take(run_ops(ctx, path, &[method], SEED))?
+                            && p.ledger.profile.skill_level(skill) >= goal
+                        {
+                            self.candidates.push(p);
+                            break;
                         }
                     }
                 }
@@ -1956,6 +2371,33 @@ fn candidate_routes(ctx: &Context<'_>, s: &mut Search) -> Result<()> {
     Ok(())
 }
 
+/// Reuse the funded method search as a challenger to an aggregate LP
+/// allocation. Calibrate the chosen sequence before the guide holds it fixed.
+pub(super) fn direct_levels(
+    ctx: &Context<'_>,
+    prefix: &Path,
+    targets: &[(String, u32)],
+) -> Result<Path> {
+    let mut path = prefix.clone();
+    for (skill, level) in targets {
+        let mut search = Search::default();
+        search.levels(ctx, &path, skill, *level, None)?;
+        path = search
+            .candidates
+            .into_iter()
+            .filter(|p| p.ledger.profile.skill_level(skill) >= *level)
+            .min_by(path_order)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "Could not train {}: {}",
+                    short(skill),
+                    search.rejected.join(", ")
+                ))
+            })?;
+    }
+    calibrate(ctx, &path)
+}
+
 fn calibrate(ctx: &Context<'_>, path: &Path) -> Result<Path> {
     let original = Path::new(ctx.req);
     let mut calibrated = original.clone();
@@ -1984,10 +2426,7 @@ fn calibrate(ctx: &Context<'_>, path: &Path) -> Result<Path> {
 
     for mut op in path.ops.clone() {
         ctx.check()?;
-        if let Op::Skill(b) = &mut op
-            && (!ctx.req.profile.afk_schedule.is_continuous()
-                || matches!(b.target, SkillActionTarget::Hunting { .. }))
-        {
+        if let Op::Skill(b) = &mut op {
             b.calibrate(ctx, &calibrated.ledger.profile)?;
         }
         let seed = SEED + calibrated.ops.len() as u64;
@@ -2002,15 +2441,7 @@ fn calibrate(ctx: &Context<'_>, path: &Path) -> Result<Path> {
                 .par_iter_mut()
                 .map(|(base, prefix)| {
                     let seed = *base + prefix.ops.len() as u64;
-                    if let Op::Skill(next) = &op {
-                        cover_guild_level_gap(
-                            ctx,
-                            prefix,
-                            next,
-                            seed.wrapping_add(0x627269646765),
-                        )?;
-                    }
-                    ctx.advance(prefix, &op, seed)
+                    replay_op(ctx, prefix, &op, seed)
                 })
                 .collect();
             for result in updates {
@@ -2086,8 +2517,21 @@ fn bulk_variant(ctx: &Context<'_>, path: &Path) -> Result<Option<Path>> {
                 }
             }
         }
+        // An intermediate made during training already contributes to a
+        // later buffer. Pre-buy only the raw inputs in that case, otherwise
+        // we smelt the same bars twice and discard the faster bulk route.
+        let supplies_later_block = path
+            .phases
+            .iter()
+            .filter(|ph| ph.kind == "Execute")
+            .any(|ph| {
+                path.ledger.steps[ph.start..ph.end]
+                    .iter()
+                    .any(|s| s.step.outputs.keys().any(|id| recommended.contains_key(id)))
+            });
         if eligible
             && blocks >= 2
+            && !(supplies_later_block && ctx.req.profile.afk_schedule.is_continuous())
             && path.phases.iter().filter(|p| p.kind == "Prepare").count() >= 2
         {
             let mut ops = path.ops.clone();
@@ -2510,24 +2954,16 @@ fn choose(routes: &mut [Route]) -> (Option<Route>, Option<Route>) {
             .total_cmp(&time_key(b.hours))
             .then_with(|| a.check_ins.cmp(&b.check_ins))
             .then_with(|| time_key(a.setup_hours).total_cmp(&time_key(b.setup_hours)))
-            .then_with(|| (b.completed * a.trials).cmp(&(a.completed * b.trials)))
+            .then_with(|| b.reliability(a))
             .then_with(|| a.label.cmp(&b.label))
     };
-    routes.sort_by(|a, b| {
-        time_key(a.hours)
-            .total_cmp(&time_key(b.hours))
-            .then_with(|| a.manual_switches.cmp(&b.manual_switches))
-            .then_with(|| tie(a, b))
-    });
+    routes.sort_by(|a, b| a.fastest_order(b).then_with(|| tie(a, b)));
     let Some(first) = routes.first() else {
         return (None, None);
     };
     let simple = routes
         .iter()
-        .filter(|r| {
-            time_key(r.hours) <= time_key(first.hours * 1.05)
-                && r.manual_switches < first.manual_switches
-        })
+        .filter(|r| r.fewer_switches_than(first))
         .min_by(|a, b| {
             a.manual_switches
                 .cmp(&b.manual_switches)
@@ -2968,6 +3404,25 @@ mod tests {
         assert_eq!(&order[..6], &[0, 1, 2, 3, 4, 5]);
         assert_eq!(order.into_iter().collect::<BTreeSet<_>>().len(), 13);
         assert!(replay_order(&[], 0).is_empty());
+    }
+
+    #[test]
+    fn guide_alternatives_use_unrounded_times_and_completion_rates() {
+        let best = sample(4., 8);
+        assert!(sample(4. + 10. / 60., 4).fewer_switches_than(&best));
+        assert!(!sample(4. + 13. / 60., 4).fewer_switches_than(&best));
+        assert!(!sample(4.2 + 1e-12, 4).fewer_switches_than(&best));
+        let mut lucky = sample(3., 1);
+        lucky.trials = 16;
+        lucky.completed = 15;
+        assert!(!lucky.fewer_switches_than(&best));
+        assert_eq!(
+            choose(&mut [lucky.clone(), best.clone()]).0.unwrap().hours,
+            4.
+        );
+        lucky.completed = 16;
+        assert!(lucky.fewer_switches_than(&best));
+        assert_eq!(choose(&mut [lucky, best]).0.unwrap().hours, 3.);
     }
 
     #[test]

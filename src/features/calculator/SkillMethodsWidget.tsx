@@ -166,6 +166,7 @@ export function SkillMethodsWidget({
   const [levelDraft, setLevelDraft] = useState<string | null>(null);
   const [activeSubTab, setActiveSubTab] = useState<"methods" | "mastery">("methods");
   const [minThievingSuccess, setMinThievingSuccess] = useState<number>(0);
+  const [masteryBank, setMasteryBank] = useState(true);
   const [showBelowThresholdThieving, setShowBelowThresholdThieving] = useState(false);
   const [advisoryBundle, setAdvisoryBundle] = useState<{
     key: string;
@@ -814,7 +815,8 @@ export function SkillMethodsWidget({
                 <Award className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Next Mastery Tier</span>
                 {catalog && masterySkillId && (
-                  <NextRankTime catalog={catalog} profile={profile} skillId={masterySkillId} />
+                  <NextRankTime catalog={catalog} profile={profile} skillId={masterySkillId}
+                    useBankStock={masteryBank} minThievingSuccess={minThievingSuccess} />
                 )}
               </button>
             </div>
@@ -1145,6 +1147,10 @@ export function SkillMethodsWidget({
           catalog={catalog}
           profile={profile}
           lockedSkillId={effectiveSkillId}
+          useBankStock={masteryBank}
+          onChangeUseBankStock={setMasteryBank}
+          minThievingSuccess={minThievingSuccess}
+          onChangeMinThievingSuccess={setMinThievingSuccess}
           compact
           onOpenTargetInCalculator={(target) => onSelectTarget(target)}
         />

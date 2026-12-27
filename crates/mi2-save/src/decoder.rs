@@ -164,6 +164,7 @@ pub struct DecodedMasteryTask {
 pub struct DecodedSave {
     pub header: SaveHeaderPreview,
     pub entity_count: usize,
+    pub woodcutting_overgrowth: mi2_data::profile::OvergrowthStacks,
     pub skill_xp: BTreeMap<String, f64>,
     pub locked_bank_items: BTreeSet<String>,
     pub bank_quantities: BTreeMap<String, u64>,
@@ -200,6 +201,7 @@ pub struct DecodedSave {
     pub active_astrology_bonus_event: Option<DecodedBonusEvent>,
     /// Skill entity ID -> decoded `RareEventsComponent.ActiveBonuses`
     pub active_rare_bonus_events: BTreeMap<String, DecodedBonusEvent>,
+    pub rare_bonus_timer_ticks: BTreeMap<String, u32>,
     pub slayer_masters: BTreeMap<String, DecodedSlayerMaster>,
     pub farming_plots: BTreeMap<String, DecodedFarmingPlot>,
     pub ranching_snapshot: Option<RanchingSnapshot>,
@@ -629,6 +631,7 @@ pub fn decode_uncompressed_save(raw: &[u8]) -> Result<DecodedSave, SaveError> {
         selected_magic_spell: None,
         selected_magic_imbuement: None,
         selected_fishing_bait: None,
+        woodcutting_overgrowth: BTreeMap::new(),
         hunting_journal: BTreeMap::new(),
         hunting_unique_rare_species_found: 0,
         hunting_unique_collectables_found: 0,
@@ -641,6 +644,7 @@ pub fn decode_uncompressed_save(raw: &[u8]) -> Result<DecodedSave, SaveError> {
         astrology_constellations: BTreeMap::new(),
         active_astrology_bonus_event: None,
         active_rare_bonus_events: BTreeMap::new(),
+        rare_bonus_timer_ticks: BTreeMap::new(),
         slayer_masters: BTreeMap::new(),
         farming_plots: BTreeMap::new(),
         ranching_snapshot: None,
@@ -717,6 +721,9 @@ fn decode_component(
         ("MelvorBase:Combat", "Player") => decode_combat_player(cursor, out)?,
         ("MelvorBase:Combat", "MagicSpells") => decode_magic_spells(cursor, out)?,
         ("MelvorBase:Fishing", "BaitComponent") => decode_fishing_bait(cursor, out)?,
+        ("MelvorBase:Woodcutting", "Action") if cursor.version >= save_version::ALPHA_0_10_0 => {
+            out.woodcutting_overgrowth = decode_woodcutting(cursor)?;
+        }
         ("MelvorBase:Hunting", "Journal") => decode_hunting_journal(cursor, out)?,
         ("MelvorBase:Hunting", "Action") => decode_hunting_action(cursor, out)?,
         ("MelvorBase:Agility", "Techniques") => decode_agility_techniques(cursor, out)?,
@@ -1057,6 +1064,35 @@ fn decode_hunting_journal(
     Ok(())
 }
 
+fn decode_woodcutting(
+    cursor: &mut BinCursor<'_>,
+) -> Result<mi2_data::profile::OvergrowthStacks, SaveError> {
+    let mut stacks = mi2_data::profile::OvergrowthStacks::new();
+    cursor.read_bool("Woodcutting.IsStarted")?;
+    cursor.skip_tick_timer("Woodcutting.Timer")?;
+    if cursor.read_bool("Woodcutting.HasTree")? {
+        cursor.read_string("Woodcutting.CurrentTree")?;
+    }
+    for _ in 0..cursor.read_count("Woodcutting.TreeCount")? {
+        let recipe = cursor.read_string("Woodcutting.Tree")?;
+        let mut tree = cursor.read_region("WoodcuttingTree")?;
+        tree.read_i32("Woodcutting.Health")?;
+        for _ in 0..tree.read_count("Woodcutting.EffectCount")? {
+            let effect = tree.read_string("Woodcutting.Effect")?;
+            let mut region = tree.read_region("ActiveOvergrowthEffect")?;
+            let left = region.read_i32("Overgrowth.StacksLeft")?;
+            if left > 0 {
+                stacks
+                    .entry(recipe.clone())
+                    .or_default()
+                    .insert(effect, left as u32);
+            }
+        }
+        // Any trailing fields (including IsHidden) are local to this region.
+    }
+    Ok(stacks)
+}
+
 fn decode_hunting_action(
     cursor: &mut BinCursor<'_>,
     out: &mut DecodedSave,
@@ -1091,16 +1127,15 @@ fn decode_hunting_action(
         } else {
             false
         };
-        if selected_trap.is_some() || use_bait || trapless_enabled {
-            out.hunting_animal_configs.insert(
-                animal_id,
-                DecodedHuntingAnimalConfig {
-                    selected_trap,
-                    use_bait,
-                    trapless_enabled,
-                },
-            );
-        }
+        // An empty saved setup explicitly clears the previous animal's trap and bait.
+        out.hunting_animal_configs.insert(
+            animal_id,
+            DecodedHuntingAnimalConfig {
+                selected_trap,
+                use_bait,
+                trapless_enabled,
+            },
+        );
     }
     let _allow_surveying = cursor.read_bool("HuntingAction.AllowSurveying")?;
     if cursor.read_bool("HuntingAction.HasSelectedAnimal")? {
@@ -1233,13 +1268,17 @@ fn decode_rare_events(
     cursor: &mut BinCursor<'_>,
     out: &mut DecodedSave,
 ) -> Result<(), SaveError> {
-    cursor.skip_tick_timer("RareEvents.TimedEventTimer")?;
+    let remaining = cursor.remaining_ticks("RareEvents.TimedEventTimer")?;
     if cursor.remaining() > 0 && cursor.read_bool("RareEvents.HasActiveBonuses")? {
         let event_id = cursor.read_string("RareEvents.ActiveBonuses.Event")?;
         let mut b_cursor = cursor.read_region("ActiveRareBonusesEvent")?;
         let is_activated = b_cursor.read_bool("ActiveRareBonusesEvent.IsActivated")?;
         let charges_left = i64::from(b_cursor.read_i32("ActiveRareBonusesEvent.ChargesLeft")?);
         if charges_left > 0 {
+            if let Some(left @ 1..=3599) = remaining {
+                out.rare_bonus_timer_ticks
+                    .insert(entity_id.to_owned(), 3600 - left);
+            }
             out.active_rare_bonus_events.insert(
                 entity_id.to_string(),
                 DecodedBonusEvent {
@@ -1828,6 +1867,30 @@ pub fn agility_technique_level_from_xp(xp: f64, level_cap: u32) -> u32 {
         }
     }
     level
+}
+
+#[cfg(test)]
+#[test]
+fn woodcutting_keeps_only_live_stacks_and_checks_nested_lengths() {
+    let mut bytes = vec![0; 14]; // started flag and TickTimer
+    bytes.extend_from_slice(b"\x01\x04tree");
+    bytes.extend_from_slice(&1_i32.to_le_bytes());
+    bytes.extend_from_slice(b"\x04bush");
+    let mut tree = 3_i32.to_le_bytes().to_vec(); // health
+    tree.extend_from_slice(&2_i32.to_le_bytes());
+    for (effect, stacks) in [(b'a', 5_i32), (b'b', 0_i32)] {
+        tree.extend_from_slice(&[1, effect]);
+        tree.extend_from_slice(&4_i32.to_le_bytes());
+        tree.extend_from_slice(&stacks.to_le_bytes());
+    }
+    tree.push(0); // IsHidden
+    bytes.extend_from_slice(&(tree.len() as i32).to_le_bytes());
+    let offset = bytes.len();
+    bytes.extend_from_slice(&tree);
+    let decoded = decode_woodcutting(&mut BinCursor::new(&bytes, 34)).unwrap();
+    assert_eq!(decoded["bush"], BTreeMap::from([("a".into(), 5)]));
+    bytes[offset + 10] = 3; // truncated first stack within a valid tree
+    assert!(decode_woodcutting(&mut BinCursor::new(&bytes, 34)).is_err());
 }
 
 #[cfg(test)]

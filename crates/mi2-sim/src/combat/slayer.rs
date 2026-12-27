@@ -33,6 +33,24 @@ struct SlayerKillRewardStats {
     slayer_xp_pct: f64,
 }
 
+impl SlayerKillRewardStats {
+    // The game rolls once per kill. Even a double on the final kill
+    // grants both rewards, but only one assignment can complete.
+    fn roll(&self, hp: i64, rng: &mut Xoshiro256PlusPlus) -> (u64, f64, u64) {
+        let step = if roll_chance(rng, self.task_doubling_chance) {
+            2
+        } else {
+            1
+        };
+        let xp = ((compute_slayer_base_xp_per_kill(hp) + self.slayer_xp_flat)
+            * (1. + self.slayer_xp_pct))
+            .max(0.);
+        let coins =
+            compute_slayer_coins_per_kill(hp, self.pct_reward_currency, self.flat_reward_currency);
+        (step, xp * step as f64, coins * step)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_slayer_kill_reward_stats(
     catalog: &GameCatalog,
@@ -204,6 +222,16 @@ pub fn compute_slayer_base_xp_per_kill(enemy_base_max_hp: i64) -> f64 {
     (enemy_base_max_hp.max(1) as f64) / 8.0 + 4.0
 }
 
+fn base_hp(enemy: &mi2_data::Enemy) -> i64 {
+    i64::from(
+        enemy
+            .levels
+            .get("MelvorBase:Hitpoints")
+            .copied()
+            .unwrap_or(1),
+    ) * 10
+}
+
 fn is_enemy_demo_locked(reqs: &[Requirement], is_demo: bool) -> bool {
     if !is_demo {
         return false;
@@ -282,6 +310,207 @@ pub(crate) fn slayer_master_available_enemies(
     (blocked_effective, available_pool)
 }
 
+// A block or skip applies to future assignments. A current task can still
+// require a blocked enemy's kit, but cannot bypass area and demo restrictions.
+pub(crate) fn saved_assignment(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    master: &SlayerMaster,
+) -> Option<(String, String)> {
+    let cfg = profile.slayer_preferences.masters.get(&master.id)?;
+    if !cfg.resume_current_task || cfg.current_task_progress >= cfg.current_task_length {
+        return None;
+    }
+    let id = cfg.current_task_enemy.as_ref()?;
+    let enemy = catalog.enemies.get(id)?;
+    if is_enemy_demo_locked(&enemy.requirements, profile.is_demo) {
+        return None;
+    }
+    let area = master.areas.iter().find(|a| {
+        catalog
+            .combat_areas
+            .get(*a)
+            .is_some_and(|a| a.enemies.contains(id))
+    })?;
+    Some((id.clone(), area.clone()))
+}
+
+/// ActiveSlayerMaster listens to Enemy.Killed, including kills made while
+/// pursuing a different goal. An explicit enemy order keeps its target and
+/// skips automatic switching, extensions and rerolls.
+pub(super) struct MatchingTask<'a> {
+    master: &'a SlayerMaster,
+    task: super::SlayerTaskUpdate,
+    config: CombatSimConfig,
+}
+
+impl<'a> MatchingTask<'a> {
+    pub(super) fn find(
+        catalog: &'a GameCatalog,
+        profile: &PlayerProfile,
+        enemy: &str,
+        cfg: &CombatSimConfig,
+    ) -> Option<Self> {
+        if cfg.fresh_slayer_tasks {
+            return None;
+        }
+        // The exposed masters have disjoint areas. A saved task can be
+        // blocked for future rolls and still be the current assignment.
+        profile
+            .slayer_preferences
+            .masters
+            .iter()
+            .find_map(|(id, m)| {
+                if !m.resume_current_task || m.current_task_enemy.as_deref() != Some(enemy) {
+                    return None;
+                }
+                let master = catalog.slayer_masters.get(id)?;
+                if !cfg.ignore_unlock_requirements
+                    && !evaluate_requirements(
+                        &catalog.effective_slayer_master_requirements(master),
+                        profile,
+                        catalog,
+                    )
+                    .is_unlocked()
+                {
+                    return None;
+                }
+                let (enemy, _) = saved_assignment(catalog, profile, master)?;
+                let mut config = cfg.clone();
+                config.fighting_slayer_task = true;
+                config.slayer_master_id = Some(id.clone());
+                Some(Self {
+                    master,
+                    task: super::SlayerTaskUpdate {
+                        master_id: id.clone(),
+                        pending_assignment: false,
+                        enemy_id: Some(enemy),
+                        length: m.current_task_length,
+                        progress: m.current_task_progress,
+                        extended: profile.is_slayer_current_task_extended(id),
+                    },
+                    config,
+                })
+            })
+    }
+
+    pub(super) fn config(&self) -> &CombatSimConfig {
+        &self.config
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn credit(
+        &mut self,
+        catalog: &GameCatalog,
+        session: &mut CombatSessionState,
+        enemy: &mi2_data::Enemy,
+        area: &str,
+        snap: &super::tick::FightStaticSnapshot,
+        out: &mut super::CombatTrialOutcome,
+        consumed: &BTreeMap<String, u64>,
+        prior_loot: &BTreeMap<String, u64>,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> bool {
+        record_slayer_kill_reward_requirements(
+            snap,
+            &mut out.required_items,
+            &mut out.required_prayer_points,
+            consumed,
+            out.prayer_points_consumed,
+            &mut out.food_required_by_item,
+            &out.food_consumed_by_item,
+            prior_loot,
+        );
+        session.flush_profile_stocks();
+        let stats = compute_slayer_kill_reward_stats(
+            catalog,
+            &session.profile,
+            &session.base_loadout,
+            &session.mask,
+            self.master,
+            &enemy.id,
+            area,
+            &snap.player_style,
+            &snap.player_stance,
+            &self.config,
+        );
+        let (step, xp, coins) = stats.roll(base_hp(enemy), rng);
+        *out.xp_gained.entry("MelvorBase:Slayer".into()).or_default() += xp;
+        *out.currency_looted
+            .entry(self.master.reward_currency.clone())
+            .or_default() += coins;
+        session.award_skill_xp("MelvorBase:Slayer", xp, &self.config);
+        let record = out
+            .slayer_per_enemy
+            .entry(enemy.id.clone())
+            .or_insert_with(|| SlayerEnemyBreakdown {
+                enemy_id: enemy.id.clone(),
+                area_id: area.into(),
+                ..Default::default()
+            });
+        record.kills += 1;
+        record.slayer_coins_gross += coins;
+        record.slayer_xp += xp;
+        self.task.pending_assignment = false;
+        self.task.progress = self.task.progress.saturating_add(step as u32);
+        if self.task.progress >= self.task.length {
+            record.tasks_completed += 1;
+            self.task = next_assignment(catalog, session, self.master, &self.config, rng);
+        }
+        out.slayer_task_update = Some(self.task.clone());
+        self.task.enemy_id.as_deref() == Some(&enemy.id)
+    }
+}
+
+fn next_assignment(
+    catalog: &GameCatalog,
+    session: &CombatSessionState,
+    master: &SlayerMaster,
+    cfg: &CombatSimConfig,
+    rng: &mut Xoshiro256PlusPlus,
+) -> super::SlayerTaskUpdate {
+    let (_, pool) = slayer_master_available_enemies(
+        catalog,
+        &session.profile,
+        master,
+        cfg.ignore_unlock_requirements,
+    );
+    let mut next = super::SlayerTaskUpdate {
+        master_id: master.id.clone(),
+        pending_assignment: !pool.is_empty(),
+        enemy_id: None,
+        length: 0,
+        progress: 0,
+        extended: false,
+    };
+    if !pool.is_empty() {
+        let kit = session.mask.effective_loadout(&session.base_loadout);
+        let stats = compute_slayer_master_stats(catalog, &session.profile, &kit, master, cfg);
+        next.enemy_id = Some(pool[rng.next_u64() as usize % pool.len()].0.clone());
+        next.length = next_inclusive_i64(rng, stats.min_task_length, stats.max_task_length)
+            .clamp(1, i64::from(u32::MAX)) as u32;
+    }
+    next
+}
+
+/// Include all kits a finite block could use, even when a reroll becomes
+/// unaffordable. The game clamps every reroll to at least one coin.
+pub(crate) fn slayer_supply_pool(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    master: &SlayerMaster,
+    ignore_unlock_requirements: bool,
+) -> Vec<(String, String)> {
+    let (_, mut pool) =
+        slayer_master_available_enemies(catalog, profile, master, ignore_unlock_requirements);
+    if let Some(saved) = saved_assignment(catalog, profile, master)
+        && !pool.iter().any(|(id, _)| *id == saved.0)
+    {
+        pool.push(saved);
+    }
+    pool
+}
+
 /// Executes a full Slayer Master meta-simulation (`docs/formula-spec.md` §7.6).
 pub fn run_slayer_master_trial(
     catalog: &GameCatalog,
@@ -324,8 +553,12 @@ pub(crate) fn run_slayer_with_debits(
 
     // Enforce SlayerMaster unlock requirements unless explicitly ignored
     if !cfg.ignore_unlock_requirements
-        && !master.unlock_requirements.is_empty()
-        && !evaluate_requirements(&master.unlock_requirements, profile, catalog).is_unlocked()
+        && !evaluate_requirements(
+            &catalog.effective_slayer_master_requirements(master),
+            profile,
+            catalog,
+        )
+        .is_unlocked()
     {
         out.stop_reason = CombatStopReason::InvalidTarget;
         return out;
@@ -344,7 +577,12 @@ pub(crate) fn run_slayer_with_debits(
     out.blocked_enemies_effective = blocked_effective;
     out.available_pool = available_pool.iter().map(|(e, _)| e.clone()).collect();
 
-    if available_pool.is_empty() {
+    let mut saved = if cfg.fresh_slayer_tasks {
+        None
+    } else {
+        saved_assignment(catalog, profile, master)
+    };
+    if available_pool.is_empty() && saved.is_none() {
         out.stop_reason = CombatStopReason::NoAvailableEnemies;
         return out;
     }
@@ -378,17 +616,15 @@ pub(crate) fn run_slayer_with_debits(
             default_combat_loadout.clone(),
         );
     }
-    // Pre-seed applicable per-enemy overrides for non-skipped enemies before any encounter
-    // can deposit loot, so a later kit switch adds drops on top of the starting override.
-    // Never pre-seed `skip_set` overrides at trial start (an unvisited skipped enemy with
-    // `quantity_override: Some(0)` must not corrupt starting stock), and mark all items used
-    // by default/non-skipped loadouts in `initialized_override_items` so a late switch to a
-    // skipped enemy can never clobber live stocks mid-trial.
+    // Include the resumed kit first, then non-skipped prospective kits.
+    // Unvisited skipped overrides cannot replace live stock with a stale zero.
+    let starting_kits = || {
+        saved.iter().chain(available_pool.iter().filter(|(id, _)| {
+            !skip_set.contains(id) && !saved.as_ref().is_some_and(|s| s.0 == *id)
+        }))
+    };
     let mut preseeded_any = false;
-    for (enemy_id, _) in &available_pool {
-        if skip_set.contains(enemy_id) {
-            continue;
-        }
+    for (enemy_id, _) in starting_kits() {
         if let Some(ov_loadout) = profile.slayer_preferences.enemy_loadouts.get(enemy_id) {
             if let Some(f) = &ov_loadout.food {
                 session.seed_override_stock_once(f);
@@ -409,10 +645,7 @@ pub(crate) fn run_slayer_with_debits(
         }
     }
     session.mark_loadout_items_initialized(&default_combat_loadout);
-    for (enemy_id, _) in &available_pool {
-        if skip_set.contains(enemy_id) {
-            continue;
-        }
+    for (enemy_id, _) in starting_kits() {
         if let Some(ov_loadout) = profile.slayer_preferences.enemy_loadouts.get(enemy_id) {
             session.mark_loadout_items_initialized(ov_loadout);
         }
@@ -439,8 +672,12 @@ pub(crate) fn run_slayer_with_debits(
         SlayerStopCondition::MasteryTasks(goals) => Some(goals.as_slice()),
         _ => None,
     };
-    let Ok(tracker) = super::guild::Tracker::new(catalog, cfg.mastery_skill_id.as_deref(), goals)
-    else {
+    let Ok(tracker) = super::guild::Tracker::new(
+        catalog,
+        cfg.mastery_skill_id.as_deref(),
+        goals,
+        cfg.observe_all_combat_guilds,
+    ) else {
         out.stop_reason = CombatStopReason::InvalidTarget;
         return out;
     };
@@ -454,9 +691,10 @@ pub(crate) fn run_slayer_with_debits(
         _ => None,
     };
     // Probe overrides without seeding their inventory in the live trial.
+    let resumed = saved.clone();
     let can_train = |profile: &PlayerProfile, skill: &str| {
         skill == "MelvorBase:Slayer"
-            || available_pool.iter().any(|(id, area)| {
+            || resumed.iter().chain(&available_pool).any(|(id, area)| {
                 let loadout = profile
                     .slayer_preferences
                     .enemy_loadouts
@@ -515,7 +753,7 @@ pub(crate) fn run_slayer_with_debits(
         rustc_hash::FxHashMap::default();
 
     // Main Slayer Task Loop
-    loop {
+    'tasks: loop {
         if cfg.cancelled() {
             out.stop_reason = CombatStopReason::Cancelled;
             break;
@@ -588,48 +826,64 @@ pub(crate) fn run_slayer_with_debits(
         out.min_task_length = sl_stats.min_task_length as u32;
         out.max_task_length = sl_stats.max_task_length as u32;
 
-        // 1. Uniform task assignment + skip/reroll loop
-        let (assigned_enemy_id, assigned_area_id) = {
-            let mut reroll_guard = 0u32;
-            loop {
-                let idx = (rng.next_u64() as usize) % available_pool.len();
-                let (eid, aid) = available_pool[idx].clone();
+        // A newly rolled task at a block boundary is already visible.
+        // Resume existing work as-is. A new offer is eligible for the same
+        // paid reroll as if the preceding block had not stopped.
+        let mut reroll_guard = 0u32;
+        let (assigned_enemy_id, assigned_area_id, continuing) = loop {
+            let offered = saved.is_some();
+            let (eid, aid) = if let Some(current) = saved.take() {
+                current
+            } else {
+                if available_pool.is_empty() {
+                    out.stop_reason = CombatStopReason::NoAvailableEnemies;
+                    break 'tasks;
+                }
+                available_pool[rng.next_u64() as usize % available_pool.len()].clone()
+            };
+            let stats = out
+                .per_enemy
+                .entry(eid.clone())
+                .or_insert_with(|| SlayerEnemyBreakdown {
+                    enemy_id: eid.clone(),
+                    area_id: aid.clone(),
+                    ..SlayerEnemyBreakdown::default()
+                });
+            if !offered || master_cfg.pending_assignment {
                 out.tasks_assigned += 1;
-                out.per_enemy
-                    .entry(eid.clone())
-                    .or_insert_with(|| SlayerEnemyBreakdown {
-                        enemy_id: eid.clone(),
-                        area_id: aid.clone(),
-                        ..SlayerEnemyBreakdown::default()
-                    })
-                    .tasks_assigned += 1;
-
-                let wants_skip = skip_set.contains(&eid);
-                let can_afford_reroll = slayer_coins_balance >= sl_stats.reroll_cost;
-                if wants_skip && has_non_skipped && can_afford_reroll && reroll_guard < 1000 {
+                stats.tasks_assigned += 1;
+                if skip_set.contains(&eid)
+                    && has_non_skipped
+                    && slayer_coins_balance >= sl_stats.reroll_cost
+                    && reroll_guard < 1000
+                {
                     slayer_coins_balance -= sl_stats.reroll_cost;
                     out.tasks_skipped += 1;
                     out.slayer_coins_spent_rerolls += sl_stats.reroll_cost as u64;
-                    if let Some(b) = out.per_enemy.get_mut(&eid) {
-                        b.tasks_skipped += 1;
-                    }
+                    stats.tasks_skipped += 1;
                     reroll_guard += 1;
                     continue;
                 }
-                break (eid, aid);
             }
+            break (eid, aid, offered);
         };
 
         // 2. Roll TaskLength in [MinTaskLength, MaxTaskLength] + optional extension
-        let mut task_length =
+        let mut task_length = if continuing {
+            u64::from(master_cfg.current_task_length)
+        } else {
             next_inclusive_i64(rng, sl_stats.min_task_length, sl_stats.max_task_length).max(1)
-                as u64;
+                as u64
+        };
+        let mut extended = continuing && profile.is_slayer_current_task_extended(master_id);
 
-        if master_cfg.extended_enemies.contains(&assigned_enemy_id)
+        if !extended
+            && master_cfg.extended_enemies.contains(&assigned_enemy_id)
             && slayer_coins_balance >= sl_stats.extension_cost
         {
             slayer_coins_balance -= sl_stats.extension_cost;
             task_length += u64::from(master.base_task_length);
+            extended = true;
             out.tasks_extended += 1;
             out.slayer_coins_spent_extensions += sl_stats.extension_cost as u64;
             if let Some(b) = out.per_enemy.get_mut(&assigned_enemy_id) {
@@ -638,6 +892,23 @@ pub(crate) fn run_slayer_with_debits(
         }
 
         // 3. Switch CombatSession loadout to per-monster override (falling back to default_combat_loadout)
+        if cfg.request_slayer_assignment {
+            out.slayer_task_update = Some(super::SlayerTaskUpdate {
+                master_id: master_id.to_owned(),
+                pending_assignment: false,
+                enemy_id: Some(assigned_enemy_id),
+                length: task_length.min(u64::from(u32::MAX)) as u32,
+                progress: if continuing {
+                    master_cfg.current_task_progress
+                } else {
+                    0
+                },
+                extended,
+            });
+            out.stop_reason = CombatStopReason::TasksReached;
+            break;
+        }
+
         let enemy_loadout = session
             .profile
             .slayer_preferences
@@ -717,16 +988,14 @@ pub(crate) fn run_slayer_with_debits(
         let mut last_sl_astro = session.active_astrology_bonus_event.clone();
         let mut last_sl_rare = session.active_rare_bonus_event.clone();
         let mut last_sl_level = session.profile.skill_level("MelvorBase:Slayer");
-        let enemy_base_hp = i64::from(
-            enemy
-                .levels
-                .get("MelvorBase:Hitpoints")
-                .copied()
-                .unwrap_or(1),
-        ) * 10;
+        let enemy_base_hp = base_hp(enemy);
 
         // 4. Execute kills until task_progress >= task_length or stop condition met
-        let mut task_progress: u64 = 0;
+        let mut task_progress = if continuing {
+            u64::from(master_cfg.current_task_progress)
+        } else {
+            0
+        };
         let mut task_completed = false;
         let mut aborted_trial = false;
 
@@ -1052,22 +1321,8 @@ pub(crate) fn run_slayer_with_debits(
                 }
 
                 out.total_kills += 1;
-                let doubled = roll_chance(rng, kill_sl_stats.task_doubling_chance);
-                let step = if doubled { 2u64 } else { 1u64 };
+                let (step, total_sl_xp, total_coins) = kill_sl_stats.roll(enemy_base_hp, rng);
                 task_progress += step;
-
-                let base_sl_xp = compute_slayer_base_xp_per_kill(enemy_base_hp);
-                let single_sl_xp = ((base_sl_xp + kill_sl_stats.slayer_xp_flat)
-                    * (1.0 + kill_sl_stats.slayer_xp_pct))
-                    .max(0.0);
-                let total_sl_xp = single_sl_xp * (step as f64);
-
-                let single_coins = compute_slayer_coins_per_kill(
-                    enemy_base_hp,
-                    kill_sl_stats.pct_reward_currency,
-                    kill_sl_stats.flat_reward_currency,
-                );
-                let total_coins = single_coins * step;
 
                 slayer_coins_balance += total_coins as i64;
                 out.slayer_coins_gross += total_coins;
@@ -1323,22 +1578,8 @@ pub(crate) fn run_slayer_with_debits(
 
             // Kill succeeded -> ProgressTask()
             out.total_kills += 1;
-            let doubled = roll_chance(rng, kill_sl_stats.task_doubling_chance);
-            let step = if doubled { 2u64 } else { 1u64 };
+            let (step, total_sl_xp, total_coins) = kill_sl_stats.roll(enemy_base_hp, rng);
             task_progress += step;
-
-            let base_sl_xp = compute_slayer_base_xp_per_kill(enemy_base_hp);
-            let single_sl_xp = ((base_sl_xp + kill_sl_stats.slayer_xp_flat)
-                * (1.0 + kill_sl_stats.slayer_xp_pct))
-                .max(0.0);
-            let total_sl_xp = single_sl_xp * (step as f64);
-
-            let single_coins = compute_slayer_coins_per_kill(
-                enemy_base_hp,
-                kill_sl_stats.pct_reward_currency,
-                kill_sl_stats.flat_reward_currency,
-            );
-            let total_coins = single_coins * step;
 
             slayer_coins_balance += total_coins as i64;
             out.slayer_coins_gross += total_coins;
@@ -1363,6 +1604,24 @@ pub(crate) fn run_slayer_with_debits(
             }
         }
 
+        if !cfg.fresh_slayer_tasks {
+            out.slayer_task_update = Some(super::SlayerTaskUpdate {
+                master_id: master_id.to_owned(),
+                pending_assignment: false,
+                enemy_id: (!task_completed).then(|| assigned_enemy_id.clone()),
+                length: if task_completed {
+                    0
+                } else {
+                    task_length.min(u64::from(u32::MAX)) as u32
+                },
+                progress: if task_completed {
+                    0
+                } else {
+                    task_progress.min(u64::from(u32::MAX)) as u32
+                },
+                extended: !task_completed && extended,
+            });
+        }
         if task_completed {
             out.tasks_completed += 1;
             if let Some(b) = out.per_enemy.get_mut(&assigned_enemy_id) {
@@ -1373,6 +1632,17 @@ pub(crate) fn run_slayer_with_debits(
         if aborted_trial {
             break;
         }
+    }
+
+    // SetNewTask fires at completion, even if this order ends on that
+    // kill. Reserve the result without charging any future player action.
+    if out
+        .slayer_task_update
+        .as_ref()
+        .is_some_and(|task| task.enemy_id.is_none())
+    {
+        session.flush_profile_stocks();
+        out.slayer_task_update = Some(next_assignment(catalog, &session, master, &task_cfg, rng));
     }
 
     // Finalize rates & totals
@@ -1411,6 +1681,12 @@ pub(crate) fn run_slayer_with_debits(
             );
         }
     }
+    out.bonus_updates = crate::skills::events::charges(
+        profile,
+        "MelvorBase:Combat",
+        out.elapsed_ticks,
+        session.active_astrology_bonus_event.as_ref(),
+    );
     out.milestones = session.milestones;
     if let Some(mut tracker) = session.guild {
         out.mastery_risk = tracker.risk.take();

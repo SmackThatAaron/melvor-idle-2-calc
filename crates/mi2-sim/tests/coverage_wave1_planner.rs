@@ -817,7 +817,7 @@ fn agility_guild_technique_and_course_stat_goals_plan_and_replay() {
             condition_goal: Some(json!({
                 "Type": "MelvorBase:AgilityCourseStatistic",
                 "Data": {
-                    "Statistic": "MelvorBase:AgilityCourseCompletions",
+                    "Statistic": "MelvorBase:AgilityCourseCompleted",
                     "Course": "course1",
                     "Value": 2
                 }

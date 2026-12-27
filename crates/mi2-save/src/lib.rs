@@ -373,6 +373,13 @@ fn map_decoded_save_to_profile(
         profile.set_skill_progress(skill_id.clone(), level, *xp);
     }
 
+    // HitpointsEntity.OnSaveLoaded restores the level-10 floor, even if
+    // the XP record was absent. Preserve all progress above the floor.
+    const HP: &str = "MelvorBase:Hitpoints";
+    if catalog.skills.contains_key(HP) && profile.skill_level(HP) < 10 {
+        profile.set_skill_progress(HP, 10, decoder::standard_xp_for_level(10));
+    }
+
     // 2. Bank inventory & OwnedPool
     profile.locked_bank_items = decoded
         .locked_bank_items
@@ -741,16 +748,15 @@ fn map_decoded_save_to_profile(
             .as_ref()
             .filter(|id| !validate || catalog.items.contains_key(*id))
             .cloned();
-        if selected_trap.is_some() || cfg.use_bait || cfg.trapless_enabled {
-            profile.hunting_animal_configs.insert(
-                animal_id.clone(),
-                HuntingAnimalConfig {
-                    selected_trap,
-                    use_bait: cfg.use_bait,
-                    trapless_enabled: cfg.trapless_enabled,
-                },
-            );
-        }
+        // An empty saved setup explicitly clears the previous animal's trap and bait.
+        profile.hunting_animal_configs.insert(
+            animal_id.clone(),
+            HuntingAnimalConfig {
+                selected_trap,
+                use_bait: cfg.use_bait,
+                trapless_enabled: cfg.trapless_enabled,
+            },
+        );
     }
     if let Some(sel_animal) = &decoded.hunting_selected_animal
         && let Some(cfg) = decoded.hunting_animal_configs.get(sel_animal)
@@ -778,6 +784,25 @@ fn map_decoded_save_to_profile(
                 pref_bait.clone(),
                 DepletionMode::Deplete,
             ));
+        }
+    }
+
+    for (recipe, effects) in &decoded.woodcutting_overgrowth {
+        let Some(tree) = catalog.woodcutting_recipes.get(recipe) else {
+            continue;
+        };
+        for (id, &count) in effects {
+            if catalog
+                .overgrowth_effects
+                .get(id)
+                .is_some_and(|effect| tree.category.as_ref() == Some(&effect.applies_to_category))
+            {
+                profile
+                    .woodcutting_overgrowth
+                    .entry(recipe.clone())
+                    .or_default()
+                    .insert(id.clone(), count);
+            }
         }
     }
 
@@ -887,6 +912,11 @@ fn map_decoded_save_to_profile(
     }
     for (skill_id, ev) in &decoded.active_rare_bonus_events {
         if !validate || catalog.rare_bonuses_events.contains_key(&ev.event_id) {
+            if let Some(&ticks) = decoded.rare_bonus_timer_ticks.get(skill_id) {
+                profile
+                    .rare_bonus_timer_ticks
+                    .insert(skill_id.clone(), ticks);
+            }
             profile.active_rare_bonus_events.insert(
                 skill_id.clone(),
                 ActiveRareBonusEvent {
@@ -927,6 +957,8 @@ fn map_decoded_save_to_profile(
                 skipped_enemies: BTreeSet::new(),
                 extended_enemies: BTreeSet::new(),
                 auto_slayer: m.auto_slayer,
+                resume_current_task: false,
+                pending_assignment: false,
                 current_task_enemy: current_task_enemy.clone(),
                 current_task_length: m.task_length,
                 current_task_progress: m.task_progress,

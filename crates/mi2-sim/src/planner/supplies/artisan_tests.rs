@@ -2,7 +2,7 @@ use super::*;
 use mi2_data::{ArtisanRecipe, ChanceItemQty, CostBundle, ItemQty, MasteryGuildTask};
 
 #[test]
-fn partial_guild_step_reserves_a_whole_craft_and_reuses_it_in_the_next_batch() {
+fn guild_steps_require_completed_and_paid_crafts() {
     let skill = "MelvorBase:Beastcrafting";
     let mut catalog = GameCatalog::default();
     catalog.artisan_recipes.insert(
@@ -103,7 +103,7 @@ fn partial_guild_step_reserves_a_whole_craft_and_reuses_it_in_the_next_batch() {
     let forecast = batch.run(&ctx, &req.profile, false, SEED);
     assert_eq!(
         (forecast.sub_actions_performed, forecast.actions_completed),
-        (6, 1)
+        (10, 2)
     );
     let order = Stock::from([("fang".into(), 2), ("feathers".into(), 4)]);
     assert_eq!(demand(&forecast, &batch.setup), order);
@@ -116,7 +116,7 @@ fn partial_guild_step_reserves_a_whole_craft_and_reuses_it_in_the_next_batch() {
 
     // Continuous routes forecast each draw again, using the progress earned
     // during preparation. Even one remaining step needs a funded recipe.
-    for (progress, paid) in [(899., 0), (895., 1)] {
+    for progress in [899., 895.] {
         let mut staged = Path::new(&req);
         let profile = &mut staged.ledger.profile;
         profile
@@ -135,10 +135,7 @@ fn partial_guild_step_reserves_a_whole_craft_and_reuses_it_in_the_next_batch() {
         );
         ctx.skill(&mut staged, &batch, SEED + 1).unwrap();
         assert!(batch.done(ctx.catalog(), &staged.ledger.profile));
-        assert_eq!(
-            staged.ledger.profile.owned_pool.bank_quantity("fang"),
-            1 - paid
-        );
+        assert_eq!(staged.ledger.profile.owned_pool.bank_quantity("fang"), 0);
     }
 
     batch.calibrate(&ctx, &req.profile).unwrap();
@@ -150,8 +147,14 @@ fn partial_guild_step_reserves_a_whole_craft_and_reuses_it_in_the_next_batch() {
     let pool = &path.ledger.profile.owned_pool;
     assert_eq!(
         (pool.bank_quantity("fang"), pool.bank_quantity("feathers")),
-        (1, 2)
+        (0, 0)
     );
+    assert_eq!(pool.bank_quantity("hat"), 2);
+    path.ledger.profile.owned_pool.set_bank_quantity("fang", 1);
+    path.ledger
+        .profile
+        .owned_pool
+        .set_bank_quantity("feathers", 2);
     batch.stop = StopCondition::Actions(1);
     batch.calibrate(&ctx, &path.ledger.profile).unwrap();
     ctx.skill(&mut path, &batch, SEED + 1).unwrap();
@@ -160,6 +163,6 @@ fn partial_guild_step_reserves_a_whole_craft_and_reuses_it_in_the_next_batch() {
         (pool.bank_quantity("fang"), pool.bank_quantity("feathers")),
         (0, 0)
     );
-    assert_eq!(pool.bank_quantity("hat"), 2);
+    assert_eq!(pool.bank_quantity("hat"), 3);
     assert_eq!(path.buffers.len(), 2);
 }

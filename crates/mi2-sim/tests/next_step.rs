@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 #[path = "support/real_catalog.rs"]
 mod real_catalog;
+#[path = "support/skill_access.rs"]
+mod skill_access;
 
 #[test]
 #[ignore = "requires an installed game catalog, never opens a player save"]
@@ -41,6 +43,7 @@ fn next_step_catalog() {
             profile.afk_schedule = AfkSchedule::Repeating(vec![2., 8.]);
         }
         if level == 99 {
+            skill_access::earn_skill_access(&mut profile);
             let skills: &[&str] = match case {
                 "combat" => &["Attack", "Hitpoints"],
                 "passive" => &["Farming", "Ranching"],

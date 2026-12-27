@@ -17,6 +17,70 @@ use crate::stats::{
     AggregatedStats, TICK_INTERVAL_MS, combine_group_a, combine_group_c, ms_to_ticks,
 };
 
+/// Successful catches grouped by species and the two independent filters
+/// checked by ActiveTrapAnimalGoal. A normal catch has no species ID.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Catches(std::collections::BTreeMap<String, [u64; 4]>);
+
+impl Catches {
+    pub(crate) fn record(&mut self, species: Option<&str>, clean: bool, baited: bool) {
+        let key = species.unwrap_or_default();
+        let counts = match self.0.get_mut(key) {
+            Some(c) => c,
+            None => self.0.entry(key.to_owned()).or_default(),
+        };
+        counts[usize::from(clean) + 2 * usize::from(baited)] += 1;
+    }
+
+    pub(crate) fn qualifying(&self, species: Option<&str>, clean: bool, baited: bool) -> u64 {
+        let mask = usize::from(clean) + 2 * usize::from(baited);
+        self.0
+            .iter()
+            .filter(|(id, _)| species.is_none_or(|s| s == id.as_str()))
+            .flat_map(|(_, counts)| counts.iter().enumerate())
+            .filter(|(flags, _)| (flags & mask) == mask)
+            .map(|(_, count)| count)
+            .sum()
+    }
+}
+
+/// The importer mirrors the selected animal in the skill-wide controls.
+/// Honor a later manual edit. Resolve per-animal defaults only before a
+/// caller selects a specific loadout, never inside a trial or kit comparison.
+pub(crate) fn default_loadout(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    animal: &str,
+) -> SkillLoadout {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    let mut kit = profile.loadout_for_skill("MelvorBase:Hunting");
+    let saved = |id: &str| {
+        let cfg = profile.hunting_animal_configs.get(id)?;
+        let animal = catalog.hunting_animals.get(id)?;
+        let slot = |item: &String| ConsumableSlotConfig::new(item, DepletionMode::Deplete);
+        Some((
+            cfg.selected_trap.as_ref().map(slot),
+            animal
+                .preferred_bait
+                .as_ref()
+                .filter(|_| cfg.use_bait)
+                .map(slot),
+            cfg.trapless_enabled,
+        ))
+    };
+    if let Some(selected) = saved(animal) {
+        let (trap, bait, trapless) = profile
+            .hunting_selected_animal
+            .as_deref()
+            .and_then(saved)
+            .unwrap_or_default();
+        if kit.trap == trap && kit.bait == bait && kit.trapless_enabled == trapless {
+            (kit.trap, kit.bait, kit.trapless_enabled) = selected;
+        }
+    }
+    kit
+}
+
 pub(crate) const TRAPPED: &str = "MelvorBase:HuntingAnimalSpeciesTrapped";
 
 /// Journal discoveries are lifetime statistics. Spending a drop or seeing
@@ -73,6 +137,23 @@ pub(super) fn credit_found(profile: &mut PlayerProfile, item: &str, quantity: u6
             profile.hunting_unique_collectables_found.saturating_add(1);
     }
     profile.set_item_statistic(stat, item, before + quantity as f64);
+}
+
+/// Apply earned journal XP exactly once, including saves that only
+/// reported a level. A supply order can unlock bonuses for later hunts.
+pub(crate) fn credit_journal(profile: &mut PlayerProfile, animal: &str, gained: f64) -> bool {
+    if gained <= 0. || !gained.is_finite() {
+        return false;
+    }
+    let entry = profile
+        .hunting_journal
+        .entry(animal.to_owned())
+        .or_default();
+    let old = entry.journal_level.max(1);
+    entry.journal_xp = entry.journal_xp.max(hunting_journal_xp_for_level(old)) + gained;
+    entry.journal_level =
+        hunting_journal_level_from_xp(entry.journal_xp, HUNTING_JOURNAL_LEVEL_CAP).max(old);
+    entry.journal_level != old
 }
 
 /// Actual cumulative count and threshold for the four Hunting journal conditions.
@@ -452,19 +533,15 @@ fn build_hunting_cache(
         0.0
     };
 
+    // ActiveHuntingAnimal.RollForRareSpecies draws directly from this
+    // animal's weighted table. Species requirements are not a runtime filter.
     let eligible_rare_species = animal
         .rare_species
         .iter()
         .filter(|r| {
             rt.catalog
                 .hunting_animal_species
-                .get(&r.species_id)
-                .is_some_and(|sp| {
-                    rt.cfg.ignore_unlock_requirements
-                        || sp.requirements.is_empty()
-                        || evaluate_requirements(&sp.requirements, &rt.working_profile, rt.catalog)
-                            .is_unlocked()
-                })
+                .contains_key(&r.species_id)
         })
         .cloned()
         .collect();
@@ -567,7 +644,10 @@ impl JournalProgress {
     }
 }
 
-fn preferred_bait_is_active(rt: &SimRuntime<'_>, animal: &mi2_data::HuntingAnimal) -> bool {
+pub(super) fn preferred_bait_is_active(
+    rt: &SimRuntime<'_>,
+    animal: &mi2_data::HuntingAnimal,
+) -> bool {
     let Some(pref) = animal.preferred_bait.as_deref() else {
         return false;
     };
@@ -909,6 +989,11 @@ pub(super) fn simulate_hunting(
                 if roll_chance(rng, cache.trapping_success_chance) {
                     rt.actions_completed += 1;
                     rt.successful_actions += 1;
+                    rt.hunting_catches.record(
+                        current_species.as_deref(),
+                        trap_fail_count == 0,
+                        used_bait_on_trap,
+                    );
                     if trap_fail_count == 0 {
                         rt.hunting_traps_without_fail += 1;
                     }

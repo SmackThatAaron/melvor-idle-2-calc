@@ -1921,11 +1921,21 @@ impl GameCatalog {
             .collect()
     }
 
+    // Keep the navigation gate in its own condition group. A recipe's
+    // alternatives cannot satisfy the skill's prerequisites (or vice versa).
+    fn skill_requirements(&self, skill_id: &str) -> Vec<Requirement> {
+        let mut requirements = Vec::new();
+        if let Some(skill) = self.skills.get(skill_id) {
+            append_condition_group(&mut requirements, &skill.requirements);
+        }
+        requirements
+    }
+
     pub fn effective_woodcutting_recipe_requirements(
         &self,
         r: &WoodcuttingRecipe,
     ) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Woodcutting");
         append_condition_group(&mut reqs, &r.requirements);
         append_condition_group(&mut reqs, &r.display_requirements);
         if let Some(cat_id) = &r.category
@@ -1944,7 +1954,7 @@ impl GameCatalog {
     }
 
     pub fn effective_mining_recipe_requirements(&self, r: &MiningRecipe) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Mining");
         append_condition_group(&mut reqs, &r.requirements);
         append_condition_group(&mut reqs, &r.display_requirements);
         if let Some(cat_id) = &r.category
@@ -1963,7 +1973,7 @@ impl GameCatalog {
     }
 
     pub fn effective_fishing_recipe_requirements(&self, r: &FishingRecipe) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Fishing");
         append_condition_group(&mut reqs, &r.requirements);
         append_condition_group(&mut reqs, &r.display_requirements);
         if let Some(loc) = self.fishing_locations.get(&r.location) {
@@ -1980,7 +1990,7 @@ impl GameCatalog {
     }
 
     pub fn effective_artisan_recipe_requirements(&self, r: &ArtisanRecipe) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements(&r.skill_id);
         append_condition_group(&mut reqs, &r.requirements);
         append_condition_group(&mut reqs, &r.display_requirements);
         if let Some(cat_id) = &r.category
@@ -1999,7 +2009,7 @@ impl GameCatalog {
     }
 
     pub fn effective_cooking_recipe_requirements(&self, r: &CookingRecipe) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Cooking");
         append_condition_group(&mut reqs, &r.requirements);
         append_condition_group(&mut reqs, &r.display_requirements);
         if let Some(cat_id) = &r.category
@@ -2018,7 +2028,7 @@ impl GameCatalog {
     }
 
     pub fn effective_herblore_recipe_requirements(&self, r: &HerbloreRecipe) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Herblore");
         append_condition_group(&mut reqs, &r.requirements);
         append_condition_group(&mut reqs, &r.display_requirements);
         let group = r
@@ -2052,7 +2062,7 @@ impl GameCatalog {
         &self,
         r: &FiremakingRecipe,
     ) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Firemaking");
         append_condition_group(&mut reqs, &r.requirements);
         append_condition_group(&mut reqs, &r.display_requirements);
         if let Some(cat_id) = &r.category
@@ -2071,7 +2081,7 @@ impl GameCatalog {
     }
 
     pub fn effective_hunting_animal_requirements(&self, a: &HuntingAnimal) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Hunting");
         append_condition_group(&mut reqs, &a.requirements);
         append_condition_group(&mut reqs, &a.display_requirements);
         if let Some(loc) = self.hunting_locations.get(&a.location) {
@@ -2082,7 +2092,7 @@ impl GameCatalog {
     }
 
     pub fn effective_agility_course_requirements(&self, c: &AgilityCourse) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Agility");
         append_condition_group(&mut reqs, &c.requirements);
         append_condition_group(&mut reqs, &c.display_requirements);
         if let Some(loc) = self.agility_locations.get(&c.location) {
@@ -2093,10 +2103,7 @@ impl GameCatalog {
     }
 
     pub fn effective_thieving_recipe_requirements(&self, r: &ThievingRecipe) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
-        if let Some(skill) = self.skills.get("MelvorBase:Thieving") {
-            append_condition_group(&mut reqs, &skill.requirements);
-        }
+        let mut reqs = self.skill_requirements("MelvorBase:Thieving");
         append_condition_group(&mut reqs, &r.requirements);
         append_condition_group(&mut reqs, &r.access_requirements);
         append_condition_group(&mut reqs, &r.display_requirements);
@@ -2111,7 +2118,7 @@ impl GameCatalog {
         &self,
         c: &AstrologyConstellation,
     ) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Astrology");
         append_condition_group(&mut reqs, &c.requirements);
         append_condition_group(&mut reqs, &c.secondary_requirements);
         append_condition_group(&mut reqs, &c.display_requirements);
@@ -2125,7 +2132,7 @@ impl GameCatalog {
     }
 
     pub fn effective_farming_recipe_requirements(&self, r: &FarmingRecipe) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Farming");
         append_condition_group(&mut reqs, &r.requirements);
         append_condition_group(&mut reqs, &r.display_requirements);
         if let Some(cat) = self.farming_categories.get(&r.category) {
@@ -2136,7 +2143,7 @@ impl GameCatalog {
     }
 
     pub fn effective_farming_plot_requirements(&self, p: &FarmingPlot) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Farming");
         if let Some(cat) = self.farming_categories.get(&p.category) {
             append_condition_group(&mut reqs, &cat.requirements);
             append_condition_group(&mut reqs, &cat.display_requirements);
@@ -2150,7 +2157,7 @@ impl GameCatalog {
         &self,
         r: &GrainMillRecipe,
     ) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Farming");
         append_condition_group(&mut reqs, &r.requirements);
         append_condition_group(&mut reqs, &r.display_requirements);
         if let Some(cat_id) = &r.category
@@ -2163,7 +2170,7 @@ impl GameCatalog {
     }
 
     pub fn effective_ranching_animal_requirements(&self, a: &RanchingAnimal) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Ranching");
         append_condition_group(&mut reqs, &a.requirements);
         append_condition_group(&mut reqs, &a.display_requirements);
         if let Some(cat_id) = &a.category
@@ -2223,21 +2230,28 @@ impl GameCatalog {
     }
 
     pub fn effective_combat_area_requirements(&self, a: &CombatArea) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Attack");
         append_condition_group(&mut reqs, &a.unlock_requirements);
         append_condition_group(&mut reqs, &a.display_requirements);
         reqs
     }
 
     pub fn effective_dungeon_requirements(&self, d: &Dungeon) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        let mut reqs = self.skill_requirements("MelvorBase:Attack");
         append_condition_group(&mut reqs, &d.unlock_requirements);
         append_condition_group(&mut reqs, &d.display_requirements);
         reqs
     }
 
+    pub fn effective_slayer_master_requirements(&self, master: &SlayerMaster) -> Vec<Requirement> {
+        let mut reqs = self.skill_requirements("MelvorBase:Slayer");
+        append_condition_group(&mut reqs, &master.unlock_requirements);
+        reqs
+    }
+
     pub fn effective_enemy_requirements(&self, e: &Enemy) -> Vec<Requirement> {
-        let mut reqs = Vec::new();
+        // The eight combat navigation entries share the same gate.
+        let mut reqs = self.skill_requirements("MelvorBase:Attack");
         append_condition_group(&mut reqs, &e.requirements);
         append_condition_group(&mut reqs, &e.display_requirements);
         reqs

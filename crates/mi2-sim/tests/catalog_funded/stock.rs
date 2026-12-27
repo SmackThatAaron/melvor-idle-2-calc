@@ -149,6 +149,13 @@ fn dragon_arrows_use_both_types_of_bar() {
             .run_chain_two_stage(q, &SimJobToken::new(), |_| {})
             .unwrap()
     };
+    // Stock and levels alone do not open Fletching.
+    assert_eq!(run(&req).output_quantity, 0.);
+    req.profile
+        .enemy_statistics
+        .entry("MelvorBase:CombatEnemyKilled".into())
+        .or_default()
+        .insert("MelvorBase:Golbin".into(), 1.);
     // The high-level recipe still requires the Iridan unlock.
     assert_eq!(run(&req).output_quantity, 8.);
     req.profile

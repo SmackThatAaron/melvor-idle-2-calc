@@ -104,11 +104,6 @@ fn skill_target_requirement_groups(
             .collect();
     }
     let mut groups = Vec::new();
-    if let Some(skill) = catalog.skills.get(target.skill_id())
-        && !skill.requirements.is_empty()
-    {
-        groups.push(skill.requirements.clone());
-    }
     let effective = match target {
         SkillActionTarget::Woodcutting { recipe_id } => catalog
             .woodcutting_recipes

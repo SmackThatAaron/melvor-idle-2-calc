@@ -1747,6 +1747,25 @@ describe("MasteryRushPanel background prewarm handoff", () => {
     mockInvoke.mockReset();
   });
 
+  it("shows an unearned pet as a rank blocker and never rounds an estimate up to a guarantee", async () => {
+    const catalog = buildMockCatalog();
+    const profile = createDefaultProfile("pet-check", "Miner", catalog);
+    const skillId = "MelvorBase:Mining";
+    const report = makeMasteryReport(skillId, "Expert Miner");
+    report.target_rank!.required_points = 100;
+    report.points_needed = 90;
+    report.can_reach_target = false;
+    report.pending_pets = [{
+      pet_id: "test:Gem", pet_name: "Gem", points: 12,
+      projected_xp: 80_000_000, estimated_chance: 0.997, required_for_target: true,
+    }];
+    mockInvoke.mockImplementation(async (cmd: string) => cmd === "plan_mastery_rush" ? report : null);
+    render(<MasteryRushPanel catalog={catalog} profile={profile} lockedSkillId={skillId} />);
+    expect(await screen.findByText(/Expert Miner requires Gem.*at most 88 of the 100 required points/)).toBeInTheDocument();
+    expect(screen.getByText(/Estimated chance to unlock Gem.*over 99%/)).toBeInTheDocument();
+    expect(screen.queryByText(/100% chance/)).not.toBeInTheDocument();
+  });
+
   it("retries cleanly in foreground without stranding on error when acquireForegroundSim synchronously clears attached background key", async () => {
     const catalog = buildMockCatalog();
     const profile = createDefaultProfile("hero-mastery", "Mastery Hero", catalog);

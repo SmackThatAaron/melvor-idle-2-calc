@@ -891,7 +891,7 @@ fn hunting_setups(
                         }
                         if !training.contains_key(&skill_id) {
                             let computed = combat_training_options_with_token(
-                                catalog, profile, &skill_id, token,
+                                catalog, profile, &skill_id, excluded, token,
                             );
                             if token.is_some_and(SimJobToken::is_cancelled) {
                                 return candidates;
@@ -1161,13 +1161,14 @@ pub fn combat_training_options(
     profile: &PlayerProfile,
     skill_id: &str,
 ) -> Vec<CombatTrainingOption> {
-    combat_training_options_with_token(catalog, profile, skill_id, None)
+    combat_training_options_with_token(catalog, profile, skill_id, &BTreeSet::new(), None)
 }
 
 pub(crate) fn combat_training_options_with_token(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     skill_id: &str,
+    excluded: &BTreeSet<String>,
     token: Option<&SimJobToken>,
 ) -> Vec<CombatTrainingOption> {
     if token.is_some_and(SimJobToken::is_cancelled) {
@@ -1175,14 +1176,8 @@ pub(crate) fn combat_training_options_with_token(
     }
     let base = profile.loadout_for_skill(COMBAT);
     let weapon_slot = UpgradeSlot::Equipment(WEAPON_SLOT.into());
-    let trainable = |stance_id: &str| {
-        catalog.attack_stances.get(stance_id).is_some_and(|stance| {
-            stance
-                .experience_gain
-                .iter()
-                .any(|gain| gain.skill_id == skill_id && gain.experience_per_damage > 0.0)
-        })
-    };
+    let trainable =
+        |id: &str| super::guide::matrix::training_stance(catalog, excluded, id, skill_id);
     let mut weapons: Vec<_> = catalog
         .items
         .values()
@@ -1329,6 +1324,7 @@ pub(crate) fn combat_training_options_with_token(
             .map(|(_, index)| index),
     );
     let config = CombatSimConfig {
+        fresh_slayer_tasks: true,
         progression_mode: ProgressionMode::FrozenSnapshot,
         populate_bracket_cache: false,
         cancel_token: token.cloned(),
@@ -2069,6 +2065,7 @@ mod weight_tests {
             &catalog,
             &profile,
             "MelvorBase:Attack",
+            &BTreeSet::new(),
             Some(&cancelled),
         );
         assert!(opts.is_empty());

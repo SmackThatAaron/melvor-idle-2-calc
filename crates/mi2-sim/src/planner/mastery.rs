@@ -1,7 +1,8 @@
 //! Use the guild solver to select compatible activities. Replay the counters
 //! together, since completing an easy task need not interrupt a longer one.
 pub(super) mod fight;
-mod passive;
+pub(super) mod passive;
+pub(super) mod support;
 use super::*;
 use crate::mastery::{MasteryRushRequest, MasteryRushTaskRow, plan_mastery_with_handoff_cost};
 use crate::skills::StopCondition;
@@ -19,9 +20,9 @@ pub(super) struct Task {
 struct Milestone {
     ranks: Vec<String>,
     required: i64,
-    // Only tasks still incomplete at the start of this stage can add points.
-    outstanding: Vec<(String, f64, i64)>,
-    earned: i64,
+    // Immutable targets only. Even pre-route preparation can earn different
+    // tasks in different trials, so no pilot completion belongs in this table.
+    tasks: std::sync::Arc<[(String, f64, i64)]>,
 }
 
 fn condition<'a>(catalog: &'a GameCatalog, id: &str) -> Option<&'a serde_json::Value> {
@@ -32,7 +33,79 @@ fn is_item_goal(catalog: &GameCatalog, row: &MasteryRushTaskRow) -> bool {
     condition(catalog, &row.task_id).is_some_and(|c| c["Type"] == "MelvorBase:ItemStatistic")
 }
 
-fn bundle_end(catalog: &GameCatalog, rows: &[MasteryRushTaskRow], start: usize) -> usize {
+// Long combat orders can pass an earlier level task, a new Slayer
+// master, and multiple gear unlocks. Pay up to the next milestone first,
+// then reprice the remaining guild points with the actual loot and XP.
+fn combat_checkpoint(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+    row: &MasteryRushTaskRow,
+) -> Option<MasteryRushTaskRow> {
+    if !matches!(row.best_activity_target, Some(ChainTarget::Combat(_)))
+        || row.supply_bill.training.is_some()
+    {
+        return None;
+    }
+    let is_level = |goal: &serde_json::Value| {
+        goal["Type"] == "MelvorBase:Level" && goal["Data"]["Component"]["Entity"] == skill
+    };
+    if row.category_id != "LevelBridge" && !condition(catalog, &row.task_id).is_some_and(is_level) {
+        return None;
+    }
+    let current = profile.skill_level(skill);
+    let level = row.target_progress as u32;
+    if current.saturating_add(1) >= level {
+        return None;
+    }
+    let guild = catalog
+        .mastery_guild_tasks
+        .values()
+        .filter(|t| t.skill_id.as_deref() == Some(skill))
+        .filter_map(|t| t.condition_goal.as_ref())
+        .filter(|g| is_level(g))
+        .filter_map(|g| g["Data"]["Level"].as_u64().map(|v| v as u32))
+        .filter(|&v| v > current && v < level)
+        .min();
+    let master = (skill == "MelvorBase:Slayer")
+        .then(|| crate::mastery::find_next_skill_unlock_level(catalog, skill, current))
+        .flatten();
+    let target = guild
+        .into_iter()
+        .chain(master)
+        .filter(|&n| n < level)
+        .min()?;
+    let xp = profile
+        .skills
+        .get(skill)
+        .map_or(0., |s| s.xp)
+        .max(crate::skills::standard_xp_for_level(current));
+    let portion = ((crate::skills::standard_xp_for_level(target) - xp)
+        / (crate::skills::standard_xp_for_level(level) - xp))
+        .clamp(0., 1.);
+    if !portion.is_finite() || portion <= 0. {
+        return None;
+    }
+    let mut bridge = row.clone();
+    bridge.category_id = "LevelBridge".into();
+    bridge.target_progress = target as f64;
+    bridge.remaining_progress = (target - current) as f64;
+    bridge.points = 0;
+    bridge.title = format!("Train {} to Level {target}", short(skill));
+    bridge.supply_bill.active_hours *= portion;
+    bridge.incremental_hours *= portion;
+    bridge.estimated_hours *= portion;
+    for count in bridge.supply_bill.needs.values_mut() {
+        *count = (*count as f64 * portion).ceil() as u64;
+    }
+    Some(bridge)
+}
+
+pub(in crate::planner) fn bundle_end(
+    catalog: &GameCatalog,
+    rows: &[MasteryRushTaskRow],
+    start: usize,
+) -> usize {
     let row = &rows[start];
     if rows
         .get(start + 1)
@@ -182,7 +255,7 @@ fn achieved(
 
 // Batch residuals already subtract inherited progress. Seed the ledger with
 // the same value before adding each replay's increments to a linked counter.
-fn inherit_progress(catalog: &GameCatalog, profile: &mut PlayerProfile, skill: &str) {
+pub(super) fn inherit_progress(catalog: &GameCatalog, profile: &mut PlayerProfile, skill: &str) {
     let Some(saved) = profile.mastery_guild_task_progress.get_mut(skill) else {
         return;
     };
@@ -221,14 +294,43 @@ fn inherit_progress(catalog: &GameCatalog, profile: &mut PlayerProfile, skill: &
 }
 
 impl Milestone {
+    fn new(catalog: &GameCatalog, profile: &PlayerProfile, skill: &str) -> Self {
+        let tasks = catalog
+            .mastery_guild_tasks
+            .values()
+            .filter(|t| t.skill_id.as_deref() == Some(skill))
+            .map(|t| {
+                let target = t
+                    .goal
+                    .as_ref()
+                    .and_then(crate::mastery::goal_max_progress)
+                    .or_else(|| {
+                        t.condition_goal.as_ref().map(|cond| {
+                            crate::mastery::evaluate_condition_goal_progress(catalog, profile, cond)
+                                .1
+                        })
+                    })
+                    .unwrap_or(1.);
+                let points = catalog
+                    .mastery_guild_categories
+                    .get(&t.category)
+                    .map_or(1, |c| c.base_points);
+                (t.id.clone(), target, points)
+            })
+            .collect();
+        Self {
+            ranks: vec![],
+            required: 0,
+            tasks,
+        }
+    }
+
     fn points(&self, catalog: &GameCatalog, profile: &PlayerProfile, skill: &str) -> i64 {
-        self.earned
-            + self
-                .outstanding
-                .iter()
-                .filter(|(id, target, _)| achieved(catalog, profile, skill, id, *target))
-                .map(|(_, _, pts)| pts)
-                .sum::<i64>()
+        self.tasks
+            .iter()
+            .filter(|(id, target, _)| achieved(catalog, profile, skill, id, *target))
+            .map(|(_, _, pts)| pts)
+            .sum()
     }
 }
 
@@ -242,46 +344,15 @@ impl Context<'_> {
         rank: &str,
         seed: u64,
     ) -> Result<()> {
-        self.refresh_statistics(p, skill);
         let catalog = self.catalog();
-        let saved = p.ledger.profile.mastery_guild_task_progress.get(skill);
-        let mut total = 0;
-        let mut earned = 0;
-        for task in catalog
-            .mastery_guild_tasks
-            .values()
-            .filter(|t| t.skill_id.as_deref() == Some(skill))
-        {
-            let points = catalog
-                .mastery_guild_categories
-                .get(&task.category)
-                .map_or(1, |c| c.base_points);
-            total += points;
-            let progress = saved.and_then(|m| m.get(&task.id));
-            let triggered = progress.is_some_and(|entry| entry.trigger_met);
-            if progress.is_some_and(|entry| entry.completed)
-                || ((!task.has_trigger_goal || triggered)
-                    && task.goal.is_none()
-                    && task
-                        .condition_goal
-                        .as_ref()
-                        .map_or(task.has_trigger_goal, |cond| {
-                            crate::mastery::evaluate_condition_goal_progress(
-                                catalog,
-                                &p.ledger.profile,
-                                cond,
-                            )
-                            .2
-                        }))
-            {
-                earned += points;
-            }
-        }
+        let mut milestone = Milestone::new(catalog, &p.ledger.profile, skill);
+        let total: i64 = milestone.tasks.iter().map(|(_, _, points)| points).sum();
         if total == 0 {
             return Err(invalid("No tasks found for this promotion"));
         }
-        let required =
+        milestone.required =
             (total as f64 * catalog.mastery_guild_ranks[rank].point_percent_required).ceil() as i64;
+        milestone.ranks.push(rank.into());
         self.task(
             p,
             &Task {
@@ -289,80 +360,10 @@ impl Context<'_> {
                 label: String::new(),
                 rows: vec![],
                 combat: None,
-                milestone: Some(Milestone {
-                    ranks: vec![rank.into()],
-                    required,
-                    earned,
-                    outstanding: vec![],
-                }),
+                milestone: Some(milestone),
             },
             seed,
         )
-    }
-
-    pub(super) fn refresh_found(&self, p: &mut Path, item: &str) {
-        let stat = "MelvorBase:BankItemFound";
-        let gained = p
-            .ledger
-            .steps
-            .iter()
-            .filter_map(|s| s.step.outputs.get(item))
-            .map(|&n| n as f64)
-            .sum::<f64>();
-        p.ledger.profile.set_item_statistic(
-            stat,
-            item,
-            self.req.profile.item_statistic(stat, item) + gained,
-        );
-    }
-
-    // Statistics are cumulative, even when a later recipe spends the output.
-    // Rebuild from the starting profile so overlapping rows never count a step twice.
-    fn refresh_statistics(&self, p: &mut Path, skill: &str) {
-        for task in self
-            .catalog()
-            .mastery_guild_tasks
-            .values()
-            .filter(|t| t.skill_id.as_deref() == Some(skill))
-        {
-            let Some(cond) = &task.condition_goal else {
-                continue;
-            };
-            let data = &cond["Data"];
-            let Some(stat) = data["Statistic"].as_str() else {
-                continue;
-            };
-            match cond["Type"].as_str() {
-                Some("MelvorBase:ItemStatistic") if stat == "MelvorBase:BankItemFound" => {
-                    let Some(item) = data["Item"].as_str() else {
-                        continue;
-                    };
-                    self.refresh_found(p, item);
-                }
-                Some("MelvorBase:AgilityCourseStatistic") => {
-                    let Some(course) = data["Course"].as_str() else {
-                        continue;
-                    };
-                    let laps = p
-                        .ledger
-                        .steps
-                        .iter()
-                        .filter(|s| s.step.skill_id == skill && s.step.activity_id == course)
-                        .map(|s| s.step.actions as f64)
-                        .sum::<f64>();
-                    p.ledger
-                        .profile
-                        .agility_course_statistics
-                        .entry(stat.into())
-                        .or_default()
-                        .insert(
-                            course.into(),
-                            self.req.profile.agility_course_statistic(stat, course) + laps,
-                        );
-                }
-                _ => {}
-            }
-        }
     }
 
     fn statistic_task(
@@ -395,21 +396,17 @@ impl Context<'_> {
             .ceil() as u64,
             _ => return Ok(()),
         };
-        self.skill(
-            p,
-            &supplies::Batch {
-                target: target.clone(),
-                setup,
-                stop: StopCondition::Actions(actions),
-                label: t.label.clone(),
-                buffer: None,
-                item_statistic: None,
-                guard_hours: Some(guard),
-            },
-            seed,
-        )?;
-        self.refresh_statistics(p, &t.skill);
-        Ok(())
+        let mut batch = supplies::Batch {
+            target: target.clone(),
+            setup,
+            stop: StopCondition::Actions(actions),
+            label: t.label.clone(),
+            buffer: None,
+            item_statistic: None,
+            guard_hours: Some(guard),
+        };
+        batch.calibrate(self, profile)?;
+        self.skill(p, &batch, seed)
     }
 
     fn finish_training(
@@ -481,18 +478,21 @@ impl Context<'_> {
     }
 
     pub(super) fn task(&self, p: &mut Path, t: &Task, seed: u64) -> Result<()> {
+        if !t.rows.is_empty()
+            && let Some(status) =
+                crate::mastery::locked_skill(self.catalog(), &p.ledger.profile, &t.skill)
+        {
+            return Err(invalid(search::reason(&status)));
+        }
         inherit_progress(self.catalog(), &mut p.ledger.profile, &t.skill);
-        self.refresh_statistics(p, &t.skill);
         if let Some(row) = t.rows.first()
             && let Some(work) = &row.supply_bill.training
         {
             self.finish_training(p, t, row, work, seed)?;
-            self.refresh_statistics(p, &t.skill);
         } else if let Some(ChainTarget::Combat(target)) = t.execution() {
             self.fight_task(p, t, &target, seed)?;
         } else if matches!(t.execution(), Some(ChainTarget::Passive(_))) {
             self.passive_task(p, t, seed)?;
-            self.refresh_statistics(p, &t.skill);
         } else if let Some(row) = t.rows.first()
             && !achieved(
                 self.catalog(),
@@ -521,6 +521,15 @@ impl Context<'_> {
                 &row.task_id,
                 row.target_progress,
             ) {
+                // This was earned incidentally on the pilot seed. Never invent
+                // a drop or an XP gain. The rank check prices any real deficit.
+                if row.best_activity_target.is_none()
+                    && row.supply_bill.training.is_none()
+                    && row.remaining_progress <= 0.
+                    && row.incremental_hours == 0.
+                {
+                    continue;
+                }
                 return Err(invalid(format!("{} stopped short", row.title)));
             }
             let entry = profile
@@ -537,6 +546,14 @@ impl Context<'_> {
         };
         if milestone.points(self.catalog(), profile, &t.skill) < milestone.required {
             return Err(invalid("Replayed guild points fell short of the rank"));
+        }
+        // Recovery may already have issued the rewards and recorded the phase.
+        if milestone
+            .ranks
+            .iter()
+            .all(|id| profile.has_mastery_guild_rank(&t.skill, id))
+        {
+            return Ok(());
         }
         for rank in &milestone.ranks {
             profile.unlock_mastery_guild_rank(&t.skill, rank);
@@ -568,14 +585,112 @@ impl Context<'_> {
         }
         Ok(())
     }
+    // A validation seed can miss the pilot's incidental points, or gain
+    // different ones. Only recover at a real rank checkpoint and only from
+    // paid state. Never retry deaths, failed orders or the same unlucky draw.
+    pub(super) fn cover_guild_point_gap(
+        &self,
+        path: &mut Path,
+        task: &Task,
+        seed: u64,
+    ) -> Result<()> {
+        let Goal::Mastery {
+            min_thieving_success_chance,
+            ..
+        } = &self.req.goal
+        else {
+            return Ok(());
+        };
+        let Some(m) = &task.milestone else {
+            return Ok(());
+        };
+        let Some(rank) = m.ranks.last() else {
+            return Ok(());
+        };
+        inherit_progress(self.catalog(), &mut path.ledger.profile, &task.skill);
+        if m.points(self.catalog(), &path.ledger.profile, &task.skill) >= m.required {
+            return Ok(());
+        }
+        // An adaptive purchase cannot be counted as an upfront bulk order.
+        // The non-bulk candidate is validated independently.
+        if path.bulk_prep.is_some() {
+            return Err(invalid("Bulk order did not earn the required guild points"));
+        }
+        let before = path.ledger.steps.len();
+        let mut next = self.mastery_path_seeded(
+            path.clone(),
+            &task.skill,
+            Some(rank),
+            *min_thieving_success_chance,
+            0.,
+            Some(seed),
+        )?;
+        if next.ledger.steps.len() > before {
+            next.conditions.insert(format!(
+                "If short of {}, replan from remaining tasks. The estimate includes extra work and supplies when needed.",
+                self.catalog().mastery_guild_ranks[rank].display_name
+            ));
+        }
+        *path = next;
+        Ok(())
+    }
+
     pub(super) fn mastery_path(
+        &self,
+        path: Path,
+        skill: &str,
+        rank: Option<&str>,
+        threshold: Option<f64>,
+        handoff_cost: f64,
+    ) -> Result<Path> {
+        self.mastery_path_seeded(path, skill, rank, threshold, handoff_cost, None)
+    }
+
+    pub(super) fn mastery_path_seeded(
         &self,
         mut path: Path,
         skill: &str,
         rank: Option<&str>,
         threshold: Option<f64>,
         handoff_cost: f64,
+        recovery_seed: Option<u64>,
     ) -> Result<Path> {
+        let base = recovery_seed.unwrap_or(SEED);
+        let run_batch = |path: &mut Path, mut op: Op| -> Result<()> {
+            // A recovery or Guide trial is already a holdout. Size its
+            // finite order independently even on a continuous schedule.
+            if recovery_seed.is_some()
+                && let Op::Skill(b) = &mut op
+            {
+                b.calibrate(self, &path.ledger.profile)?;
+            }
+            self.advance(path, &op, base.wrapping_add(path.ops.len() as u64))
+        };
+        // Prerequisite searches choose a fixed sequence on their pilot.
+        // The validation path must pay it from its own current state and RNG.
+        let pay_prerequisite = |path: &Path, pilot: Path| -> Result<Path> {
+            if recovery_seed.is_some() {
+                search::run_ops(self, path, &pilot.ops[path.ops.len()..], base)
+            } else {
+                Ok(pilot)
+            }
+        };
+        // An optional pilot can exceed the budget on a different yield.
+        // Keep the untouched prefix, retire further purchases for this rank,
+        // and never replace a failed combat roll, cancellation or bad schedule.
+        let pay_optional = |path: &mut Path, pilot: Path| -> Result<bool> {
+            match pay_prerequisite(path, pilot) {
+                Ok(paid) => {
+                    *path = paid;
+                    Ok(true)
+                }
+                Err(SimError::InvalidTarget(_)) => {
+                    path.rank_budget = Default::default();
+                    Ok(false)
+                }
+                Err(e) => Err(e),
+            }
+        };
         // Repeat initialization on every validation seed, including the
         // progress from any earlier training and procurement.
         let init = Op::Task(Box::new(Task {
@@ -585,20 +700,42 @@ impl Context<'_> {
             milestone: None,
             combat: None,
         }));
-        self.advance(&mut path, &init, SEED)?;
+        self.advance(&mut path, &init, base)?;
         let mut wanted = rank.map(str::to_owned);
+        // The guide can still schedule the earlier ranks. Do not simulate
+        // thousands of hours for a promotion that requires an unowned pet.
+        let progress = crate::mastery::guild_progress(self.catalog(), &path.ledger.profile, skill);
+        if let Some(goal) = progress.raw_ranks.iter().find(|r| {
+            rank.is_none_or(|id| r.id == id)
+                && !path.ledger.profile.has_mastery_guild_rank(skill, &r.id)
+                && crate::mastery::rank_points(progress.total_points, r) > progress.earned_points
+        }) {
+            let required = crate::mastery::rank_points(progress.total_points, goal);
+            if let Some(pet) = progress
+                .pending_pets
+                .iter()
+                .find(|p| required > progress.total_points - p.points)
+            {
+                return Err(invalid(format!(
+                    "{} requires {}. Without this pet you can earn at most {} of {required} required points. Replan after it unlocks.",
+                    goal.display_name,
+                    pet.pet_name,
+                    progress.total_points - pet.points,
+                )));
+            }
+        }
         let mut baseline = None;
         let mut supply_unlocks = 0;
+        let mut support_checks = support::Checks::default();
         let mut fight_count = 0;
         // A replay can diverge from the rate projection after each funded
         // task. Each extra restart below completes at least one new task.
-        let tasks = self
-            .catalog()
-            .mastery_guild_tasks
-            .values()
-            .filter(|task| task.skill_id.as_deref() == Some(skill))
-            .count();
-        for _ in 0..=self.catalog().mastery_guild_ranks.len() + tasks + 3 {
+        let tasks = progress.tasks.len();
+        let setup_steps = path.rank_budget.count;
+        let plot_restarts = self.catalog().farming_plots.len();
+        for _ in
+            0..=self.catalog().mastery_guild_ranks.len() + tasks + 3 + setup_steps + plot_restarts
+        {
             self.check()?;
             let report = plan_mastery_with_handoff_cost(
                 self.catalog(),
@@ -614,7 +751,7 @@ impl Context<'_> {
                 self.token,
                 handoff_cost,
                 &self.plans.probes,
-                &path.ranching,
+                &path.ledger.ranching,
                 path.ready(),
             )?;
             let goal = report
@@ -628,18 +765,12 @@ impl Context<'_> {
             if goal.unlocked || report.points_needed == 0 {
                 return Ok(path);
             }
-            // Keep the original baseline across rank changes. Different seeds
-            // can finish different incidental tasks at an earlier checkpoint.
-            let mut milestone = baseline
-                .get_or_insert_with(|| Milestone {
-                    ranks: vec![],
-                    required: 0,
-                    earned: report.earned_points,
-                    outstanding: report
-                        .all_tasks
-                        .iter()
-                        .map(|r| (r.task_id.clone(), r.target_progress, r.points))
-                        .collect(),
+            let (initial_points, mut milestone) = baseline
+                .get_or_insert_with(|| {
+                    (
+                        report.earned_points,
+                        Milestone::new(self.catalog(), &path.ledger.profile, skill),
+                    )
                 })
                 .clone();
             // A real batch can satisfy a new history gate even when it
@@ -650,22 +781,22 @@ impl Context<'_> {
                     && let Some(trained) =
                         self.unlock_guild_inputs(&path, &report.blocked_inputs)?
                 {
-                    path = trained;
+                    path = pay_prerequisite(&path, trained)?;
                     supply_unlocks += 1;
                     continue;
                 }
                 if skill == "MelvorBase:Ranching"
                     && let Some(opened) = self.open_guild_pen(&path, &report.all_tasks)?
                 {
-                    path = opened;
+                    path = pay_prerequisite(&path, opened)?;
                     continue;
                 }
                 if let Some(opened) = self.unlock_guild_activity(&path, skill, &report.all_tasks)? {
-                    path = opened;
+                    path = pay_prerequisite(&path, opened)?;
                     continue;
                 }
-                let gained = (report.earned_points - milestone.earned).max(0);
-                let initial = (goal.required_points - milestone.earned).max(0);
+                let gained = (report.earned_points - initial_points).max(0);
+                let initial = (goal.required_points - initial_points).max(0);
                 let mut blocked: Vec<_> = report
                     .all_tasks
                     .iter()
@@ -708,6 +839,13 @@ impl Context<'_> {
                     hints.join(" · ")
                 )));
             }
+            if path.can_expand_rank()
+                && let Some(expanded) = support::choose(self, &path, &report, &mut support_checks)?
+                && pay_optional(&mut path, expanded)?
+            {
+                continue;
+            }
+            let quote_start = path.ops.len();
             let rows = report.recommended_steps;
             let finished_fights = path
                 .ops
@@ -721,6 +859,13 @@ impl Context<'_> {
             let mut earned_in_replay = false;
             while start < rows.len() {
                 let row = &rows[start];
+                let combat_levels =
+                    matches!(row.best_activity_target, Some(ChainTarget::Combat(_))).then(|| {
+                        (
+                            path.ledger.profile.skill_level(skill),
+                            path.ledger.profile.skill_level("MelvorBase:Hitpoints"),
+                        )
+                    });
                 // A projected incidental drop might not arrive on this roll.
                 // Recompute its outstanding work from the funded replay.
                 if start > 0
@@ -738,8 +883,60 @@ impl Context<'_> {
                     restart = true;
                     break;
                 }
+                if start > 0 && path.can_expand_rank() {
+                    let plot_ids = guide::access::rank_plot_candidates(
+                        self,
+                        &path,
+                        quote_start,
+                        &rows[start..],
+                    );
+                    if support_checks.has_unchecked_plot(
+                        self.catalog(),
+                        &path.ledger.profile,
+                        skill,
+                        &plot_ids,
+                    ) {
+                        // A newly unlocked or newly affordable plot should be
+                        // priced by `support::choose` via a full mastery replan.
+                        restart = true;
+                        break;
+                    }
+                }
+                // A forecast may cross a potion-production gate by a small
+                // margin. Replan from the actual payout before the next tier.
+                if start > 0
+                    && let Some(ChainTarget::SkillAction(
+                        crate::skills::SkillActionTarget::Herblore { recipe_id },
+                    )) = &row.best_activity_target
+                    && let Some(recipe) = self.catalog().herblore_recipes.get(recipe_id)
+                    && !evaluate_requirements(
+                        &self
+                            .catalog()
+                            .effective_herblore_recipe_requirements(recipe),
+                        &path.ledger.profile,
+                        self.catalog(),
+                    )
+                    .is_unlocked()
+                {
+                    restart = true;
+                    break;
+                }
                 let end = bundle_end(self.catalog(), &rows, start);
-                let bundle = &rows[start..end];
+                let bridge = combat_checkpoint(self.catalog(), &path.ledger.profile, skill, row);
+                let bundle = match &bridge {
+                    Some(checkpoint) => std::slice::from_ref(checkpoint),
+                    None => &rows[start..end],
+                };
+                let expected_suppliers = (end < rows.len()
+                    && support::uses_suppliers(self.catalog(), skill))
+                .then(|| {
+                    crate::mastery::supplies::Bill::expected_supplier_levels(
+                        self.catalog(),
+                        &path.ledger.profile,
+                        skill,
+                        bundle.iter().map(|row| &row.supply_bill),
+                    )
+                });
                 let titles = bundle
                     .iter()
                     .map(|r| r.title.as_str())
@@ -762,11 +959,17 @@ impl Context<'_> {
                             stop: leg.stop.clone(),
                             label: leg.label.clone(),
                             buffer: None,
-                            item_statistic: None,
+                            item_statistic: matches!(
+                                (&leg.target, &leg.stop),
+                                (
+                                    crate::skills::SkillActionTarget::Herblore { .. },
+                                    StopCondition::TargetItemQty { .. }
+                                )
+                            )
+                            .then(|| "MelvorBase:HerbloreItemGained".into()),
                             guard_hours: Some((leg.hours * 12.).clamp(8., 10_000.)),
                         }));
-                        let seed = SEED + path.ops.len() as u64;
-                        self.advance(&mut path, &op, seed)?;
+                        run_batch(&mut path, op)?;
                     }
                 } else if let Some(ChainTarget::SkillAction(target)) = &row.best_activity_target {
                     let setup = row
@@ -840,8 +1043,7 @@ impl Context<'_> {
                                     .clamp(8., 10_000.),
                             ),
                         }));
-                        let seed = SEED + path.ops.len() as u64;
-                        self.advance(&mut path, &op, seed)?;
+                        run_batch(&mut path, op)?;
                     }
                 }
                 let mut task = Task {
@@ -851,8 +1053,15 @@ impl Context<'_> {
                     milestone: None,
                     combat: None,
                 };
-                let seed = SEED + path.ops.len() as u64;
-                task.check_fight(self, &mut path, seed, fight_count, &mut [])?;
+                let seed = base.wrapping_add(path.ops.len() as u64);
+                // Recovery is itself part of a validation trial. Its combat
+                // order must be sized independently of the paid fight.
+                let quote_seed = if recovery_seed.is_some() {
+                    SEED.wrapping_add(path.ops.len() as u64)
+                } else {
+                    seed
+                };
+                task.check_fight(self, &mut path, quote_seed, fight_count, &mut [])?;
                 let op = Op::Task(Box::new(task));
                 self.advance(&mut path, &op, seed)?;
                 let points = milestone.points(self.catalog(), &path.ledger.profile, skill);
@@ -873,7 +1082,7 @@ impl Context<'_> {
                         milestone: Some(milestone),
                         combat: None,
                     }));
-                    self.advance(&mut path, &op, seed + 1)?;
+                    self.advance(&mut path, &op, seed.wrapping_add(1))?;
                     if points >= goal.required_points {
                         return Ok(path);
                     }
@@ -883,12 +1092,37 @@ impl Context<'_> {
                 // A discrete or stochastic batch can earn a level earlier
                 // or later than its rate estimate. Reprice the remaining
                 // bundles from the replayed bank, XP and available methods.
+                // Also refresh on the exact boundary (e.g. level 60) or
+                // when the paid fight raised HP beyond the lethal-hit gate.
+                if bridge.is_some()
+                    || end < rows.len()
+                        && path.can_expand_rank()
+                        && support::uses_suppliers(self.catalog(), skill)
+                        && support::checkpoint(skill, report.starting_skill_level)
+                            < support::checkpoint(skill, path.ledger.profile.skill_level(skill))
+                    || end < rows.len()
+                        && combat_levels.is_some_and(|(old, hp)| {
+                            old != path.ledger.profile.skill_level(skill)
+                                || hp != path.ledger.profile.skill_level("MelvorBase:Hitpoints")
+                        })
+                {
+                    restart = true;
+                    break;
+                }
                 if end < rows.len()
                     && bundle
                         .last()
                         .and_then(|r| r.level_after_step)
                         .is_some_and(|level| level != path.ledger.profile.skill_level(skill))
                 {
+                    restart = true;
+                    break;
+                }
+                if expected_suppliers
+                    .is_some_and(|expected| expected.diverged(&path.ledger.profile))
+                {
+                    // Reprice the remaining tasks when actual producer XP
+                    // opened or missed a method relative to the forecast.
                     restart = true;
                     break;
                 }
@@ -1260,6 +1494,40 @@ mod tests {
     }
 
     #[test]
+    fn checkpoints_recount_preparation_drops_and_seed_linked_counters_before_new_events() {
+        replay_with(
+            &[cuts(5), cuts(10), logs(1)],
+            PlayerProfile::default(),
+            |catalog| {
+                catalog
+                    .mastery_guild_tasks
+                    .get_mut("task1")
+                    .unwrap()
+                    .linked_task = Some("task0".into());
+                let mut pilot = PlayerProfile::default();
+                pilot.set_item_statistic("MelvorBase:BankItemFound", LOG, 1.);
+                let checkpoint = Milestone::new(catalog, &pilot, SKILL);
+                assert_eq!(checkpoint.points(catalog, &pilot, SKILL), 1);
+                let mut other = PlayerProfile::default();
+                assert_eq!(checkpoint.points(catalog, &other, SKILL), 0);
+                let parent = other
+                    .mastery_guild_task_progress
+                    .entry(SKILL.into())
+                    .or_default()
+                    .entry("task0".into())
+                    .or_default();
+                parent.completed = true;
+                ledger::credit_tasks(catalog, &mut other, &[("task1".to_owned(), 2)].into());
+                assert_eq!(
+                    other.mastery_guild_task_progress[SKILL]["task1"].progress,
+                    7.
+                );
+                assert_eq!(checkpoint.points(catalog, &other, SKILL), 1);
+            },
+        );
+    }
+
+    #[test]
     fn linked_counter_carries_predecessor_progress() {
         let mut profile = PlayerProfile::default();
         let saved = profile
@@ -1284,7 +1552,7 @@ mod tests {
     fn technique_and_lap_conditions_replay_the_same_course() {
         use mi2_data::{AgilityCourse, AgilityCoursePath, AgilityObstacle};
         let goals = [
-            json!({"Type":"MelvorBase:AgilityCourseStatistic","Data":{"Statistic":"Laps","Course":"course","Value":2}}),
+            json!({"Type":"MelvorBase:AgilityCourseStatistic","Data":{"Statistic":"MelvorBase:AgilityCourseCompleted","Course":"course","Value":2}}),
             json!({"Type":"MelvorBase:AgilityTechniqueLevel","Data":{"Technique":"jump","Level":2}}),
         ];
         let xp = crate::skills::agility_technique_xp_for_level(2);
@@ -1335,7 +1603,7 @@ mod tests {
         assert_eq!(
             path.ledger
                 .profile
-                .agility_course_statistic("Laps", "course"),
+                .agility_course_statistic("MelvorBase:AgilityCourseCompleted", "course"),
             3.
         );
         assert_eq!(path.ledger.profile.agility_techniques["jump"].level, 2);

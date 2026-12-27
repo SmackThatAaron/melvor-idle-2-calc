@@ -677,7 +677,6 @@ fn find_best_skill_xp_method(
         }
     }
 
-    let loadout = profile.loadout_for_skill(skill_id);
     let sim_cfg = SkillSimConfig {
         stop_condition: StopCondition::DurationHours(0.5),
         progression_mode: ProgressionMode::FrozenSnapshot,
@@ -694,6 +693,7 @@ fn find_best_skill_xp_method(
             return None;
         }
         if let ChainTarget::SkillAction(ref sa) = target {
+            let loadout = sa.default_loadout(catalog, profile);
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51A7_9901);
             let res = simulate_skill_trial(catalog, profile, &loadout, sa, &sim_cfg, &mut rng);
             let h = res.elapsed_hours.max(1e-6);
@@ -1210,7 +1210,7 @@ impl<'a> QuestPlanCache<'a> {
         let entry = match cached {
             Some(v) => v,
             None => {
-                let loadout = profile.loadout_for_skill(sa.skill_id());
+                let loadout = sa.default_loadout(catalog, profile);
                 let cfg = SkillSimConfig {
                     stop_condition: StopCondition::DurationHours(0.5),
                     progression_mode: ProgressionMode::FrozenSnapshot,
@@ -1414,7 +1414,7 @@ fn hunting_rare_species_prob(
     species_id: &str,
 ) -> Option<f64> {
     let animal = catalog.hunting_animals.get(animal_id)?;
-    let loadout = profile.loadout_for_skill("MelvorBase:Hunting");
+    let loadout = crate::skills::hunting::default_loadout(catalog, profile, animal_id);
     let eff_lo = crate::skills::thieving::strip_zero_stock_bare_toolbelt_consumables(
         catalog, profile, &loadout,
     );
@@ -1449,14 +1449,7 @@ fn hunting_rare_species_prob(
         if w <= 0.0 {
             continue;
         }
-        let unlocked = catalog
-            .hunting_animal_species
-            .get(&r.species_id)
-            .is_some_and(|sp| {
-                sp.requirements.is_empty()
-                    || evaluate_requirements(&sp.requirements, profile, catalog).is_unlocked()
-            });
-        if !unlocked {
+        if !catalog.hunting_animal_species.contains_key(&r.species_id) {
             continue;
         }
         total_eligible_weight += w;
@@ -1482,7 +1475,7 @@ fn quick_target_eta_hours_opt(
     }
     match target {
         ChainTarget::SkillAction(sa) => {
-            let loadout = profile.loadout_for_skill(sa.skill_id());
+            let loadout = sa.default_loadout(catalog, profile);
             let cfg = SkillSimConfig {
                 stop_condition: StopCondition::DurationHours(0.5),
                 progression_mode: ProgressionMode::FrozenSnapshot,
@@ -1578,6 +1571,7 @@ fn quick_target_eta_hours_opt(
                 .map(|s| s.stance_id.as_str())
                 .unwrap_or("MelvorBase:Stab");
             let cfg = CombatSimConfig {
+                fresh_slayer_tasks: true,
                 time_weather: Some(profile.time_weather.clone()),
                 collect_stat_provenance: false,
                 ..CombatSimConfig::default()

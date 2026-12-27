@@ -200,6 +200,8 @@ fn build_rich_profile() -> PlayerProfile {
                 skipped_enemies: BTreeSet::from(["MelvorBase:Plant".to_string()]),
                 extended_enemies: BTreeSet::from(["MelvorBase:Cow".to_string()]),
                 auto_slayer: true,
+                resume_current_task: true,
+                pending_assignment: false,
                 current_task_enemy: Some("MelvorBase:Cow".to_string()),
                 current_task_length: 45,
                 current_task_progress: 12,

@@ -66,6 +66,7 @@ pub(crate) fn hash_profile_bucket(p: &PlayerProfile, h: &mut FxHasher) {
         bal_acc = bal_acc.wrapping_add(kh.finish().rotate_left(19));
     }
     bal_acc.hash(h);
+    p.woodcutting_overgrowth.hash(h);
     p.skill_loadouts.len().hash(h);
     p.shop_purchases.len().hash(h);
     p.astrology_constellations.len().hash(h);
@@ -858,7 +859,11 @@ fn skill_excluded(excluded: &BTreeSet<String>, skill_id: &str) -> bool {
         || excluded.contains(skill_id.strip_prefix("MelvorBase:").unwrap_or(skill_id))
 }
 
-fn excludes_skill(catalog: &GameCatalog, excluded: &BTreeSet<String>, skill_id: &str) -> bool {
+pub(crate) fn excludes_skill(
+    catalog: &GameCatalog,
+    excluded: &BTreeSet<String>,
+    skill_id: &str,
+) -> bool {
     if excluded.is_empty() {
         return false;
     }
@@ -903,30 +908,32 @@ fn combat_loadout_excluded(
     enemy_id: Option<&str>,
     excluded: &BTreeSet<String>,
 ) -> bool {
+    let loadout = match enemy_id {
+        Some(id) => profile.loadout_for_enemy(id),
+        None => profile.loadout_for_skill(COMBAT_SKILL),
+    };
+    combat_setup_excluded(catalog, &loadout, excluded)
+}
+
+pub(crate) fn combat_setup_excluded(
+    catalog: &GameCatalog,
+    loadout: &SkillLoadout,
+    excluded: &BTreeSet<String>,
+) -> bool {
     if excludes_skill(catalog, excluded, COMBAT_SKILL)
         || excludes_skill(catalog, excluded, "MelvorBase:Hitpoints")
     {
         return true;
     }
-    let loadout = match enemy_id {
-        Some(id) => profile.loadout_for_enemy(id),
-        None => profile.loadout_for_skill(COMBAT_SKILL),
-    };
-    let stance_id = loadout.attack_stance.as_deref().or_else(|| {
-        let weapon_type = loadout
-            .equipment
-            .get("MelvorBase:Weapon")
-            .and_then(|item_id| catalog.items.get(item_id))
-            .and_then(|item| item.capabilities.weapon.as_ref())
-            .map_or("MelvorBase:Melee", |weapon| weapon.weapon_type.as_str());
-        catalog
-            .weapon_types
-            .get(weapon_type)
-            .and_then(|wt| wt.stances.first())
-            .map(String::as_str)
-    });
-    if let Some(stance_id) = stance_id
-        && let Some(stance) = catalog.attack_stances.get(stance_id)
+    let weapon_type = loadout
+        .equipment
+        .get("MelvorBase:Weapon")
+        .into_iter()
+        .chain(loadout.equipment.values())
+        .find_map(|id| catalog.items.get(id)?.capabilities.weapon.as_ref())
+        .map_or("MelvorBase:Melee", |weapon| weapon.weapon_type.as_str());
+    let stance_id = crate::combat::tick::resolved_player_stance(catalog, weapon_type, loadout);
+    if let Some(stance) = catalog.attack_stances.get(stance_id)
         && stance
             .experience_gain
             .iter()
@@ -956,15 +963,81 @@ pub(crate) fn source_uses_excluded_skill(
         return extract_prefixed_skill(catalog, excluded, rest)
             .is_some_and(|skill| excludes_skill(catalog, excluded, skill));
     }
+    if let Some(purchase) = id
+        .strip_prefix("shop:")
+        .and_then(|id| catalog.shop_purchases.get(id))
+    {
+        // A funded purchase requires no extra training. Do not count a
+        // partial bank stack as a producer of its own shortfall. Nested
+        // purchases are checked on their own bill to avoid cyclic lookups.
+        let blocked = |key: &str, choices: Vec<mi2_data::acquisition::CandidateSource>| {
+            let mut permitted = choices
+                .iter()
+                .filter(|s| {
+                    !matches!(s.kind, mi2_data::acquisition::SourceKind::UseBankStock)
+                        && profile
+                            .preferred_sources
+                            .get(key)
+                            .is_none_or(|pin| pin == &s.source_id)
+                })
+                .peekable();
+            permitted.peek().is_some()
+                && permitted.all(|s| {
+                    !s.source_id.starts_with("shop:")
+                        && source_uses_excluded_skill(catalog, profile, excluded, &s.source_id)
+                })
+        };
+        if purchase.costs.items.iter().any(|cost| {
+            let key = &cost.item_id;
+            profile
+                .owned_pool
+                .bank_quantity(key)
+                .max(profile.owned_pool.consumable_quantity(key))
+                < cost.quantity.max(0) as u64
+                && blocked(
+                    key,
+                    catalog
+                        .acquisition_index
+                        .sources_for_item(key, profile, false),
+                )
+        }) {
+            return true;
+        }
+        return purchase.costs.currencies.iter().any(|cost| {
+            if cost.quantity <= 0
+                || super::is_gp_currency(&cost.currency_id)
+                || profile.owned_pool.currency(&cost.currency_id) >= cost.quantity
+            {
+                return false;
+            }
+            let sources =
+                catalog
+                    .acquisition_index
+                    .sources_for_currency(&cost.currency_id, profile, false);
+            blocked(&cost.currency_id, sources)
+        });
+    }
     if id.starts_with("agility:") {
         return excludes_skill(catalog, excluded, "MelvorBase:Agility");
     }
     if id.starts_with("bury:") {
         return excludes_skill(catalog, excluded, "MelvorBase:Prayer");
     }
-    if id.starts_with("slayer:") {
-        return excludes_skill(catalog, excluded, "MelvorBase:Slayer")
-            || combat_loadout_excluded(catalog, profile, None, excluded);
+    if let Some(master_id) = id.strip_prefix("slayer:") {
+        if excludes_skill(catalog, excluded, "MelvorBase:Slayer") {
+            return true;
+        }
+        if !profile.slayer_preferences.enemy_loadouts.is_empty()
+            && let Some(master) = catalog.slayer_masters.get(master_id)
+        {
+            let pool = crate::combat::slayer::slayer_supply_pool(catalog, profile, master, false);
+            if !pool.is_empty() {
+                return pool.iter().any(|(enemy, _)| {
+                    combat_loadout_excluded(catalog, profile, Some(enemy), excluded)
+                });
+            }
+        }
+        return combat_loadout_excluded(catalog, profile, None, excluded);
     }
     if let Some(enemy_id) = id.strip_prefix("enemy:") {
         return combat_loadout_excluded(catalog, profile, Some(enemy_id), excluded);

@@ -20,11 +20,16 @@ impl combat::CombatSupplyVector {
     }
 }
 
-pub(super) fn from_skill(
-    out: SkillTrialOutcome,
+/// Settle a simulated skill only once its full bill is affordable. A
+/// productive depletion is a paid segment, never completion of its parent goal.
+pub(super) fn apply_skill(
+    ledger: &mut ledger::Ledger,
+    catalog: &GameCatalog,
+    mut out: SkillTrialOutcome,
     label: &str,
     setup_key: String,
-) -> Result<TimedStep> {
+    restock: bool,
+) -> Result<()> {
     if out.stop_reason == StopReason::Cancelled {
         return Err(SimError::Cancelled);
     }
@@ -35,22 +40,25 @@ pub(super) fn from_skill(
                 | StopReason::PlayerDied
                 | StopReason::MaxDurationSafetyCap
                 | StopReason::MissingRequiredInput
-                | StopReason::IngredientsDepleted
-                | StopReason::RequiredConsumableDepleted
         )
+        || (!restock
+            && matches!(
+                out.stop_reason,
+                StopReason::IngredientsDepleted | StopReason::RequiredConsumableDepleted
+            ))
     {
         return Err(invalid(format!(
             "{label} stopped early ({:?})",
             out.stop_reason
         )));
     }
-    let mut inputs = out.ingredients_consumed;
+    let mut inputs = std::mem::take(&mut out.ingredients_consumed);
     add(&mut inputs, &out.consumables_consumed);
-    let mut outputs = out.items_produced;
+    let mut outputs = std::mem::take(&mut out.items_produced);
     add(&mut outputs, &out.byproducts_produced);
-    Ok(TimedStep {
-        skill_id: out.skill_id,
-        activity_id: out.target_id,
+    let step = TimedStep {
+        skill_id: out.skill_id.clone(),
+        activity_id: std::mem::take(&mut out.target_id),
         label: label.into(),
         setup_key,
         active_hours: out.elapsed_hours,
@@ -58,12 +66,18 @@ pub(super) fn from_skill(
         sub_actions: out.sub_actions_performed,
         inputs,
         outputs,
-        currencies_spent: out.currency_spent,
-        currencies_gained: out.currency_gained,
-        xp_by_skill: out.xp_gained,
+        currencies_spent: std::mem::take(&mut out.currency_spent),
+        currencies_gained: std::mem::take(&mut out.currency_gained),
+        xp_by_skill: std::mem::take(&mut out.xp_gained),
         complete: true,
         ..Default::default()
-    })
+    };
+    if !ledger.apply_timed(catalog, step)? {
+        return Err(invalid(format!("{label} could not be funded")));
+    }
+    carry_progress(&mut ledger.profile, &out);
+    ledger::credit_tasks(catalog, &mut ledger.profile, &out.mastery_increments);
+    Ok(())
 }
 #[derive(Clone)]
 pub(super) struct Batch {
@@ -134,6 +148,9 @@ fn set_stock(profile: &mut PlayerProfile, catalog: &GameCatalog, stock: &Stock) 
 }
 pub(super) fn carry_progress(p: &mut PlayerProfile, out: &SkillTrialOutcome) {
     use crate::skills::{agility_technique_xp_for_level, hunting_journal_xp_for_level};
+    if let Some(stacks) = &out.final_overgrowth {
+        p.woodcutting_overgrowth.clone_from(stacks);
+    }
     crate::skills::hunting::credit_species(p, &out.hunting_traps_by_species);
     for (id, gain) in &out.hunting_journal_xp_gained {
         let entry = p.hunting_journal.entry(id.clone()).or_default();
@@ -158,19 +175,8 @@ pub(super) fn carry_progress(p: &mut PlayerProfile, out: &SkillTrialOutcome) {
             .or_default()
             .knowledge = *n;
     }
-    for (id, &count) in &out.astrology_events_triggered {
-        *p.astrology_event_statistics
-            .entry("MelvorBase:AstrologyTimesEventObserved".into())
-            .or_default()
-            .entry(id.clone())
-            .or_default() += count as f64;
-    }
-    p.active_astrology_bonus_event = out.final_active_astrology_bonus_event.clone();
-    if let Some(event) = &out.final_active_rare_bonus_event {
-        p.active_rare_bonus_events
-            .insert(out.skill_id.clone(), event.clone());
-    } else {
-        p.active_rare_bonus_events.remove(&out.skill_id);
+    for event in crate::skills::events::after_skill(p, out) {
+        event.apply(p);
     }
 }
 enum MeasureErr {
@@ -688,6 +694,30 @@ impl Batch {
     }
 }
 impl Context<'_> {
+    pub(super) fn note_slayer_start(&self, p: &mut Path, target: &CombatTarget) {
+        let CombatTarget::SlayerMaster(id) = target else {
+            return;
+        };
+        let Some(master) = self.catalog().slayer_masters.get(id) else {
+            return;
+        };
+        let prefix = format!("{} — Slayer starts", master.display_name);
+        if p.warnings.iter().any(|w| w.starts_with(&prefix)) {
+            return;
+        }
+        let assignment =
+            if crate::combat::slayer::saved_assignment(self.catalog(), &p.ledger.profile, master)
+                .is_some()
+            {
+                "by continuing the current assignment"
+            } else {
+                "with a new assignment"
+            };
+        p.warnings.push(format!(
+            "{prefix} {assignment} and uses the profile’s task preferences."
+        ));
+    }
+
     pub(super) fn balance(&self, p: &PlayerProfile, id: &str) -> u64 {
         if is_currency(self.catalog(), p, id) {
             p.owned_pool
@@ -786,18 +816,18 @@ impl Context<'_> {
 
         // When multiple missing items share safe gatherable leaf inputs (e.g.
         // Iron Bar + Steel Bar sharing Iron Ore), gather each shared leaf once
-        // up front and order remaining leaves before composites.
+        // before its users. When only active siblings need it, wait
+        // until after planting so the shared order can run concurrently.
+        let mut shared_active = Vec::new();
         let mut final_order = ordered_ids;
+        let mut passive = BTreeSet::new();
+        let mut active = BTreeMap::new();
         if missing_entries.len() > 1 {
             let mut leaves: Vec<String> = Vec::new();
             let mut composites: Vec<String> = Vec::new();
             let mut leaf_demand: BTreeMap<String, u64> = BTreeMap::new();
             let mut leaf_users: BTreeMap<String, usize> = BTreeMap::new();
             let mut leaf_first_seen: Vec<String> = Vec::new();
-            let mut direct_missing: BTreeMap<&str, u64> = BTreeMap::new();
-            for (id, miss) in &missing_entries {
-                direct_missing.insert(id.as_str(), *miss);
-            }
             let mut preview_profile = p.ledger.profile.clone();
             for loadout in preview_profile.skill_loadouts.values_mut().chain(
                 preview_profile
@@ -833,7 +863,6 @@ impl Context<'_> {
             } else {
                 &self.plans
             };
-            let mut leaf_set: BTreeSet<String> = BTreeSet::new();
             for (id, miss) in &missing_entries {
                 if is_currency(self.catalog(), &preview_profile, id) {
                     composites.push(id.clone());
@@ -856,9 +885,30 @@ impl Context<'_> {
                     composites.push(id.clone());
                     continue;
                 };
+                // A passive root can run alongside a separate active
+                // ingredient. Never speculate on a hazardous sibling or
+                // spend the harvest on a dependent job before completion.
+                if self.plans.screen_supplies && p.ledger.can_record_planting() {
+                    use mi2_data::acquisition::SourceKind;
+                    if matches!(&plan.nodes[plan.root_idx].source_kind, SourceKind::Passive { skill_id, .. }
+                        if matches!(skill_id.as_str(), "MelvorBase:Farming" | "MelvorBase:Ranching"))
+                    {
+                        passive.insert(id.clone());
+                    } else if plan.nodes.iter().all(|n| {
+                        !matches!(n.source_kind, SourceKind::Passive { .. })
+                            && !crate::chain::can_take_damage(&n.source_kind)
+                    }) {
+                        active.insert(
+                            id.clone(),
+                            plan.nodes
+                                .iter()
+                                .map(|n| n.item_id.clone())
+                                .collect::<BTreeSet<_>>(),
+                        );
+                    }
+                }
                 if plan.nodes.len() == 1 {
                     leaves.push(id.clone());
-                    leaf_set.insert(id.clone());
                     *leaf_demand.entry(id.clone()).or_default() += *miss;
                     *leaf_users.entry(id.clone()).or_default() += 1;
                     if !leaf_first_seen.contains(id) {
@@ -893,7 +943,8 @@ impl Context<'_> {
                     &req,
                     &plan,
                     Some(self.runner.cache()),
-                    seed,
+                    // Estimate shared leaf demand before seeing any paid rolls.
+                    SEED.wrapping_add(0x6c656166),
                     false,
                     crate::chain::PassiveStartSchedule::default(),
                 );
@@ -946,22 +997,24 @@ impl Context<'_> {
                     let total_needed = leaf_demand.get(leaf_id).copied().unwrap_or(0);
                     let have = self.balance(&p.ledger.profile, leaf_id);
                     let extra = total_needed.saturating_sub(have);
-                    if extra > 0 {
-                        acquire(
-                            p,
-                            &mut held,
-                            leaf_id,
-                            extra,
-                            seed.wrapping_add(0x4C45_4146 + shared_idx),
-                        )?;
-                        shared_idx += 1;
+                    if extra == 0 {
+                        continue;
                     }
-                    // If leaf_id wasn't directly requested, direct_missing doesn't contain it,
-                    // so `reserve` leaves the entire gathered stack available in bank for composites.
-                    let _ = direct_missing.contains_key(leaf_id.as_str());
+                    let step_seed = seed.wrapping_add(0x4C45_4146 + shared_idx);
+                    shared_idx += 1;
+                    if !passive.is_empty()
+                        && active
+                            .values()
+                            .filter(|deps| deps.contains(leaf_id) && deps.is_disjoint(&passive))
+                            .count()
+                            == leaf_users[leaf_id]
+                    {
+                        shared_active.push((leaf_id.clone(), total_needed, step_seed));
+                    } else {
+                        acquire(p, &mut held, leaf_id, extra, step_seed)?;
+                    }
                 }
             }
-            let _ = &leaf_set;
             let mut reordered = Vec::with_capacity(final_order.len());
             for id in leaves {
                 reordered.push(id);
@@ -975,6 +1028,9 @@ impl Context<'_> {
                 }
             }
             final_order = reordered;
+            if !active.is_empty() && !passive.is_empty() {
+                final_order.sort_by_key(|id| !passive.contains(id));
+            }
         }
 
         for (i, id) in final_order.iter().enumerate() {
@@ -983,7 +1039,71 @@ impl Context<'_> {
             if missing == 0 {
                 continue;
             }
+            let launch =
+                passive.contains(id) && !active.is_empty() && p.ledger.can_record_planting();
+            let prior = launch.then(|| held.clone());
+            if launch {
+                p.ledger.record_planting();
+            }
             acquire(p, &mut held, id, missing, seed.wrapping_add(i as u64))?;
+            if let Some(mut concurrent) = prior
+                && let Some((opening, pending)) = p.ledger.take_planting()
+            {
+                let mut working = p.clone();
+                working.ledger = opening;
+                // Retain byproducts from obtaining seeds, without exposing
+                // the harvest itself to jobs launched at the same check-in.
+                reserve(&mut working.ledger.profile, &mut concurrent);
+                let first = working.ledger.steps.len();
+                for (leaf, total, step_seed) in std::mem::take(&mut shared_active) {
+                    if working.ready() >= p.ledger.elapsed_hours - 1e-9 {
+                        break;
+                    }
+                    let extra = total.saturating_sub(self.balance(&working.ledger.profile, &leaf));
+                    if extra > 0 {
+                        acquire(&mut working, &mut concurrent, &leaf, extra, step_seed)?;
+                    }
+                }
+                for (j, sibling) in final_order.iter().enumerate().skip(i + 1) {
+                    if working.ready() >= p.ledger.elapsed_hours - 1e-9 {
+                        break;
+                    }
+                    if active.get(sibling).is_none_or(|deps| deps.contains(id)) {
+                        continue;
+                    }
+                    let n = needs[sibling]
+                        .saturating_sub(concurrent.get(sibling).copied().unwrap_or_default());
+                    if n == 0 {
+                        continue;
+                    }
+                    let mut trial = working.clone();
+                    let mut reserved = concurrent.clone();
+                    match acquire(
+                        &mut trial,
+                        &mut reserved,
+                        sibling,
+                        n,
+                        seed.wrapping_add(j as u64),
+                    ) {
+                        Ok(())
+                            if reserved.get(sibling).copied().unwrap_or_default()
+                                >= needs[sibling] =>
+                        {
+                            working = trial;
+                            concurrent = reserved;
+                        }
+                        Ok(()) | Err(SimError::InvalidTarget(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                if working.ledger.steps.len() > first
+                    && working.ledger.finish_planting(self.catalog(), pending)?
+                {
+                    reserve(&mut working.ledger.profile, &mut concurrent);
+                    *p = working;
+                    held = concurrent;
+                }
+            }
             let reserved = held.get(id).copied().unwrap_or(0);
             if reserved < n {
                 return Err(invalid(format!(
@@ -1018,27 +1138,21 @@ impl Context<'_> {
         Ok(())
     }
     pub(super) fn skill(&self, p: &mut Path, b: &Batch, seed: u64) -> Result<()> {
+        self.skill_segment(p, b, seed, 0)
+    }
+
+    fn skill_segment(&self, p: &mut Path, b: &Batch, seed: u64, restocks: u8) -> Result<()> {
         let sid = b.target.skill_id();
-        let done = |path: &mut Path| {
-            if let StopCondition::TargetItemQty { item_id, .. } = &b.stop {
-                self.refresh_found(path, item_id);
-            }
-            b.done(self.catalog(), &path.ledger.profile)
-        };
+        let done = |path: &Path| b.done(self.catalog(), &path.ledger.profile);
         if done(p) {
             return Ok(());
         }
-        // A calibrated order already has its own uncensored demand trials
-        // and a fixed quantity. Repeating the unstocked forecast here cannot
-        // change that order. Keep the extra danger screen for damaging skills.
-        let mut ready = None;
-        if b.buffer.is_none()
-            || matches!(
-                b.target,
-                SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
-            )
-        {
-            let forecast = b.run(self, &p.ledger.profile, false, seed);
+        // Forecasts inform preparation only. Never size an order from a
+        // holdout's future preservation, stun or food rolls. A calibrated
+        // batch has already passed its own independent danger checks.
+        if b.buffer.is_none() {
+            let quote_seed = SEED.wrapping_add(0x6f72646572);
+            let forecast = b.run(self, &p.ledger.profile, false, quote_seed);
             self.check()?;
             if forecast.deaths > 0 {
                 return Err(SimError::UnsafeRoute(format!("{} caused a death", b.label)));
@@ -1049,12 +1163,23 @@ impl Context<'_> {
                     b.label, forecast.stop_reason
                 )));
             }
-            if b.buffer.is_none() {
-                let needs = b.batch_demand(self.catalog(), &p.ledger.profile, &forecast);
-                if needs.is_empty() {
-                    ready = Some(forecast);
-                } else {
-                    self.procure(p, &needs, seed)?;
+            let needs = b.batch_demand(self.catalog(), &p.ledger.profile, &forecast);
+            if !needs.is_empty() {
+                let before = p.ledger.steps.len();
+                self.procure(p, &needs, seed)?;
+                if p.ledger.steps.len() > before && !done(p) {
+                    // Prep can change the residual goal and the active bonuses.
+                    // Requote before observing any paid outcome.
+                    let probe = b.run(self, &p.ledger.profile, false, quote_seed);
+                    self.check()?;
+                    let revised = b.batch_demand(self.catalog(), &p.ledger.profile, &probe);
+                    if b.finished(&probe)
+                        && revised
+                            .iter()
+                            .any(|(id, n)| self.balance(&p.ledger.profile, id) < *n)
+                    {
+                        self.procure(p, &revised, seed.wrapping_add(41))?;
+                    }
                 }
             }
         }
@@ -1075,58 +1200,61 @@ impl Context<'_> {
         if done(p) {
             return Ok(());
         }
-        let mut out = ready.unwrap_or_else(|| b.run(self, &p.ledger.profile, true, seed));
-        self.check()?;
-        if !b.finished(&out) && out.deaths == 0 && b.buffer.is_none() {
-            // Prep can advance skills or change the remaining goal. Only
-            // procure a measured shortfall from that new starting state.
-            self.check()?;
-            let probe = b.run(self, &p.ledger.profile, false, seed);
-            if probe.deaths > 0 {
-                return Err(SimError::UnsafeRoute(format!("{} caused a death", b.label)));
-            }
-            let revised = b.batch_demand(self.catalog(), &p.ledger.profile, &probe);
-            if b.finished(&probe)
-                && revised
-                    .iter()
-                    .any(|(id, n)| self.balance(&p.ledger.profile, id) < *n)
-            {
-                self.procure(p, &revised, seed.wrapping_add(41))?;
-                if done(p) {
-                    return Ok(());
-                }
-                out = b.run(self, &p.ledger.profile, true, seed);
-            }
+        // Preparation may itself earn the required level or history.
+        if let Some(status) = crate::mastery::locked_skill(self.catalog(), &p.ledger.profile, sid) {
+            return Err(invalid(search::reason(&status)));
         }
+        let out = b.run(self, &p.ledger.profile, true, seed);
+        self.check()?;
         if out.deaths > 0 {
             return Err(SimError::UnsafeRoute(format!("{} caused a death", b.label)));
         }
-        if !b.finished(&out) {
+        // A rank inside the guide uses Goal::Mastery. Both can react
+        // to depletion with a new paid order. Fixed bulk orders cannot.
+        // Only split absolute goals with productive, non-damaging segments.
+        let restock = !b.finished(&out)
+            && matches!(self.req.goal, Goal::Guide { .. } | Goal::Mastery { .. })
+            && p.bulk_prep.is_none()
+            && restocks < 3
+            && out.actions_completed > 0
+            && matches!(
+                out.stop_reason,
+                StopReason::IngredientsDepleted | StopReason::RequiredConsumableDepleted
+            )
+            && matches!(
+                b.stop,
+                StopCondition::TargetLevel { .. }
+                    | StopCondition::MasteryTasks(_)
+                    | StopCondition::TargetItemQty { .. }
+            )
+            && !matches!(
+                b.target,
+                SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
+            );
+        if !restock && !b.finished(&out) {
             return Err(invalid(format!(
-                "{} ran out of supplies or stopped early",
-                b.label
+                "{} ran out of supplies or stopped early ({:?})",
+                b.label, out.stop_reason
             )));
         }
         let start = p.ledger.steps.len();
-        carry_progress(&mut p.ledger.profile, &out);
-        ledger::credit_tasks(
-            self.catalog(),
-            &mut p.ledger.profile,
-            &out.mastery_increments,
-        );
-        let step = from_skill(
-            out,
-            &b.label,
-            serde_json::to_string(&b.setup).unwrap_or_default(),
-        )?;
-        if !p.ledger.apply_timed(self.catalog(), step)? {
-            return Err(invalid(format!("{} could not be funded", b.label)));
-        }
+        let label = if restock {
+            format!("{} · until resupply", b.label)
+        } else {
+            b.label.clone()
+        };
+        let setup = serde_json::to_string(&b.setup).unwrap_or_default();
+        apply_skill(&mut p.ledger, self.catalog(), out, &label, setup, restock)?;
         p.ledger
             .profile
             .skill_loadouts
             .insert(sid.into(), b.setup.clone());
-        p.phase(start, "Execute", b.label.clone());
+        p.phase(start, "Execute", label);
+        if restock && !done(p) {
+            let mut remaining = b.clone();
+            remaining.calibrate(self, &p.ledger.profile)?;
+            return self.skill_segment(p, &remaining, seed.wrapping_add(0x7461696c), restocks + 1);
+        }
         Ok(())
     }
     pub(super) fn prepare_combat(
@@ -1240,12 +1368,7 @@ impl Context<'_> {
             );
         }
         p.warnings.push("Combat steps show average consumption and XP from finite blocks. Bring the full recommended stock. Loot is rounded down.".to_owned());
-        if matches!(target, CombatTarget::SlayerMaster(_)) {
-            p.warnings.push(
-                "Slayer starts with a new assignment and uses the profile’s task preferences."
-                    .into(),
-            );
-        }
+        self.note_slayer_start(p, target);
         let id = target_key(&ChainTarget::Combat(target.clone())).to_string();
         let step = TimedStep {
             activity_id: id,
@@ -1298,6 +1421,69 @@ mod tests {
     }
 
     use mi2_data::{HuntingAnimal, profile::ConsumableSlotConfig as Slot};
+
+    #[test]
+    fn rejected_skill_keeps_bonus_journal_and_mastery_unchanged() {
+        let mut catalog = GameCatalog::default();
+        let sid = "MelvorBase:Woodcutting";
+        catalog.mastery_guild_tasks.insert(
+            "Task".into(),
+            mi2_data::MasteryGuildTask {
+                id: "Task".into(),
+                skill_id: Some(sid.into()),
+                category: "Test".into(),
+                custom_description: None,
+                goal: Some(serde_json::json!({"Data":{"MaxProgress":10}})),
+                condition_goal: None,
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+        let mut l = ledger::Ledger::new(PlayerProfile::default(), Default::default());
+        l.profile.active_astrology_bonus_event =
+            Some(mi2_data::profile::ActiveAstrologyBonusEvent {
+                event_id: "Event".into(),
+                charges_left: 5,
+                is_activated: true,
+            });
+        let mut out = SkillTrialOutcome {
+            skill_id: sid.into(),
+            target_id: "Tree".into(),
+            actions_completed: 1,
+            elapsed_hours: 1.,
+            stop_reason: StopReason::TargetLevelReached,
+            final_overgrowth: Some(BTreeMap::from([(
+                "Bush".into(),
+                BTreeMap::from([("Effect".into(), 3)]),
+            )])),
+            ..Default::default()
+        };
+        out.mastery_increments.insert("Task".into(), 1);
+        out.hunting_journal_xp_gained.insert("Species".into(), 30.);
+        out.ingredients_consumed.insert("Item".into(), 1);
+        assert!(apply_skill(&mut l, &catalog, out.clone(), "Tree", String::new(), false).is_err());
+        assert_eq!(
+            l.profile
+                .active_astrology_bonus_event
+                .as_ref()
+                .unwrap()
+                .charges_left,
+            5
+        );
+        assert!(l.profile.hunting_journal.is_empty());
+        assert!(l.profile.woodcutting_overgrowth.is_empty());
+        assert!(l.profile.mastery_guild_task_progress.is_empty());
+        assert!(l.steps.is_empty());
+        l.profile.owned_pool.set_bank_quantity("Item", 1);
+        apply_skill(&mut l, &catalog, out, "Tree", String::new(), false).unwrap();
+        assert!(l.profile.active_astrology_bonus_event.is_none());
+        assert_eq!(l.profile.hunting_journal["Species"].journal_xp, 30.);
+        assert_eq!(l.profile.woodcutting_overgrowth["Bush"]["Effect"], 3);
+        assert_eq!(
+            l.profile.mastery_guild_task_progress[sid]["Task"].progress,
+            1.
+        );
+    }
 
     #[test]
     fn a_hit_free_pilot_still_needs_the_equipped_food() {
@@ -1687,6 +1873,10 @@ mod tests {
         ctx.skill(&mut p, &b, SEED + 1).unwrap();
         let profile = &p.ledger.profile;
         assert_eq!(profile.hunting_species_statistic(STAT, "rare"), 2.);
+        assert_eq!(
+            profile.hunting_animal_statistic("MelvorBase:HuntingAnimalTrapped", "test:Boar"),
+            2.
+        );
         assert_eq!(
             profile.item_statistic("MelvorBase:BankItemFound", "egg"),
             4.

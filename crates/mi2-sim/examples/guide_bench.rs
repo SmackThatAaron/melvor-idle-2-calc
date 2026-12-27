@@ -7,6 +7,9 @@
 //!   cargo run --release -p mi2-sim --example guide_bench -- all
 //!   cargo run --release -p mi2-sim --example guide_bench -- Mining:99 Smithing:99 Runecrafting:99
 //!   cargo run --release -p mi2-sim --example guide_bench -- --fresh Mining:60 Smithing:60 Runecrafting:60
+//!   cargo run --release -p mi2-sim --example guide_bench -- --fresh --rank=Farming:ApprenticeFarmer
+//!   cargo run --release -p mi2-sim --example guide_bench -- --fresh --exclude=Attack Fletching:10
+//!   cargo run --release -p mi2-sim --example guide_bench -- --fresh --max-upgrades=4 --setup-hours=10 --rank=Cooking:ApprenticeChef
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -23,6 +26,15 @@ fn main() {
     let fresh = args.iter().any(|a| a == "--fresh");
     let no_sell = args.iter().any(|a| a == "--no-sell");
     let no_upgrades = args.iter().any(|a| a == "--no-upgrades");
+    let option = |name: &str| args.iter().find_map(|a| a.strip_prefix(name));
+    let max_upgrades =
+        option("--max-upgrades=").map_or(12, |s| s.parse().expect("Invalid upgrade count"));
+    let setup_hours: f64 =
+        option("--setup-hours=").map_or(120., |s| s.parse().expect("Invalid setup hours"));
+    assert!(
+        setup_hours.is_finite() && setup_hours >= 0.,
+        "Invalid setup hours"
+    );
     let max_all_masteries = args.iter().any(|a| a == "--masteries");
     let save_override = args
         .windows(2)
@@ -246,13 +258,22 @@ fn main() {
         return;
     }
 
+    let fresh_profile = || {
+        let mut p = PlayerProfile::default();
+        p.set_skill_progress(
+            "MelvorBase:Hitpoints",
+            10,
+            mi2_sim::skills::standard_xp_for_level(10),
+        );
+        p
+    };
     let profile = if let Some(ref spath) = save_override {
         eprintln!("Imported read-only save: {spath}");
         mi2_save::import_save_file(std::path::Path::new(spath), &catalog)
             .expect("import explicit save")
             .profile
     } else if fresh {
-        PlayerProfile::default()
+        fresh_profile()
     } else {
         let saves = mi2_save::discover_local_saves();
         if let Some(save) = saves
@@ -266,11 +287,13 @@ fn main() {
                 .profile
         } else {
             eprintln!("No local save found; using fresh character profile");
-            PlayerProfile::default()
+            fresh_profile()
         }
     };
 
     let mut targets = BTreeMap::new();
+    let mut mastery_targets = BTreeMap::new();
+    let mut excluded_skills = BTreeSet::new();
     let mut skip_next = false;
     for arg in &args {
         if skip_next {
@@ -279,6 +302,31 @@ fn main() {
         }
         if arg == "--save" || arg == "--json" {
             skip_next = true;
+            continue;
+        }
+        if let Some(spec) = arg.strip_prefix("--rank=") {
+            let (skill, rank) = spec.split_once(':').expect("--rank=Skill:Rank");
+            let sid = format!("MelvorBase:{skill}");
+            let rid = format!("MelvorBase:{rank}");
+            assert!(
+                catalog
+                    .mastery_guild_ranks
+                    .get(&rid)
+                    .is_some_and(|r| r.skill_id.as_ref() == Some(&sid)),
+                "Unknown rank {spec}"
+            );
+            targets
+                .entry(sid.clone())
+                .or_insert_with(|| profile.skill_level(&sid));
+            mastery_targets.insert(sid, rid);
+            continue;
+        }
+        if let Some(ids) = arg.strip_prefix("--exclude=") {
+            for id in ids.split(',') {
+                let sid = format!("MelvorBase:{id}");
+                assert!(catalog.skills.contains_key(&sid), "Unknown skill {id}");
+                excluded_skills.insert(sid);
+            }
             continue;
         }
         if arg.starts_with("--") || arg == "all" {
@@ -300,15 +348,15 @@ fn main() {
         profile,
         goal: Goal::Guide {
             targets,
-            mastery_targets: BTreeMap::new(),
+            mastery_targets,
             max_all_masteries,
             allow_sell_surplus: !no_sell,
-            use_bank_stock: true,
+            use_bank_stock: !args.iter().any(|a| a == "--no-bank"),
         },
-        max_upgrades: if no_upgrades { 0 } else { 12 },
-        setup_hours: if no_upgrades { 0.0 } else { 120.0 },
-        excluded_skills: BTreeSet::new(),
-        deep: true,
+        max_upgrades: if no_upgrades { 0 } else { max_upgrades },
+        setup_hours: if no_upgrades { 0.0 } else { setup_hours },
+        excluded_skills,
+        deep: !args.iter().any(|a| a == "--fast"),
     };
 
     let token = SimJobToken::new();
@@ -341,7 +389,10 @@ fn main() {
             }
         },
     )
-    .expect("guide_bench failed");
+    .unwrap_or_else(|e| {
+        eprintln!("Guide failed · {e}");
+        std::process::exit(1)
+    });
 
     eprintln!(
         "\nFinished in {:.2}s (evaluated={}, validated={})",

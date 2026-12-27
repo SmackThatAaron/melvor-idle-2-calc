@@ -413,6 +413,18 @@ describe("guideSync", () => {
     const after = syncGuideWithProfile(strategy, targets, profile, null, masteryTargets);
     expect(after.phaseStatus["phase-mastery"]).toBe("done");
     expect(after.allTargetsReached).toBe(true);
+
+    const phase = strategy.macro_phases.at(-1)!;
+    for (const id of ["source:mining:MelvorBase:AttunedEssence", "style:Magic", "weapon:bow", "ranch:add_animal:hen"]) {
+      phase.unlocks_gained.unshift({ ...phase.unlocks_gained[0], id, kind: "Gear" });
+    }
+    const pending = { ...masteryTargets, "MelvorBase:Magic": "MelvorBase:ApprenticeMage" };
+    const partial = syncGuideWithProfile(strategy, targets, profile, null, pending);
+    expect(partial.allTargetsReached).toBe(false);
+    expect(partial.phaseStatus["phase-mastery"]).toBe("done");
+    profile.mastery_guild_ranks["MelvorBase:Mining"] = [];
+    expect(syncGuideWithProfile(strategy, targets, profile, null, pending)
+      .phaseStatus["phase-mastery"]).toBe("active");
   });
 
   it("back-propagates any checkpoint-free phase and marks all phases done when allTargetsReached", () => {
@@ -560,7 +572,7 @@ describe("guideSync", () => {
     expect(sMid.liveNextAction?.collect_targets).toEqual({ "MelvorBase:IronOre": 400 });
   });
 
-  it("preserves Rust what_to_do_next at phase 0 and synthesizes passive-growth cards for 0-step PassiveSupport phases", () => {
+  it("keeps future passive work off the opening card and shows it when its phase starts", () => {
     const base = makeStrategy();
     const strategy: GuideStrategy = {
       ...base,
@@ -624,11 +636,11 @@ describe("guideSync", () => {
     };
 
     const profile = createDefaultProfile("passive-card", "Test");
-    // At phase 0 (completedPhases === 0), preserves Rust's what_to_do_next and fills empty passive_directives.
+    // The summary covers the entire guide. Crops cannot start during the opening phase.
     const s0 = syncGuideWithProfile(strategy, { "MelvorBase:Farming": 15 }, profile, null);
     expect(s0.liveNextAction?.active_label).toBe("Rust Filtered Opening Step");
     expect(s0.liveNextAction?.reason).toBe("Rust curated reason.");
-    expect(s0.liveNextAction?.passive_directives).toHaveLength(1);
+    expect(s0.liveNextAction?.passive_directives).toEqual([]);
 
     // After phase-0 completes, active phase is 0-step PassiveSupport -> constructs passive card (never falls back to phase-0!).
     profile.shop_purchases["MelvorBase:IronPickaxeHead"] = 1;

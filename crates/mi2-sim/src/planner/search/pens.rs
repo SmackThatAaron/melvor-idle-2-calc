@@ -83,7 +83,7 @@ fn available(catalog: &GameCatalog, path: &Path, species: &str, need: Need) -> u
         .chain(p.unlocked_ranching_enclosures.keys())
         .filter_map(|land| {
             if (explicit && !p.is_ranching_land_unlocked(land))
-                || !path.ranching.can_stock(p, land, species)
+                || !path.ledger.ranching.can_stock(p, land, species)
             {
                 return None;
             }
@@ -144,7 +144,7 @@ fn offers(
             let need = animals.get(id).copied().unwrap_or_default();
             if (!animals.is_empty() && !animals.contains_key(id))
                 || need.minimum(p, &order.land, id) > enc.animal_limit
-                || !path.ranching.can_stock(p, &order.land, id)
+                || !path.ledger.ranching.can_stock(p, &order.land, id)
                 || (required && available(catalog, path, id, need) > 0)
             {
                 continue;
@@ -199,6 +199,50 @@ fn offers(
 }
 
 impl Context<'_> {
+    pub(super) fn starter_pen(&self, path: &Path) -> Result<Path> {
+        let catalog = self.catalog();
+        let eligible: Animals = catalog
+            .ranching_animals
+            .values()
+            .filter(|a| {
+                mi2_data::requirements::evaluate_requirements(
+                    &catalog.effective_ranching_animal_requirements(a),
+                    &path.ledger.profile,
+                    catalog,
+                )
+                .is_unlocked()
+            })
+            .map(|a| (a.id.clone(), Need::Produce))
+            .collect();
+        if eligible
+            .keys()
+            .any(|id| available(catalog, path, id, Need::Produce) > 0)
+        {
+            return Ok(path.clone());
+        }
+        if !eligible.is_empty() {
+            if let Some(p) = self.pay_for_pen(path, &eligible)? {
+                return Ok(p);
+            }
+            if let Some(p) = self.open_locked_pen(path, &eligible)? {
+                return Ok(p);
+            }
+        }
+        Err(invalid("No usable or affordable Ranching enclosure"))
+    }
+
+    pub(in crate::planner) fn producer_pen(&self, path: &Path, animal: &str) -> Result<Path> {
+        if capacity(self.catalog(), path, animal) > 0 {
+            return Ok(path.clone());
+        }
+        let missing = [(animal.to_owned(), Need::Produce)].into();
+        if let Some(paid) = self.pay_for_pen(path, &missing)? {
+            return Ok(paid);
+        }
+        self.open_locked_pen(path, &missing)?
+            .ok_or_else(|| invalid("No compatible Ranching enclosure for this supplier"))
+    }
+
     pub(in crate::planner) fn open_guild_pen(
         &self,
         path: &Path,
@@ -269,7 +313,7 @@ impl Context<'_> {
     fn open_locked_pen(&self, path: &Path, missing: &Animals) -> Result<Option<Path>> {
         let profile = &path.ledger.profile;
         let gates = ranch::construction_gates(self.catalog(), profile, |land, id| {
-            if !path.ranching.can_stock(profile, land, id) {
+            if !path.ledger.ranching.can_stock(profile, land, id) {
                 return None;
             }
             if missing.is_empty() {
@@ -311,7 +355,7 @@ impl Context<'_> {
                 order: Box::new(order),
                 required: true,
             };
-            match run_ops(self, path, &[op], SEED) {
+            match run_ops(self, path, &[op], SEED).and_then(Path::checked_rank_setup) {
                 Ok(p) if best.as_ref().is_none_or(|b| path_order(&p, b).is_lt()) => best = Some(p),
                 Err(SimError::Cancelled) => return Err(SimError::Cancelled),
                 _ => (),
@@ -338,7 +382,7 @@ fn dedicated(
     best: &Path,
 ) -> Option<Op> {
     if !matches!(goal, Goal::Mastery{skill_id,..} if skill_id==SKILL)
-        || path.ranching.reserved.contains_key(land)
+        || path.ledger.ranching.reserved.contains_key(land)
     {
         return None;
     }
@@ -361,6 +405,7 @@ fn dedicated(
     let species = times.iter().max_by(|a, b| a.1.total_cmp(b.1))?.0;
     let mut check = path.clone();
     check
+        .ledger
         .ranching
         .reserved
         .insert(land.into(), (*species).clone());
@@ -389,6 +434,7 @@ fn owned_reservation_ops(
             } = op
             {
                 staged
+                    .ledger
                     .ranching
                     .reserved
                     .insert(land.clone(), species.clone());
@@ -573,8 +619,9 @@ mod tests {
             ..Default::default()
         };
         let initial = Path {
+            rank_budget: Default::default(),
+            rank_setup_window: None,
             ledger: Ledger::new(profile.clone(), AfkSchedule::default()),
-            ranching: Default::default(),
             ops: Vec::new(),
             phases: Vec::new(),
             conditions: BTreeSet::new(),
@@ -593,6 +640,7 @@ mod tests {
         let mut best = initial.clone();
         for (aid, hours) in [("animal:S1", 10.0), ("animal:S2", 2.0)] {
             best.ledger.steps.push(PlanStep {
+                passive_slots: 0,
                 step: TimedStep {
                     activity_id: aid.into(),
                     skill_id: SKILL.into(),
@@ -622,6 +670,7 @@ mod tests {
         let mut after = initial.clone();
         if let Op::ReservePen { land, species } = &ops[0] {
             after
+                .ledger
                 .ranching
                 .reserved
                 .insert(land.clone(), species.clone());

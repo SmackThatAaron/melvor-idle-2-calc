@@ -67,9 +67,8 @@ pub(super) fn combat_gate(
         CombatTarget::Enemy(id) | CombatTarget::EnemyInArea { enemy_id: id, .. } => {
             requirements.extend(catalog.effective_enemy_requirements(catalog.enemies.get(id)?));
         }
-        CombatTarget::SlayerMaster(id) => {
-            requirements.extend(catalog.slayer_masters.get(id)?.unlock_requirements.clone())
-        }
+        CombatTarget::SlayerMaster(id) => requirements
+            .extend(catalog.effective_slayer_master_requirements(catalog.slayer_masters.get(id)?)),
         CombatTarget::Dungeon(_) => (),
     }
     if let Some(area) = target_area(catalog, target) {
@@ -160,6 +159,56 @@ impl Context<'_> {
         tasks: &[crate::mastery::MasteryRushTaskRow],
     ) -> Result<Option<Path>> {
         let catalog = self.catalog();
+        if crate::mastery::locked_skill(catalog, &path.ledger.profile, skill).is_some() {
+            return self.open_skill(path, skill).map(Some);
+        }
+        if matches!(skill, "MelvorBase:Magic" | "MelvorBase:Ranged")
+            && let Ok(opened) = self.open_training(path, skill)
+            && opened.ops.len() > path.ops.len()
+        {
+            return Ok(Some(opened));
+        }
+        // A safe activity may be invisible without auto-eat. Bootstrap one
+        // actual meal, then the batch planner funds the full measured order.
+        let combat = catalog.skills.get(skill).is_some_and(|s| s.is_combat);
+        if combat || matches!(skill, "MelvorBase:Agility" | "MelvorBase:Thieving") {
+            let destination = if combat { "MelvorBase:Combat" } else { skill };
+            let profile = &path.ledger.profile;
+            if let Some(food) = guide::matrix::pick_best_probe_food(
+                catalog,
+                profile,
+                &self.plans.probes.excluded_skills,
+            ) && !profile
+                .loadout_for_skill(destination)
+                .food
+                .is_some_and(|s| s.enabled && s.item_id == food)
+            {
+                let op = Op::Rations {
+                    skill: destination.into(),
+                    food,
+                };
+                match run_ops(self, path, &[op], SEED) {
+                    Ok(opened) => return Ok(Some(opened)),
+                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                    Err(_) => {}
+                }
+            }
+        }
+        if skill == "MelvorBase:Slayer"
+            && let Some(level) =
+                guide::validate::combat_training::slayer_hp_gate(catalog, &path.ledger.profile)
+        {
+            return run_ops(
+                self,
+                path,
+                &[Op::CombatLevel {
+                    skill: "MelvorBase:Hitpoints",
+                    level,
+                }],
+                SEED,
+            )
+            .map(Some);
+        }
         let filters = tasks
             .iter()
             .filter(|r| {
@@ -177,6 +226,42 @@ impl Context<'_> {
             .collect::<Vec<_>>();
         if filters.is_empty() {
             return Ok(None);
+        }
+        if skill == "MelvorBase:Farming" {
+            // A plot is its own purchase, not a ShopPurchase. Open only
+            // categories needed for remaining tasks with a live recipe.
+            let mut categories = BTreeSet::new();
+            for recipe in catalog.farming_recipes.values() {
+                if filters.iter().any(|data| {
+                    if let Some(id) = data["Recipe"].as_str() {
+                        return id == recipe.id;
+                    }
+                    if let Some(id) = data["Item"].as_str() {
+                        return id == recipe.product.item_id;
+                    }
+                    false
+                }) {
+                    categories.insert(&recipe.category);
+                }
+            }
+            let mut best = None;
+            for category in categories {
+                match self.farming_plot(path, Some(category)) {
+                    Ok(opened)
+                        if opened.ops.len() > path.ops.len()
+                            && best
+                                .as_ref()
+                                .is_none_or(|b: &Path| opened.cost() < b.cost()) =>
+                    {
+                        best = Some(opened)
+                    }
+                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                    _ => {}
+                }
+            }
+            if best.is_some() {
+                return Ok(best);
+            }
         }
         let mut best = if skill == "MelvorBase:Herblore" {
             herblore::unlock(self, path, tasks)?

@@ -269,6 +269,9 @@ export interface SlayerMasterConfig {
   skipped_enemies: string[];
   extended_enemies: string[];
   auto_slayer: boolean;
+  resume_current_task?: boolean;
+  /** A newly rolled simulation assignment still needs its skip or extension decision. */
+  pending_assignment?: boolean;
   current_task_enemy?: string | null;
   current_task_length: number;
   current_task_progress: number;
@@ -422,6 +425,7 @@ export interface PlayerProfile {
   simple_statistics?: Record<string, number>;
   hunting_unique_rare_species_found?: number;
   hunting_unique_collectables_found?: number;
+  woodcutting_overgrowth?: Record<string, Record<string, number>>;
   hunting_journal: Record<string, HuntingAnimalProgress>;
   hunting_selected_animal?: string | null;
   hunting_animal_configs?: Record<string, HuntingAnimalConfig>;
@@ -432,6 +436,7 @@ export interface PlayerProfile {
   astrology_constellations: Record<string, AstrologyConstellationState>;
   active_astrology_bonus_event?: ActiveAstrologyBonusEvent | null;
   active_rare_bonus_events?: Record<string, ActiveRareBonusEvent>;
+  rare_bonus_timer_ticks?: Record<string, number>;
   unlocked_farming_plots: string[];
   unlocked_ranching_lands: string[];
   unlocked_ranching_enclosures: Record<string, string>;
@@ -1630,7 +1635,17 @@ export interface QuestProgressionReport {
   quests: QuestPlanSummary[];
 }
 
+export interface MasteryPetTask {
+  pet_id: string;
+  pet_name: string;
+  points: number;
+  required_for_target: boolean;
+  projected_xp: number;
+  estimated_chance: number | null;
+}
+
 export interface MasteryRushReport {
+  pending_pets?: MasteryPetTask[];
   skill_id: string;
   skill_name: string;
   total_points: number;

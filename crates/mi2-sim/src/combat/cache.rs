@@ -1580,6 +1580,7 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
     } else {
         0u8.hash(&mut h);
     }
+    profile.rare_bonus_timer_ticks.hash(&mut h);
     profile.active_rare_bonus_events.len().hash(&mut h);
     for (sk, ev) in &profile.active_rare_bonus_events {
         sk.hash(&mut h);

@@ -17,6 +17,7 @@ pub(super) struct Inputs {
     pub clean: f64,
     pub baited: f64,
     pub species: BTreeMap<String, f64>,
+    pub(super) qualified: Option<(crate::skills::hunting::Catches, f64)>,
 }
 
 impl Inputs {
@@ -98,6 +99,8 @@ impl Inputs {
             clean: res.hunting_traps_without_fail as f64 / hours,
             baited: res.hunting_traps_with_bait as f64 / hours,
             species: rates(&res.hunting_traps_by_species),
+            qualified: (res.skill_id == "MelvorBase:Hunting")
+                .then(|| (res.hunting_catches.clone(), hours)),
             ranch_start: None,
         }
     }
@@ -115,9 +118,13 @@ impl Inputs {
     }
 
     pub fn catches(&self, goal: &serde_json::Value, all: f64) -> f64 {
-        // A species or first-attempt constraint never waives required bait.
-        if goal_bool(goal, "UsingBait") && self.baited <= 0. {
-            return 0.;
+        let species = goal_str(goal, "Species");
+        let clean = goal_bool(goal, "WithoutFail");
+        let bait = goal_bool(goal, "UsingBait");
+        if (species.is_some() && (clean || bait)) || (clean && bait) {
+            return self.qualified.as_ref().map_or(0., |(c, hours)| {
+                c.qualifying(species, clean, bait) as f64 / hours
+            });
         }
         if let Some(id) = goal_str(goal, "Species") {
             self.species.get(id).copied().unwrap_or_default()
@@ -198,6 +205,16 @@ pub(crate) struct Bill {
     pub actions: f64,
     pub active_hours: f64,
     pub hours: f64,
+    // Changes from producing supplies are separate from the root action.
+    // Linked tasks carry cumulative bills, so credit only their differences.
+    pub(super) supplier_xp: BTreeMap<String, f64>,
+    pub(super) supplier_journals: BTreeMap<String, f64>,
+    pub(super) supplier_levels: BTreeMap<String, u32>,
+    pub(super) supplier_journal_levels: BTreeMap<String, u32>,
+    pub(super) passive_tail: f64,
+    // A new plot saves no time while another ingredient is still running.
+    pub(crate) overlapped_hours: BTreeMap<String, f64>,
+    pub(super) independent_inputs: Option<BTreeSet<String>>,
     pub stock: Stock,
     pub returned: Stock,
     pub purchases: Stock,
@@ -402,8 +419,41 @@ fn collect_prep_steps(
     out
 }
 
+pub(crate) struct SupplierLevels<'a> {
+    pub(super) skills: BTreeMap<&'a str, u32>,
+    journals: BTreeMap<String, u32>,
+}
+
+impl SupplierLevels<'_> {
+    pub(crate) fn diverged(&self, profile: &PlayerProfile) -> bool {
+        self.skills
+            .iter()
+            .any(|(id, &lv)| profile.skill_level(id) != lv)
+            || self.journals.iter().any(|(id, &lv)| {
+                profile
+                    .hunting_journal
+                    .get(id)
+                    .map_or(1, |entry| entry.journal_level.max(1))
+                    != lv
+            })
+            || profile
+                .hunting_journal
+                .iter()
+                .any(|(id, entry)| entry.journal_level > 1 && !self.journals.contains_key(id))
+    }
+}
+
 impl Bill {
     pub fn subtract_breakdown(&mut self, previous: &Self) {
+        for (id, hours) in &mut self.overlapped_hours {
+            *hours = (*hours
+                - previous
+                    .overlapped_hours
+                    .get(id)
+                    .copied()
+                    .unwrap_or_default())
+            .max(0.);
+        }
         for prev in &previous.bank_inputs {
             if let Some(cur) = self
                 .bank_inputs
@@ -515,6 +565,96 @@ impl Bill {
         }
     }
 
+    pub(super) fn remember_supplier_levels(&mut self, profile: &PlayerProfile, target: &str) {
+        self.supplier_journal_levels = self
+            .supplier_journals
+            .keys()
+            .map(|id| {
+                (
+                    id.clone(),
+                    profile
+                        .hunting_journal
+                        .get(id)
+                        .map_or(1, |entry| entry.journal_level.max(1)),
+                )
+            })
+            .collect();
+        self.supplier_levels = self
+            .supplier_xp
+            .iter()
+            .filter(|(s, xp)| s.as_str() != target && **xp > 0.)
+            .map(|(s, _)| (s.clone(), profile.skill_level(s)))
+            .collect();
+    }
+
+    /// Start with the opening levels to detect unexpected restocks too.
+    /// A later row replaces only the skills it actually projected.
+    pub(crate) fn expected_supplier_levels<'a>(
+        catalog: &'a GameCatalog,
+        before: &PlayerProfile,
+        target: &str,
+        bills: impl IntoIterator<Item = &'a Self>,
+    ) -> SupplierLevels<'a> {
+        let mut journals: BTreeMap<_, _> = before
+            .hunting_journal
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.journal_level.max(1)))
+            .collect();
+        let mut skills = catalog
+            .skills
+            .keys()
+            .filter(|s| s.as_str() != target)
+            .map(|s| (s.as_str(), before.skill_level(s)))
+            .collect::<BTreeMap<_, _>>();
+        for bill in bills {
+            journals.extend(bill.supplier_journal_levels.clone());
+            skills.extend(
+                bill.supplier_levels
+                    .iter()
+                    .map(|(s, level)| (s.as_str(), *level)),
+            );
+        }
+        SupplierLevels { skills, journals }
+    }
+
+    pub(super) fn project_suppliers(
+        &self,
+        profile: &mut PlayerProfile,
+        previous: &Self,
+        target: &str,
+    ) -> bool {
+        let mut unlocked = false;
+        for (animal, &gain) in &self.supplier_journals {
+            let delta = gain
+                - previous
+                    .supplier_journals
+                    .get(animal)
+                    .copied()
+                    .unwrap_or_default();
+            unlocked |= crate::skills::hunting::credit_journal(profile, animal, delta);
+        }
+        for (skill, &gain) in &self.supplier_xp {
+            if skill == target {
+                continue;
+            }
+            let delta = gain - previous.supplier_xp.get(skill).copied().unwrap_or_default();
+            if !delta.is_finite() || delta <= 0. {
+                continue;
+            }
+            let level = profile.skill_level(skill);
+            let xp = profile
+                .skills
+                .get(skill)
+                .map_or(0., |s| s.xp)
+                .max(standard_xp_for_level(level))
+                + delta;
+            let next = standard_level_from_xp(xp, MAX_LIVE_SKILL_LEVEL).max(level);
+            unlocked |= next != level;
+            profile.set_skill_progress(skill, next, xp);
+        }
+        unlocked
+    }
+
     pub fn commit(&self, catalog: &GameCatalog, profile: &mut PlayerProfile, previous: &Self) {
         for (id, count) in &self.purchases {
             let delta = count.saturating_sub(previous.purchases.get(id).copied().unwrap_or(0));
@@ -522,23 +662,12 @@ impl Bill {
             *purchased = purchased.saturating_add(u32::try_from(delta).unwrap_or(u32::MAX));
         }
         if let Some((animal, xp)) = &self.journal {
-            use crate::skills::{
-                HUNTING_JOURNAL_LEVEL_CAP, hunting_journal_level_from_xp,
-                hunting_journal_xp_for_level,
-            };
             let prev = previous
                 .journal
                 .as_ref()
                 .filter(|(id, _)| id == animal)
                 .map_or(0.0, |(_, v)| *v);
-            let j = profile.hunting_journal.entry(animal.clone()).or_default();
-            j.journal_xp = j
-                .journal_xp
-                .max(hunting_journal_xp_for_level(j.journal_level))
-                + (xp - prev).max(0.0);
-            j.journal_level =
-                hunting_journal_level_from_xp(j.journal_xp, HUNTING_JOURNAL_LEVEL_CAP)
-                    .max(j.journal_level);
+            crate::skills::hunting::credit_journal(profile, animal, xp - prev);
         }
         let mut touched = self
             .stock
@@ -757,8 +886,17 @@ fn hash_hunting_trial_key(key: &HuntingTrialKey) -> u64 {
     h.finish()
 }
 
+/// Preparing a supply fight can replace finite ammo or select a new
+/// weapon, food and preferred source. Its nested ingredient prices are
+/// valid only for this prepared profile, even in the same scoring pass.
+struct PreparedSupply {
+    profile: PlayerProfile,
+    pricing: Arc<crate::chain::SharedOrderPrices>,
+}
+
 #[derive(Default)]
 pub(super) struct Orders {
+    prepared: RwLock<FxHashMap<String, Option<Arc<PreparedSupply>>>>,
     orders: RwLock<FxHashMap<Order, Price>>,
     samples: RwLock<FxHashMap<Pilot, Option<Bill>>>,
     routes: RwLock<FxHashMap<String, SharedRoute>>,
@@ -1028,8 +1166,17 @@ impl<'a> Estimator<'a> {
         // A finite boost may end between two actions, even in a leaf order.
         // Leave its real balance intact so the activity can split there.
         let root = &plan.nodes[plan.root_idx];
+        let finite_overgrowth = matches!(&root.source_kind,
+            SourceKind::Gathering {skill_id,recipe_id}
+            if skill_id == "MelvorBase:Woodcutting" && self.profile.woodcutting_overgrowth.contains_key(recipe_id));
+        let hunting = plan
+            .nodes
+            .iter()
+            .any(|n| n.skill_id.as_deref() == Some("MelvorBase:Hunting"));
         let real_units = nested
+            || hunting
             || passive
+            || finite_overgrowth
             || (probe < qty
                 && ((!root.loadout.prayers.is_empty()
                     && root.loadout.prayer_depletion_mode == DepletionMode::Deplete)
@@ -1042,11 +1189,17 @@ impl<'a> Estimator<'a> {
                     )
                     .is_empty()));
         let pilot = if real_units { qty } else { probe };
-        plan.order_probe = (real_units && probe < qty).then_some(crate::chain::OrderProbe {
-            units: probe,
-            requested: qty,
-            check_survival: false,
-        });
+        let drop_order = plan
+            .nodes
+            .iter()
+            .any(|n| matches!(n.source_kind, SourceKind::CombatDrop { .. }));
+        plan.order_probe = (real_units && probe < qty || drop_order || hunting).then_some(
+            crate::chain::OrderProbe {
+                units: probe,
+                requested: pilot,
+                check_survival: false,
+            },
+        );
         plan.cancel_token = Some(self.token.clone());
         let pack = match &plan.nodes[plan.root_idx].source_kind {
             SourceKind::ShopPurchase { purchase_id } => {
@@ -1158,9 +1311,28 @@ impl<'a> Estimator<'a> {
                     } else {
                         sample.denominator_hours
                     },
+                    supplier_xp: sample.xp_by_skill.clone(),
+                    passive_tail: if matches!(&plan.nodes[plan.root_idx].source_kind,
+                        SourceKind::Passive { skill_id, .. } if matches!(skill_id.as_str(), "MelvorBase:Farming" | "MelvorBase:Ranching"))
+                    {
+                        sample.node_samples[plan.root_idx].passive_wall_hours
+                    } else {
+                        0.
+                    },
+                    independent_inputs: (!passive
+                        && plan
+                            .nodes
+                            .iter()
+                            .all(|node| !crate::chain::can_take_damage(&node.source_kind)))
+                    .then(|| plan.nodes.iter().map(|n| n.item_id.clone()).collect()),
                     ..Default::default()
                 };
                 for (node, result) in plan.nodes.iter().zip(&sample.node_samples) {
+                    if let Some(progress) = &result.replay_skill_progress {
+                        for (animal, xp) in &progress.hunting_journal_xp {
+                            *bill.supplier_journals.entry(animal.clone()).or_default() += xp;
+                        }
+                    }
                     if let SourceKind::ShopPurchase { purchase_id } = &node.source_kind
                         && result.actions_completed > 0.
                     {
@@ -1236,6 +1408,13 @@ impl<'a> Estimator<'a> {
         };
         let scale_factor = total as f64 / sampled as f64;
         bill.hours *= scale_factor;
+        for xp in bill
+            .supplier_xp
+            .values_mut()
+            .chain(bill.supplier_journals.values_mut())
+        {
+            *xp *= scale_factor;
+        }
         for step in &mut bill.prep_steps {
             step.qty_needed = (step.qty_needed as f64 * scale_factor).round().max(0.0) as u64;
             step.qty_from_bank = (step.qty_from_bank as f64 * scale_factor).round().max(0.0) as u64;
@@ -1262,6 +1441,33 @@ impl<'a> Estimator<'a> {
         Ok(bill)
     }
 
+    fn prepared_supply(&self, profile: &PlayerProfile, id: &str) -> Option<Arc<PreparedSupply>> {
+        if let Ok(kits) = self.orders.prepared.read()
+            && let Some(hit) = kits.get(id)
+        {
+            return hit.clone();
+        }
+        let mut prepared = profile.clone();
+        crate::planner::guide::matrix::prepare_supply_kit(
+            self.catalog,
+            &mut prepared,
+            self.probes
+                .map(|p| &p.excluded_skills)
+                .unwrap_or(&Default::default()),
+            id,
+        );
+        let kit = (prepared != *profile).then(|| {
+            Arc::new(PreparedSupply {
+                profile: prepared,
+                pricing: Arc::default(),
+            })
+        });
+        match self.orders.prepared.write() {
+            Ok(mut kits) => kits.entry(id.to_owned()).or_insert(kit).clone(),
+            Err(_) => kit,
+        }
+    }
+
     fn supply(&mut self, id: &str, qty: u64, reserved: &Stock) -> Option<Bill> {
         if self.token.is_cancelled() {
             return None;
@@ -1285,7 +1491,16 @@ impl<'a> Estimator<'a> {
             });
             (**tmpl).clone()
         });
-        let out = self.supply_with_req(&mut req, id, qty, reserved);
+        let out = if crate::planner::guide::matrix::needs_supply_kit(self.catalog, &req.profile, id)
+            && let Some(kit) = self.prepared_supply(&req.profile, id)
+        {
+            let mut supply = req.clone();
+            supply.profile.clone_from(&kit.profile);
+            let mut prices = crate::chain::OrderPrices::with_shared(Arc::clone(&kit.pricing));
+            self.supply_with_req(&mut supply, id, qty, reserved, Some(&mut prices))
+        } else {
+            self.supply_with_req(&mut req, id, qty, reserved, None)
+        };
         self.req = Some(req);
         out
     }
@@ -1296,7 +1511,9 @@ impl<'a> Estimator<'a> {
         id: &str,
         qty: u64,
         reserved: &Stock,
+        prepared_prices: Option<&mut crate::chain::OrderPrices>,
     ) -> Option<Bill> {
+        let prices = prepared_prices.unwrap_or(&mut self.pilots.pricing);
         let is_gp = is_gp_currency(id);
         let resolved_id = crate::chain::resolve_catalog_currency_id(self.catalog, id);
         let id = resolved_id.unwrap_or(if is_gp { "MelvorBase:GoldPieces" } else { id });
@@ -1330,20 +1547,10 @@ impl<'a> Estimator<'a> {
                 }
                 Some(Route::Competing) => {
                     self.pilots.routes.insert(id.to_owned(), Route::Competing);
-                    Box::new(route(
-                        self.catalog,
-                        req,
-                        self.probes,
-                        Some(&mut self.pilots.pricing),
-                    )?)
+                    Box::new(route(self.catalog, req, self.probes, Some(prices))?)
                 }
                 None => {
-                    let first = route(
-                        self.catalog,
-                        req,
-                        self.probes,
-                        Some(&mut self.pilots.pricing),
-                    )?;
+                    let first = route(self.catalog, req, self.probes, Some(prices))?;
                     // A single root recipe can still have a quantity-sensitive
                     // subtree (e.g. a banked child whose Hunting setup or
                     // competing source is only priced once stock runs out).
@@ -1441,7 +1648,19 @@ impl<'a> Estimator<'a> {
         None
     }
     pub fn quote(&mut self, inputs: &Inputs, hours: f64) -> Option<Bill> {
-        let mut bill = Bill::default();
+        self.quote_order(inputs, hours, Bill::default())
+    }
+
+    // An unlock separates two paid orders. Carry unspent inputs, pack
+    // change, purchases and reservations, but never overlap a later order
+    // with the growing time of a crop needed for the earlier one.
+    pub(super) fn quote_order(
+        &mut self,
+        inputs: &Inputs,
+        hours: f64,
+        mut bill: Bill,
+    ) -> Option<Bill> {
+        let mut deliveries = std::mem::take(&mut bill.returned);
         let mut missing = Vec::new();
         for (id, rate) in &inputs.per_hour {
             let (qty, returned) = inputs.quantities(id, *rate, hours);
@@ -1452,7 +1671,15 @@ impl<'a> Estimator<'a> {
             if qty == 0 {
                 continue;
             }
-            bill.needs.insert(id.clone(), qty);
+            let carried = deliveries.entry(balance.to_owned()).or_default();
+            let reused = qty.min(*carried);
+            *carried -= reused;
+            let qty = qty - reused;
+            if qty == 0 {
+                continue;
+            }
+            let total = bill.needs.entry(id.clone()).or_default();
+            *total = total.checked_add(qty)?;
             let held = bill.stock.get(balance).copied().unwrap_or(0);
             let have = self.available(id).saturating_sub(held).min(qty);
             if have > 0 {
@@ -1476,7 +1703,8 @@ impl<'a> Estimator<'a> {
         }
         // Keep unused deliveries separate from preservation reserves. The
         // latter are needed at action start and cannot pay for prep.
-        let mut deliveries = Stock::new();
+        let mut planting = None;
+        let mut independent = Vec::new();
         for (id, mut qty) in missing {
             if let Some(delivered) = deliveries.get_mut(id) {
                 let used = qty.min(*delivered);
@@ -1517,10 +1745,33 @@ impl<'a> Estimator<'a> {
                 let left = deliveries.entry(k).or_default();
                 *left = left.saturating_add(n);
             }
-            // Separate supplies must be ready before execution. Independent
-            // passive prerequisites within one chain already overlap there.
+            for (animal, xp) in extra.supplier_journals {
+                *bill.supplier_journals.entry(animal).or_default() += xp;
+            }
+            for (skill, xp) in extra.supplier_xp {
+                *bill.supplier_xp.entry(skill).or_default() += xp;
+            }
+            if self.profile.afk_schedule.is_continuous() {
+                if extra.passive_tail > 0. && planting.is_none() {
+                    planting = Some((id, extra.passive_tail.min(extra.hours)));
+                } else if let Some(deps) = extra.independent_inputs {
+                    independent.push((deps, extra.hours));
+                }
+            }
             bill.hours += extra.hours;
             merge_prep_steps(&mut bill.prep_steps, extra.prep_steps);
+        }
+        // Reserve all time to acquire seeds before planting. Only the
+        // root's growth can overlap independent active siblings.
+        if let Some((crop, tail)) = planting {
+            let hours = independent
+                .iter()
+                .filter(|(deps, _)| !deps.contains(crop))
+                .map(|(_, h)| h)
+                .sum::<f64>();
+            let overlap = tail.min(hours);
+            bill.hours -= overlap;
+            *bill.overlapped_hours.entry(crop.clone()).or_default() += overlap;
         }
         for (id, n) in deliveries {
             if n > 0 {
@@ -2201,6 +2452,206 @@ pub(super) mod batch_tests {
             paid.commit(&catalog, &mut profile, &Bill::default());
             assert_eq!(profile.owned_pool.currency(wallet), 0);
         }
+    }
+
+    #[test]
+    fn prayer_supplier_prices_cannot_change_the_original_quiver_or_other_quotes() {
+        use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+        let Some(c) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let mut p = PlayerProfile::default();
+        p.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+        let combat = "MelvorBase:Combat";
+        let bow = "MelvorBase:NormalBow";
+        let ammo = "MelvorBase:StoneArrows";
+        let sword = "MelvorBase:StoneSword";
+        for (item, n) in [(bow, 1), (ammo, 10), (sword, 1)] {
+            p.owned_pool.set_bank_quantity(item, n);
+        }
+        p.set_skill_progress(
+            "MelvorBase:Woodcutting".to_owned(),
+            2,
+            crate::skills::standard_xp_for_level(2),
+        );
+        p.set_skill_progress(
+            "MelvorBase:Ranged".to_owned(),
+            30,
+            crate::skills::standard_xp_for_level(30),
+        );
+        let kit = p.skill_loadouts.entry(combat.into()).or_default();
+        kit.equipment.insert("MelvorBase:Weapon".into(), bow.into());
+        kit.equipment.insert("MelvorBase:Ammo".into(), ammo.into());
+        kit.ammo = Some(ConsumableSlotConfig::new(ammo, DepletionMode::Deplete));
+        let token = SimJobToken::new();
+        let mut est = Estimator::new(c, &p, true, None, &token);
+        let points = "MelvorBase:PrayerPoints";
+        let prepared = est
+            .prepared_supply(&p, points)
+            .expect("finite bow replaced");
+        assert_eq!(
+            prepared.profile.loadout_for_skill(combat).equipment["MelvorBase:Weapon"],
+            sword
+        );
+        assert!(!Arc::ptr_eq(&prepared.pricing, &est.orders.shared_pricing));
+        assert!(Arc::ptr_eq(
+            &prepared,
+            &est.prepared_supply(&p, points).unwrap()
+        ));
+        assert_eq!(
+            p.loadout_for_skill(combat).equipment["MelvorBase:Weapon"],
+            bow
+        );
+        let isolated = Estimator::new(c, &p, true, None, &token)
+            .supply("MelvorBase:Stone", 5, &Stock::new())
+            .unwrap();
+        let _ = est.supply(points, 5, &Stock::new());
+        let after = est.supply("MelvorBase:Stone", 5, &Stock::new()).unwrap();
+        assert_eq!(isolated.hours, after.hours);
+    }
+
+    #[test]
+    fn a_journal_only_change_reprices_later_tasks_even_after_a_banked_row() {
+        let Some(c) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let animal = "MelvorBase:WildChicken";
+        let hunt = "MelvorBase:Hunting";
+        let target = "MelvorBase:Beastcrafting";
+        let mut p = PlayerProfile::default();
+        p.set_skill_progress(
+            hunt.to_owned(),
+            50,
+            crate::skills::standard_xp_for_level(50),
+        );
+        crate::skills::hunting::credit_journal(
+            &mut p,
+            animal,
+            crate::skills::hunting_journal_xp_for_level(19),
+        );
+        let mut next = p.clone();
+        let mut bill = Bill::default();
+        bill.supplier_journals.insert(
+            animal.into(),
+            crate::skills::hunting_journal_xp_for_level(20)
+                - crate::skills::hunting_journal_xp_for_level(19),
+        );
+        assert!(bill.project_suppliers(&mut next, &Bill::default(), target));
+        bill.remember_supplier_levels(&next, target);
+        let banked = Bill::default();
+        let expected = Bill::expected_supplier_levels(c, &p, target, [&bill, &banked]);
+        assert_eq!(next.skill_level(hunt), p.skill_level(hunt));
+        assert_eq!(next.hunting_journal[animal].journal_level, 20);
+        assert!(!expected.diverged(&next));
+        assert!(expected.diverged(&p));
+        assert!(Bill::expected_supplier_levels(c, &p, target, [&banked]).diverged(&next));
+    }
+
+    fn feather_profile(c: &GameCatalog) -> PlayerProfile {
+        let mut p = PlayerProfile::default();
+        for skill in ["Hunting", "Crafting", "Woodcutting"] {
+            p.set_skill_progress(
+                format!("MelvorBase:{skill}"),
+                15,
+                crate::skills::standard_xp_for_level(15),
+            );
+        }
+        let snare = "MelvorBase:BasicSnare";
+        let animal = "MelvorBase:WildChicken";
+        let item = "MelvorBase:Feathers";
+        p.set_item_statistic("MelvorBase:CraftingItemGained", snare, 5.);
+        p.owned_pool.set_bank_quantity(snare, 100_000);
+        let src = c
+            .acquisition_index
+            .planning_sources_for_item(item, &p)
+            .into_iter()
+            .find(|s| {
+                matches!(&s.kind, mi2_data::acquisition::SourceKind::Gathering {
+                recipe_id, .. } if recipe_id == animal)
+            })
+            .unwrap();
+        p.preferred_sources.insert(item.into(), src.source_id);
+        p
+    }
+
+    #[test]
+    fn a_long_hunting_quote_depletes_finite_bait_only_once() {
+        use crate::chain::{OrderProbe, resolve_dag_plan, simulate_chain_trial};
+        let Some(c) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let animal = "MelvorBase:WildChicken";
+        let bait = c.hunting_animals[animal].preferred_bait.clone().unwrap();
+        let mut req = ChainRequest::new(
+            feather_profile(c),
+            ChainTarget::Item {
+                item_id: "MelvorBase:Feathers".into(),
+            },
+        );
+        req.mode = CalcMode::TargetQuantity(150_000);
+        req.progression_mode = Some(ProgressionMode::FrozenSnapshot);
+        req.use_bank_for_submaterials = true;
+        req.profile.owned_pool.set_bank_quantity(&bait, 10);
+        let mut plan = resolve_dag_plan(c, &req, None).unwrap();
+        let root = plan.root_idx;
+        let node = &mut plan.nodes[root];
+        assert!(
+            matches!(&node.source_kind, mi2_data::acquisition::SourceKind::Gathering { recipe_id, .. } if recipe_id == animal)
+        );
+        node.self_sustain_items.remove(&bait);
+        let mut slot = ConsumableSlotConfig::new(&bait, DepletionMode::Deplete);
+        slot.quantity_override = Some(10);
+        node.loadout.bait = Some(slot);
+        plan.order_probe = Some(OrderProbe {
+            units: 32,
+            requested: 150_000,
+            check_survival: false,
+        });
+        let sample = simulate_chain_trial(c, &req, &plan, None, req.seed, false);
+        assert!(!sample.incomplete);
+        assert!(sample.output_quantity >= 150_000.);
+        assert_eq!(sample.node_samples[root].consumables_consumed[&bait], 10.);
+    }
+
+    #[test]
+    fn long_feather_orders_pay_journal_training_before_projecting_the_cap() {
+        let Some(c) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let animal = "MelvorBase:WildChicken";
+        let item = "MelvorBase:Feathers";
+        let p = feather_profile(c);
+        let token = SimJobToken::new();
+        let quote = |p: &PlayerProfile, qty: f64| {
+            let mut inputs = Inputs::default();
+            inputs.per_hour.insert(item.into(), qty);
+            Estimator::new(c, p, true, None, &token)
+                .quote(&inputs, 1.)
+                .unwrap()
+        };
+        let short = quote(&p, 150.);
+        let long = quote(&p, 150_000.);
+        let mut future = p.clone();
+        let skill = "MelvorBase:Beastcrafting";
+        short.project_suppliers(&mut future, &Bill::default(), skill);
+        assert!(future.hunting_journal[animal].journal_level < 20);
+        long.project_suppliers(&mut future, &short, skill);
+        let level = future.hunting_journal[animal].journal_level;
+        assert_eq!(level, crate::skills::HUNTING_JOURNAL_LEVEL_CAP);
+        assert!(
+            (future.hunting_journal[animal].journal_xp - long.supplier_journals[animal]).abs()
+                < 1e-6
+        );
+        assert!(!p.hunting_journal.contains_key(animal));
+        assert!(
+            long.hours > short.hours && long.hours < 1000. * short.hours,
+            "short={} long={}",
+            short.hours,
+            long.hours
+        );
+        let prior = future.clone();
+        assert!(!long.project_suppliers(&mut future, &long, skill));
+        assert_eq!(future, prior);
     }
 
     #[test]

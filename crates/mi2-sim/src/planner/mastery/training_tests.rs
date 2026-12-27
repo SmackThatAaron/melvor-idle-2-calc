@@ -437,6 +437,8 @@ fn installed_journal_goal_replays_from_zero_without_a_catch_task() {
         .unwrap();
     assert_eq!(goal["Data"]["Level"], 5);
     let mut p = PlayerProfile::default();
+    p.set_skill_level("MelvorBase:Crafting", 3);
+    p.set_item_statistic("MelvorBase:CraftingItemGained", "MelvorBase:BasicSnare", 5.);
     for id in catalog.items.keys() {
         p.owned_pool.set_bank_quantity(id, 10000);
     }
@@ -476,6 +478,8 @@ fn installed_tame_elk_requires_an_actual_rare_catch() {
         .unwrap();
     let species = goal["Data"]["Species"].as_str().unwrap().to_owned();
     let mut p = PlayerProfile::default();
+    p.set_skill_level("MelvorBase:Crafting", 3);
+    p.set_item_statistic("MelvorBase:CraftingItemGained", "MelvorBase:BasicSnare", 5.);
     for id in catalog.skills.keys() {
         p.set_skill_level(id, mi2_data::requirements::MAX_LIVE_SKILL_LEVEL);
     }
@@ -571,6 +575,8 @@ fn installed_unique_discovery_goals_replay() {
     let data = std::fs::read_to_string(std::env::var("MI2_BASE_JSON").unwrap()).unwrap();
     let catalog = mi2_data::load_catalog_from_str(&data, "", Default::default()).unwrap();
     let mut p = PlayerProfile::default();
+    p.set_skill_level("MelvorBase:Crafting", 3);
+    p.set_item_statistic("MelvorBase:CraftingItemGained", "MelvorBase:BasicSnare", 5.);
     for id in catalog.skills.keys() {
         p.set_skill_level(id, mi2_data::requirements::MAX_LIVE_SKILL_LEVEL);
     }
@@ -619,4 +625,59 @@ fn installed_unique_discovery_goals_replay() {
         };
         assert!(u64::from(found) >= count);
     }
+}
+
+#[test]
+fn a_potion_history_gate_is_paid_once_without_an_optional_upgrade() {
+    let Some(game) = guide::game::real_catalog() else {
+        return;
+    };
+    let skill = "MelvorBase:Herblore";
+    let stat = "MelvorBase:HerbloreItemGained";
+    let base = "MelvorBase:MiningPotionP1A";
+    let tier = "MelvorBase:MiningPotionP2A";
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress(skill, 30, crate::skills::standard_xp_for_level(30));
+    profile.set_item_statistic(stat, base, 743.);
+    // The real P1 gate is 750 total bottles, with ten bottles per action.
+    // P2 grants twelve per action. There is no extra stock for a duplicate order.
+    for (id, n) in [
+        ("EmptyVial", 626),
+        ("PenrilHerb", 626),
+        ("Clay", 1251),
+        ("AttunedEssence", 625),
+    ] {
+        profile
+            .owned_pool
+            .set_bank_quantity(format!("MelvorBase:{id}"), n);
+    }
+    let goal = game.mastery_guild_tasks["MelvorBase:HerbloreTask76"]
+        .goal
+        .clone()
+        .unwrap();
+    let path = replay_skill(skill, &[goal], profile, |c| {
+        for id in [base, tier] {
+            let recipe = game.herblore_recipes[id].clone();
+            c.herblore_recipes.insert(id.into(), recipe);
+        }
+        c.items = game.items.clone();
+    });
+    assert_eq!(path.upgrade_count(), 0);
+    assert_eq!(path.ledger.profile.item_statistic(stat, base), 753.);
+    assert_eq!(path.ledger.profile.item_statistic(stat, tier), 7500.);
+    assert_eq!(
+        path.ledger
+            .profile
+            .owned_pool
+            .bank_quantity("MelvorBase:Clay"),
+        0
+    );
+    assert_eq!(
+        path.ledger
+            .steps
+            .iter()
+            .map(|s| s.step.actions)
+            .collect::<Vec<_>>(),
+        vec![1, 625]
+    );
 }

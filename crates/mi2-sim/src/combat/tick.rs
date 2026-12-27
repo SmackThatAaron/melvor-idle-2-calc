@@ -919,6 +919,26 @@ impl CombatModLevels {
     }
 }
 
+/// The same fallback must drive both a real hit and a supply exclusion
+/// check when a saved stance does not belong to the equipped weapon.
+pub(crate) fn resolved_player_stance<'a>(
+    catalog: &'a GameCatalog,
+    weapon_type_id: &str,
+    loadout: &'a SkillLoadout,
+) -> &'a str {
+    let allowed_stances = catalog
+        .weapon_types
+        .get(weapon_type_id)
+        .map(|wt| wt.stances.as_slice())
+        .filter(|s| !s.is_empty());
+    match (loadout.attack_stance.as_deref(), allowed_stances) {
+        (Some(req), Some(allowed)) if allowed.iter().any(|a| a == req) => req,
+        (Some(req), None) if catalog.attack_stances.contains_key(req) => req,
+        (_, Some(allowed)) => allowed[0].as_str(),
+        _ => "MelvorBase:Stab",
+    }
+}
+
 fn effective_level_from_ratios(
     ratios: &[LevelRatio],
     mod_levels: &CombatModLevels,
@@ -1867,17 +1887,7 @@ pub(crate) fn resolved_loadout_spell_id(
     } else {
         ("MelvorBase:Melee", &[DEFAULT_ELEMENT.to_string()][..])
     };
-    let allowed_stances = catalog
-        .weapon_types
-        .get(weapon_type_id)
-        .map(|wt| wt.stances.as_slice())
-        .filter(|s| !s.is_empty());
-    let player_stance = match (loadout.attack_stance.as_deref(), allowed_stances) {
-        (Some(req), Some(allowed)) if allowed.iter().any(|a| a == req) => req,
-        (Some(req), None) if catalog.attack_stances.contains_key(req) => req,
-        (_, Some(allowed)) => allowed[0].as_str(),
-        _ => "MelvorBase:Stab",
-    };
+    let player_stance = resolved_player_stance(catalog, weapon_type_id, loadout);
     let player_style = catalog
         .attack_stances
         .get(player_stance)
@@ -2030,17 +2040,7 @@ pub fn build_fight_snapshot(
         };
 
     // 3. Resolve Player AttackStance & CombatStyle using promoted `GameCatalog.weapon_types`
-    let allowed_stances: Option<&[String]> = catalog
-        .weapon_types
-        .get(&weapon_type_id)
-        .map(|wt| wt.stances.as_slice())
-        .filter(|s| !s.is_empty());
-    let player_stance = match (loadout.attack_stance.as_deref(), allowed_stances) {
-        (Some(req), Some(allowed)) if allowed.iter().any(|a| a == req) => req.to_string(),
-        (Some(req), None) if catalog.attack_stances.contains_key(req) => req.to_string(),
-        (_, Some(allowed)) => allowed[0].clone(),
-        _ => "MelvorBase:Stab".to_string(),
-    };
+    let player_stance = resolved_player_stance(catalog, &weapon_type_id, &loadout).to_owned();
     let player_style = catalog
         .attack_stances
         .get(&player_stance)
@@ -4672,6 +4672,9 @@ impl EncounterSample {
 pub struct EncounterSample {
     #[serde(skip)]
     pub(super) starting_hp: Option<f64>,
+    /// Actual wave selections, including kills before a partial clear.
+    #[serde(skip)]
+    pub(super) dungeon_enemy_kills: BTreeMap<String, u64>,
     #[serde(skip)]
     pub(super) lethal_oneshot_warning: bool,
     #[serde(skip)]
@@ -4975,6 +4978,8 @@ impl CombatSessionState {
             .active_astrology_bonus_event
             .clone()
             .filter(|e| e.is_activated && e.charges_left > 0);
+        let rare_event_timer_ticks =
+            crate::skills::events::timer(&working_profile, "MelvorBase:Combat");
         let active_rare_bonus_event = working_profile
             .active_rare_bonus_events
             .get("MelvorBase:Combat")
@@ -5000,7 +5005,7 @@ impl CombatSessionState {
             kills_so_far: 0,
             active_astrology_bonus_event,
             active_rare_bonus_event,
-            rare_event_timer_ticks: 0,
+            rare_event_timer_ticks,
             snapshot_cache: BTreeMap::new(),
             live_stats_cache: LiveStatsCache::default(),
             guild: None,
@@ -10511,6 +10516,9 @@ pub(crate) fn merge_sample_into_outcome_borrowed(
     out.inherent_lethal_oneshot_warning |= s.inherent_lethal_oneshot_warning;
     // Always credit earned kills (e.g. waves cleared before dying on a later Dungeon wave).
     out.kills += s.kills;
+    for (id, &kills) in &s.dungeon_enemy_kills {
+        *out.dungeon_enemy_kills.entry(id.clone()).or_default() += kills;
+    }
     if s.survived {
         out.dungeon_clears += s.dungeon_clears;
     } else {

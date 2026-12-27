@@ -10,6 +10,10 @@ fn banked_potions_do_not_replace_brewing_history() {
     let c = mi2_data::load_catalog_from_str(&json, "", Default::default()).unwrap();
     let skill = "MelvorBase:Herblore";
     let mut p = PlayerProfile::default();
+    p.farming_recipe_statistics
+        .entry("MelvorBase:FarmingRecipeHarvested".into())
+        .or_default()
+        .insert("MelvorBase:PenrilHerb".into(), 1.);
     for id in c.skills.keys() {
         p.set_skill_level(id, MAX_LIVE_SKILL_LEVEL);
     }
@@ -95,6 +99,13 @@ fn planner_brews_only_missing_history_before_the_matching_guild_task() {
         .retain(|_, task| task.id == "MelvorBase:HerbloreTask72");
     let mut p = PlayerProfile::default();
     p.set_skill_level(skill, MAX_LIVE_SKILL_LEVEL);
+    p.set_skill_level("MelvorBase:Woodcutting", 5);
+    p.set_skill_level("MelvorBase:Crafting", 10);
+    p.set_skill_level("MelvorBase:Farming", 5);
+    p.farming_recipe_statistics
+        .entry("MelvorBase:FarmingRecipeHarvested".into())
+        .or_default()
+        .insert("MelvorBase:PenrilHerb".into(), 1.);
     for recipe in c.herblore_recipes.values() {
         for cost in &recipe.ingredients.items {
             p.owned_pool.set_bank_quantity(&cost.item_id, 100_000);

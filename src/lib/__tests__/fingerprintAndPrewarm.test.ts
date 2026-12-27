@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { defaultHuntingLoadout } from "../hunting";
 import { fastHash, sortedStrings, stableHash } from "../fingerprint";
 import { rememberRoute, type PlannerGoal, type PlannerRequest, type PlannerSettings } from "../planner";
 import { prewarmProfileCache } from "../prewarmCache";
@@ -188,7 +189,7 @@ function referenceFingerprint(
     normalizedMasteryRanks[k] = sortedStrings(v);
   }
   const payload = {
-    v: 45,
+    v: 48,
     catalog: catalog?.fingerprint
       ? { namespace: catalog.namespace, ...catalog.fingerprint }
       : catalog
@@ -235,7 +236,10 @@ function referenceFingerprint(
       simpleStats: profile.simple_statistics ?? null,
       huntRareFound: profile.hunting_unique_rare_species_found ?? 0,
       huntCollectablesFound: profile.hunting_unique_collectables_found ?? 0,
+      overgrowth: profile.woodcutting_overgrowth ?? {},
       huntJournal: profile.hunting_journal,
+      huntConfigs: profile.hunting_animal_configs ?? {},
+      huntSelected: profile.hunting_selected_animal ?? null,
       agilityTech: profile.agility_techniques,
       agilityShortcuts: sortedStrings(profile.agility_shortcuts),
       agilityCourse: profile.active_agility_course ?? null,
@@ -243,6 +247,7 @@ function referenceFingerprint(
       astro: profile.astrology_constellations,
       astroEv: profile.active_astrology_bonus_event ?? null,
       rareEv: profile.active_rare_bonus_events ?? null,
+      rareTimer: profile.rare_bonus_timer_ticks ?? null,
       farmPlots: sortedStrings(profile.unlocked_farming_plots),
       ranchLands: sortedStrings(profile.unlocked_ranching_lands),
       ranchEnc: profile.unlocked_ranching_enclosures,
@@ -259,6 +264,7 @@ function referenceFingerprint(
       },
       loadouts: profile.skill_loadouts,
       slayer: profile.slayer_preferences,
+      slayerExtended: sortedStrings(profile.slayer_current_task_extended ?? []),
       farming: profile.farming,
       ranching: profile.ranching,
       afk: profile.afk_schedule,
@@ -293,6 +299,7 @@ function referenceFingerprint(
       mgRanks,
       mgTasks,
       mgBonuses,
+      overgrowth: payload.profile.overgrowth,
       schedule: scheduleSensitive ? { afk, offlineCap } : undefined,
       locks: sortedStrings(profile.locked_bank_items),
     }),
@@ -429,6 +436,58 @@ describe("Streaming Fingerprint, Prewarm Key Plan & Cache Accuracy", () => {
     }
   });
 
+  it("invalidates funded routes when a supplier's task progress or statistics change", () => {
+    const catalog = buildRichCatalog();
+    const profile = buildRichProfile(catalog);
+    const keys = () => {
+      const goals: PlannerGoal[] = [
+        { Level: { skill_id: "MelvorBase:Crafting", level: 30 } },
+        { Mastery: { skill_id: "MelvorBase:Crafting" } },
+        { Item: { item_id: "MelvorBase:RawInput", quantity: 5, final_bank: true } },
+      ];
+      const prewarm = createPrewarmKeyPlan(profile, catalog);
+      return goals.map(goal => {
+        const request = { profile, goal, max_upgrades: 2, setup_hours: 2, excluded_skills: [], deep: true };
+        const key = buildPlannerCacheKey(request, catalog);
+        expect(prewarm.buildPlannerCacheKey(request)).toBe(key);
+        return key;
+      });
+    };
+    const before = keys();
+    profile.mastery_guild_task_progress!["MelvorBase:Hunting"].TaskB.progress++;
+    const progressed = keys();
+    profile.item_statistics!["MelvorBase:ItemsGained"]["MelvorBase:HuntTaskItem"] = 888;
+    const credited = keys();
+    before.forEach((key, i) => {
+      expect(progressed[i]).not.toBe(key);
+      expect(credited[i]).not.toBe(progressed[i]);
+    });
+  });
+
+  it("uses only the requested animal's imported setup unless the user edited the kit", () => {
+    const catalog = buildRichCatalog();
+    const profile = buildRichProfile(catalog);
+    catalog.hunting_animals = ["Rabbit", "Bird"].map(id => ({
+      id, display_name: id, location: "Forest", preferred_bait: id + "Bait",
+      icon_url: null, log_to_journal: true, enable_trapless: false, trap_type: id, requirements: [],
+    }));
+    profile.hunting_selected_animal = "Rabbit";
+    profile.hunting_animal_configs = {
+      Rabbit: { selected_trap: "Snare", use_bait: false, trapless_enabled: false },
+      Bird: { selected_trap: "Net", use_bait: true, trapless_enabled: false },
+    };
+    const kit = profile.skill_loadouts["MelvorBase:Hunting"] = createEmptySkillLoadout();
+    kit.trap = { item_id: "Snare", enabled: true, depletion_mode: "Deplete" };
+    kit.equipment.Head = "HunterHat";
+    const bird = defaultHuntingLoadout(catalog, profile, "Bird");
+    expect(bird.trap?.item_id).toBe("Net");
+    expect(bird.bait?.item_id).toBe("BirdBait");
+    expect(bird.equipment.Head).toBe("HunterHat");
+    expect(kit.trap.item_id).toBe("Snare");
+    kit.trap.quantity_override = 10;
+    expect(defaultHuntingLoadout(catalog, profile, "Bird")).toBe(kit);
+  });
+
   it("never misses in-place mutations to bank, skills, buffs, gear, conditions, animal stock, time, schedule, shop or catalog", () => {
     const catalog = buildRichCatalog();
     const profile = buildRichProfile(catalog);
@@ -458,6 +517,18 @@ describe("Streaming Fingerprint, Prewarm Key Plan & Cache Accuracy", () => {
         expect(afterPlan, `prewarm plan should invalidate after: ${label}`).not.toBe(beforePlan);
       }
     };
+
+    const prior = buildProfileCatalogFingerprint(profile, catalog).split(".")[1];
+    assertInvalidates("hunter defaults", () => { profile.hunting_selected_animal = "Stag"; });
+    assertInvalidates("animal config", () => {
+      profile.hunting_animal_configs = { Stag: { selected_trap: "Net", use_bait: true, trapless_enabled: false } };
+    });
+    assertInvalidates("rare tick", () => { profile.rare_bonus_timer_ticks = { Mining: 12 }; });
+    assertInvalidates("extended Slayer assignment", () => { profile.slayer_current_task_extended = ["Easy"]; });
+    assertInvalidates("remaining bush charges", () => {
+      profile.woodcutting_overgrowth = { "MelvorBase:FlaxBush": { "MelvorBase:BushOvergrowth": 3 } };
+    });
+    expect(buildProfileCatalogFingerprint(profile, catalog).split(".")[1]).not.toBe(prior);
 
     // Bank (non-output-only stock, consumables, currencies, locks, owned items)
     assertInvalidates("bank raw input", () => {
@@ -734,7 +805,7 @@ describe("Streaming Fingerprint, Prewarm Key Plan & Cache Accuracy", () => {
     expect(mockInvoke.mock.calls.map(([cmd]) => cmd)).toEqual(["prewarm_quest_progression"]);
     expect(profile.simple_statistics![clock]).toBe(600_000);
 
-    // Mutate only Crafting task counter -> ONLY Crafting mastery rush recomputes!
+    // Crafting task counters affect its rush, any funded route and quest progression.
     profile.item_statistics["MelvorBase:ItemsGained"]["MelvorBase:CraftTaskItem"] += 1;
     mockInvoke.mockClear();
     const partial = await prewarmProfileCache({
@@ -744,9 +815,9 @@ describe("Streaming Fingerprint, Prewarm Key Plan & Cache Accuracy", () => {
       isCancelled: () => false,
       onStatus: () => {},
     });
-    expect(partial.populated).toBe(2); // Crafting mastery rush + Quest progression (unprojected stats)
+    expect(partial.populated).toBe(4);
     const cmds = mockInvoke.mock.calls.map(([c]) => c).sort();
-    expect(cmds).toEqual(["prewarm_mastery_rush", "prewarm_quest_progression"]);
+    expect(cmds).toEqual(["plan_route", "plan_route", "prewarm_mastery_rush", "prewarm_quest_progression"]);
   });
 
   it("hashes active_quest_step_progress with streaming-vs-reference parity and invalidates on intra-step task change", () => {

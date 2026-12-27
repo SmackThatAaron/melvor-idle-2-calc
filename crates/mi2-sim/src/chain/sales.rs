@@ -2,6 +2,17 @@
 //! manual step. No saved bank stock or other branch's output is liquidated.
 use super::*;
 
+pub(crate) fn sale_sources(
+    catalog: &GameCatalog,
+    req: &ChainRequest,
+    currency_id: &str,
+) -> Vec<CandidateSource> {
+    currency_sources(catalog, req, currency_id, None, None)
+        .into_iter()
+        .filter(|s| matches!(s.kind, SourceKind::SellItem { .. }))
+        .collect()
+}
+
 pub(super) fn currency_sources(
     catalog: &GameCatalog,
     req: &ChainRequest,

@@ -62,6 +62,8 @@ export interface MasteryRushPanelProps {
   compact?: boolean;
   useBankStock?: boolean;
   onChangeUseBankStock?: (useBank: boolean) => void;
+  minThievingSuccess?: number;
+  onChangeMinThievingSuccess?: (chance: number) => void;
   onOpenTargetInCalculator?: (target: ChainTarget) => void;
 }
 
@@ -89,6 +91,12 @@ export function resolveMasterySkillId(
 const INITIAL_VISIBLE_TASKS = 120;
 
 type TaskSortKey = "eta" | "ptsPerHr" | "points" | "progressPct";
+
+function petChance(chance: number): string {
+  if (chance < 0.01) return "under 1%";
+  if (chance > 0.99) return "over 99%";
+  return "about " + Math.round(100 * chance) + "%";
+}
 
 function categoryBadgeClass(catName: string): string {
   const lower = catName.toLowerCase();
@@ -118,8 +126,9 @@ function masteryGoal(req: MasteryRushRequest): PlannerGoal {
   } };
 }
 
-function validSchedule(schedule: PlayerProfile["afk_schedule"]) {
+function validSchedule({ afk_schedule: schedule, offline_cap_hours: cap }: PlayerProfile) {
   const positive = (hours: number) => Number.isFinite(hours) && hours > 0;
+  if (cap != null && !positive(cap)) return false;
   if (schedule === "Continuous") return true;
   if ("Repeating" in schedule) return schedule.Repeating.length > 0 && schedule.Repeating.every(positive);
   const { hours, offline_cap_hours } = schedule.SingleWindow;
@@ -150,27 +159,31 @@ function useScheduledRank(request: MasteryRushRequest, catalog: CatalogIndexDto)
 
 // The tab and the expanded panel must agree when a funded route is cached.
 // A partial rate projection cannot tell the player when a rank will finish.
-export function NextRankTime({ catalog, profile, skillId }: {
+export function NextRankTime({ catalog, profile, skillId, useBankStock, minThievingSuccess }: {
   catalog: CatalogIndexDto;
   profile: PlayerProfile;
   skillId: string;
+  useBankStock: boolean;
+  minThievingSuccess: number;
 }) {
   const request = useMemo<MasteryRushRequest>(() => ({
     profile,
     skill_id: skillId,
     target_rank_id: null,
-    use_bank_stock: true,
+    use_bank_stock: useBankStock,
     include_locked: true,
-    min_thieving_success_chance: null,
-  }), [profile, skillId]);
-  const { planned } = useScheduledRank(request, catalog);
+    min_thieving_success_chance: skillId === "MelvorBase:Thieving" && minThievingSuccess > 0
+      ? minThievingSuccess : null,
+  }), [profile, skillId, useBankStock, minThievingSuccess]);
+  const scheduled = useScheduledRank(request, catalog);
+  const planned = useBankStock ? scheduled.planned : null;
   const key = useMemo(() => buildMasteryRushCacheKey(request, catalog), [catalog, request]);
   const subscribe = useCallback((refresh: () => void) =>
     subscribeSimCache((bucket, changed) => {
       if (bucket === "mastery" && key === changed) refresh();
     }), [key]);
   const preview = useSyncExternalStore(subscribe, () => getCachedMasteryRush(key)?.value ?? null);
-  if (!validSchedule(profile.afk_schedule)) return null;
+  if (!validSchedule(profile)) return null;
   const route = planned?.fewer_switches ?? planned?.fastest;
   const hours = planned ? route?.hours : preview?.can_reach_target && preview.points_needed > 0
     ? preview.total_rush_hours : null;
@@ -234,7 +247,7 @@ export function ScheduledMasteryTime({ request, catalog }: {
       }
     }
   }
-  if (!validSchedule(profile.afk_schedule)) {
+  if (!validSchedule(profile)) {
     return <p className="mt-2 text-xs text-amber-200">Set positive AFK windows and offline caps to estimate elapsed time.</p>;
   }
   if (!planned) {
@@ -475,6 +488,8 @@ export function MasteryRushPanel({
   compact = false,
   useBankStock: controlledUseBankStock,
   onChangeUseBankStock,
+  minThievingSuccess: controlledThievingSuccess,
+  onChangeMinThievingSuccess,
   onOpenTargetInCalculator,
 }: MasteryRushPanelProps) {
   const [localUseBankStock, setLocalUseBankStock] = useState(true);
@@ -549,7 +564,9 @@ export function MasteryRushPanel({
   const effectiveSkillId = resolvedLockedSkillId ?? selectedSkillId;
   const [targetRankId, setTargetRankId] = useState<string>("");
   const [includeLocked, setIncludeLocked] = useState(false);
-  const [minThievingSuccess, setMinThievingSuccess] = useState<number>(0);
+  const [localThievingSuccess, setLocalThievingSuccess] = useState(0);
+  const minThievingSuccess = controlledThievingSuccess ?? localThievingSuccess;
+  const setMinThievingSuccess = onChangeMinThievingSuccess ?? setLocalThievingSuccess;
   const [searchQuery, setSearchQuery] = useState("");
   const [sortBy, setSortBy] = useState<TaskSortKey>("eta");
   const [showAllTasks, setShowAllTasks] = useState(false);
@@ -1232,7 +1249,28 @@ export function MasteryRushPanel({
                   </div>
                 </>
               )}
-              {catalog && currentRequest && useBankStock && report.points_needed > 0 && !visiblePlan?.isPrior && (
+              {report.points_needed > 0 && report.pending_pets?.map((pet, index) => (
+                pet.required_for_target || pet.estimated_chance != null ? (
+                  <div key={`${pet.pet_id}-${index}`} className="mt-2 text-[11px] leading-relaxed text-[var(--mi2-text-muted)]">
+                    {pet.required_for_target && (
+                      <p className="text-amber-200">
+                        {report.target_rank?.display_name ?? "This rank"} requires {pet.pet_name}.
+                        Without this pet you can earn at most {report.total_points - pet.points} of the{" "}
+                        {report.target_rank?.required_points ?? report.total_points} required points.
+                      </p>
+                    )}
+                    {pet.estimated_chance != null && (
+                      <p>
+                        Estimated chance to unlock {pet.pet_name} across {formatNumber(Math.round(pet.projected_xp))} projected{" "}
+                        {report.skill_name} XP is {petChance(pet.estimated_chance)}, assuming many small XP gains.
+                        The route excludes the pet’s {pet.points} points.
+                      </p>
+                    )}
+                  </div>
+                ) : null
+              ))}
+              {catalog && currentRequest && useBankStock && report.points_needed > 0 && !visiblePlan?.isPrior &&
+                !report.pending_pets?.some((pet) => pet.required_for_target) && (
                 <ScheduledMasteryTime key={currentCacheKey} request={currentRequest} catalog={catalog} />
               )}
             </div>

@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 #[path = "support/real_catalog.rs"]
 mod real_catalog;
+#[path = "support/skill_access.rs"]
+mod skill_access;
 
 fn catalog() -> Arc<GameCatalog> {
     Arc::new(
@@ -24,6 +26,7 @@ fn synthetic_profile(catalog: &GameCatalog, level: u32) -> PlayerProfile {
         profile.set_skill_level(skill, level);
     }
     if level >= 99 {
+        skill_access::earn_skill_access(&mut profile);
         profile.farming.unlocked_plots = catalog.farming_plots.keys().cloned().collect();
         profile.ranching.unlocked_lands = catalog.ranching_lands.keys().cloned().collect();
     }
@@ -51,7 +54,15 @@ fn request(profile: &PlayerProfile, item_id: &str, quantity: u64) -> ChainReques
 #[ignore = "requires installed catalog"]
 fn starter_stone_is_unlocked_but_cannot_drop_essence_without_a_bonus() {
     let cat = catalog();
-    let p = synthetic_profile(&cat, 1);
+    let mut p = synthetic_profile(&cat, 1);
+    let stone = &cat.mining_recipes["MelvorBase:Stone"];
+    let gates = cat.effective_mining_recipe_requirements(stone);
+    let can_mine = |p: &PlayerProfile| {
+        mi2_data::requirements::evaluate_requirements(&gates, p, &cat).is_unlocked()
+    };
+    assert!(!can_mine(&p));
+    p.set_skill_level("MelvorBase:Woodcutting", 2);
+    assert!(can_mine(&p));
     let runner = SimRunner::new(cat, p.clone());
     let id = "MelvorBase:RuneEssence";
     let mut req = request(&p, id, 1);

@@ -399,7 +399,7 @@ fn build_skill_epochs(
         add_reqs(&catalog.effective_magic_spell_requirements(s));
     }
     for m in catalog.slayer_masters.values() {
-        add_reqs(&m.unlock_requirements);
+        add_reqs(&catalog.effective_slayer_master_requirements(m));
     }
     for a in catalog.combat_areas.values() {
         add_reqs(&catalog.effective_combat_area_requirements(a));
@@ -822,6 +822,7 @@ pub fn build_activity_matrix_for_skills(
     // Build work items for parallel probing across all non-excluded skills & epochs.
     // Share each `(skill, epoch)` projected profile via `Arc<PlayerProfile>` so probing
     // thousands of recipes never clones full player saves per job.
+    #[derive(Clone)]
     struct SkillProbeJob {
         skill_id: String,
         epoch_idx: usize,
@@ -929,7 +930,7 @@ pub fn build_activity_matrix_for_skills(
                             } else {
                                 format!("{} · {}", row.display_name, v.label)
                             };
-                            skill_jobs.push(SkillProbeJob {
+                            let job = SkillProbeJob {
                                 skill_id: skill_id.clone(),
                                 epoch_idx: ep.idx,
                                 min_level: ep.start_level,
@@ -940,7 +941,45 @@ pub fn build_activity_matrix_for_skills(
                                 variant_label: v.label.clone(),
                                 requires_unlock_id: v.requires_unlock_id.clone(),
                                 synergy_tag: v.synergy_tag.clone(),
-                            });
+                            };
+                            // The guide probes actions directly, bypassing the ranking UI's
+                            // priority expansion. Keep the default and every legal product.
+                            if let SkillActionTarget::Fishing {
+                                recipe_id,
+                                priority_product_id: None,
+                            } = &job.target
+                                && let Some(recipe) = catalog.fishing_recipes.get(recipe_id)
+                                && let Some(location) =
+                                    catalog.fishing_locations.get(&recipe.location)
+                                && evaluate_requirements(
+                                    &location.priority_requirements,
+                                    &projected,
+                                    catalog,
+                                )
+                                .is_unlocked()
+                            {
+                                let mut seen = BTreeSet::new();
+                                for item in &recipe.random_products {
+                                    if !seen.insert(&item.item_id) {
+                                        continue;
+                                    }
+                                    let mut priority = job.clone();
+                                    let name = catalog
+                                        .items
+                                        .get(&item.item_id)
+                                        .map_or(&item.item_id, |i| &i.display_name);
+                                    priority.label.push_str(&format!(" · Priority {name}"));
+                                    priority
+                                        .variant_label
+                                        .push_str(&format!("|priority:{}", item.item_id));
+                                    priority.target = SkillActionTarget::Fishing {
+                                        recipe_id: recipe_id.clone(),
+                                        priority_product_id: Some(item.item_id.clone()),
+                                    };
+                                    skill_jobs.push(priority);
+                                }
+                            }
+                            skill_jobs.push(job);
                         }
                     }
                     ChainTarget::Passive(passive_target) => {
@@ -1223,7 +1262,8 @@ pub fn build_activity_matrix_for_skills(
         // NEVER hits `Missing supply for Pike` or farms 100,000h of rare chests for food!).
         // On scoped `only_skills` rebuilds, include preserved `base_columns` so Cooking/Fishing
         // food and Fletching/Runecrafting ammo/runes remain visible!
-        matrix_food = pick_best_matrix_food(catalog, profile, &columns, base_columns);
+        matrix_food =
+            pick_best_matrix_food(catalog, profile, &columns, base_columns, excluded_skills);
         // Collect all items actively produced by UNLOCKED BASE (`requires_unlock_id.is_none()`)
         // columns so Ranged/Magic combat probes ONLY pick ammo/runes with a base producer!
         let produced_in_matrix: BTreeSet<String> = columns
@@ -1500,7 +1540,7 @@ pub(crate) fn cross_skill_level_gates(
             }
             for p in catalog.farming_plots.values() {
                 collect_cross_skill_level_gates(
-                    &p.requirements,
+                    &catalog.effective_farming_plot_requirements(p),
                     skill_id,
                     max_own_level,
                     true,
@@ -1807,7 +1847,11 @@ fn compute_required_toolbelt_access_items(
         );
     }
     for m in catalog.slayer_masters.values() {
-        collect_toolbelt_access_item_ids(&m.unlock_requirements, skill_id, &mut out);
+        collect_toolbelt_access_item_ids(
+            &catalog.effective_slayer_master_requirements(m),
+            skill_id,
+            &mut out,
+        );
     }
     out
 }
@@ -2046,15 +2090,19 @@ pub(crate) fn strip_consumable_toolbelt_items(catalog: &GameCatalog, lo: &mut Sk
     strip_consumable_toolbelt_items_for_skill(catalog, None, lo);
 }
 
-/// Return `Some(hp_per_raw_action)` if `item_id` is a fast-to-produce 1-ingredient cooked food
-/// (`base_healing <= 800` and raw ingredient obtainable at `>= 0.45/action`, excluding ultra-rare
-/// catches like 0.10/action Whale while unlocking Shark 590@0.90, Glowing Squid 588@0.80,
-/// Tuna 472@0.80, Lionfish 367@0.90, Sea Bream 275@0.90!).
+/// Rank renewable meals by expected healing per second of catching and
+/// cooking. This is a shortlist estimate using the current level and base
+/// intervals. The actual order replays both skills with their modifiers,
+/// ingredients, failures, preservation, doubling and level gains.
 pub(crate) fn simple_fast_food_score(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     item_id: &str,
+    excluded: &BTreeSet<String>,
 ) -> Option<f64> {
+    if upgrades::excludes_training(catalog, excluded, "MelvorBase:Cooking") {
+        return None;
+    }
     let food_cap = catalog
         .items
         .get(item_id)
@@ -2062,7 +2110,11 @@ pub(crate) fn simple_fast_food_score(
     if food_cap.base_healing <= 0 || food_cap.base_healing > 800 {
         return None;
     }
-    let mut best_raw_rate = 0.0_f64;
+    let proficiency = crate::skills::compute_cooking_proficiency(
+        profile.skill_level("MelvorBase:Cooking").max(1),
+        0.,
+    );
+    let mut best = 0.0_f64;
     for r in catalog.cooking_recipes.values() {
         if r.ingredients.items.len() == 1
             && r.ingredients.currencies.is_empty()
@@ -2073,42 +2125,270 @@ pub(crate) fn simple_fast_food_score(
             )
             .is_unlocked()
             && r.products.iter().any(|p| p.item_id == item_id)
+            && profile
+                .preferred_sources
+                .get(item_id)
+                .is_none_or(|pin| pin == &format!("recipe:MelvorBase:Cooking:{}", r.id))
         {
-            let raw_id = &r.ingredients.items[0].item_id;
+            let ingredient = &r.ingredients.items[0];
+            let raw_id = &ingredient.item_id;
+            let yield_per_cook =
+                crate::skills::compute_cooking_success_chance(proficiency, r.difficulty.max(0.))
+                    * r.products
+                        .iter()
+                        .filter(|p| p.item_id == item_id)
+                        .map(|p| p.chance.clamp(0., 1.) * p.quantity.max(1) as f64)
+                        .sum::<f64>();
             for s in catalog
                 .acquisition_index
                 .sources_for_item(raw_id, profile, false)
             {
-                if s.kind != mi2_data::acquisition::SourceKind::UseBankStock {
-                    best_raw_rate =
-                        best_raw_rate.max(s.expected_quantity_per_action.unwrap_or(1.0));
+                // Combat drops and containers are not renewable catch rates.
+                // In particular, feeding a cow hunt with more Beef creates a cycle.
+                if let mi2_data::acquisition::SourceKind::Gathering {
+                    skill_id,
+                    recipe_id,
+                } = &s.kind
+                    && skill_id == "MelvorBase:Fishing"
+                    && let Some(fish) = catalog.fishing_recipes.get(recipe_id)
+                    && let Some(rate) = s.expected_quantity_per_action.filter(|rate| *rate >= 0.45)
+                    && profile
+                        .preferred_sources
+                        .get(raw_id)
+                        .is_none_or(|pin| pin == &s.source_id)
+                    && !crate::chain::probes::source_uses_excluded_skill(
+                        catalog,
+                        profile,
+                        excluded,
+                        &s.source_id,
+                    )
+                {
+                    let catch_ms = (fish.base_min_interval + fish.base_max_interval) * 0.5;
+                    let cook_ms =
+                        r.base_interval + catch_ms * ingredient.quantity.max(1) as f64 / rate;
+                    if cook_ms > 0. {
+                        best = best
+                            .max(1000. * food_cap.base_healing as f64 * yield_per_cook / cook_ms);
+                    }
                 }
             }
         }
     }
-    (best_raw_rate >= 0.45).then(|| (food_cap.base_healing as f64) * best_raw_rate.min(1.0))
+    (best.is_finite() && best > 0.).then_some(best)
 }
 
-/// Choose a realistic, fast-to-supply edible food item for combat/thieving probing:
-/// prefers the highest `base_healing * raw_catch_rate` 1-ingredient unlocked cooked food
-/// (e.g., Shark 590@0.90, Glowing Squid 588@0.80, Tuna 472@0.80, Lionfish 367@0.90).
-pub(crate) fn pick_best_probe_food(
+/// Only change the provisioning kit on orders that may actually need a
+/// fight. Applying a combat profile to every ingredient breaks sharing
+/// across the many identical noncombat suborders in a rank scan.
+pub(crate) fn needs_supply_fight(catalog: &GameCatalog, profile: &PlayerProfile, id: &str) -> bool {
+    use mi2_data::acquisition::SourceKind;
+    fn visit(c: &GameCatalog, p: &PlayerProfile, id: &str, seen: &mut BTreeSet<String>) -> bool {
+        if !seen.insert(id.to_owned()) {
+            return false;
+        }
+        let sources = if c.currencies.contains_key(id) {
+            c.acquisition_index.sources_for_currency(id, p, false)
+        } else {
+            c.acquisition_index.sources_for_item(id, p, false)
+        };
+        sources
+            .iter()
+            .filter(|s| {
+                p.preferred_sources
+                    .get(id)
+                    .is_none_or(|pin| pin == &s.source_id)
+            })
+            .any(|s| match &s.kind {
+                SourceKind::CombatDrop { .. }
+                | SourceKind::DungeonReward { .. }
+                | SourceKind::CombatAreaReward { .. }
+                | SourceKind::SlayerMaster { .. } => true,
+                // Arrows need headless arrows, which in turn need feathers.
+                // A recipe pin on the parent does not pay for those kills.
+                SourceKind::Recipe { .. } | SourceKind::ShopPurchase { .. } => {
+                    let costs = crate::chain::source_direct_costs(c, &s.kind);
+                    costs
+                        .items
+                        .iter()
+                        .any(|line| line.quantity > 0 && visit(c, p, &line.item_id, seen))
+                        || costs.currencies.iter().any(|line| {
+                            line.quantity > 0
+                                && !crate::chain::is_gp_currency(&line.currency_id)
+                                && visit(c, p, &line.currency_id, seen)
+                        })
+                }
+                SourceKind::Openable { container_item_id } => visit(c, p, container_item_id, seen),
+                _ => false,
+            })
+    }
+    id == "MelvorBase:PrayerPoints" || visit(catalog, profile, id, &mut BTreeSet::new())
+}
+
+/// Pin the same affordable candidate for both the quote and the order.
+/// A shop can supply arrows whose tips are still locked.
+pub(crate) fn ammo_source(
+    catalog: &GameCatalog,
+    p: &PlayerProfile,
+    id: &str,
+    excluded: &BTreeSet<String>,
+) -> Option<String> {
+    crate::optimizer::ammo::refill(catalog, p, id, excluded).map(|s| s.source_id)
+}
+
+pub(crate) fn needs_supply_kit(catalog: &GameCatalog, p: &PlayerProfile, id: &str) -> bool {
+    crate::optimizer::ammo::is_ammo(catalog, id) || needs_supply_fight(catalog, p, id)
+}
+
+/// Keep supply estimates and the replay on the same choice of producer.
+pub(crate) fn prepare_supply_kit(
+    catalog: &GameCatalog,
+    profile: &mut PlayerProfile,
+    excluded: &BTreeSet<String>,
+    id: &str,
+) {
+    if let Some(source) = ammo_source(catalog, profile, id, excluded) {
+        profile.preferred_sources.insert(id.to_owned(), source);
+        if !needs_supply_fight(catalog, profile, id) {
+            return;
+        }
+    }
+    fund_combat_rations(catalog, profile, excluded, id == "MelvorBase:PrayerPoints");
+}
+
+/// Use a real ingredient chain to replenish food during supply fights.
+/// Depleting one starter ration is not sufficient for a large bone order.
+/// This only touches a chain request, never the player's saved loadout.
+pub(crate) fn fund_combat_rations(
+    catalog: &GameCatalog,
+    profile: &mut PlayerProfile,
+    excluded: &BTreeSet<String>,
+    bones: bool,
+) {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    let combat = "MelvorBase:Combat";
+    let fallback = best_renewable_food(catalog, profile, excluded);
+    let mut renew = BTreeSet::new();
+    for kit in profile
+        .skill_loadouts
+        .get(combat)
+        .into_iter()
+        .chain(profile.slayer_preferences.enemy_loadouts.values())
+    {
+        if let Some(food) = kit
+            .food
+            .as_ref()
+            .filter(|f| f.enabled && f.depletion_mode == DepletionMode::Deplete)
+            && simple_fast_food_score(catalog, profile, &food.item_id, excluded).is_some()
+        {
+            renew.insert(food.item_id.clone());
+        }
+    }
+    // Keep finite ammunition and runes for the intended training fight.
+    // Spending them on a suborder (often their own ingredients) can make
+    // that fight impossible. Only substitute an owned, permitted weapon.
+    let finite_attack = profile.skill_loadouts.get(combat).is_some_and(|kit| {
+        use crate::combat::tick::{
+            resolved_loadout_ammo_depletes, resolved_loadout_ammo_id, resolved_loadout_spell_id,
+        };
+        resolved_loadout_ammo_id(catalog, kit)
+            .is_some_and(|id| resolved_loadout_ammo_depletes(catalog, kit, &id))
+            || kit.rune_depletion_mode == DepletionMode::Deplete
+                && resolved_loadout_spell_id(catalog, Some(profile), kit, false).is_some()
+    });
+    if bones
+        || finite_attack
+        || profile
+            .skill_loadouts
+            .get(combat)
+            .is_none_or(|kit| !kit.equipment.contains_key("MelvorBase:Weapon"))
+    {
+        let melee = crate::optimizer::combat_presets(catalog, profile, false, |stance| {
+            stance.combat_style == "MelvorBase:Melee"
+                && !stance_trains_excluded_skill(catalog, excluded, &stance.id)
+        })
+        .into_iter()
+        .filter(|preset| !preset.is_equipped_baseline)
+        .map(|p| p.loadout)
+        .find(|lo| {
+            lo.attack_stance
+                .as_ref()
+                .and_then(|id| catalog.attack_stances.get(id))
+                .is_some_and(|s| {
+                    s.combat_style == "MelvorBase:Melee"
+                        && !stance_trains_excluded_skill(catalog, excluded, &s.id)
+                })
+        });
+        let kit = profile
+            .skill_loadouts
+            .entry(combat.to_string())
+            .or_default();
+        if let Some(gear) = melee {
+            *kit = gear;
+        }
+        // Spending points to obtain the bones used to fund those same prayers
+        // is a cycle. Equip a renewable food even when all of it is reserved.
+        kit.prayers.clear();
+    }
+    if let Some(id) = fallback {
+        let kit = profile
+            .skill_loadouts
+            .entry(combat.to_string())
+            .or_default();
+        if bones
+            || kit.food.as_ref().is_none_or(|f| {
+                f.enabled
+                    && f.depletion_mode == DepletionMode::Deplete
+                    && !renew.contains(&f.item_id)
+            })
+        {
+            kit.food = Some(ConsumableSlotConfig::new(id, DepletionMode::SelfSustain));
+        }
+    }
+    for kit in profile
+        .skill_loadouts
+        .get_mut(combat)
+        .into_iter()
+        .chain(profile.slayer_preferences.enemy_loadouts.values_mut())
+    {
+        if bones {
+            kit.prayers.clear();
+        }
+        if let Some(food) = kit.food.as_mut().filter(|f| {
+            f.enabled && f.depletion_mode == DepletionMode::Deplete && renew.contains(&f.item_id)
+        }) {
+            food.depletion_mode = DepletionMode::SelfSustain;
+            food.quantity_override = None;
+        }
+    }
+}
+
+/// The best unlocked cooked fish by healing per second of prep. Other owned food can
+/// cover a short fight, but cannot be assumed available for an entire rank.
+pub(crate) fn best_renewable_food(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
+    excluded: &BTreeSet<String>,
 ) -> Option<String> {
-    // 1. Prefer highest HP-per-catch simple 1-ingredient unlocked cooked food (fast to sustain!).
     let simple_best = catalog
         .items
         .values()
         .filter_map(|it| {
             Some((
                 it.id.as_str(),
-                simple_fast_food_score(catalog, profile, &it.id)?,
+                simple_fast_food_score(catalog, profile, &it.id, excluded)?,
             ))
         })
         .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
-    if let Some((fid, _)) = simple_best {
-        return Some(fid.to_string());
+    simple_best.map(|(id, _)| id.to_string())
+}
+
+pub(crate) fn pick_best_probe_food(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    excluded: &BTreeSet<String>,
+) -> Option<String> {
+    if let Some(id) = best_renewable_food(catalog, profile, excluded) {
+        return Some(id);
     }
     // 2. Fallback: highest-healing food currently stocked in bank or consumables.
     let owned_best = catalog
@@ -2135,6 +2415,19 @@ pub(crate) fn pick_best_probe_food(
                 .food
                 .as_ref()
                 .is_some_and(|f| f.base_healing > 0)
+                && catalog
+                    .acquisition_index
+                    .sources_for_item(&it.id, profile, false)
+                    .iter()
+                    .any(|source| {
+                        source.kind != mi2_data::acquisition::SourceKind::UseBankStock
+                            && !crate::chain::probes::source_uses_excluded_skill(
+                                catalog,
+                                profile,
+                                excluded,
+                                &source.source_id,
+                            )
+                    })
         })
         .max_by_key(|it| it.capabilities.food.as_ref().map_or(0, |f| f.base_healing))
         .map(|it| it.id.clone())
@@ -2211,6 +2504,7 @@ fn pick_best_matrix_food(
     profile: &PlayerProfile,
     columns: &[ActivityColumn],
     base_columns: Option<&[ActivityColumn]>,
+    excluded: &BTreeSet<String>,
 ) -> Option<String> {
     // 1. Collect all items ACTUALLY produced at >= 5/hr by zero-input Active gathering columns
     // (or unlimited repeatable Shop purchases). NEVER count finite starting bank stock here —
@@ -2296,7 +2590,7 @@ fn pick_best_matrix_food(
         }
     }
     best.map(|(id, _)| id)
-        .or_else(|| pick_best_probe_food(catalog, profile))
+        .or_else(|| pick_best_probe_food(catalog, profile, excluded))
 }
 
 /// Return `true` if `stance_id` grants combat XP in any skill excluded by `excluded_skills`.
@@ -2328,6 +2622,20 @@ pub(crate) fn xp_map_trains_excluded(
 /// ensure `lo.attack_stance` is set to a valid, non-excluded stance (preferring one that
 /// trains `preferred_skill` when specified). Returns `false` if NO non-excluded stance exists
 /// on the currently equipped weapon.
+pub(crate) fn training_stance(
+    catalog: &GameCatalog,
+    excluded: &BTreeSet<String>,
+    stance: &str,
+    skill: &str,
+) -> bool {
+    !stance_trains_excluded_skill(catalog, excluded, stance)
+        && catalog.attack_stances.get(stance).is_some_and(|st| {
+            st.experience_gain
+                .iter()
+                .any(|g| g.skill_id == skill && g.experience_per_damage > 0.)
+        })
+}
+
 pub(crate) fn ensure_legal_combat_stance(
     catalog: &GameCatalog,
     excluded_skills: &BTreeSet<String>,
@@ -2341,6 +2649,31 @@ pub(crate) fn ensure_legal_combat_stance(
         .and_then(|i| i.capabilities.weapon.as_ref())
         .map(|w| w.weapon_type.as_str())
         .unwrap_or("MelvorBase:Melee");
+    // A weapon that only grants the requested XP via an excluded split
+    // stance must not force unrelated training. Unarmed melee can be legal.
+    if matches!(
+        preferred_skill,
+        "MelvorBase:Attack" | "MelvorBase:Strength" | "MelvorBase:Defence"
+    ) && weapon_type_id != "MelvorBase:Melee"
+        && !catalog.weapon_types.get(weapon_type_id).is_some_and(|w| {
+            w.stances
+                .iter()
+                .any(|s| training_stance(catalog, excluded_skills, s, preferred_skill))
+        })
+        && let Some(stance) = catalog.weapon_types.get("MelvorBase:Melee").and_then(|w| {
+            w.stances
+                .iter()
+                .find(|s| training_stance(catalog, excluded_skills, s, preferred_skill))
+        })
+    {
+        lo.equipment.remove(WEAPON_SLOT);
+        lo.attack_stance = Some(stance.clone());
+        lo.ammo = None;
+        lo.equipment.remove("MelvorBase:Ammo");
+        lo.magic_spell = None;
+        lo.magic_imbuement = None;
+        return true;
+    }
     let fallback_stances = vec!["MelvorBase:Stab".to_string()];
     let allowed: &[String] = catalog
         .weapon_types
@@ -2522,7 +2855,7 @@ fn prepare_combat_probe_profile(
     // and seed preview stock for the 0.25h rate measurement.
     let food_id = preferred_food
         .map(str::to_string)
-        .or_else(|| pick_best_probe_food(catalog, projected));
+        .or_else(|| pick_best_probe_food(catalog, projected, excluded_skills));
     if let Some(fid) = food_id {
         lo.food = Some(mi2_data::profile::ConsumableSlotConfig::new(
             &fid,
@@ -2547,13 +2880,7 @@ fn prepare_combat_probe_profile(
         _ => None,
     };
     if let Some(melee_sid) = melee_stance_target {
-        let trainable = |stance_id: &str| {
-            catalog.attack_stances.get(stance_id).is_some_and(|st| {
-                st.experience_gain
-                    .iter()
-                    .any(|g| g.skill_id == melee_sid && g.experience_per_damage > 0.0)
-            })
-        };
+        let trainable = |id: &str| training_stance(catalog, excluded_skills, id, melee_sid);
         let weapon_slot = upgrades::UpgradeSlot::Equipment(WEAPON_SLOT.into());
         let has_owned = catalog.items.values().any(|it| {
             upgrades::profile_owns(projected, &it.id)
@@ -2598,13 +2925,7 @@ fn prepare_combat_probe_profile(
     // 2. For Ranged, ensure matching ammo (and an obtainable unlocked weapon if player owns none)
     // is available during rate probing so LP can discover Ranged columns + arrow consumption.
     if effective_style == RANGED {
-        let trainable = |stance_id: &str| {
-            catalog.attack_stances.get(stance_id).is_some_and(|st| {
-                st.experience_gain
-                    .iter()
-                    .any(|g| g.skill_id == RANGED && g.experience_per_damage > 0.0)
-            })
-        };
+        let trainable = |id: &str| training_stance(catalog, excluded_skills, id, RANGED);
         let weapon_slot = upgrades::UpgradeSlot::Equipment(WEAPON_SLOT.into());
         let has_owned_ranged = catalog.items.values().any(|it| {
             upgrades::profile_owns(projected, &it.id)
@@ -2724,13 +3045,7 @@ fn prepare_combat_probe_profile(
     // 3. For Magic, ensure an obtainable unlocked magic weapon (if none owned), best unlocked
     // spell, and preview rune stock so LP discovers Magic columns + real rune consumption!
     if effective_style == MAGIC {
-        let trainable = |stance_id: &str| {
-            catalog.attack_stances.get(stance_id).is_some_and(|st| {
-                st.experience_gain
-                    .iter()
-                    .any(|g| g.skill_id == MAGIC && g.experience_per_damage > 0.0)
-            })
-        };
+        let trainable = |id: &str| training_stance(catalog, excluded_skills, id, MAGIC);
         let weapon_slot = upgrades::UpgradeSlot::Equipment(WEAPON_SLOT.into());
         let has_owned_magic = catalog.items.values().any(|it| {
             upgrades::profile_owns(projected, &it.id)
@@ -2829,6 +3144,36 @@ fn prepare_combat_probe_profile(
         });
 }
 
+/// A short random draw can miss a dangerous first assignment. Check every
+/// eligible enemy in its own area and loadout, including unaffordable skips.
+pub(super) fn safe_slayer_pool(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    master: &mi2_data::SlayerMaster,
+) -> bool {
+    let pool = crate::combat::slayer::slayer_supply_pool(catalog, profile, master, false);
+    let config = CombatSimConfig {
+        slayer_master_id: Some(master.id.clone()),
+        fighting_slayer_task: true,
+        time_weather: Some(profile.time_weather.clone()),
+        collect_stat_provenance: false,
+        ..Default::default()
+    };
+    !pool.is_empty()
+        && pool.iter().all(|(enemy, area)| {
+            let loadout = profile.loadout_for_enemy(enemy);
+            crate::combat::build_worst_snapshot_and_summary_with_cfg(
+                catalog,
+                profile,
+                &loadout,
+                enemy,
+                Some(area),
+                &config,
+            )
+            .is_some_and(|(_, summary)| !summary.lethal_oneshot_warning)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn probe_combat_columns(
     catalog: &GameCatalog,
@@ -2900,8 +3245,13 @@ fn probe_combat_columns(
             let projected = Arc::new(projected);
             if skill_id == SLAYER {
                 for master in catalog.slayer_masters.values() {
-                    if evaluate_requirements(&master.unlock_requirements, &projected, catalog)
-                        .is_unlocked()
+                    if evaluate_requirements(
+                        &catalog.effective_slayer_master_requirements(master),
+                        &projected,
+                        catalog,
+                    )
+                    .is_unlocked()
+                        && safe_slayer_pool(catalog, &projected, master)
                     {
                         jobs.push(CombatProbeJob {
                             skill_id: skill_id.clone(),
@@ -3021,6 +3371,7 @@ fn probe_combat_columns(
                 return None;
             }
             let cfg = CombatSimConfig {
+                fresh_slayer_tasks: true,
                 cancel_token: Some(token.clone()),
                 progression_mode: ProgressionMode::FrozenSnapshot,
                 stop_on_death: true,

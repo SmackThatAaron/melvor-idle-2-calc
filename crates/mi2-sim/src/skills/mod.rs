@@ -2,6 +2,8 @@ pub mod agility;
 pub mod artisan;
 pub mod astrology;
 mod consumables;
+pub(crate) mod events;
+pub use events::BonusUpdate;
 pub mod gathering;
 pub mod hunting;
 pub mod thieving;
@@ -98,6 +100,17 @@ pub(crate) fn earns_item_statistic(stat: &str, source: &str) -> bool {
 }
 
 impl SkillActionTarget {
+    pub(crate) fn default_loadout(
+        &self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+    ) -> SkillLoadout {
+        match self {
+            Self::Hunting { animal_id } => hunting::default_loadout(catalog, profile, animal_id),
+            _ => profile.loadout_for_skill(self.skill_id()),
+        }
+    }
+
     /// Canonical skill entity ID for this target (e.g., `"MelvorBase:Woodcutting"`).
     pub fn skill_id(&self) -> &str {
         match self {
@@ -321,6 +334,15 @@ pub enum StopReason {
 /// Complete outcome of a single active non-combat skill simulation trial.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SkillTrialOutcome {
+    /// Qualifying primary catches. XP, bait and timers still use casts.
+    #[serde(default)]
+    pub fishing_catches: u64,
+    /// Full receiver state after a Woodcutting trial, including expired stacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_overgrowth: Option<mi2_data::profile::OvergrowthStacks>,
+    /// Artisan component events only. These products never entered the bank.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sacrificed_products: BTreeMap<String, u64>,
     pub skill_id: String,
     pub target_id: String,
     pub stop_reason: StopReason,
@@ -405,6 +427,8 @@ pub struct SkillTrialOutcome {
     pub hunting_traps_without_fail: u64,
     #[serde(default)]
     pub hunting_traps_with_bait: u64,
+    #[serde(skip)]
+    pub hunting_catches: hunting::Catches,
     #[serde(default)]
     pub hunting_traps_by_species: BTreeMap<String, u64>,
     #[serde(default)]
@@ -700,6 +724,8 @@ pub(crate) struct SimRuntime<'a> {
     pub elapsed_ticks: u64,
     pub actions_completed: u64,
     pub successful_actions: u64,
+    pub completed_artisan_steps: u64,
+    pub sacrificed_products: BTreeMap<String, u64>,
     pub sub_actions_performed: u64,
 
     pub items_produced: BTreeMap<String, u64>,
@@ -731,6 +757,7 @@ pub(crate) struct SimRuntime<'a> {
     pub artisan_steps_skipped: u64,
     pub hunting_traps_without_fail: u64,
     pub hunting_traps_with_bait: u64,
+    pub hunting_catches: hunting::Catches,
     pub hunting_traps_by_species: BTreeMap<String, u64>,
 
     pub failures: u64,
@@ -974,6 +1001,7 @@ impl<'a> SimRuntime<'a> {
             t.quantity_override = Some(0);
         }
 
+        let rare_event_timer_ticks = events::timer(&working_profile, &skill_id);
         let astrology_bonus_slot_occupied = working_profile
             .active_astrology_bonus_event
             .as_ref()
@@ -1076,6 +1104,8 @@ impl<'a> SimRuntime<'a> {
             elapsed_ticks: 0,
             actions_completed: 0,
             successful_actions: 0,
+            completed_artisan_steps: 0,
+            sacrificed_products: BTreeMap::new(),
             sub_actions_performed: 0,
             items_produced: BTreeMap::new(),
             byproducts_produced: BTreeMap::new(),
@@ -1095,7 +1125,7 @@ impl<'a> SimRuntime<'a> {
             active_astrology_bonus_event,
             astrology_bonus_slot_occupied,
             active_rare_bonus_event,
-            rare_event_timer_ticks: 0,
+            rare_event_timer_ticks,
             milestones: Vec::new(),
             woodcutting_damage_dealt: 0,
             woodcutting_double_damage_procs: 0,
@@ -1104,6 +1134,7 @@ impl<'a> SimRuntime<'a> {
             artisan_steps_skipped: 0,
             hunting_traps_without_fail: 0,
             hunting_traps_with_bait: 0,
+            hunting_catches: hunting::Catches::default(),
             hunting_traps_by_species: BTreeMap::new(),
             failures: 0,
             preservation_procs: 0,
@@ -1622,7 +1653,14 @@ impl<'a> SimRuntime<'a> {
             StopCondition::MasteryTasks(tasks) => {
                 self.sync_active_skill_xp();
                 let meta = self.target_metadata();
-                let done = tasks.iter().all(|(id, &n)| {
+                let mut done = true;
+                let mut needs_bait = self.skill_id == "MelvorBase:Hunting"
+                    && self
+                        .catalog
+                        .hunting_animals
+                        .get(self.target_id.as_str())
+                        .is_some_and(|animal| !hunting::preferred_bait_is_active(self, animal));
+                for (id, &n) in tasks {
                     let Some(goal) = self
                         .catalog
                         .mastery_guild_tasks
@@ -1637,12 +1675,23 @@ impl<'a> SimRuntime<'a> {
                         .and_then(|s| s.as_str())
                         .unwrap_or_default();
                     let data = goal.get("Data").and_then(|v| v.as_object()).unwrap_or(goal);
-                    self.goal_achieved_amount(kind, data, meta) >= n
-                });
-                if done {
-                    self.stop_reason = Some(StopReason::ActionsReached);
+                    if self.goal_achieved_amount(kind, data, meta) < n {
+                        done = false;
+                        needs_bait &= data.get("UsingBait").and_then(serde_json::Value::as_bool)
+                            == Some(true);
+                        if !needs_bait {
+                            return false;
+                        }
+                    }
                 }
-                done
+                // Ordinary timed hunts continue without bait. A batch with
+                // only bait-required tasks remaining cannot make more progress.
+                self.stop_reason = Some(if done {
+                    StopReason::ActionsReached
+                } else {
+                    StopReason::RequiredConsumableDepleted
+                });
+                true
             }
             StopCondition::HuntingFirstAttemptCatches(target) => {
                 if self.hunting_traps_without_fail >= *target {
@@ -2149,6 +2198,13 @@ impl<'a> SimRuntime<'a> {
 
         let elapsed_hours = self.elapsed_hours();
         SkillTrialOutcome {
+            fishing_catches: if self.skill_id == "MelvorBase:Fishing" {
+                self.successful_actions
+            } else {
+                0
+            },
+            sacrificed_products: self.sacrificed_products,
+            final_overgrowth: None,
             skill_id: self.skill_id,
             target_id: self.target_id,
             stop_reason: self.stop_reason.unwrap_or(StopReason::DurationReached),
@@ -2192,6 +2248,7 @@ impl<'a> SimRuntime<'a> {
             preservation_procs: self.preservation_procs,
             hunting_traps_without_fail: self.hunting_traps_without_fail,
             hunting_traps_with_bait: self.hunting_traps_with_bait,
+            hunting_catches: self.hunting_catches,
             hunting_traps_by_species: self.hunting_traps_by_species,
             preserved_items: self.preserved_items,
             preserved_cost_peaks: self.preserved_cost_peaks,
@@ -2382,7 +2439,11 @@ impl<'a> SimRuntime<'a> {
     }
 
     fn total_primary_output_qty(&self) -> u64 {
-        self.items_produced.values().copied().sum()
+        self.items_produced
+            .values()
+            .chain(self.sacrificed_products.values())
+            .copied()
+            .sum()
     }
 
     fn goal_achieved_amount(
@@ -2423,6 +2484,7 @@ impl<'a> SimRuntime<'a> {
                     .items_produced
                     .iter()
                     .chain(self.byproducts_produced.iter())
+                    .chain(&self.sacrificed_products)
                 {
                     if let Some(ri) = req_item
                         && ri != item_id
@@ -2493,7 +2555,7 @@ impl<'a> SimRuntime<'a> {
             }
             "FishingFishRecipe" | "FishRecipe" | "FishRecipeGoal" => {
                 if self.skill_id == "MelvorBase:Fishing" && recipe_ok("Recipe") {
-                    self.actions_completed
+                    self.successful_actions
                 } else {
                     0
                 }
@@ -2524,7 +2586,7 @@ impl<'a> SimRuntime<'a> {
             }
             "ArtisanCompleteStep" | "CompleteStep" | "CompleteStepGoal" => {
                 if recipe_ok("Recipe") && cat_ok() && sub_ok() {
-                    self.sub_actions_performed
+                    self.completed_artisan_steps
                 } else {
                     0
                 }
@@ -2599,35 +2661,19 @@ impl<'a> SimRuntime<'a> {
                     0
                 }
             }
-            "HuntingTrapAnimal" | "TrapAnimal" | "TrapAnimalGoal" => {
-                if self.skill_id != "MelvorBase:Hunting" || !recipe_ok("Animal") {
+            "HuntingTrapAnimal" | "TrapAnimal" | "TrapAnimalGoal" | "HuntingTrapAnimalLocation" => {
+                if self.skill_id != "MelvorBase:Hunting" || !recipe_ok("Animal") || !loc_ok() {
                     return 0;
                 }
-                if let Some(sp) = opt_str("Species") {
-                    return self.hunting_traps_by_species.get(sp).copied().unwrap_or(0);
-                }
-                let without_fail = data
-                    .get("WithoutFail")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let using_bait = data
-                    .get("UsingBait")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                if without_fail {
-                    self.hunting_traps_without_fail
-                } else if using_bait {
-                    self.hunting_traps_with_bait
-                } else {
-                    self.actions_completed
-                }
-            }
-            "HuntingTrapAnimalLocation" => {
-                if self.skill_id == "MelvorBase:Hunting" && loc_ok() {
-                    self.actions_completed
-                } else {
-                    0
-                }
+                self.hunting_catches.qualifying(
+                    opt_str("Species").filter(|s| !s.is_empty()),
+                    data.get("WithoutFail")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                    data.get("UsingBait")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                )
             }
             "ThievingPickpocketTarget" | "PickpocketTarget" | "PickpocketTargetGoal" => {
                 if self.skill_id == "MelvorBase:Thieving"

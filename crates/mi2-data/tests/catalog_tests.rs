@@ -555,6 +555,9 @@ fn test_tier2_requirement_gating_level_shop_quest_mastery() {
         evaluate_requirements(&silted.unlock_requirements, &profile, catalog),
         RequirementStatus::Locked(_)
     ));
+    // Meet the shared combat gate before isolating the area's quest gate.
+    profile.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+    profile.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
     // Verify hidden when preview_locked=false, badged Locked when preview_locked=true.
     let areas_hidden = catalog.selectable_combat_areas(&profile, false);
     assert!(
@@ -832,6 +835,13 @@ fn test_acquisition_index_covers_multi_source_items_and_slayer_coins() {
 
     // 1. Multi-source item: MelvorBase:IronArrows has Recipe (Fletching) + Gathering (Thieving) + CombatDrop (RedSlime) + ShopPurchase + UseBankStock.
     let mut maxed = PlayerProfile::default();
+    maxed.set_item_statistic(
+        "MelvorBase:WoodcuttingItemGained",
+        "MelvorBase:NormalLog",
+        50.,
+    );
+    maxed.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+    maxed.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
     for skill_id in catalog.skills.keys() {
         maxed.set_skill_level(skill_id.clone(), 99);
     }
@@ -891,7 +901,15 @@ fn test_acquisition_index_covers_multi_source_items_and_slayer_coins() {
     );
 
     // 2. MelvorBase:SlayerCoins indexes eligible SlayerMasters (respecting Tier-2 level gating).
-    let fresh = PlayerProfile::default();
+    let mut fresh = PlayerProfile::default();
+    assert!(
+        index
+            .sources_for_currency("MelvorBase:SlayerCoins", &fresh, false)
+            .iter()
+            .all(|s| !matches!(s.kind, SourceKind::SlayerMaster { .. }))
+    );
+    fresh.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+    fresh.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
     let slayer_sources_lvl1 = index.sources_for_currency("MelvorBase:SlayerCoins", &fresh, false);
     assert!(
         slayer_sources_lvl1.iter().any(|s| matches!(
@@ -1241,72 +1259,38 @@ fn test_patch_resilience_unknown_collection_capability_condition_and_scaling() {
 }
 
 #[test]
-fn test_hunting_rare_species_requirements_gate_dreamleaf() {
+fn dreamleaf_requires_yellowtail_bird_but_not_an_active_quest() {
     let Some(shared) = real_catalog() else {
         eprintln!("skipping real Dreamleaf test: local Steam install not found");
         return;
     };
     let catalog = &shared.catalog;
 
-    // Hunting 99 without MQ13 active: Dreamleaf (from Dreamtail) must be locked.
+    // ActiveHuntingAnimal rolls the full species table regardless of MQ13.
     let mut profile = PlayerProfile::default();
     profile.set_skill_level("MelvorBase:Hunting", 99);
+    profile.set_skill_level("MelvorBase:Crafting", 3);
+    profile.set_item_statistic("MelvorBase:CraftingItemGained", "MelvorBase:BasicSnare", 5.);
 
-    let unlocked_sources =
-        catalog
-            .acquisition_index
-            .sources_for_item("MelvorBase:Dreamleaf", &profile, false);
-    assert!(
-        !unlocked_sources
-            .iter()
-            .any(|s| matches!(s.kind, SourceKind::Gathering { .. })),
-        "Dreamleaf must NOT be unlocked without MQ13 active, got: {unlocked_sources:?}"
-    );
+    let weight =
+        |p: &PlayerProfile| {
+            catalog.acquisition_index.sources_for_item("MelvorBase:Dreamleaf", p, false)
+            .into_iter().find(|s| s.source_id ==
+                "gather:MelvorBase:Hunting:MelvorBase:YellowtailBird:MelvorBase:Dreamtail")
+            .and_then(|s| s.expected_quantity_per_action)
+        };
+    let expected = weight(&profile);
+    assert!(expected.is_some_and(|q| q > 0.));
+    for step in [0, 1] {
+        profile
+            .active_quest_steps
+            .insert("MelvorBase:MQ13".into(), step);
+        assert_eq!(weight(&profile), expected);
+    }
+    profile.complete_quest("MelvorBase:MQ13");
+    assert_eq!(weight(&profile), expected);
 
-    let preview_sources =
-        catalog
-            .acquisition_index
-            .sources_for_item("MelvorBase:Dreamleaf", &profile, true);
-    let dreamtail_src = preview_sources
-        .iter()
-        .find(|s| {
-            s.source_id
-                == "gather:MelvorBase:Hunting:MelvorBase:YellowtailBird:MelvorBase:Dreamtail"
-        })
-        .expect("Dreamleaf should have a species-scoped Dreamtail source when preview_locked=true");
-    assert!(
-        matches!(dreamtail_src.status, RequirementStatus::Locked(ref u) if !u.is_empty()),
-        "Dreamtail source must be Locked without MQ13 active"
-    );
-
-    // Activating MQ13 step 0 (or step 1) at Hunting 99 unlocks Dreamleaf.
-    profile
-        .active_quest_steps
-        .insert("MelvorBase:MQ13".to_string(), 0);
-    assert!(
-        catalog
-            .acquisition_index
-            .sources_for_item("MelvorBase:Dreamleaf", &profile, false)
-            .iter()
-            .any(|s| s.source_id
-                == "gather:MelvorBase:Hunting:MelvorBase:YellowtailBird:MelvorBase:Dreamtail"
-                && s.status.is_unlocked())
-    );
-
-    profile
-        .active_quest_steps
-        .insert("MelvorBase:MQ13".to_string(), 1);
-    assert!(
-        catalog
-            .acquisition_index
-            .sources_for_item("MelvorBase:Dreamleaf", &profile, false)
-            .iter()
-            .any(|s| s.source_id
-                == "gather:MelvorBase:Hunting:MelvorBase:YellowtailBird:MelvorBase:Dreamtail"
-                && s.status.is_unlocked())
-    );
-
-    // With MQ13 active but Hunting Level 1 (< 40), YellowtailBird requirement keeps it Locked.
+    // Hunting level 1 still cannot catch Yellowtail Birds.
     profile.set_skill_level("MelvorBase:Hunting", 1);
     assert!(
         !catalog
@@ -1985,6 +1969,14 @@ fn test_wave_a_real_catalog_preservations_gates_and_acquisition_fixes() {
     // 4. Herblore SuperPotionResearch category gate (SuperWoodcuttingPotionP1A).
     let mut herb_no_research = PlayerProfile::default();
     herb_no_research.set_skill_level("MelvorBase:Herblore", 99);
+    herb_no_research.set_skill_level("MelvorBase:Crafting", 10);
+    herb_no_research.set_skill_level("MelvorBase:Farming", 5);
+    herb_no_research.set_skill_level("MelvorBase:Woodcutting", 5);
+    herb_no_research
+        .farming_recipe_statistics
+        .entry("MelvorBase:FarmingRecipeHarvested".into())
+        .or_default()
+        .insert("MelvorBase:PenrilHerb".into(), 1.);
     let super_wc_item = catalog
         .herblore_recipes
         .get("MelvorBase:SuperWoodcuttingPotionP1A")
@@ -2059,6 +2051,16 @@ fn test_wave_a_real_catalog_preservations_gates_and_acquisition_fixes() {
     let green_dragon_prod = &green_dragon.products[0].item_id;
     let mut ranch_no_task = PlayerProfile::default();
     ranch_no_task.set_skill_level("MelvorBase:Ranching", 99);
+    ranch_no_task.set_item_statistic(
+        "MelvorBase:WoodcuttingItemGained",
+        "MelvorBase:NormalLog",
+        200.,
+    );
+    ranch_no_task
+        .currency_statistics
+        .entry("MelvorBase:BankCurrencyFromSale".into())
+        .or_default()
+        .insert("MelvorBase:GoldPieces".into(), 20_000.);
     let dragon_without_task = catalog
         .acquisition_index
         .sources_for_item(green_dragon_prod, &ranch_no_task, false)
@@ -2090,11 +2092,14 @@ fn test_wave_a_real_catalog_preservations_gates_and_acquisition_fixes() {
         .get("MelvorBase:ArcheryTarget")
         .expect("ArcheryTarget enemy");
     let archery_reqs = catalog.effective_enemy_requirements(archery_target);
+    let mut combat_profile = PlayerProfile::default();
+    combat_profile.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+    combat_profile.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
     assert!(
-        !evaluate_requirements(&archery_reqs, &base_profile, catalog).is_unlocked(),
+        !evaluate_requirements(&archery_reqs, &combat_profile, catalog).is_unlocked(),
         "ArcheryTarget (Ranged required) must be locked on default unarmed/Melee profile"
     );
-    let mut ranged_profile = PlayerProfile::default();
+    let mut ranged_profile = combat_profile.clone();
     ranged_profile.skill_loadouts.insert(
         "MelvorBase:Combat".to_string(),
         mi2_data::profile::SkillLoadout {
@@ -2113,7 +2118,7 @@ fn test_wave_a_real_catalog_preservations_gates_and_acquisition_fixes() {
         .expect("ArcaneSentinel enemy");
     let sentinel_reqs = catalog.effective_enemy_requirements(arcane_sentinel);
     assert!(
-        !evaluate_requirements(&sentinel_reqs, &base_profile, catalog).is_unlocked(),
+        !evaluate_requirements(&sentinel_reqs, &combat_profile, catalog).is_unlocked(),
         "ArcaneSentinel DisplayRequirements(QuestStepActive MQ12 step 2) must gate default profile"
     );
 

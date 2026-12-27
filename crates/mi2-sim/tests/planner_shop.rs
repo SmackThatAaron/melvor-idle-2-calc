@@ -13,6 +13,8 @@ use serde_json::json;
 use std::sync::Arc;
 #[path = "support/real_catalog.rs"]
 mod real_catalog;
+#[path = "support/skill_access.rs"]
+mod skill_access;
 
 const SMITHING: &str = "MelvorBase:Smithing";
 const CRAFTING: &str = "MelvorBase:Crafting";
@@ -337,6 +339,7 @@ fn installed_mill_and_super_potions_require_actual_purchases() {
     for id in catalog.skills.keys() {
         profile.set_skill_level(id, 99);
     }
+    skill_access::earn_skill_access(&mut profile);
     // Isolate the mill path from the separately valid Cooking Stall theft.
     profile.set_skill_level("MelvorBase:Thieving", 1);
     let runner = SimRunner::new(Arc::new(catalog), profile.clone());

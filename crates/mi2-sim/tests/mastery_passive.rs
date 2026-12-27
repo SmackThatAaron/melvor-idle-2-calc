@@ -808,6 +808,15 @@ fn wolf_hours_and_pen_triggers_report_enemy_task_gate() {
     for id in c.skills.keys() {
         p.set_skill_level(id, mi2_data::requirements::MAX_LIVE_SKILL_LEVEL);
     }
+    p.set_item_statistic(
+        "MelvorBase:WoodcuttingItemGained",
+        "MelvorBase:NormalLog",
+        200.,
+    );
+    p.currency_statistics
+        .entry("MelvorBase:BankCurrencyFromSale".into())
+        .or_default()
+        .insert("MelvorBase:GoldPieces".into(), 20_000.);
     let tasks = c
         .mastery_guild_tasks
         .values()

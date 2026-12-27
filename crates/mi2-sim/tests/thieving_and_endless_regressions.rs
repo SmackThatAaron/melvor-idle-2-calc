@@ -17,6 +17,18 @@ use mi2_sim::chain::ObjectiveMetric;
 use mi2_sim::runner::{RankingSimOptions, SimJobToken, SimRunner};
 use mi2_sim::skills::thieving::evaluate_thieving_analytical;
 
+#[path = "support/skill_access.rs"]
+mod skill_access;
+
+// Preserve the intended low levels and empty bank for depletion checks.
+// Only the two lifetime counters required to enter combat are earned.
+fn combat_profile() -> PlayerProfile {
+    let mut p = PlayerProfile::default();
+    p.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+    p.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
+    p
+}
+
 fn live_catalog_path() -> PathBuf {
     std::env::var("MI2_BASE_JSON")
         .ok()
@@ -714,6 +726,7 @@ fn live_catalog_meat_bait_and_thieving_money_guide_sanity() {
         return;
     };
     let mut profile = PlayerProfile::default();
+    profile.set_item_statistic("MelvorBase:FishingItemGained", "MelvorBase:RawShrimp", 20.);
     for s in [
         "MelvorBase:Woodcutting",
         "MelvorBase:Mining",
@@ -1179,7 +1192,7 @@ fn live_round2_p1_2_combat_screener_infinite_and_prayer_endless() {
         eprintln!("Skipping live catalog test (MelvorBase.json missing)");
         return;
     };
-    let mut profile = PlayerProfile::default();
+    let mut profile = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -2228,11 +2241,11 @@ fn live_round3_p1_sibling_passive_bonus_food_agility_and_combat() {
     };
     let token = SimJobToken::new();
 
-    // 1. Agility: Cooking Lv 10 + Deplete MulletStew (qty 5) on 100%-pass Climb1 in No-Bank mode
+    // 1. Agility: Cooking Lv 15 + Deplete MulletStew (qty 5) on 100%-pass Climb1 in No-Bank mode
     //    must strip MulletStew so it leaks zero +2% XP bonus.
     let mut ag_base = PlayerProfile::default();
     ag_base.set_skill_level("MelvorBase:Agility", 99);
-    ag_base.set_skill_level("MelvorBase:Cooking", 10);
+    ag_base.set_skill_level("MelvorBase:Cooking", 15);
     ag_base.set_skill_level("MelvorBase:Hitpoints", 99);
     let ag_runner = SimRunner::new(Arc::clone(&catalog), ag_base.clone());
     let ag_opts = RankingSimOptions {
@@ -2299,7 +2312,7 @@ fn live_round3_p1_sibling_passive_bonus_food_agility_and_combat() {
 
     // 2. Combat (0 damage): Cooking Lv 10 + explicit SelfSustain CombinationPizza in No-Bank mode
     //    must be blocked in BOTH Stage-1 and Stage-2 (not Endless); Deplete must be stripped cleanly.
-    let mut cb_base = PlayerProfile::default();
+    let mut cb_base = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -2451,7 +2464,7 @@ fn live_round3_p2_combat_screener_enabled_guard_and_slayer_enemy_override() {
 
     // 1. Bare equipped IronArrows (with no Infinite ammo override) must fire arrows and never be
     //    tagged Endless in Use-Bank mode (nor masked by a disabled Infinite config on another slot).
-    let mut prof_ammo = PlayerProfile::default();
+    let mut prof_ammo = combat_profile();
     for s in [
         "MelvorBase:Ranged",
         "MelvorBase:Defence",
@@ -2523,7 +2536,7 @@ fn live_round3_p2_combat_screener_enabled_guard_and_slayer_enemy_override() {
 
     // 2. SlayerMaster with an enemy override holding uncookable SelfSustain CombinationPizza
     //    (while default Combat loadout has no food) must be caught by Stage-1 screener.
-    let mut prof_sl = PlayerProfile::default();
+    let mut prof_sl = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -2614,7 +2627,7 @@ fn live_round4_p1_1_slayer_override_leak_and_blocked_enemy() {
 
     // 1. P1-1a: Unobtainable Deplete ammo + non-passive food on enemy_loadouts in No-Bank mode
     //    must block Kuren in both Stage-1 and Stage-2 (no free unlimited IronArrows / Shark).
-    let mut prof_leak = PlayerProfile::default();
+    let mut prof_leak = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -2725,7 +2738,7 @@ fn live_round4_p1_1_slayer_override_leak_and_blocked_enemy() {
 
     // 2. P1-1b: A blocked enemy holding an uncookable SelfSustain passive-bonus food override
     //    must NOT falsely block the Slayer Master when that enemy is never assigned.
-    let mut prof_blk = PlayerProfile::default();
+    let mut prof_blk = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -2805,7 +2818,7 @@ fn live_round4_p1_2_transitive_reachability_combat_inversion_and_deplete_thievin
 
     // 1. P1-2a: Cooking 99 (recipe unlocked 1-hop) with Fishing/Farming/Ranching/Thieving 1
     //    (ingredients locked transitively) must block ALL Combat rows — no Stage-1/2 inversion.
-    let mut prof_cb = PlayerProfile::default();
+    let mut prof_cb = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -2937,7 +2950,7 @@ fn live_round4_p2_1_stage1_slayer_infinite_potion_and_rune_override() {
     };
     let token = SimJobToken::new();
 
-    let mut prof = PlayerProfile::default();
+    let mut prof = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -3129,7 +3142,7 @@ fn live_round4_p2_2_disabled_infinite_slot_does_not_mask_bare_deplete_arrows() {
     let Some(catalog) = load_live_catalog() else {
         return;
     };
-    let mut prof = PlayerProfile::default();
+    let mut prof = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -3200,7 +3213,7 @@ fn live_round5_p1_1_and_p1_2_slayer_calculator_no_bank_and_use_bank_infinite_pot
 
     // P1-1: Calculator No-Bank must read sanitized active_working_profile, not raw req.profile
     // (otherwise Golbin's stripped Deplete MagicPotionP1A + raw stock 50 falsely blocks Kuren).
-    let mut prof_nb = PlayerProfile::default();
+    let mut prof_nb = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -3317,7 +3330,7 @@ fn live_round5_p1_1_and_p1_2_slayer_calculator_no_bank_and_use_bank_infinite_pot
 
     // P1-2: Use-Bank Kuren with 0 MagicPotionP1A in bank, default Combat = Deplete MagicPotionP1A,
     // and enemy overrides = Infinite MagicPotionP1A must NOT be falsely blocked in Rankings or Calculator.
-    let mut prof_ub = PlayerProfile::default();
+    let mut prof_ub = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -3432,7 +3445,7 @@ fn live_round5_p1_3_slayer_mixed_food_does_not_inflate_default_self_sustain_food
     };
     let token = SimJobToken::new();
 
-    let mut prof = PlayerProfile::default();
+    let mut prof = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -3547,6 +3560,7 @@ fn live_round5_p1_4_and_p1_5_passive_slots_and_use_bank_zero_stock_self_sustain_
 
     // P1-4a: All skills 99, empty farming.unlocked_plots -> No-Bank Combat must block all rows.
     let mut prof_no_plots = PlayerProfile::default();
+    skill_access::earn_skill_access(&mut prof_no_plots);
     for sid in catalog.skills.keys() {
         prof_no_plots.set_skill_level(sid, 99);
     }
@@ -3681,7 +3695,7 @@ fn live_round5_p1_4_and_p1_5_passive_slots_and_use_bank_zero_stock_self_sustain_
     );
 
     // P1-5: Use-Bank Combat with 0 CombinationPizza in bank and SelfSustain mode must block all rows.
-    let mut prof_ub = PlayerProfile::default();
+    let mut prof_ub = combat_profile();
     for s in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
@@ -3838,6 +3852,7 @@ fn live_round6_p1_1_no_bank_strips_cyclic_deplete_bonus_food() {
 
     // Case 1: Combat ApplePie in Deplete (100 stock), Apple only from MangroveCaterpillar CombatDrop.
     let mut prof_cb = PlayerProfile::default();
+    skill_access::earn_skill_access(&mut prof_cb);
     for sid in catalog.skills.keys() {
         prof_cb.set_skill_level(sid, 99);
     }
@@ -3959,6 +3974,7 @@ fn live_round6_p1_1_no_bank_strips_cyclic_deplete_bonus_food() {
 
     // Case 2: Thieving CombinationPizza in Deplete (100 stock), Flour/Cheese/RawBeef only from CookingStall.
     let mut prof_th = PlayerProfile::default();
+    skill_access::earn_skill_access(&mut prof_th);
     for sid in catalog.skills.keys() {
         prof_th.set_skill_level(sid, 99);
     }
@@ -4096,6 +4112,7 @@ fn live_round6_p1_2_two_hop_passive_food_cycle_avoids_cyclic_combat_drop() {
     let token = SimJobToken::new();
 
     let mut prof = PlayerProfile::default();
+    skill_access::earn_skill_access(&mut prof);
     for sid in catalog.skills.keys() {
         prof.set_skill_level(sid, 99);
     }
@@ -4269,7 +4286,7 @@ fn live_round6_p2_1_use_bank_deplete_bonus_food_zero_eaten_endless_parity() {
     let token = SimJobToken::new();
 
     for stock in [0_u64, 100_u64] {
-        let mut prof = PlayerProfile::default();
+        let mut prof = combat_profile();
         for s in [
             "MelvorBase:Attack",
             "MelvorBase:Strength",

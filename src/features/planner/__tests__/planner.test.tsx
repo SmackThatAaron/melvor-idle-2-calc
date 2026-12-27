@@ -246,7 +246,7 @@ describe("planner cache", () => {
     profile.afk_schedule = { Repeating: [4, 8] };
     expect(buildPlannerCacheKey(req, catalog)).not.toBe(original);
   });
-  it("precomputes remembered goals once and scopes progress to the relevant guild", async () => {
+  it("precomputes remembered goals once and refreshes when a supplier guild changes", async () => {
     const { profile, settings, req } = fixture();
     settings.goal = { Mastery: { skill_id: sid } };
     rememberRoute(profile.id, settings);
@@ -262,22 +262,24 @@ describe("planner cache", () => {
       name === "plan_route" ? { ...report, deep: args.req.deep } : [],
     );
     await prewarmProfileCache(opts);
-    profile.mastery_guild_task_progress = {
-      "game:Mining": {
-        x: { progress: 2, completed: false, trigger_met: false },
-      },
-    };
     await prewarmProfileCache(opts);
     const calls = () => invoke.mock.calls.filter(([n]) => n === "plan_route");
     expect(calls().map(([, v]) => [v.req.deep, v.background])).toEqual([
       [false, true],
       [true, true],
     ]);
+    profile.mastery_guild_task_progress = {
+      "game:Mining": {
+        x: { progress: 2, completed: false, trigger_met: false },
+      },
+    };
+    await prewarmProfileCache(opts);
+    expect(calls()).toHaveLength(4);
     profile.mastery_guild_task_progress[sid] = {
       x: { progress: 1, completed: false, trigger_met: false },
     };
     await prewarmProfileCache(opts);
-    expect(calls()).toHaveLength(4);
+    expect(calls()).toHaveLength(6);
     expect(
       lookupPlanner(
         buildPlannerCacheKey({ ...req, ...settings }, catalog),
@@ -310,6 +312,62 @@ describe("planner cache", () => {
 });
 
 describe("planner controls", () => {
+  it("preserves a rank-only guide on remount without adding levels after a profile change", async () => {
+    const { profile } = fixture();
+    profile.id = "guide-ranks-only";
+    profile.skills[sid] = { level: 17, xp: 3500 };
+    const user = userEvent.setup();
+    invoke.mockImplementation(async () => ({ ...report, deep: true }));
+    const view = render(<PlannerView catalog={catalog} profile={profile} initialGoal={null}
+      activeSkill={sid} onSchedule={() => {}} cancelGeneration={0} />);
+    await user.click(screen.getByRole("button", { name: "Masteries only" }));
+    const build = screen.getByRole("button", { name: "Build Leveling Guide" });
+    const selected = screen.getByRole("checkbox", { name: /Crafting \(/ });
+    expect(screen.queryByLabelText("Crafting target level")).toBeNull();
+    await user.click(selected);
+    expect(build).toBeDisabled();
+    await user.click(selected);
+    const rank = screen.getByLabelText("Crafting mastery rank");
+    await user.selectOptions(rank, "");
+    expect(build).toBeDisabled();
+    await user.selectOptions(rank, "game:Rank");
+    await user.click(build);
+    await waitFor(() => {
+      const call = invoke.mock.calls.find(([name]) => name === "plan_route");
+      expect(call?.[1].req.goal.Guide).toMatchObject({
+        targets: { [sid]: 1 }, mastery_targets: { [sid]: "game:Rank" }, max_all_masteries: false,
+      });
+      expect(Object.keys(call?.[1].req.goal.Guide.targets)).toEqual([sid]);
+    });
+    view.unmount();
+    profile.skills[sid] = { level: 3, xp: 180 };
+    render(<PlannerView catalog={catalog} profile={profile} initialGoal={null}
+      activeSkill={sid} onSchedule={() => {}} cancelGeneration={0} />);
+    expect(screen.getByRole("button", { name: "Masteries only" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByLabelText("Crafting target level")).toBeNull();
+    expect(screen.getByLabelText("Crafting mastery rank")).toHaveValue("game:Rank");
+  });
+
+  it("clears automatic ranks and level floors when leaving mastery presets", async () => {
+    const { profile } = fixture();
+    profile.id = "guide-switch-presets";
+    const user = userEvent.setup();
+    const withCombat = { ...catalog, skills: [...catalog.skills,
+      { ...catalog.skills[0], id: "game:Magic", display_name: "Magic", is_combat: true },
+    ] };
+    render(<PlannerView catalog={withCombat} profile={profile} initialGoal={null}
+      activeSkill={sid} onSchedule={() => {}} cancelGeneration={0} />);
+    const select = (name: string) => user.click(screen.getByRole("button", { name }));
+    for (const next of ["Custom", "Skilling", "Combat"]) {
+      await select(next === "Combat" ? "All 99 + Masteries" : "Masteries only");
+      expect(screen.getByLabelText(/Max Mastery Guild ranks/)).toBeChecked();
+      await select(next);
+      expect(screen.getByLabelText(/Max Mastery Guild ranks/)).not.toBeChecked();
+      const skill = next === "Combat" ? "Magic" : "Crafting";
+      expect(screen.getByLabelText(`${skill} target level`)).toHaveValue(99);
+    }
+  });
+
   it("stops next-level links at 99 and ignores old over-cap route history", async () => {
     const user = userEvent.setup();
     const { profile, settings } = fixture();

@@ -10,11 +10,12 @@
 //!   the shared `Ledger` bank so downstream Herblore/Cooking/Crafting phases
 //!   consume genuine harvested stock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mi2_data::GameCatalog;
 use mi2_data::profile::PlayerProfile;
 use mi2_data::requirements::evaluate_requirements;
+use rand_core::Rng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use super::PassiveDirective;
@@ -24,13 +25,19 @@ use super::matrix::{
     count_passive_bucket_slots, passive_target_bucket,
 };
 use crate::passive::{
-    PassiveDemand, PassiveTarget, RanchContinuation, simulate_passive_goal_at, training_slots,
+    PassiveDemand, PassiveGoal, PassiveTarget, simulate_passive_window, training_slots,
 };
 use crate::planner::ledger::Ledger;
 use crate::runner::SimJobToken;
 use crate::skills::{standard_level_from_xp, standard_xp_for_level};
 
-const ALIVE: &str = "MelvorBase:RanchingAnimalTimeSpentAliveStatistic";
+/// The quote and the paid crop use the same target and time horizon.
+#[derive(Clone, Copy)]
+pub(super) struct CropOrder<'a> {
+    pub recipe: &'a mi2_data::FarmingRecipe,
+    pub quantity: u64,
+    pub hours: f64,
+}
 
 /// Verify BOTH parent-skill unlock requirements (`Farming` / `Ranching`) AND the full
 /// effective recipe/animal requirements (`effective_farming_recipe_requirements`,
@@ -94,6 +101,10 @@ struct LaneAssignment {
     label: String,
     target: PassiveTarget,
     remaining_slot_hours: f64,
+    /// Item-producing work can remain necessary after the XP goal is met.
+    supplies_route: bool,
+    /// Keep generating additional sale stock only until the last purchase.
+    sale_only: bool,
     /// Accumulated wall-clock hours waiting for a full growth/product cycle (F5: no free sub-unit XP).
     pending_wall_hours: f64,
     inputs_per_slot_hr: BTreeMap<String, f64>,
@@ -107,6 +118,36 @@ struct PassiveTemplate {
     target: PassiveTarget,
     xp_per_slot_hr: f64,
     inputs_per_slot_hr: BTreeMap<String, f64>,
+}
+
+/// Use launch-time stock, XP, saved crops and paid pen clocks even when
+/// the active batch has already mutated the ledger at its finish time.
+#[derive(Clone, Copy)]
+struct LevelingWindow<'a> {
+    profile: &'a PlayerProfile,
+    ranching: &'a crate::passive::RanchContinuation,
+    start: f64,
+    hours: f64,
+}
+
+impl<'a> LevelingWindow<'a> {
+    fn next(ledger: &'a Ledger, hours: f64) -> Self {
+        Self {
+            profile: &ledger.profile,
+            ranching: &ledger.ranching,
+            start: ledger.elapsed_hours,
+            hours,
+        }
+    }
+}
+
+struct LevelingOrder {
+    bucket: PassiveSlotBucket,
+    template: PassiveTemplate,
+    priority: (bool, f64),
+    needs: BTreeMap<String, u64>,
+    events: Vec<(f64, f64)>,
+    goal: f64,
 }
 
 #[derive(Debug)]
@@ -126,14 +167,65 @@ pub struct PassiveLaneEngine {
     /// All probed passive columns per concrete slot bucket sorted by descending XP/slot-hr,
     /// used to bridge level gaps or continue training targeted passive skills to target level.
     templates: BTreeMap<PassiveSlotBucket, Vec<PassiveTemplate>>,
-    /// Accumulated wall-clock hours per concrete slot bucket for continuous fallback training.
-    fallback_pending_wall_h: BTreeMap<PassiveSlotBucket, f64>,
-    /// Stateful Ranching continuation carried across passive chunks & Farming harvests.
-    pub(crate) ranching: RanchContinuation,
     /// Cumulative items harvested by the passive lane (tracked as newly produced).
     pub harvested_items: BTreeMap<String, u64>,
     /// Cumulative supplies consumed by the passive lane.
     pub consumed_supplies: BTreeMap<String, u64>,
+}
+
+/// Supplies and unlocks available when a concurrent job could have started.
+/// The closing bank includes work that had not happened at launch.
+pub(super) struct PassiveWindow {
+    pub(super) before: PlayerProfile,
+    first_step: usize,
+    from_hours: f64,
+}
+
+impl PassiveWindow {
+    pub(super) fn start(ledger: &Ledger) -> Self {
+        Self {
+            before: ledger.profile.clone(),
+            first_step: ledger.steps.len(),
+            from_hours: ledger.elapsed_hours,
+        }
+    }
+
+    fn available(&self, ledger: &Ledger) -> Option<PlayerProfile> {
+        let mut before = self.before.clone();
+        for step in &ledger.steps[self.first_step..] {
+            // Do not reuse a plot or pen occupied by paid sourcing in this block.
+            if step.step.passive_hours > 0.
+                || matches!(
+                    step.step.skill_id.as_str(),
+                    "MelvorBase:Farming" | "MelvorBase:Ranching"
+                )
+            {
+                return None;
+            }
+            reserve_inputs(&mut before, &step.step.inputs, &step.step.currencies_spent);
+        }
+        Some(before)
+    }
+}
+
+fn reserve_inputs(
+    profile: &mut PlayerProfile,
+    items: &BTreeMap<String, u64>,
+    currencies: &BTreeMap<String, u64>,
+) {
+    let pool = &mut profile.owned_pool;
+    for (id, &amount) in items {
+        let bank = pool.bank_quantity(id);
+        let usable = pool.consumable_quantity(id);
+        pool.set_bank_quantity(id, bank.saturating_sub(amount));
+        pool.set_consumable_quantity(id, usable.saturating_sub(amount));
+    }
+    for (id, &amount) in currencies {
+        pool.set_currency(
+            id,
+            (pool.currency(id).max(0) as u64).saturating_sub(amount) as i64,
+        );
+    }
 }
 
 impl PassiveLaneEngine {
@@ -177,6 +269,17 @@ impl PassiveLaneEngine {
                     label: col.label.clone(),
                     target: target.clone(),
                     remaining_slot_hours: slot_hours,
+                    sale_only: col.outputs_per_unit.iter().any(|(id, &q)| {
+                        q > 0. && sol.surplus_sales.get(id).copied().unwrap_or_default() > 0.
+                    }) && !col.outputs_per_unit.iter().any(|(id, &q)| {
+                        q > 0. && sol.consumed_items.get(id).copied().unwrap_or_default() > 0.
+                    }),
+                    supplies_route: !matrix.target_levels.contains_key(target.skill_id())
+                        || col.outputs_per_unit.iter().any(|(id, &q)| {
+                            q > 0.
+                                && (sol.consumed_items.get(id).copied().unwrap_or_default() > 0.
+                                    || sol.surplus_sales.get(id).copied().unwrap_or_default() > 0.)
+                        }),
                     pending_wall_hours: 0.0,
                     inputs_per_slot_hr: col.inputs_per_unit.clone(),
                 });
@@ -253,15 +356,43 @@ impl PassiveLaneEngine {
             assignments,
             target_levels: matrix.target_levels.clone(),
             templates,
-            fallback_pending_wall_h: BTreeMap::new(),
-            ranching: RanchContinuation::default(),
             harvested_items: BTreeMap::new(),
             consumed_supplies: BTreeMap::new(),
         }
     }
 
-    /// True if `bucket` needs continuous leveling because its skill is below target level OR
-    /// has a pending LP assignment waiting on a higher level requirement.
+    /// Stop producing surplus once there is no purchase left to finance.
+    /// Keep the same crop available for unfinished skill or ingredient goals.
+    pub(super) fn retire_sales(&mut self) {
+        for a in &mut self.assignments {
+            if a.sale_only {
+                a.supplies_route = false;
+                if !self.target_levels.contains_key(&a.skill_id) {
+                    a.remaining_slot_hours = 0.;
+                }
+            }
+        }
+    }
+
+    fn remaining_xp(&self, profile: &PlayerProfile, sid: &str) -> Option<f64> {
+        let goal = *self.target_levels.get(sid)?;
+        let level = profile.skill_level(sid);
+        let xp = profile
+            .skills
+            .get(sid)
+            .map_or(0., |s| s.xp)
+            .max(standard_xp_for_level(level));
+        Some((standard_xp_for_level(goal) - xp).max(0.))
+    }
+
+    fn assignment_needed(&self, profile: &PlayerProfile, a: &LaneAssignment) -> bool {
+        a.remaining_slot_hours > 1e-3
+            && (a.supplies_route
+                || self
+                    .remaining_xp(profile, &a.skill_id)
+                    .is_none_or(|xp| xp > 1e-9))
+    }
+
     fn bucket_needs_leveling(&self, profile: &PlayerProfile, bucket: &PassiveSlotBucket) -> bool {
         let lane = bucket.lane();
         if lane == PassiveLane::GrainMill {
@@ -273,7 +404,7 @@ impl PassiveLaneEngine {
             return true;
         }
         self.assignments.iter().any(|a| {
-            a.bucket == *bucket && a.remaining_slot_hours > 1e-3 && a.min_level_required > cur
+            a.bucket == *bucket && self.assignment_needed(profile, a) && a.min_level_required > cur
         })
     }
 
@@ -337,36 +468,68 @@ impl PassiveLaneEngine {
         best_obtainable
     }
 
-    #[allow(dead_code)]
-    pub fn has_pending_work(&self) -> bool {
+    fn has_pending_work(&self, profile: &PlayerProfile) -> bool {
         self.assignments
             .iter()
-            .any(|a| a.remaining_slot_hours > 1e-3)
+            .any(|a| self.assignment_needed(profile, a))
+            || self
+                .templates
+                .keys()
+                .any(|bucket| self.bucket_needs_leveling(profile, bucket))
     }
 
-    /// Project supplies needed by concurrent passive lanes over the next `window_hours`
-    /// (with a 15% safety buffer) partitioned per concrete slot bucket and return any
-    /// shortfall relative to current bank stock.
+    /// Pure XP work shares a finite goal across all categories. Retain
+    /// LP order for lanes with outstanding deliveries or sale proceeds.
+    fn leveling_lanes(&self, profile: &PlayerProfile) -> BTreeSet<PassiveLane> {
+        [PassiveLane::Farming, PassiveLane::Ranching]
+            .into_iter()
+            .filter(|&lane| {
+                self.remaining_xp(profile, Self::lane_skill_id(lane))
+                    .is_some_and(|xp| xp > 1e-9)
+                    && self.templates.keys().any(|bucket| bucket.lane() == lane)
+                    && !self.assignments.iter().any(|a| {
+                        a.bucket.lane() == lane
+                            && a.supplies_route
+                            && self.assignment_needed(profile, a)
+                    })
+            })
+            .collect()
+    }
+
+    /// Price finite leveling orders and buffered LP deliveries against
+    /// the same inventory, reserving their shared inputs only once.
     pub fn required_replenishments(
         &self,
         catalog: &GameCatalog,
-        profile: &PlayerProfile,
+        ledger: &Ledger,
         window_hours: f64,
+        token: &SimJobToken,
     ) -> BTreeMap<String, u64> {
+        let profile = &ledger.profile;
         if window_hours <= 1e-6 {
             return BTreeMap::new();
         }
         let bucket_slots = count_passive_bucket_slots(catalog, profile);
         let mut projected_need: BTreeMap<String, f64> = BTreeMap::new();
+        let leveling = self.leveling_lanes(profile);
+        for &lane in &leveling {
+            let window = LevelingWindow::next(ledger, window_hours);
+            for order in self.leveling_orders(catalog, window, lane, Some(&BTreeSet::new()), token)
+            {
+                for (id, n) in order.needs {
+                    *projected_need.entry(id).or_default() += n as f64;
+                }
+            }
+        }
 
         for (bucket, &slots) in &bucket_slots {
-            if slots <= 0.0 {
+            if slots <= 0.0 || leveling.contains(&bucket.lane()) {
                 continue;
             }
             let mut budget_slot_h = slots * window_hours;
             for a in self.assignments.iter().filter(|a| {
                 a.bucket == *bucket
-                    && a.remaining_slot_hours > 1e-3
+                    && self.assignment_needed(profile, a)
                     && profile.skill_level(&a.skill_id) >= a.min_level_required
                     && passive_target_unlocked(catalog, profile, &a.target)
             }) {
@@ -476,7 +639,7 @@ impl PassiveLaneEngine {
                         return false;
                     };
                     if crate::passive::ranching_has_housed_fed_animal(
-                        &self.ranching,
+                        &plan.ranching,
                         profile,
                         land_id,
                         enclosure_id,
@@ -497,8 +660,8 @@ impl PassiveLaneEngine {
                         &plan.displaced_farming_plots,
                         &plan.displaced_ranching_lands,
                     );
-                    let already_housed = self.ranching.continues(land_id, animal_id, enclosure_id)
-                        || (!self.ranching.occupied().any(|l| l == land_id)
+                    let already_housed = plan.ranching.continues(land_id, animal_id, enclosure_id)
+                        || (!plan.ranching.occupied().any(|l| l == land_id)
                             && profile.ranching.enclosures.get(land_id).is_some_and(|e| {
                                 e.enclosure_id == *enclosure_id
                                     && e.animals
@@ -532,6 +695,9 @@ impl PassiveLaneEngine {
         &mut self,
         catalog: &GameCatalog,
         ledger: &mut Ledger,
+        opening: &mut PlayerProfile,
+        row: Option<&crate::mastery::MasteryRushTaskRow>,
+        goal: Option<PassiveGoal<'_>>,
         lane: PassiveLane,
         target: &PassiveTarget,
         activity_id: &str,
@@ -541,7 +707,8 @@ impl PassiveLaneEngine {
         rng: &mut Xoshiro256PlusPlus,
         token: &SimJobToken,
     ) -> PassiveChunkOutcome {
-        if token.is_cancelled() || !passive_target_unlocked(catalog, &ledger.profile, target) {
+        let profile = &*opening;
+        if token.is_cancelled() || !passive_target_unlocked(catalog, profile, target) {
             return PassiveChunkOutcome::StarvedOrBlocked;
         }
         let demand = PassiveDemand {
@@ -550,60 +717,55 @@ impl PassiveLaneEngine {
             assume_infinite_inputs: false,
             ..PassiveDemand::farming("", 0)
         };
-        let mut plan = training_slots(catalog, &ledger.profile, demand);
-        plan.ranching = self.ranching.clone();
-        let actual_slots = plan
+        let mut plan = training_slots(catalog, profile, demand);
+        plan.ranching = ledger.ranching.clone();
+        if plan
             .allocations
             .first()
-            .map_or(0, |al| al.assigned_slots.len());
-        if actual_slots == 0 {
+            .is_none_or(|al| al.assigned_slots.is_empty())
+        {
             return PassiveChunkOutcome::StarvedOrBlocked;
         }
-        let inputs_stocked = self.has_stocked_inputs(catalog, &ledger.profile, target, &plan);
-        let Some(t) = simulate_passive_goal_at(
-            catalog,
-            &ledger.profile,
-            &plan,
-            rng,
-            token,
-            None,
-            from_hours,
-        ) else {
+        let result = match row {
+            Some(row) => crate::planner::mastery::passive::overlap_trial(
+                catalog,
+                profile,
+                &mut plan,
+                row,
+                rng.next_u64(),
+                token,
+                from_hours,
+                total_wall_h,
+            ),
+            None => simulate_passive_window(catalog, profile, &plan, rng, token, goal, from_hours),
+        };
+        let Some(mut t) = result else {
             return PassiveChunkOutcome::StarvedOrBlocked;
         };
-        if t.xp_by_skill.is_empty() && t.products.is_empty() && t.byproducts.is_empty() {
-            let starved_or_blocked = token.is_cancelled()
-                || !inputs_stocked
-                || t.passive_wall_hours <= 1e-9
-                || t.warnings.iter().any(|w| {
-                    w.contains("halted:")
-                        || w.contains("insufficient")
-                        || w.contains("0 harvestable")
-                });
-            return if starved_or_blocked {
-                PassiveChunkOutcome::StarvedOrBlocked
-            } else {
-                PassiveChunkOutcome::SubCycleWait
-            };
+        if t.passive_wall_hours > total_wall_h + 1e-8 || token.is_cancelled() {
+            return PassiveChunkOutcome::StarvedOrBlocked;
         }
-
-        // Compute mastery task increments & pen updates before decomposing `t`.
-        let increments = crate::mastery::passive_goal_increments(
-            catalog,
-            target.skill_id(),
-            target.target_id(),
-            &t,
-        );
-        crate::mastery::register_pen_updates(catalog, &mut ledger.profile, &t);
-        crate::planner::ledger::credit_tasks(catalog, &mut ledger.profile, &increments);
-        for (animal, minutes) in &t.ranching_animal_minutes_alive {
-            *ledger
-                .profile
-                .ranching_animal_statistics
-                .entry(ALIVE.into())
-                .or_default()
-                .entry(animal.clone())
-                .or_default() += *minutes as f64 / 60.0;
+        let actual_slots = plan.allocations[0].assigned_slots.len();
+        if t.xp_by_skill.is_empty() && t.products.is_empty() && t.byproducts.is_empty() {
+            // A paid plot or pen carries its exact timer across windows, even
+            // before the first harvest. Banking the same wall time as well
+            // would duplicate progress or lend it to a different recipe.
+            let continuing = t.successor_plots.values().any(|a| a.crop.is_some())
+                || t.successor_ranching.occupied().next().is_some();
+            if !continuing || t.passive_wall_hours <= 1e-9 {
+                return if lane == PassiveLane::GrainMill
+                    && t.passive_wall_hours > 1e-9
+                    && self.has_stocked_inputs(catalog, profile, target, &plan)
+                    && !t
+                        .warnings
+                        .iter()
+                        .any(|w| w.contains("halted:") || w.contains("insufficient"))
+                {
+                    PassiveChunkOutcome::SubCycleWait
+                } else {
+                    PassiveChunkOutcome::StarvedOrBlocked
+                };
+            }
         }
 
         let mut consumed: BTreeMap<String, u64> = BTreeMap::new();
@@ -618,63 +780,56 @@ impl PassiveLaneEngine {
                 *consumed.entry(iid.clone()).or_default() += q;
             }
         }
+        let mut currencies = t.currencies_consumed.clone();
+        if t.direct_gp_cost > 0 && !currencies.keys().any(|k| crate::chain::is_gp_currency(k)) {
+            currencies.insert("MelvorBase:GoldPieces".into(), t.direct_gp_cost);
+        }
+        crate::planner::ledger::resolve_currency_keys(profile, &mut currencies);
+        // Check both sides before changing statistics or equipment. A later
+        // GP reward must never mask an earlier debit from a sibling job.
+        for pool in [&opening.owned_pool, &ledger.profile.owned_pool] {
+            if currencies
+                .iter()
+                .any(|(id, &qty)| (pool.currency(id).max(0) as u64) < qty)
+                || consumed.iter().any(|(id, &qty)| {
+                    pool.bank_quantity(id).max(pool.consumable_quantity(id)) < qty
+                })
+            {
+                return PassiveChunkOutcome::StarvedOrBlocked;
+            }
+        }
+        reserve_inputs(opening, &consumed, &currencies);
+        reserve_inputs(&mut ledger.profile, &consumed, &currencies);
+        for (id, &qty) in &consumed {
+            *self.consumed_supplies.entry(id.clone()).or_default() += qty;
+        }
+
+        // Compute mastery task increments & pen updates before decomposing `t`.
+        let increments = crate::mastery::passive_goal_increments(
+            catalog,
+            target.skill_id(),
+            target.target_id(),
+            &t,
+        );
+        if let PassiveTarget::Farming { recipe_id } = target {
+            crate::planner::ledger::credit_harvests(
+                catalog,
+                &mut ledger.profile,
+                recipe_id,
+                t.harvests_completed.values().sum(),
+            );
+        }
+        crate::planner::ledger::credit_tasks(catalog, &mut ledger.profile, &increments);
+
         let mut produced: BTreeMap<String, u64> = BTreeMap::new();
         for (iid, &q) in t.products.iter().chain(&t.byproducts) {
             if q > 0 {
                 *produced.entry(iid.clone()).or_default() += q;
             }
         }
-        let xp_map = t.xp_by_skill;
-        let successor_plots = t.successor_plots;
-        let successor_ranching = t.successor_ranching;
+        let xp_map = std::mem::take(&mut t.xp_by_skill);
         let passive_wall_hours = t.passive_wall_hours;
 
-        // Debit real consumed currencies (F5: Ranching auto-buy / automation GP fees).
-        for (cid, &qty) in &t.currencies_consumed {
-            if qty > 0 {
-                let have = ledger.profile.owned_pool.currency(cid).max(0) as u64;
-                ledger
-                    .profile
-                    .owned_pool
-                    .set_currency(cid, have.saturating_sub(qty) as i64);
-            }
-        }
-        if t.direct_gp_cost > 0
-            && !t
-                .currencies_consumed
-                .keys()
-                .any(|k| crate::chain::is_gp_currency(k))
-        {
-            let have = ledger
-                .profile
-                .owned_pool
-                .currency("MelvorBase:GoldPieces")
-                .max(0) as u64;
-            ledger.profile.owned_pool.set_currency(
-                "MelvorBase:GoldPieces",
-                have.saturating_sub(t.direct_gp_cost) as i64,
-            );
-        }
-
-        // Apply exact debits & credits to ledger profile.
-        let mut actual_consumed = BTreeMap::new();
-        for (iid, qty) in consumed {
-            let have_b = ledger.profile.owned_pool.bank_quantity(&iid);
-            let have_c = ledger.profile.owned_pool.consumable_quantity(&iid);
-            let take = qty.min(have_b.max(have_c));
-            if take > 0 {
-                ledger
-                    .profile
-                    .owned_pool
-                    .set_bank_quantity(&iid, have_b.saturating_sub(take));
-                ledger
-                    .profile
-                    .owned_pool
-                    .set_consumable_quantity(&iid, have_c.saturating_sub(take));
-                *self.consumed_supplies.entry(iid.clone()).or_default() += take;
-                actual_consumed.insert(iid, take);
-            }
-        }
         let gained_stat = format!("{}ItemGained", target.skill_id());
         let mut actual_produced = BTreeMap::new();
         for (iid, qty) in produced {
@@ -723,17 +878,28 @@ impl PassiveLaneEngine {
                 let new_lvl =
                     standard_level_from_xp(new_xp, mi2_data::requirements::MAX_LIVE_SKILL_LEVEL);
                 ledger.profile.set_skill_progress(&sid, new_lvl, new_xp);
+                // Only this bucket's earlier work is present at its next
+                // launch. Later active XP is still reserved for the ledger.
+                let prior = opening
+                    .skills
+                    .get(&sid)
+                    .map_or(0., |s| s.xp)
+                    .max(standard_xp_for_level(opening.skill_level(&sid)));
+                let xp = prior + gain;
+                opening.set_skill_progress(
+                    &sid,
+                    standard_level_from_xp(xp, mi2_data::requirements::MAX_LIVE_SKILL_LEVEL),
+                    xp,
+                );
                 total_xp += gain;
             }
         }
 
-        // Persist successor plots and Ranching continuation onto the live profile.
-        ledger
-            .profile
+        opening
             .farming
             .plot_assignments
-            .extend(successor_plots);
-        self.ranching.apply(successor_ranching, &mut ledger.profile);
+            .extend(t.successor_plots.clone());
+        ledger.credit_passive(catalog, t);
 
         let actual_wall_h = passive_wall_hours.min(total_wall_h);
         let dir = PassiveDirective {
@@ -741,8 +907,9 @@ impl PassiveLaneEngine {
             activity_id: activity_id.to_string(),
             label: label.to_string(),
             slots: actual_slots,
+            start_hours: from_hours,
             duration_hours: actual_wall_h,
-            supplies_needed: actual_consumed,
+            supplies_needed: consumed,
             expected_outputs: actual_produced,
             expected_xp: total_xp,
             note: format!(
@@ -754,29 +921,157 @@ impl PassiveLaneEngine {
         PassiveChunkOutcome::Completed(dir)
     }
 
+    /// Try one rush recommendation per independent plot or pen category. Simulate
+    /// against the opening profile, reserving the entire active block first.
+    /// Never feed a concurrent job items earned inside the same window.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn overlap_mastery(
+        &mut self,
+        runner: &crate::runner::SimRunner,
+        ledger: &mut Ledger,
+        window: &PassiveWindow,
+        targets: &BTreeMap<String, String>,
+        excluded_skills: &BTreeSet<String>,
+        order: &[String],
+        rng: &mut Xoshiro256PlusPlus,
+        token: &SimJobToken,
+    ) -> Result<Vec<PassiveDirective>, crate::runner::SimError> {
+        use crate::mastery::{MasteryRushRequest, plan_mastery_with_handoff_cost};
+        use crate::runner::SimError;
+        let catalog = runner.catalog();
+        let mut directives = Vec::new();
+        if self.has_pending_work(&window.before) {
+            return Ok(directives);
+        }
+        let Some(mut before) = window.available(ledger) else {
+            return Ok(directives);
+        };
+        let from_hours =
+            crate::passive::next_checkin_at_or_after(window.from_hours, &before.afk_schedule, 0.);
+        let wall = ledger.elapsed_hours - from_hours;
+        if wall <= 1e-6 {
+            return Ok(directives);
+        }
+        let slots = count_passive_bucket_slots(catalog, &before);
+        let mut used = BTreeSet::new();
+        for sid in order
+            .iter()
+            .filter(|s| matches!(s.as_str(), "MelvorBase:Farming" | "MelvorBase:Ranching"))
+        {
+            if super::super::upgrades::excludes_training(catalog, excluded_skills, sid) {
+                continue;
+            }
+            let Some(rid) = targets.get(sid) else {
+                continue;
+            };
+            if before.has_mastery_guild_rank(sid, rid)
+                || !slots
+                    .iter()
+                    .any(|(bucket, n)| *n > 0. && Self::lane_skill_id(bucket.lane()) == sid)
+            {
+                continue;
+            }
+            before.skills.clone_from(&window.before.skills);
+            let lease = runner.cache().prices.checkout_ref(catalog, &before, token);
+            let req = MasteryRushRequest {
+                profile: before.clone(),
+                skill_id: sid.clone(),
+                target_rank_id: Some(rid.clone()),
+                include_locked: false,
+                use_bank_stock: true,
+                min_thieving_success_chance: None,
+            };
+            let plan = match plan_mastery_with_handoff_cost(
+                catalog,
+                &req,
+                Some(runner.cache()),
+                token,
+                0.,
+                &lease.with_excluded_skills(excluded_skills.clone()),
+                &ledger.ranching,
+                from_hours,
+            ) {
+                Ok(report) => report,
+                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                Err(_) => continue,
+            };
+            drop(lease);
+            let mut tried = std::collections::BTreeSet::new();
+            for row in plan.recommended_steps {
+                let Some(crate::chain::ChainTarget::Passive(target)) = &row.best_activity_target
+                else {
+                    continue;
+                };
+                let Some(bucket) = passive_target_bucket(catalog, target) else {
+                    continue;
+                };
+                if !tried.insert(target.target_id().to_owned())
+                    || target.skill_id() != sid
+                    || used.contains(&bucket)
+                    || slots.get(&bucket).copied().unwrap_or(0.) <= 0.
+                {
+                    continue;
+                }
+                // Other categories can reserve inputs, but have not yet
+                // earned their XP when this job starts.
+                before.skills.clone_from(&window.before.skills);
+                let label = row.best_activity_name.as_deref().unwrap_or(&row.title);
+                if let PassiveChunkOutcome::Completed(dir) = self.run_passive_chunk(
+                    catalog,
+                    ledger,
+                    &mut before,
+                    Some(&row),
+                    None,
+                    bucket.lane(),
+                    target,
+                    target.target_id(),
+                    label,
+                    from_hours,
+                    wall,
+                    rng,
+                    token,
+                ) {
+                    used.insert(bucket);
+                    directives.push(dir);
+                }
+            }
+        }
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled);
+        }
+        Ok(directives)
+    }
+
     /// Advance all concurrent passive buckets across `[from_hours, to_hours]` on the
     /// live `Ledger`, debiting actual consumed supplies and crediting real harvests & XP.
-    pub fn advance_window(
+    pub(super) fn advance_window(
         &mut self,
         catalog: &GameCatalog,
         ledger: &mut Ledger,
-        from_hours: f64,
-        to_hours: f64,
+        window: &PassiveWindow,
         rng: &mut Xoshiro256PlusPlus,
         token: &SimJobToken,
     ) -> Vec<PassiveDirective> {
-        let elapsed = (to_hours - from_hours).max(0.0);
+        let from_hours = window.from_hours;
+        let elapsed = (ledger.elapsed_hours - from_hours).max(0.0);
         if elapsed <= 1e-6 {
             return Vec::new();
         }
-        let bucket_slots = count_passive_bucket_slots(catalog, &ledger.profile);
+        let Some(mut before) = window.available(ledger) else {
+            return Vec::new();
+        };
+        let bucket_slots = count_passive_bucket_slots(catalog, &before);
         let mut directives = Vec::new();
+        let leveling = self.leveling_lanes(&before);
 
         for (bucket, slots) in bucket_slots {
-            if slots <= 0.0 || token.is_cancelled() {
+            if slots <= 0.0 || token.is_cancelled() || leveling.contains(&bucket.lane()) {
                 continue;
             }
             let lane = bucket.lane();
+            // Buckets run concurrently. Carry inventory reservations between
+            // them, but an earlier loop's level gains are still in the future.
+            before.skills.clone_from(&window.before.skills);
             let mut bucket_budget_slot_h = slots * elapsed;
 
             // 1. Run all currently-unlocked LP assignments belonging to this bucket.
@@ -786,19 +1081,15 @@ impl PassiveLaneEngine {
                     break;
                 }
                 if self.assignments[idx].bucket != bucket
-                    || self.assignments[idx].remaining_slot_hours <= 1e-3
+                    || !self.assignment_needed(&ledger.profile, &self.assignments[idx])
                 {
                     continue;
                 }
                 // Strictly gate on current skill level AND full effective requirements
                 // (F5: never run quest-, shop-, category-, or level-locked crops/animals!).
-                if ledger.profile.skill_level(&self.assignments[idx].skill_id)
+                if before.skill_level(&self.assignments[idx].skill_id)
                     < self.assignments[idx].min_level_required
-                    || !passive_target_unlocked(
-                        catalog,
-                        &ledger.profile,
-                        &self.assignments[idx].target,
-                    )
+                    || !passive_target_unlocked(catalog, &before, &self.assignments[idx].target)
                 {
                     continue;
                 }
@@ -810,19 +1101,30 @@ impl PassiveLaneEngine {
                     continue;
                 }
 
-                let total_wall_h = self.assignments[idx].pending_wall_hours + wall_h;
+                let pending = self.assignments[idx].pending_wall_hours;
+                let total_wall_h = pending + wall_h;
+                let launch = from_hours + elapsed - bucket_budget_slot_h / slots;
                 let target = self.assignments[idx].target.clone();
                 let activity_id = self.assignments[idx].activity_id.clone();
                 let label = self.assignments[idx].label.clone();
+                let stop = if self.assignments[idx].supplies_route {
+                    None
+                } else {
+                    self.remaining_xp(&ledger.profile, &self.assignments[idx].skill_id)
+                        .map(PassiveGoal::Experience)
+                };
 
                 match self.run_passive_chunk(
                     catalog,
                     ledger,
+                    &mut before,
+                    None,
+                    stop,
                     lane,
                     &target,
                     &activity_id,
                     &label,
-                    from_hours,
+                    (launch - pending).max(0.),
                     total_wall_h,
                     rng,
                     token,
@@ -857,178 +1159,319 @@ impl PassiveLaneEngine {
                 && !token.is_cancelled()
                 && self.bucket_needs_leveling(&ledger.profile, &bucket)
                 && let Some(tpl) = self
-                    .pick_best_unlocked_template_for_bucket(catalog, &ledger.profile, &bucket, true)
+                    .pick_best_unlocked_template_for_bucket(catalog, &before, &bucket, true)
                     .cloned()
             {
                 let wall_h = bucket_budget_slot_h / slots;
-                let prev_pending = self
-                    .fallback_pending_wall_h
-                    .get(&bucket)
-                    .copied()
-                    .unwrap_or(0.0);
-                let total_wall_h = prev_pending + wall_h;
-                match self.run_passive_chunk(
+                let launch = from_hours + elapsed - wall_h;
+                let stop = self
+                    .remaining_xp(&ledger.profile, Self::lane_skill_id(lane))
+                    .filter(|&xp| xp > 1e-9)
+                    .map(PassiveGoal::Experience);
+                if let PassiveChunkOutcome::Completed(dir) = self.run_passive_chunk(
                     catalog,
                     ledger,
+                    &mut before,
+                    None,
+                    stop,
                     lane,
                     &tpl.target,
                     &tpl.activity_id,
                     &tpl.label,
-                    from_hours,
-                    total_wall_h,
+                    launch,
+                    wall_h,
                     rng,
                     token,
                 ) {
-                    PassiveChunkOutcome::Completed(dir) => {
-                        self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
-                        directives.push(dir);
-                    }
-                    PassiveChunkOutcome::SubCycleWait => {
-                        self.fallback_pending_wall_h
-                            .insert(bucket.clone(), total_wall_h);
-                    }
-                    PassiveChunkOutcome::StarvedOrBlocked => {
-                        self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
-                    }
+                    directives.push(dir);
                 }
             }
         }
 
+        if !leveling.is_empty() {
+            before.skills.clone_from(&window.before.skills);
+            directives.extend(self.run_leveling(
+                catalog, ledger, before, leveling, from_hours, elapsed, rng, token,
+            ));
+        }
         directives
     }
 
-    /// Project supplies needed for Phase C passive finishing for a SPECIFIC lane (`Farming` or
-    /// `Ranching`), dry-probing across ALL owned plots/enclosures (`assume_infinite_inputs: true`)
-    /// partitioned by concrete category/enclosure bucket so every usable bucket's supplies are
-    /// discovered and ordered by **highest live XP/hr first**!
-    pub fn required_replenishments_for_lane(
+    /// Choose one method per independent category. Supply quotes may price
+    /// missing items. The paid run can only choose from stock at launch.
+    fn leveling_orders(
         &self,
         catalog: &GameCatalog,
-        profile: &PlayerProfile,
+        window: LevelingWindow<'_>,
         lane: PassiveLane,
-        window_hours: f64,
+        failed: Option<&BTreeSet<String>>,
         token: &SimJobToken,
-    ) -> Vec<(String, u64)> {
+    ) -> Vec<LevelingOrder> {
         use rand_core::SeedableRng;
-        if window_hours <= 1e-6 || token.is_cancelled() {
-            return Vec::new();
-        }
         let sid = Self::lane_skill_id(lane);
-        let target_lvl = self.target_levels.get(sid).copied().unwrap_or(0);
-        if target_lvl == 0 || profile.skill_level(sid) >= target_lvl {
+        let LevelingWindow {
+            profile,
+            ranching,
+            start,
+            hours: window_hours,
+        } = window;
+        let level = profile.skill_level(sid);
+        let remaining = self.remaining_xp(profile, sid).unwrap_or_default();
+        if remaining <= 1e-9 || window_hours <= 1e-6 || token.is_cancelled() {
             return Vec::new();
         }
-        let bucket_slots = count_passive_bucket_slots(catalog, profile);
-        let usable_buckets: Vec<PassiveSlotBucket> = bucket_slots
-            .into_iter()
-            .filter(|(b, s)| b.lane() == lane && *s > 0.0)
-            .map(|(b, _)| b)
-            .collect();
-        if usable_buckets.is_empty() {
-            return Vec::new();
-        }
-        let cur_lvl = profile.skill_level(sid);
-        let mut probed_templates: Vec<(f64, BTreeMap<String, f64>)> = Vec::new();
-        let mut probe_rng = Xoshiro256PlusPlus::seed_from_u64(0x9E37_79B9_7F4A_7C15);
-        for bucket in &usable_buckets {
-            let Some(list) = self.templates.get(bucket) else {
+        let stock = |id: &str| {
+            profile
+                .owned_pool
+                .bank_quantity(id)
+                .max(profile.owned_pool.consumable_quantity(id))
+        };
+        let quote = |tpl: &PassiveTemplate, gap: f64| {
+            let demand = PassiveDemand {
+                target: tpl.target.clone(),
+                duration_hours_cap: Some(window_hours),
+                assume_infinite_inputs: failed.is_some(),
+                ..PassiveDemand::farming("", 0)
+            };
+            let mut plan = training_slots(catalog, profile, demand);
+            plan.ranching = ranching.clone();
+            if plan.allocations.first()?.assigned_slots.is_empty() {
+                return None;
+            }
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x66696e697368);
+            let t = simulate_passive_window(
+                catalog,
+                profile,
+                &plan,
+                &mut rng,
+                token,
+                Some(PassiveGoal::LevelingQuote(gap)),
+                start,
+            )?;
+            let xp = t.xp_by_skill.get(sid).copied().unwrap_or_default();
+            let continuing = t.successor_plots.values().any(|a| a.crop.is_some())
+                || t.successor_ranching.occupied().next().is_some();
+            if xp <= 0. && !continuing {
+                return None;
+            }
+            let rate = xp / t.passive_wall_hours.max(1e-6);
+            let mut needs = t.ingredients_consumed;
+            for other in [
+                &t.automation_items_consumed,
+                &t.compost_consumed,
+                &t.consumables_consumed,
+            ] {
+                crate::stock::add(&mut needs, other);
+            }
+            let stocked = needs.iter().all(|(id, &n)| stock(id) >= n);
+            Some((
+                (stocked, rate),
+                needs,
+                t.leveling_events.unwrap_or_default(),
+            ))
+        };
+        let mut winners = Vec::new();
+        for (bucket, slots) in count_passive_bucket_slots(catalog, profile) {
+            if bucket.lane() != lane || slots <= 0. {
+                continue;
+            }
+            let Some(list) = self.templates.get(&bucket) else {
                 continue;
             };
+            let mut best: Option<LevelingOrder> = None;
             for tpl in list
                 .iter()
                 .filter(|t| {
-                    t.min_level_required <= cur_lvl
+                    t.min_level_required <= level
                         && passive_target_unlocked(catalog, profile, &t.target)
                 })
-                .take(8)
+                .take(16)
             {
                 if token.is_cancelled() {
+                    return Vec::new();
+                }
+                let Some((priority, needs, events)) = quote(tpl, remaining) else {
+                    continue;
+                };
+                if best.as_ref().is_some_and(|b| priority <= b.priority) {
+                    continue;
+                }
+                if let Some(failed) = failed
+                    && needs.iter().any(|(id, &n)| {
+                        stock(id) < n
+                            && (failed.contains(id)
+                                || !catalog
+                                    .acquisition_index
+                                    .sources_for_item(id, profile, false)
+                                    .iter()
+                                    .any(|s| {
+                                        s.kind != mi2_data::acquisition::SourceKind::UseBankStock
+                                    }))
+                    })
+                {
+                    continue;
+                }
+                best = Some(LevelingOrder {
+                    bucket: bucket.clone(),
+                    template: tpl.clone(),
+                    priority,
+                    needs,
+                    events,
+                    goal: remaining,
+                });
+            }
+            winners.extend(best);
+        }
+        winners.sort_by(|a, b| {
+            b.priority
+                .0
+                .cmp(&a.priority.0)
+                .then_with(|| b.priority.1.total_cmp(&a.priority.1))
+        });
+        // Order by real harvest times, including pending timers and manual
+        // check-ins. A single late event must not beat two earlier ones.
+        if winners.len() > 1 {
+            let mut events: Vec<_> = winners
+                .iter()
+                .enumerate()
+                .flat_map(|(i, w)| w.events.iter().map(move |&(time, xp)| (time, i, xp)))
+                .collect();
+            events.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut gap = remaining;
+            let mut shares = vec![0.; winners.len()];
+            for (_, i, xp) in events {
+                shares[i] += xp.min(gap);
+                gap -= xp;
+                if gap <= 1e-9 {
                     break;
                 }
-                let demand = PassiveDemand {
-                    target: tpl.target.clone(),
-                    duration_hours_cap: Some(24.0),
-                    assume_infinite_inputs: true,
-                    ..PassiveDemand::farming("", 0)
-                };
-                let mut plan = training_slots(catalog, profile, demand);
-                plan.ranching = self.ranching.clone();
-                if plan
-                    .allocations
-                    .first()
-                    .is_none_or(|al| al.assigned_slots.is_empty())
-                {
-                    continue;
+            }
+            if gap <= 1e-9 {
+                for (w, share) in winners.iter_mut().zip(shares) {
+                    w.goal = share;
                 }
-                let Some(t) = simulate_passive_goal_at(
-                    catalog,
-                    profile,
-                    &plan,
-                    &mut probe_rng,
-                    token,
-                    None,
-                    0.0,
-                ) else {
-                    continue;
-                };
-                let wh = t.passive_wall_hours.max(1e-6);
-                let xp_rate = t.xp_by_skill.get(sid).copied().unwrap_or(0.0) / wh;
-                if xp_rate <= 0.0 {
-                    continue;
-                }
-                let mut needs: BTreeMap<String, f64> = BTreeMap::new();
-                for (iid, &q) in t
-                    .ingredients_consumed
-                    .iter()
-                    .chain(&t.automation_items_consumed)
-                    .chain(&t.compost_consumed)
-                    .chain(&t.consumables_consumed)
-                {
-                    if q > 0 {
-                        let scaled = ((q as f64 / wh) * window_hours * 1.15).min(2_000.0);
-                        *needs.entry(iid.clone()).or_default() += scaled;
+                winners.retain(|w| w.goal > 1e-9);
+                if failed.is_some() {
+                    for w in &mut winners {
+                        if w.goal < remaining
+                            && let Some((_, needs, _)) = quote(&w.template, w.goal)
+                        {
+                            w.needs = needs;
+                        }
                     }
                 }
-                let obtainable = needs.keys().all(|iid| {
-                    profile.owned_pool.bank_quantity(iid) > 0
-                        || catalog
-                            .acquisition_index
-                            .sources_for_item(iid, profile, false)
-                            .iter()
-                            .any(|s| s.kind != mi2_data::acquisition::SourceKind::UseBankStock)
-                });
-                if obtainable {
-                    probed_templates.push((xp_rate, needs));
+            }
+        }
+        winners
+    }
+
+    /// Replenish each input once, net of the inventory shared by all plots.
+    pub fn required_replenishments_for_lane(
+        &self,
+        catalog: &GameCatalog,
+        ledger: &Ledger,
+        lane: PassiveLane,
+        window_hours: f64,
+        failed: &BTreeSet<String>,
+        token: &SimJobToken,
+    ) -> Vec<(String, u64)> {
+        let orders = self.leveling_orders(
+            catalog,
+            LevelingWindow::next(ledger, window_hours),
+            lane,
+            Some(failed),
+            token,
+        );
+        let mut order = Vec::new();
+        let mut total = BTreeMap::<String, u64>::new();
+        for w in orders {
+            for (id, &n) in &w.needs {
+                if !total.contains_key(id) && n > 0 {
+                    order.push(id.clone());
                 }
             }
+            crate::stock::add(&mut total, &w.needs);
         }
-        probed_templates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let pool = &ledger.profile.owned_pool;
+        order
+            .into_iter()
+            .filter_map(|id| {
+                let stock = pool.bank_quantity(&id).max(pool.consumable_quantity(&id));
+                let missing = total[&id].saturating_sub(stock);
+                (missing > 0).then_some((id, missing))
+            })
+            .collect()
+    }
 
-        let mut order: Vec<String> = Vec::new();
-        let mut projected_need: BTreeMap<String, f64> = BTreeMap::new();
-        for (_, needs) in probed_templates.into_iter().take(6) {
-            for (iid, need) in needs {
-                if !projected_need.contains_key(&iid) {
-                    order.push(iid.clone());
-                }
-                let entry = projected_need.entry(iid).or_default();
-                *entry = entry.max(need);
-            }
-        }
+    /// Dedicated support jobs reuse the same payment, progress and timer
+    /// rules as a concurrent plot. Their duration is charged by the caller.
+    pub(super) fn grow_item(
+        &mut self,
+        catalog: &GameCatalog,
+        ledger: &mut Ledger,
+        order: CropOrder<'_>,
+        rng: &mut Xoshiro256PlusPlus,
+        token: &SimJobToken,
+    ) -> Option<PassiveDirective> {
+        let CropOrder {
+            recipe,
+            quantity,
+            hours,
+        } = order;
+        let mut opening = ledger.profile.clone();
+        let target = PassiveTarget::Farming {
+            recipe_id: recipe.id.clone(),
+        };
+        let PassiveChunkOutcome::Completed(mut directive) = self.run_passive_chunk(
+            catalog,
+            ledger,
+            &mut opening,
+            None,
+            Some(PassiveGoal::Item(&recipe.product.item_id, quantity)),
+            PassiveLane::Farming,
+            &target,
+            &format!("farming:{}", recipe.id),
+            &recipe.display_name,
+            ledger.elapsed_hours,
+            hours,
+            rng,
+            token,
+        ) else {
+            return None;
+        };
+        directive.note = format!("Dedicated Farming harvest for {}", recipe.display_name);
+        Some(directive)
+    }
 
-        let mut shortfall = Vec::new();
-        for iid in order {
-            let need = projected_need.get(&iid).copied().unwrap_or(0.0);
-            let want = need.ceil() as u64;
-            let have = profile
-                .owned_pool
-                .bank_quantity(&iid)
-                .max(profile.owned_pool.consumable_quantity(&iid));
-            if want > have {
-                shortfall.push((iid, want - have));
-            }
-        }
-        shortfall
+    /// Quote fees with the real unlocked slots, finite inputs, and pending
+    /// timers. Only the independent replay below may spend GP or earn progress.
+    pub(super) fn fee_shortfall(
+        &self,
+        catalog: &GameCatalog,
+        ledger: &Ledger,
+        hours: f64,
+        token: &SimJobToken,
+    ) -> u64 {
+        use rand_core::SeedableRng;
+        const GOLD: &str = "MelvorBase:GoldPieces";
+        let gold_key = crate::planner::ledger::currency_balance_key(&ledger.profile, GOLD);
+        let wallet = ledger.profile.owned_pool.currency(gold_key).max(0);
+        let mut quote = Ledger::new(ledger.profile.clone(), ledger.profile.afk_schedule.clone());
+        quote.ranching = ledger.ranching.clone();
+        quote.elapsed_hours = ledger.elapsed_hours;
+        let budget = i64::MAX / 4;
+        quote.profile.owned_pool.set_currency(gold_key, budget);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x66656573);
+        self.clone().finish_passive_chunk(
+            catalog,
+            &mut quote,
+            ledger.elapsed_hours,
+            hours,
+            &mut rng,
+            token,
+        );
+        let paid = budget.saturating_sub(quote.profile.owned_pool.currency(gold_key));
+        paid.saturating_sub(wallet).max(0) as u64
     }
 
     /// Advance unfinished targeted passive lanes (`Farming`, `Ranching`) per concrete
@@ -1047,141 +1490,102 @@ impl PassiveLaneEngine {
         if chunk_hours <= 1e-6 {
             return Vec::new();
         }
-        let bucket_slots = count_passive_bucket_slots(catalog, &ledger.profile);
-        let mut directives = Vec::new();
+        self.run_leveling(
+            catalog,
+            ledger,
+            ledger.profile.clone(),
+            [PassiveLane::Farming, PassiveLane::Ranching],
+            from_hours,
+            chunk_hours,
+            rng,
+            token,
+        )
+    }
 
-        for (bucket, slots) in bucket_slots {
-            if token.is_cancelled() || slots <= 0.0 {
-                continue;
+    #[allow(clippy::too_many_arguments)]
+    fn run_leveling(
+        &mut self,
+        catalog: &GameCatalog,
+        ledger: &mut Ledger,
+        mut before: PlayerProfile,
+        lanes: impl IntoIterator<Item = PassiveLane>,
+        from_hours: f64,
+        chunk_hours: f64,
+        rng: &mut Xoshiro256PlusPlus,
+        token: &SimJobToken,
+    ) -> Vec<PassiveDirective> {
+        let starting_skills = before.skills.clone();
+        let mut directives = Vec::new();
+        let window = LevelingWindow {
+            profile: &before,
+            ranching: &ledger.ranching,
+            start: from_hours,
+            hours: chunk_hours,
+        };
+        let orders: Vec<_> = lanes
+            .into_iter()
+            .flat_map(|lane| self.leveling_orders(catalog, window, lane, None, token))
+            .collect();
+        for order in orders {
+            if token.is_cancelled() {
+                break;
             }
+            let bucket = order.bucket;
             let lane = bucket.lane();
-            if !matches!(lane, PassiveLane::Farming | PassiveLane::Ranching) {
-                continue;
-            }
             let sid = Self::lane_skill_id(lane);
-            let target_lvl = self.target_levels.get(sid).copied().unwrap_or(0);
-            if target_lvl == 0 || ledger.profile.skill_level(sid) >= target_lvl {
+            before.skills.clone_from(&starting_skills);
+            let remaining = self
+                .remaining_xp(&ledger.profile, sid)
+                .unwrap_or_default()
+                .min(order.goal);
+            if remaining <= 1e-9 {
                 continue;
             }
-            let cur_lvl = ledger.profile.skill_level(sid);
-            let Some(list) = self.templates.get(&bucket).cloned() else {
-                continue;
-            };
-            let prev_pending = self
-                .fallback_pending_wall_h
-                .get(&bucket)
-                .copied()
-                .unwrap_or(0.0);
-            let total_wall_h = prev_pending + chunk_hours;
-            let mut best_idx: Option<(usize, f64)> = None;
-            let mut checked = 0usize;
-            for (idx, tpl) in list.iter().enumerate() {
-                if tpl.min_level_required > cur_lvl
-                    || !passive_target_unlocked(catalog, &ledger.profile, &tpl.target)
+            // A previous bucket may have spent a shared input. Try another
+            // unlocked template without changing the per-bucket XP stop.
+            let alternatives = self.templates.get(&bucket).cloned().unwrap_or_default();
+            for tpl in std::iter::once(&order.template).chain(
+                alternatives
+                    .iter()
+                    .filter(|t| t.target != order.template.target),
+            ) {
+                if tpl.min_level_required > before.skill_level(sid)
+                    || !passive_target_unlocked(catalog, &before, &tpl.target)
                 {
                     continue;
                 }
-                checked += 1;
-                if checked > 16 {
-                    break;
-                }
-                let demand = PassiveDemand {
-                    target: tpl.target.clone(),
-                    duration_hours_cap: Some(total_wall_h.clamp(4.0, 24.0)),
-                    assume_infinite_inputs: false,
-                    ..PassiveDemand::farming("", 0)
-                };
-                let mut plan = training_slots(catalog, &ledger.profile, demand);
-                plan.ranching = self.ranching.clone();
-                if plan
-                    .allocations
-                    .first()
-                    .is_none_or(|al| al.assigned_slots.is_empty())
-                {
-                    continue;
-                }
-                let mut probe_rng = rng.clone();
-                if let Some(t) = simulate_passive_goal_at(
-                    catalog,
-                    &ledger.profile,
-                    &plan,
-                    &mut probe_rng,
-                    token,
-                    None,
-                    from_hours,
-                ) {
-                    let xp = t.xp_by_skill.get(sid).copied().unwrap_or(0.0);
-                    let wh = t.passive_wall_hours.max(1e-6);
-                    let rate = xp / wh;
-                    if rate > 0.0 && best_idx.is_none_or(|(_, best_r)| rate > best_r) {
-                        best_idx = Some((idx, rate));
-                    }
-                }
-            }
-            let mut ran = false;
-            let mut sub_cycle_wait = false;
-            if let Some((win_idx, _)) = best_idx {
-                let tpl = &list[win_idx];
-                match self.run_passive_chunk(
+                if let PassiveChunkOutcome::Completed(dir) = self.run_passive_chunk(
                     catalog,
                     ledger,
+                    &mut before,
+                    None,
+                    Some(PassiveGoal::Experience(remaining)),
                     lane,
                     &tpl.target,
                     &tpl.activity_id,
                     &tpl.label,
                     from_hours,
-                    total_wall_h,
+                    chunk_hours,
                     rng,
                     token,
                 ) {
-                    PassiveChunkOutcome::Completed(dir) => {
-                        self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
-                        directives.push(dir);
-                        ran = true;
-                    }
-                    PassiveChunkOutcome::SubCycleWait => {
-                        sub_cycle_wait = true;
-                    }
-                    PassiveChunkOutcome::StarvedOrBlocked => {}
-                }
-            }
-            if !ran {
-                for tpl in &list {
-                    if tpl.min_level_required > cur_lvl
-                        || !passive_target_unlocked(catalog, &ledger.profile, &tpl.target)
+                    let mut used = dir.duration_hours * dir.slots as f64;
+                    for a in self
+                        .assignments
+                        .iter_mut()
+                        .filter(|a| a.bucket == bucket && a.target == tpl.target)
                     {
-                        continue;
-                    }
-                    match self.run_passive_chunk(
-                        catalog,
-                        ledger,
-                        lane,
-                        &tpl.target,
-                        &tpl.activity_id,
-                        &tpl.label,
-                        from_hours,
-                        total_wall_h,
-                        rng,
-                        token,
-                    ) {
-                        PassiveChunkOutcome::Completed(dir) => {
-                            self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
-                            directives.push(dir);
-                            ran = true;
+                        let done = used.min(a.remaining_slot_hours);
+                        a.remaining_slot_hours -= done;
+                        a.pending_wall_hours = 0.;
+                        used -= done;
+                        if used <= 1e-9 {
                             break;
                         }
-                        PassiveChunkOutcome::SubCycleWait => {
-                            sub_cycle_wait = true;
-                        }
-                        PassiveChunkOutcome::StarvedOrBlocked => {}
                     }
+                    directives.push(dir);
+                    break;
                 }
-            }
-            if !ran {
-                self.fallback_pending_wall_h.insert(
-                    bucket.clone(),
-                    if sub_cycle_wait { total_wall_h } else { 0.0 },
-                );
             }
         }
         directives
@@ -1302,6 +1706,479 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_harvest_stops_at_first_item_and_xp_windows_carry_paid_crops() {
+        let (catalog, mut profile) = test_farming_catalog();
+        let recipe = &catalog.farming_recipes["test:Crop"];
+        let token = SimJobToken::new();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+        let mut lane = PassiveLaneEngine::default();
+        profile.owned_pool.set_bank_quantity("test:Seed", 40);
+        let mut ledger = Ledger::new(profile.clone(), Default::default());
+        let dir = lane
+            .grow_item(
+                &catalog,
+                &mut ledger,
+                CropOrder {
+                    recipe,
+                    quantity: 1,
+                    hours: 24.,
+                },
+                &mut rng,
+                &token,
+            )
+            .unwrap();
+        assert_eq!(dir.supplies_needed["test:Seed"], 1);
+        assert_eq!(ledger.profile.owned_pool.bank_quantity("test:Seed"), 39);
+        assert_eq!(dir.duration_hours, 1.);
+        assert_eq!(dir.expected_outputs["test:Crop"], 2);
+
+        profile.owned_pool.set_bank_quantity("test:Seed", 1);
+        let mut ledger = Ledger::new(profile, Default::default());
+        let target = PassiveTarget::Farming {
+            recipe_id: recipe.id.clone(),
+        };
+        for half in 0..2 {
+            let mut opening = ledger.profile.clone();
+            let PassiveChunkOutcome::Completed(step) = lane.run_passive_chunk(
+                &catalog,
+                &mut ledger,
+                &mut opening,
+                None,
+                Some(PassiveGoal::Experience(10_000.)),
+                PassiveLane::Farming,
+                &target,
+                &recipe.id,
+                &recipe.display_name,
+                half as f64 / 2.,
+                0.5,
+                &mut rng,
+                &token,
+            ) else {
+                panic!("lost half-cycle {half}")
+            };
+            assert_eq!(step.duration_hours, 0.5);
+            assert_eq!(ledger.profile.owned_pool.bank_quantity("test:Seed"), 0);
+            assert_eq!(
+                ledger.profile.owned_pool.bank_quantity("test:Crop"),
+                2 * half
+            );
+            assert_eq!(step.expected_xp, 100. * half as f64);
+        }
+    }
+
+    fn crop_lane(target: u32) -> PassiveLaneEngine {
+        let bucket = PassiveSlotBucket::FarmingCategory("test:Cat".into());
+        let crop = PassiveTemplate {
+            min_level_required: 1,
+            activity_id: "passive:test:Crop".into(),
+            label: "Crop".into(),
+            target: PassiveTarget::Farming {
+                recipe_id: "test:Crop".into(),
+            },
+            xp_per_slot_hr: 100.,
+            inputs_per_slot_hr: BTreeMap::from([("test:Seed".into(), 1.)]),
+        };
+        PassiveLaneEngine {
+            assignments: vec![LaneAssignment {
+                bucket: bucket.clone(),
+                skill_id: "MelvorBase:Farming".into(),
+                min_level_required: 1,
+                label: crop.label.clone(),
+                target: crop.target.clone(),
+                activity_id: crop.activity_id.clone(),
+                remaining_slot_hours: 1.,
+                pending_wall_hours: 0.,
+                supplies_route: false,
+                sale_only: false,
+                inputs_per_slot_hr: crop.inputs_per_slot_hr.clone(),
+            }],
+            templates: BTreeMap::from([(bucket, vec![crop])]),
+            target_levels: BTreeMap::from([("MelvorBase:Farming".into(), target)]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn retiring_sales_preserves_xp_and_ingredient_demand() {
+        let (_, profile) = test_farming_catalog();
+        let mut lane = crop_lane(5);
+        lane.assignments[0].sale_only = true;
+        lane.assignments[0].supplies_route = true;
+        lane.retire_sales();
+        assert!(lane.assignment_needed(&profile, &lane.assignments[0]));
+        lane.target_levels.clear();
+        let mut ingredient = lane.assignments[0].clone();
+        ingredient.sale_only = false;
+        ingredient.supplies_route = true;
+        lane.assignments.push(ingredient);
+        lane.retire_sales();
+        assert!(!lane.assignment_needed(&profile, &lane.assignments[0]));
+        assert!(lane.assignment_needed(&profile, &lane.assignments[1]));
+    }
+
+    #[test]
+    fn a_continuing_crop_can_only_be_harvested_once_in_a_shared_window() {
+        let (catalog, mut profile) = test_farming_catalog();
+        profile.owned_pool.set_bank_quantity("test:Seed", 1);
+        let mut ledger = Ledger::new(profile, Default::default());
+        let mut lane = crop_lane(5);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+        let token = SimJobToken::new();
+        for until in [0.5, 3.] {
+            let window = PassiveWindow::start(&ledger);
+            ledger.elapsed_hours = until;
+            lane.advance_window(&catalog, &mut ledger, &window, &mut rng, &token);
+        }
+        assert_eq!(ledger.profile.owned_pool.bank_quantity("test:Seed"), 0);
+        assert_eq!(ledger.profile.owned_pool.bank_quantity("test:Crop"), 2);
+        assert_eq!(ledger.profile.skills["MelvorBase:Farming"].xp, 100.);
+        assert!(
+            ledger.profile.farming.plot_assignments["test:Plot1"]
+                .crop
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_active_window_uses_a_finite_seed_order_and_the_launch_inventory() {
+        let (catalog, mut profile) = test_farming_catalog();
+        profile.owned_pool.set_bank_quantity("test:Seed", 1);
+        let mut ledger = Ledger::new(profile, Default::default());
+        let mut lane = crop_lane(2);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+        let token = SimJobToken::new();
+        assert!(
+            lane.required_replenishments(&catalog, &ledger, 12., &token)
+                .is_empty()
+        );
+        let mut window = PassiveWindow::start(&ledger);
+        // The active job might deliver seeds, but none exists at launch.
+        window.before.owned_pool.set_bank_quantity("test:Seed", 0);
+        ledger.elapsed_hours = 12.;
+        assert!(
+            lane.advance_window(&catalog, &mut ledger, &window, &mut rng, &token)
+                .is_empty()
+        );
+        assert_eq!(ledger.profile.owned_pool.bank_quantity("test:Seed"), 1);
+        let window = PassiveWindow::start(&ledger);
+        ledger.elapsed_hours = 24.;
+        let dirs = lane.advance_window(&catalog, &mut ledger, &window, &mut rng, &token);
+        assert_eq!(dirs.len(), 1);
+        assert_eq!((dirs[0].start_hours, dirs[0].duration_hours), (12., 1.));
+        assert_eq!(ledger.profile.owned_pool.bank_quantity("test:Seed"), 0);
+        assert!(!lane.has_pending_work(&ledger.profile));
+        // A delivery is a distinct requirement even at the XP target.
+        lane.assignments[0].remaining_slot_hours = 3.;
+        lane.assignments[0].supplies_route = true;
+        assert_eq!(
+            lane.required_replenishments(&catalog, &ledger, 12., &token)["test:Seed"],
+            4
+        );
+    }
+
+    #[test]
+    fn a_finished_level_assignment_retires_before_a_later_active_window() {
+        let (catalog, mut profile) = test_farming_catalog();
+        profile.owned_pool.set_bank_quantity("test:Seed", 10);
+        let mut ledger = Ledger::new(profile, Default::default());
+        let mut lane = crop_lane(2);
+        lane.assignments[0].remaining_slot_hours = 6.;
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+        let token = SimJobToken::new();
+        let dirs = lane.finish_passive_chunk(&catalog, &mut ledger, 0., 3., &mut rng, &token);
+        assert_eq!(dirs[0].duration_hours, 1.);
+        assert_eq!(lane.assignments[0].remaining_slot_hours, 5.);
+        assert!(!lane.has_pending_work(&ledger.profile));
+        ledger.elapsed_hours = 1.;
+        let window = PassiveWindow::start(&ledger);
+        ledger.elapsed_hours = 3.;
+        assert!(
+            lane.advance_window(&catalog, &mut ledger, &window, &mut rng, &token)
+                .is_empty()
+        );
+        assert_eq!(ledger.profile.owned_pool.bank_quantity("test:Seed"), 9);
+        // An LP ingredient demand still has work to do at this level.
+        lane.assignments[0].supplies_route = true;
+        assert!(lane.has_pending_work(&ledger.profile));
+    }
+
+    #[test]
+    fn two_categories_share_one_xp_demand_and_one_seed_budget() {
+        let (mut catalog, mut profile) = test_farming_catalog();
+        let mut lane = crop_lane(2);
+        let mut cat = catalog.farming_categories["test:Cat"].clone();
+        cat.id = "test:Herbs".into();
+        let mut plot = catalog.farming_plots["test:Plot1"].clone();
+        plot.category = cat.id.clone();
+        plot.id = "test:Plot2".into();
+        profile.farming.unlocked_plots.insert(plot.id.clone());
+        let mut herb = catalog.farming_recipes["test:Crop"].clone();
+        herb.id = "test:Herb".into();
+        herb.category = cat.id.clone();
+        let mut tpl = lane.templates.values().next().unwrap()[0].clone();
+        tpl.target = PassiveTarget::Farming {
+            recipe_id: herb.id.clone(),
+        };
+        lane.templates.insert(
+            PassiveSlotBucket::FarmingCategory(cat.id.clone()),
+            vec![tpl],
+        );
+        catalog.farming_categories.insert(cat.id.clone(), cat);
+        catalog.farming_plots.insert(plot.id.clone(), plot);
+        catalog.farming_recipes.insert(herb.id.clone(), herb);
+        profile.owned_pool.set_bank_quantity("test:Seed", 1);
+        let ledger = Ledger::new(profile, Default::default());
+        assert_eq!(
+            count_passive_bucket_slots(&catalog, &ledger.profile)
+                .keys()
+                .filter(|b| b.lane() == PassiveLane::Farming)
+                .count(),
+            2
+        );
+        assert!(
+            lane.required_replenishments_for_lane(
+                &catalog,
+                &ledger,
+                PassiveLane::Farming,
+                24.,
+                &Default::default(),
+                &SimJobToken::new()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_xp_stop_never_buys_a_full_day_or_funds_competing_crops() {
+        let (catalog, mut profile) = test_farming_catalog();
+        let template = PassiveTemplate {
+            min_level_required: 1,
+            activity_id: "passive:test:Crop".into(),
+            label: "Crop".into(),
+            target: PassiveTarget::Farming {
+                recipe_id: "test:Crop".into(),
+            },
+            xp_per_slot_hr: 100.,
+            inputs_per_slot_hr: BTreeMap::from([("test:Seed".into(), 1.)]),
+        };
+        let lane = PassiveLaneEngine {
+            templates: BTreeMap::from([(
+                PassiveSlotBucket::FarmingCategory("test:Cat".into()),
+                vec![template.clone(), template],
+            )]),
+            target_levels: BTreeMap::from([("MelvorBase:Farming".into(), 2)]),
+            ..Default::default()
+        };
+        profile.owned_pool.set_bank_quantity("test:Seed", 1);
+        let ledger = Ledger::new(profile, Default::default());
+        assert!(
+            lane.required_replenishments_for_lane(
+                &catalog,
+                &ledger,
+                PassiveLane::Farming,
+                24.,
+                &Default::default(),
+                &SimJobToken::new()
+            )
+            .is_empty()
+        );
+    }
+
+    fn mastery_farm() -> (GameCatalog, PlayerProfile) {
+        let (mut catalog, profile) = test_farming_catalog();
+        let sid = "MelvorBase:Farming";
+        let goal = serde_json::json!({
+            "Type":"MelvorBase:FarmingHarvestRecipe",
+            "Data":{"Recipe":"test:Crop","MaxProgress":1}
+        });
+        catalog.mastery_guild_tasks.insert(
+            "harvest".into(),
+            mi2_data::MasteryGuildTask {
+                id: "harvest".into(),
+                skill_id: Some(sid.into()),
+                category: "novice".into(),
+                custom_description: None,
+                goal: Some(goal),
+                condition_goal: None,
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+        catalog.mastery_guild_ranks.insert(
+            "rank".into(),
+            mi2_data::MasteryGuildRank {
+                id: "rank".into(),
+                skill_id: Some(sid.into()),
+                display_name: "Farmer".into(),
+                point_percent_required: 1.,
+            },
+        );
+        (catalog, profile)
+    }
+
+    #[test]
+    fn stocked_farm_finishes_inside_mining_without_extending_the_guide() {
+        use crate::planner::{Goal, PlannerRequest, plan_route};
+        let (mut catalog, mut profile) = mastery_farm();
+        let sid = "MelvorBase:Mining";
+        catalog.skills.insert(
+            sid.into(),
+            Skill {
+                id: sid.into(),
+                display_name: "Mining".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        catalog.mining_recipes.insert(
+            "ore".into(),
+            mi2_data::MiningRecipe {
+                id: "ore".into(),
+                display_name: "Ore".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 1.,
+                base_interval: 2000.,
+                base_product_chance: 1.,
+                product: ItemQty {
+                    item_id: "test:Crop".into(),
+                    quantity: 1,
+                },
+                random_products_per_hit: vec![],
+                bar_item: None,
+                stone_item: None,
+                essence_item: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mut task = catalog.mastery_guild_tasks["harvest"].clone();
+        task.id = "mine".into();
+        task.skill_id = Some(sid.into());
+        task.goal = Some(
+            serde_json::json!({"Type":"MelvorBase:MiningMineRock","Data":{"Recipe":"ore","MaxProgress":3600}}),
+        );
+        catalog.mastery_guild_tasks.insert(task.id.clone(), task);
+        catalog.mastery_guild_ranks.insert(
+            "miner".into(),
+            mi2_data::MasteryGuildRank {
+                id: "miner".into(),
+                skill_id: Some(sid.into()),
+                display_name: "Miner".into(),
+                point_percent_required: 1.,
+            },
+        );
+        profile.owned_pool.set_bank_quantity("test:Seed", 1);
+        let runner = crate::runner::SimRunner::new(std::sync::Arc::new(catalog), profile.clone());
+        let guide = |bank| {
+            let req = PlannerRequest {
+                profile: profile.clone(),
+                goal: Goal::Guide {
+                    targets: BTreeMap::from([(sid.into(), 1)]),
+                    mastery_targets: BTreeMap::from([
+                        (sid.into(), "miner".into()),
+                        ("MelvorBase:Farming".into(), "rank".into()),
+                    ]),
+                    max_all_masteries: false,
+                    allow_sell_surplus: false,
+                    use_bank_stock: bank,
+                },
+                max_upgrades: 0,
+                setup_hours: 0.,
+                excluded_skills: Default::default(),
+                deep: false,
+            };
+            plan_route(&runner, &req, &SimJobToken::new())
+                .unwrap()
+                .guide
+                .unwrap()
+                .fastest
+                .unwrap()
+        };
+        let best = guide(true);
+        assert_eq!(best.route.completed, 1, "{:?}", best.route.warnings);
+        assert_eq!(best.passive_summary.len(), 1);
+        assert_eq!(best.passive_summary[0].supplies_needed["test:Seed"], 1);
+        assert!((best.route.hours - 2.).abs() < 1e-6, "{}", best.route.hours);
+        assert_eq!(best.what_to_do_next.unwrap().passive_directives.len(), 1);
+        let empty = guide(false);
+        assert_eq!(empty.route.completed, 0);
+        assert!(empty.passive_summary.is_empty());
+    }
+
+    #[test]
+    fn mastery_overlap_uses_only_stock_and_plots_available_at_launch() {
+        let (catalog, profile) = mastery_farm();
+        let sid = "MelvorBase:Farming";
+        let runner = crate::runner::SimRunner::new(std::sync::Arc::new(catalog), profile.clone());
+        let targets = BTreeMap::from([(sid.to_string(), "rank".to_string())]);
+        let run_excluding = |before: PlayerProfile, start: f64, excluded: &BTreeSet<String>| {
+            let mut ledger = Ledger::new(profile.clone(), profile.afk_schedule.clone());
+            ledger.elapsed_hours = 2.;
+            // A seed in closing inventory cannot be used retroactively.
+            ledger.profile.owned_pool.set_bank_quantity("test:Seed", 1);
+            let dirs = PassiveLaneEngine::default()
+                .overlap_mastery(
+                    &runner,
+                    &mut ledger,
+                    &PassiveWindow {
+                        before,
+                        first_step: 0,
+                        from_hours: start,
+                    },
+                    &targets,
+                    excluded,
+                    &[sid.into()],
+                    &mut Xoshiro256PlusPlus::seed_from_u64(42),
+                    &SimJobToken::new(),
+                )
+                .unwrap();
+            (dirs, ledger)
+        };
+        let run = |before, start| run_excluding(before, start, &BTreeSet::new());
+        assert!(run(profile.clone(), 0.).0.is_empty());
+        let mut before = profile.clone();
+        before.owned_pool.set_bank_quantity("test:Seed", 1);
+        assert!(
+            run_excluding(before.clone(), 0., &BTreeSet::from([sid.into()]))
+                .0
+                .is_empty()
+        );
+        let mut away = before.clone();
+        away.afk_schedule = mi2_data::profile::AfkSchedule::Repeating(vec![3., 4.]);
+        assert!(
+            run(away, 0.25).0.is_empty(),
+            "no check-in until after the active work"
+        );
+        let (dirs, ledger) = run(before.clone(), 0.);
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs[0].duration_hours <= 2.);
+        assert_eq!(ledger.elapsed_hours, 2.);
+        assert_eq!(ledger.profile.owned_pool.bank_quantity("test:Seed"), 0);
+        assert_eq!(ledger.profile.owned_pool.bank_quantity("test:Crop"), 2);
+        assert!(ledger.profile.mastery_guild_task_progress[sid]["harvest"].completed);
+        assert_eq!(
+            ledger
+                .profile
+                .farming_recipe_statistic("MelvorBase:FarmingRecipeHarvested", "test:Crop"),
+            1.,
+            "the harvest counts once, even when it produced two items"
+        );
+        let mut no_plot = before.clone();
+        no_plot.farming.unlocked_plots.clear();
+        assert!(run(no_plot, 0.).0.is_empty());
+        reserve_inputs(
+            &mut before,
+            &BTreeMap::from([("test:Seed".into(), 1)]),
+            &BTreeMap::new(),
+        );
+        assert!(run(before, 0.).0.is_empty());
+    }
+
+    #[test]
     fn passive_lane_never_banks_starved_time_and_accumulates_stocked_sub_cycle_waits() {
         let (catalog, profile) = test_farming_catalog();
         let bucket = PassiveSlotBucket::FarmingCategory("test:Cat".into());
@@ -1317,6 +2194,8 @@ mod tests {
                 label: "Crop".into(),
                 target: target.clone(),
                 remaining_slot_hours: 100.0,
+                supplies_route: true,
+                sale_only: false,
                 pending_wall_hours: 0.0,
                 inputs_per_slot_hr: BTreeMap::new(),
             }],
@@ -1329,14 +2208,10 @@ mod tests {
         let mut starved_ledger =
             Ledger::new(profile.clone(), mi2_data::profile::AfkSchedule::default());
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
-        let d_starved = starved_engine.advance_window(
-            &catalog,
-            &mut starved_ledger,
-            0.0,
-            40.0,
-            &mut rng,
-            &token,
-        );
+        let window = PassiveWindow::start(&starved_ledger);
+        starved_ledger.elapsed_hours = 40.0;
+        let d_starved =
+            starved_engine.advance_window(&catalog, &mut starved_ledger, &window, &mut rng, &token);
         assert!(d_starved.is_empty(), "0 seeds must not harvest");
         assert_eq!(
             starved_engine.assignments[0].pending_wall_hours, 0.0,
@@ -1347,18 +2222,13 @@ mod tests {
             .profile
             .owned_pool
             .set_bank_quantity("test:Seed", 50);
-        let d_after = starved_engine.advance_window(
-            &catalog,
-            &mut starved_ledger,
-            40.0,
-            40.25,
-            &mut rng,
-            &token,
-        );
-        assert!(
-            d_after.is_empty(),
-            "0.25h step after starvation must not replay 40 banked hours: {d_after:?}"
-        );
+        let window = PassiveWindow::start(&starved_ledger);
+        starved_ledger.elapsed_hours = 40.25;
+        let d_after =
+            starved_engine.advance_window(&catalog, &mut starved_ledger, &window, &mut rng, &token);
+        assert_eq!(d_after.len(), 1);
+        assert_eq!(d_after[0].duration_hours, 0.25);
+        assert!(d_after[0].expected_outputs.is_empty());
         assert_eq!(
             starved_ledger.profile.owned_pool.bank_quantity("test:Crop"),
             0,
@@ -1373,25 +2243,34 @@ mod tests {
             .owned_pool
             .set_bank_quantity("test:Seed", 5);
         let mut rng2 = Xoshiro256PlusPlus::seed_from_u64(42);
+        let window = PassiveWindow::start(&stocked_ledger);
+        stocked_ledger.elapsed_hours = 0.6;
         let d1 = stocked_engine.advance_window(
             &catalog,
             &mut stocked_ledger,
-            0.0,
-            0.6,
+            &window,
             &mut rng2,
             &token,
         );
-        assert!(d1.is_empty(), "0.6h is shorter than 1h growth cycle");
-        assert!(
-            (stocked_engine.assignments[0].pending_wall_hours - 0.6).abs() < 1e-6,
-            "stocked sub-cycle wait should bank 0.6h, got {}",
-            stocked_engine.assignments[0].pending_wall_hours
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].expected_xp, 0.);
+        assert_eq!(d1[0].supplies_needed["test:Seed"], 1);
+        assert_eq!(
+            stocked_ledger.profile.owned_pool.bank_quantity("test:Seed"),
+            4
         );
+        assert!(
+            stocked_ledger.profile.farming.plot_assignments["test:Plot1"]
+                .crop
+                .is_some()
+        );
+        assert_eq!(stocked_engine.assignments[0].pending_wall_hours, 0.);
+        let window = PassiveWindow::start(&stocked_ledger);
+        stocked_ledger.elapsed_hours = 1.2;
         let d2 = stocked_engine.advance_window(
             &catalog,
             &mut stocked_ledger,
-            0.6,
-            1.2,
+            &window,
             &mut rng2,
             &token,
         );

@@ -163,9 +163,21 @@ pub enum CombatStopReason {
 /// [`simulate_slayer_master_trial_with_config`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CombatSimConfig {
-    /// Enables event-level counters for mastery probes, including incidental tasks.
+    /// Population rate probes must not repeatedly start with a nearly
+    /// finished imported assignment or change the carried assignment.
+    #[serde(skip)]
+    pub fresh_slayer_tasks: bool,
+    /// Request the visible assignment (including any paid reroll/extension)
+    /// before pricing supplies. Internal only, never a combat result.
+    #[serde(skip)]
+    pub request_slayer_assignment: bool,
+    /// Restricts rate probes to the guild being scored.
     #[serde(skip)]
     pub mastery_skill_id: Option<String>,
+    /// Committed fights share qualifying events across guilds. Ordinary probes
+    /// can still use the bracket cache when they have no mastery targets.
+    #[serde(skip)]
+    pub observe_all_combat_guilds: bool,
     /// Local job control only. Never serialize a job or include it in outcome keys.
     #[serde(skip)]
     pub cancel_token: Option<crate::runner::SimJobToken>,
@@ -216,6 +228,9 @@ impl Default for CombatSimConfig {
             populate_bracket_cache: true,
             collect_stat_provenance: true,
             mastery_skill_id: None,
+            observe_all_combat_guilds: false,
+            fresh_slayer_tasks: false,
+            request_slayer_assignment: false,
         }
     }
 }
@@ -388,6 +403,153 @@ pub fn loadout_has_compatible_ammo(catalog: &GameCatalog, loadout: &SkillLoadout
         == Some(req_ammo)
 }
 
+/// A completed block can end mid-assignment or on a freshly assigned
+/// enemy. Only a master with an empty pool clears the assignment.
+/// A rate probe has no update at all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlayerTaskUpdate {
+    pub master_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_assignment: bool,
+    pub enemy_id: Option<String>,
+    pub length: u32,
+    pub progress: u32,
+    pub extended: bool,
+}
+
+impl SlayerTaskUpdate {
+    pub fn apply(&self, profile: &mut PlayerProfile) {
+        let master = profile
+            .slayer_preferences
+            .masters
+            .entry(self.master_id.clone())
+            .or_default();
+        master.current_task_enemy.clone_from(&self.enemy_id);
+        master.current_task_length = self.length;
+        master.current_task_progress = self.progress;
+        master.resume_current_task = self.enemy_id.is_some();
+        master.pending_assignment = master.resume_current_task && self.pending_assignment;
+        if self.extended {
+            profile
+                .slayer_current_task_extended
+                .insert(self.master_id.clone());
+        } else {
+            profile.slayer_current_task_extended.remove(&self.master_id);
+        }
+    }
+}
+
+/// Lifetime unlocks distinguish enemy kills, assignments and full clears.
+/// A projected Slayer trial uses the clears field for completed assignments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CombatCompletion {
+    Bonus(crate::skills::BonusUpdate),
+    Assignment(SlayerTaskUpdate),
+    Kills(String, u64),
+    Dungeon(String, u64),
+    Master(String, u64),
+    EnemyTasks(String, u64),
+}
+
+fn slayer_completions(
+    master: &str,
+    completed: u64,
+    per_enemy: &BTreeMap<String, SlayerEnemyBreakdown>,
+) -> Vec<CombatCompletion> {
+    let mut events = Vec::new();
+    if completed > 0 {
+        events.push(CombatCompletion::Master(master.into(), completed));
+    }
+    for (id, entry) in per_enemy {
+        if entry.kills > 0 {
+            events.push(CombatCompletion::Kills(id.clone(), entry.kills));
+        }
+        if entry.tasks_completed > 0 {
+            events.push(CombatCompletion::EnemyTasks(
+                id.clone(),
+                entry.tasks_completed,
+            ));
+        }
+    }
+    events
+}
+
+impl SlayerTaskOutcome {
+    pub(crate) fn completions(&self) -> Vec<CombatCompletion> {
+        let mut events = slayer_completions(&self.master_id, self.tasks_completed, &self.per_enemy);
+        events.extend(
+            self.bonus_updates
+                .iter()
+                .cloned()
+                .map(CombatCompletion::Bonus),
+        );
+        events.extend(
+            self.slayer_task_update
+                .iter()
+                .cloned()
+                .map(CombatCompletion::Assignment),
+        );
+        events
+    }
+}
+
+impl CombatTrialOutcome {
+    pub(crate) fn completions(&self) -> Vec<CombatCompletion> {
+        let mut events = self.kill_events();
+        events.extend(
+            self.bonus_updates
+                .iter()
+                .cloned()
+                .map(CombatCompletion::Bonus),
+        );
+        events.extend(
+            self.slayer_task_update
+                .iter()
+                .cloned()
+                .map(CombatCompletion::Assignment),
+        );
+        events
+    }
+    fn kill_events(&self) -> Vec<CombatCompletion> {
+        match &self.target {
+            CombatTarget::Enemy(id) | CombatTarget::EnemyInArea { enemy_id: id, .. } => {
+                if self.kills == 0 {
+                    return Vec::new();
+                }
+                let mut events = vec![CombatCompletion::Kills(id.clone(), self.kills)];
+                if let Some(next) = &self.slayer_task_update
+                    && let Some(entry) = self.slayer_per_enemy.get(id)
+                    && entry.tasks_completed > 0
+                {
+                    events.push(CombatCompletion::Master(
+                        next.master_id.clone(),
+                        entry.tasks_completed,
+                    ));
+                    events.push(CombatCompletion::EnemyTasks(
+                        id.clone(),
+                        entry.tasks_completed,
+                    ));
+                }
+                events
+            }
+            CombatTarget::Dungeon(id) => {
+                let mut events: Vec<_> = self
+                    .dungeon_enemy_kills
+                    .iter()
+                    .map(|(id, &n)| CombatCompletion::Kills(id.clone(), n))
+                    .collect();
+                if self.dungeon_clears > 0 {
+                    events.push(CombatCompletion::Dungeon(id.clone(), self.dungeon_clears));
+                }
+                events
+            }
+            CombatTarget::SlayerMaster(id) => {
+                slayer_completions(id, self.dungeon_clears, &self.slayer_per_enemy)
+            }
+        }
+    }
+}
+
 /// Complete outcome of a single Combat or Dungeon simulation trial.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CombatTrialOutcome {
@@ -395,6 +557,10 @@ pub struct CombatTrialOutcome {
     pub stop_reason: CombatStopReason,
     #[serde(skip)]
     pub mastery_increments: BTreeMap<String, u64>,
+    #[serde(skip)]
+    pub bonus_updates: Vec<crate::skills::BonusUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slayer_task_update: Option<SlayerTaskUpdate>,
     pub elapsed_ticks: u64,
     pub elapsed_hours: f64,
     pub kills: u64,
@@ -429,6 +595,11 @@ pub struct CombatTrialOutcome {
     pub food_required_by_item: BTreeMap<String, u64>,
     #[serde(skip)]
     pub slayer_fought_enemies: BTreeSet<String>,
+    /// Keep the precise identities behind aggregate kills for funded replays.
+    #[serde(skip)]
+    pub dungeon_enemy_kills: BTreeMap<String, u64>,
+    #[serde(skip)]
+    pub slayer_per_enemy: BTreeMap<String, SlayerEnemyBreakdown>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ammo_consumed_by_item: BTreeMap<String, u64>,
     /// Exact external `Deplete`-mode debits accrued during Slayer (and projected combat)
@@ -510,6 +681,10 @@ pub struct SlayerTaskOutcome {
     pub stop_reason: CombatStopReason,
     #[serde(skip)]
     pub mastery_increments: BTreeMap<String, u64>,
+    #[serde(skip)]
+    pub bonus_updates: Vec<crate::skills::BonusUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slayer_task_update: Option<SlayerTaskUpdate>,
     pub elapsed_ticks: u64,
     pub elapsed_hours: f64,
     pub tasks_assigned: u64,
@@ -724,7 +899,12 @@ fn simulate_from_start(
         CombatStopCondition::MasteryTasks(goals) => Some(goals.as_slice()),
         _ => None,
     };
-    let Ok(tracker) = guild::Tracker::new(catalog, cfg.mastery_skill_id.as_deref(), goals) else {
+    let Ok(tracker) = guild::Tracker::new(
+        catalog,
+        cfg.mastery_skill_id.as_deref(),
+        goals,
+        cfg.observe_all_combat_guilds,
+    ) else {
         return invalid_outcome(target);
     };
     session.guild = tracker;
@@ -745,6 +925,7 @@ fn simulate_from_start(
                 _ => find_enemy_area(catalog, enemy_id).map(String::from),
             };
 
+            let mut assignment = slayer::MatchingTask::find(catalog, profile, enemy_id, cfg);
             if let CombatStopCondition::TargetLevel { skill_id, .. } = &duration_or_kills
                 && !session.level_goal_reached
                 && !session.can_train(catalog, enemy, area_id.as_deref(), false, cfg, skill_id)
@@ -770,8 +951,15 @@ fn simulate_from_start(
                         .saturating_sub(out.elapsed_ticks),
                 );
 
-                // Check if MicroBracketCache can safely bootstrap the next encounter
-                let cache_eligible = session.guild.is_none()
+                // A real assignment can change the reward and the modifiers
+                // on the very next kill. Keep its short active prefix literal.
+                let cfg = assignment
+                    .as_ref()
+                    .map_or(cfg, slayer::MatchingTask::config);
+                let prior_kills = out.kills;
+                let prior_loot = assignment.as_ref().map(|_| out.items_looted.clone());
+                let cache_eligible = assignment.is_none()
+                    && session.guild.is_none()
                     && session.active_astrology_bonus_event.is_none()
                     && session.active_rare_bonus_event.is_none()
                     && session.player_effects.player.is_empty()
@@ -914,6 +1102,23 @@ fn simulate_from_start(
                 if stalled {
                     out.stop_reason = CombatStopReason::CannotAttackDepleted;
                     break;
+                }
+                if out.kills > prior_kills
+                    && let (Some(task), Some(snap), Some(loot)) =
+                        (&mut assignment, last_snap.as_ref(), prior_loot)
+                    && !task.credit(
+                        catalog,
+                        &mut session,
+                        enemy,
+                        area_id.as_deref().unwrap_or_default(),
+                        snap,
+                        &mut out,
+                        &consumed_by_item,
+                        &loot,
+                        rng,
+                    )
+                {
+                    assignment = None;
                 }
             }
         }
@@ -1160,6 +1365,12 @@ fn simulate_from_start(
     }
     out.restore_food_totals();
     finalize_combat_outcome(&mut out, &session, last_snap.as_ref(), catalog);
+    out.bonus_updates = crate::skills::events::charges(
+        profile,
+        "MelvorBase:Combat",
+        out.elapsed_ticks,
+        session.active_astrology_bonus_event.as_ref(),
+    );
     if let Some(mut tracker) = session.guild {
         if let Some(risk) = tracker.risk.take() {
             out.encounter_summary = Some(risk);
@@ -1289,6 +1500,8 @@ pub(crate) fn project_slayer_outcome(sl: SlayerTaskOutcome) -> CombatTrialOutcom
         target: CombatTarget::SlayerMaster(sl.master_id),
         stop_reason: sl.stop_reason,
         mastery_increments: sl.mastery_increments,
+        bonus_updates: sl.bonus_updates,
+        slayer_task_update: sl.slayer_task_update,
         elapsed_ticks: sl.elapsed_ticks,
         elapsed_hours: sl.elapsed_hours,
         kills: sl.total_kills,
@@ -1323,6 +1536,7 @@ pub(crate) fn project_slayer_outcome(sl: SlayerTaskOutcome) -> CombatTrialOutcom
             .filter(|(_, b)| b.kills > 0 || b.elapsed_hours > 0.0 || b.deaths > 0)
             .map(|(eid, _)| eid.clone())
             .collect(),
+        slayer_per_enemy: sl.per_enemy,
         food_required: sl.food_required,
         food_per_hr: sl.food_per_hr,
         prayer_points_consumed: sl.prayer_points_consumed,

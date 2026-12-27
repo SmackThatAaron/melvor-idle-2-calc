@@ -15,78 +15,17 @@ pub(super) fn enemy_kits<'a>(
         ChainTarget::Combat(CombatTarget::SlayerMaster(id)) => catalog.slayer_masters.get(id),
         _ => None,
     };
-    let global_skips = &profile.slayer_preferences.global_skip_enemies;
-    let master_cfg = master.and_then(|m| profile.slayer_preferences.masters.get(&m.id));
-    let skip_set: BTreeSet<String> = match master_cfg {
-        Some(cfg) => cfg.skipped_enemies.union(global_skips).cloned().collect(),
-        None => global_skips.clone(),
-    };
-    let master_area_enemies: BTreeSet<&str> = master
-        .into_iter()
-        .flat_map(|m| &m.areas)
-        .filter_map(|id| catalog.combat_areas.get(id))
-        .flat_map(|area| area.enemies.iter().map(String::as_str))
-        .collect();
-    let max_blocks = match master {
-        Some(m) if !m.block_slots.is_empty() => {
-            if ignore_unlock_requirements {
-                m.block_slots.len()
-            } else {
-                m.block_slots
-                    .iter()
-                    .filter(|slot| {
-                        slot.unlock_requirements.is_empty()
-                            || mi2_data::requirements::evaluate_requirements(
-                                &slot.unlock_requirements,
-                                profile,
-                                catalog,
-                            )
-                            .is_unlocked()
-                    })
-                    .count()
-            }
-        }
-        _ => master_cfg.map_or(0, |c| c.blocked_enemies.len()),
-    };
-    let mut blocked_effective: BTreeSet<String> = BTreeSet::new();
-    if let Some(cfg) = master_cfg {
-        for eid in &cfg.blocked_enemies {
-            if !master_area_enemies.contains(eid.as_str()) {
-                continue;
-            }
-            if blocked_effective.len() < max_blocks {
-                blocked_effective.insert(eid.clone());
-            }
-        }
-    }
-    let is_demo = profile.is_demo;
-    let has_non_skipped = master_area_enemies.iter().any(|id| {
-        !blocked_effective.contains(*id)
-            && !skip_set.contains(*id)
-            && !(is_demo
-                && catalog.enemies.get(*id).is_some_and(|e| {
-                    e.requirements.iter().any(|r| {
-                        matches!(r.kind, mi2_data::requirements::RequirementKind::DemoLocked)
-                    })
-                }))
-    });
-    let keep_skipped = !has_non_skipped || master.is_some_and(|m| m.reroll_cost.quantity > 0);
     master
         .into_iter()
-        .flat_map(|m| &m.areas)
-        .filter_map(|id| catalog.combat_areas.get(id))
-        .flat_map(|area| &area.enemies)
-        .filter(move |id| {
-            (keep_skipped || !skip_set.contains(*id))
-                && !blocked_effective.contains(*id)
-                && !(is_demo
-                    && catalog.enemies.get(*id).is_some_and(|e| {
-                        e.requirements.iter().any(|r| {
-                            matches!(r.kind, mi2_data::requirements::RequirementKind::DemoLocked)
-                        })
-                    }))
+        .flat_map(move |m| {
+            crate::combat::slayer::slayer_supply_pool(
+                catalog,
+                profile,
+                m,
+                ignore_unlock_requirements,
+            )
         })
-        .filter_map(|id| profile.slayer_preferences.enemy_loadouts.get(id))
+        .filter_map(|(id, _)| profile.slayer_preferences.enemy_loadouts.get(&id))
 }
 
 #[derive(Default)]
@@ -440,7 +379,7 @@ mod tests {
             .collect()
         };
 
-        // Free-reroll master excludes per-master skipped_enemies (matching combat/slayer.rs).
+        // Even a nominally free reroll costs at least one coin. With an empty wallet a skipped enemy can still be fought.
         let (catalog, mut profile) = make_slayer_fixture(0);
         profile
             .slayer_preferences
@@ -451,14 +390,14 @@ mod tests {
             .insert("e_skip".into());
         assert_eq!(
             weapon_ids(&catalog, &profile),
-            BTreeSet::from(["e_keep".into(), "e_demo".into()])
+            BTreeSet::from(["e_keep".into(), "e_skip".into(), "e_demo".into()])
         );
 
         // is_demo excludes DemoLocked enemies.
         profile.is_demo = true;
         assert_eq!(
             weapon_ids(&catalog, &profile),
-            BTreeSet::from(["e_keep".into()])
+            BTreeSet::from(["e_keep".into(), "e_skip".into()])
         );
 
         // Paid-reroll master keeps skipped enemies in the pool.
@@ -475,7 +414,7 @@ mod tests {
             BTreeSet::from(["e_keep".into(), "e_skip".into(), "e_demo".into()])
         );
 
-        // If all non-blocked enemies are skipped, free-reroll master falls back to keeping them.
+        // If all non-blocked enemies are skipped they must all stay eligible.
         let (all_skip_cat, mut all_skip_prof) = make_slayer_fixture(0);
         all_skip_prof.is_demo = true;
         let cfg = all_skip_prof

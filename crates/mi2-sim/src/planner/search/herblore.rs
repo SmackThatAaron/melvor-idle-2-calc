@@ -31,8 +31,7 @@ pub(super) fn unlock(
     tasks: &[crate::mastery::MasteryRushTaskRow],
 ) -> Result<Option<Path>> {
     let catalog = ctx.catalog();
-    let mut tried = BTreeSet::new();
-    let mut best = None;
+    let mut goals = Vec::new();
     for task in tasks {
         if !matches!(task.status, crate::mastery::MasteryTaskStatus::Locked)
             || task.remaining_progress <= 0.
@@ -69,23 +68,9 @@ pub(super) fn unlock(
         }) {
             continue;
         }
-        for recipe in recipes {
-            ctx.check()?;
-            if !tried.insert(&recipe.id) {
-                continue;
-            }
-            let reqs = catalog.effective_herblore_recipe_requirements(recipe);
-            if !evaluate_requirements(&reqs, &path.ledger.profile, catalog)
-                .unmet()
-                .iter()
-                .any(|m| m.kind == "ItemStatistic")
-            {
-                continue;
-            }
-            consider(&mut best, open(ctx, path, recipe, BTreeSet::new()))?;
-        }
+        goals.push(&goal["Data"]);
     }
-    Ok(best)
+    Ok(ctx.brew_history(path, &goals)?.map(|(_, p)| p))
 }
 
 fn consider(best: &mut Option<Path>, candidate: Result<Path>) -> Result<()> {
@@ -171,4 +156,62 @@ fn open<'a>(
         }
     }
     Err(invalid(reason(&status)))
+}
+
+impl Context<'_> {
+    /// Last-resort access when the guild order cannot make progress.
+    /// Brewing is required work. No optional purchase or slot is involved.
+    pub(in crate::planner) fn brew_history(
+        &self,
+        path: &Path,
+        goals: &[&serde_json::Value],
+    ) -> Result<Option<(String, Path)>> {
+        let c = self.catalog();
+        let p = &path.ledger.profile;
+        let mut best: Option<(String, Path)> = None;
+        let mut seen = BTreeSet::new();
+        for recipe in c.herblore_recipes.values() {
+            if !goals.iter().any(|g| matches_goal(recipe, g)) {
+                continue;
+            }
+            self.check()?;
+            let requirements = c.effective_herblore_recipe_requirements(recipe);
+            let status = evaluate_requirements(&requirements, p, c);
+            if !status.unmet().iter().any(|m| m.kind == "ItemStatistic") {
+                continue;
+            }
+            // A and B can have exactly the same history gates. Keep
+            // distinct level, shop and alternative prerequisites separate.
+            if !requirements.iter().any(|r| r.is_or) {
+                let key = status
+                    .unmet()
+                    .iter()
+                    .map(|m| {
+                        (
+                            m.kind.clone(),
+                            m.target_id.clone(),
+                            m.required.map(f64::to_bits),
+                            m.description.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if !seen.insert(key) {
+                    continue;
+                }
+            }
+            match open(self, path, recipe, BTreeSet::new()) {
+                Ok(candidate)
+                    if candidate.ops.len() > path.ops.len()
+                        && best
+                            .as_ref()
+                            .is_none_or(|(_, old)| path_order(&candidate, old).is_lt()) =>
+                {
+                    best = Some((recipe.id.clone(), candidate));
+                }
+                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                _ => {}
+            }
+        }
+        Ok(best)
+    }
 }

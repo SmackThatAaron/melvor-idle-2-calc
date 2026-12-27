@@ -40,7 +40,7 @@ function isTauriDesktop(): boolean {
 }
 
 // Reports from earlier engines cannot be used as provisional results either.
-const CACHE_VERSION = 45;
+const CACHE_VERSION = 48;
 const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
 const DISK_BUCKET_PREFIX = `v${CACHE_VERSION}_`;
 
@@ -317,8 +317,10 @@ function plannerProjectionOpts(req: PlannerRequest): FingerprintProjectionOption
     projectOutputStock: true,
     target: "Item" in req.goal ? req.goal.Item.item_id : undefined,
     override: "Combat" in req.goal ? req.goal.Combat.loadout_override : undefined,
-    mastery: "Mastery" in req.goal ? req.goal.Mastery.skill_id : undefined,
-    taskScope: "Mastery" in req.goal ? req.goal.Mastery.skill_id : null,
+    // Any funded route can traverse another skill's guild gate or buy a
+    // rank for a faster method. Include saved tasks and their live counters.
+    mastery: null,
+    taskScope: undefined,
   };
 }
 

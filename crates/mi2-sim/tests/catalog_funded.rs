@@ -4,6 +4,8 @@
 //! ordinary progression is covered by catalog_sweep.rs.
 #[path = "support/real_catalog.rs"]
 mod game;
+#[path = "support/skill_access.rs"]
+mod skill_access;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -24,6 +26,7 @@ use rayon::prelude::*;
 
 fn stocked(c: &GameCatalog) -> PlayerProfile {
     let mut p = PlayerProfile::default();
+    skill_access::earn_skill_access(&mut p);
     for id in c.items.keys() {
         p.owned_pool.set_bank_quantity(id, 1_000_000_000);
     }

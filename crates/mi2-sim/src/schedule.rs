@@ -1274,7 +1274,11 @@ fn simulate_single_block(
             if token.is_cancelled() {
                 return Err(SimError::Cancelled);
             }
-            for ((res, res_u_opt), change) in trial_results.into_iter().zip(&mut changes) {
+            for (trial, ((res, res_u_opt), change)) in
+                trial_results.into_iter().zip(&mut changes).enumerate()
+            {
+                change.bonuses =
+                    crate::skills::events::after_skill(&ledgers.trial(trial).profile, &res);
                 completed += res.actions_completed as f64;
                 active_sum += res.elapsed_hours.min(effective_cap);
                 if res.deaths > 0 {
@@ -1482,6 +1486,8 @@ fn simulate_single_block(
 
             for ((draw, res_u_opt), change) in combat_results.into_iter().zip(&mut changes) {
                 let res = &draw.result;
+                change.bonuses.clone_from(&res.bonus_updates);
+                change.slayer_task.clone_from(&res.slayer_task_update);
                 let trial_inherent_lethal = res.inherent_lethal_oneshot_warning
                     || res_u_opt
                         .as_ref()
@@ -1972,6 +1978,7 @@ fn profile_step_fast(
                 progression_mode: ProgressionMode::FrozenSnapshot,
                 stop_on_death: true,
                 max_duration_hours: 1.5,
+                fresh_slayer_tasks: true,
                 time_weather: Some(base_profile.time_weather.clone()),
                 ignore_unlock_requirements: preview_locked,
                 collect_stat_provenance: false,

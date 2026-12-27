@@ -53,6 +53,16 @@ fn bait_clean_and_species_goals_only_credit_qualifying_catches() {
         0.
     );
     a.inputs.baited = 30.;
+    let mut observed = crate::skills::hunting::Catches::default();
+    observed.record(Some("Rare"), true, false);
+    observed.record(Some("Other"), true, true);
+    observed.record(Some("Rare"), false, true);
+    a.inputs.qualified = Some((observed.clone(), 1.));
+    let combined = json!({"Data":{"UsingBait":true,"WithoutFail":true,"Species":"Rare"}});
+    assert_eq!(a.inputs.catches(&combined, 42.), 0.);
+    observed.record(Some("Rare"), true, true);
+    a.inputs.qualified = Some((observed, 1.));
+    assert_eq!(a.inputs.catches(&combined, 42.), 1.);
     assert_eq!(
         score(
             json!({"Type":"MelvorBase:HuntingTrapAnimal","Data":{"UsingBait":true}}),
@@ -61,6 +71,62 @@ fn bait_clean_and_species_goals_only_credit_qualifying_catches() {
         .0,
         30.
     );
+}
+
+#[test]
+fn incidental_progress_uses_only_catches_before_bait_runs_out() {
+    let mut a = ActivityRate {
+        actions_per_hr: 100.,
+        ..Default::default()
+    };
+    a.inputs.baited = 25.;
+    for goal in [
+        "MelvorBase:HuntingTrapAnimal",
+        "MelvorBase:HuntingTrapAnimalLocation",
+    ] {
+        let t = MasteryGuildTask {
+            id: "Baited".into(),
+            skill_id: None,
+            category: "Test".into(),
+            custom_description: None,
+            goal: Some(json!({"Type":goal,"Data":{"UsingBait":true,"MaxProgress":100}})),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        };
+        let mut progress = HashMap::from([("Baited", (0., 100., false))]);
+        credit_incidental_task_progress(
+            &GameCatalog::default(),
+            &[&t],
+            &HashSet::new(),
+            &a,
+            1.,
+            100.,
+            &mut progress,
+            &mut PlayerProfile::default(),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(progress["Baited"], (25., 100., false), "{goal}");
+        let mut progress = HashMap::from([("Baited", (0., 25., false))]);
+        let mut near = a.clone();
+        near.inputs.baited = 25. - 1e-12;
+        credit_incidental_task_progress(
+            &GameCatalog::default(),
+            &[&t],
+            &HashSet::new(),
+            &near,
+            1.,
+            100.,
+            &mut progress,
+            &mut PlayerProfile::default(),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(progress["Baited"], (25., 25., false), "{goal}");
+    }
 }
 
 #[test]
@@ -387,6 +453,51 @@ fn rush_retries_a_refined_hunt_only_when_bait_is_optional() {
 }
 
 #[test]
+fn matching_baited_tasks_share_the_same_whole_catches() {
+    let mut catalog = bait_hunt(1.);
+    for id in ["first", "sibling"] {
+        add_task(
+            &mut catalog,
+            HUNT,
+            id,
+            json!({"Type":"MelvorBase:HuntingTrapAnimal","Data":{"Animal":BOAR,"UsingBait":true,"MaxProgress":2}}),
+        );
+    }
+    catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+    let mut profile = PlayerProfile::default();
+    profile.owned_pool.set_bank_quantity("part", 2);
+    profile.owned_pool.set_consumable_quantity("part", 2);
+    let report = rush_with(&catalog, HUNT, profile);
+    assert!(report.can_reach_target, "{:?}", report.recommended_steps);
+    // Both guild tasks are listed, but only one row buys bait and traps.
+    assert_eq!(report.recommended_steps.len(), 2);
+    assert_eq!(
+        report
+            .recommended_steps
+            .iter()
+            .filter(|s| s.active_hours > 0.)
+            .count(),
+        1
+    );
+    assert_eq!(
+        report
+            .recommended_steps
+            .iter()
+            .map(|s| s.supply_bill.actions)
+            .sum::<f64>(),
+        2.
+    );
+    assert_eq!(
+        report
+            .recommended_steps
+            .iter()
+            .filter_map(|s| s.supply_bill.needs.get("part"))
+            .sum::<u64>(),
+        2
+    );
+}
+
+#[test]
 fn rush_purchase_unlocks_animal_without_leveling() {
     let mut catalog = bait_hunt(1.);
     let pack = supplies::batch_tests::pack_fixture(1);
@@ -619,6 +730,91 @@ fn level_bonus_reprices_an_already_available_tree_and_preserves_item_progress() 
         (report.total_rush_hours * 3600. - 5.5).abs() < 0.01,
         "{report:#?}"
     );
+}
+
+#[test]
+fn a_short_group_does_not_hide_a_later_production_unlock_without_bank_stock() {
+    let skill = "MelvorBase:Crafting";
+    let mut c = GameCatalog::default();
+    c.items.insert("product".into(), item("product"));
+    for (id, category, interval) in [
+        ("quick", "A", 1_000.),
+        ("slow", "B", 60_000.),
+        ("fast", "B", 1_000.),
+    ] {
+        c.artisan_recipes.insert(
+            id.into(),
+            mi2_data::ArtisanRecipe {
+                id: id.into(),
+                skill_id: skill.into(),
+                display_name: id.into(),
+                icon: String::new(),
+                category: Some(category.into()),
+                subcategory: None,
+                base_experience: 1.,
+                base_interval: interval,
+                steps: 1,
+                ingredients: Default::default(),
+                products: vec![mi2_data::ChanceItemQty {
+                    item_id: "product".into(),
+                    quantity: 1,
+                    chance: 1.,
+                    is_collectable: false,
+                }],
+                requirements: (id == "fast")
+                    .then(|| mi2_data::requirements::Requirement {
+                        is_or: false,
+                        kind: RequirementKind::Level {
+                            skill_id: skill.into(),
+                            level: 2,
+                        },
+                    })
+                    .into_iter()
+                    .collect(),
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+    }
+    for (cat, count) in [("A", 1), ("B", 200)] {
+        add_task(
+            &mut c,
+            skill,
+            cat,
+            json!({
+                "Type": "MelvorBase:ArtisanCreateRecipe",
+                "Data": {"Category":cat, "MaxProgress":count}
+            }),
+        );
+    }
+    c.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&c);
+    let report = plan_mastery_rush(
+        &c,
+        &MasteryRushRequest {
+            profile: Default::default(),
+            skill_id: skill.into(),
+            target_rank_id: Some("final".into()),
+            use_bank_stock: false,
+            include_locked: true,
+            min_thieving_success_chance: None,
+        },
+        None,
+        &SimJobToken::new(),
+    )
+    .unwrap();
+    assert!(report.can_reach_target);
+    assert_eq!(report.recommended_steps[0].task_id, "A");
+    assert_eq!(
+        report
+            .recommended_steps
+            .last()
+            .unwrap()
+            .best_activity_name
+            .as_deref(),
+        Some("fast")
+    );
+    // One short task, the rest of level 2 on quick, then 200 fast crafts.
+    assert!((report.total_rush_hours * 3600. - (standard_xp_for_level(2) + 200.)).abs() < 1e-6);
 }
 
 #[test]
@@ -1088,4 +1284,427 @@ fn subtract_breakdown_deducts_bank_to_craft_transition_without_double_count() {
     cur_alt.subtract_breakdown(&prev_alt);
     assert_eq!(cur_alt.prep_steps[0].qty_to_produce, 2);
     assert_eq!(cur_alt.prep_steps[0].qty_needed, 2);
+}
+
+#[test]
+fn companion_xp_and_cumulative_kills_open_a_dungeon_mid_rank() {
+    let Some(catalog) = crate::planner::guide::game::real_catalog() else {
+        return;
+    };
+    let mut p = PlayerProfile::default();
+    p.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+    p.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
+    let hp = "MelvorBase:Hitpoints";
+    let enemy = "MelvorBase:JackOLantern";
+    let dungeon = "MelvorBase:HarvestFarm";
+    p.set_skill_progress(hp, 10, standard_xp_for_level(10));
+    let reqs = catalog.effective_dungeon_requirements(&catalog.dungeons[dungeon]);
+    let a = ActivityRate {
+        target: ChainTarget::Combat(CombatTarget::Enemy(enemy.into())),
+        is_safe_combat: true,
+        enemy_kills_per_hr: BTreeMap::from([(enemy.into(), 20.)]),
+        other_xp_per_hr: BTreeMap::from([(
+            hp.into(),
+            standard_xp_for_level(11) - standard_xp_for_level(10),
+        )]),
+        ..Default::default()
+    };
+    assert!(!projections::advance_combat(catalog, &mut p, &a, 0.95));
+    assert_eq!(
+        p.enemy_statistic("MelvorBase:CombatEnemyKilled", enemy),
+        19.
+    );
+    assert!(!evaluate_requirements(&reqs, &p, catalog).is_unlocked());
+    assert!(projections::advance_combat(catalog, &mut p, &a, 0.05));
+    assert_eq!(p.skill_level(hp), 11);
+    assert!(evaluate_requirements(&reqs, &p, catalog).is_unlocked());
+    let wave = ActivityRate {
+        target: ChainTarget::Combat(CombatTarget::Dungeon(dungeon.into())),
+        is_safe_combat: true,
+        actions_per_hr: 4.,
+        enemy_kills_per_hr: BTreeMap::from([("MelvorBase:Morgis".into(), 4.)]),
+        ..Default::default()
+    };
+    projections::advance_combat(catalog, &mut p, &wave, 0.25);
+    assert_eq!(
+        p.dungeon_statistic("MelvorBase:CombatDungeonCompleted", dungeon),
+        1.
+    );
+    assert_eq!(
+        p.enemy_statistic("MelvorBase:CombatEnemyKilled", "MelvorBase:Morgis"),
+        1.
+    );
+}
+
+#[test]
+fn projected_brews_earn_higher_tiers_without_creating_bank_stock() {
+    let Some(catalog) = crate::planner::guide::game::real_catalog() else {
+        return;
+    };
+    let mut p = PlayerProfile::default();
+    let item = "MelvorBase:WoodcuttingPotionP1A";
+    let stat = "MelvorBase:HerbloreItemGained";
+    let a = ActivityRate {
+        target: ChainTarget::SkillAction(SkillActionTarget::Herblore {
+            recipe_id: item.into(),
+        }),
+        items_per_hr: BTreeMap::from([(item.into(), 500.)]),
+        ..Default::default()
+    };
+    assert!(!project_brews(catalog, &mut p, &a, 1.998));
+    assert_eq!(p.item_statistic(stat, item), 999.);
+    assert!(project_brews(catalog, &mut p, &a, 0.002));
+    assert_eq!(p.item_statistic(stat, item), 1000.);
+    assert_eq!(p.owned_pool.bank_quantity(item), 0);
+    assert!(!project_brews(catalog, &mut p, &a, 0.1));
+}
+
+#[test]
+fn crush_can_use_stocked_food_and_exclusions_filter_the_actual_stance() {
+    let Some(catalog) = crate::planner::guide::game::real_catalog() else {
+        return;
+    };
+    let mut p = PlayerProfile::default();
+    p.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+    p.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
+    p.owned_pool.set_bank_quantity("MelvorBase:StoneSword", 1);
+    p.owned_pool.set_bank_quantity("MelvorBase:Shrimp", 10);
+    let kit = gear::alternatives(catalog, &p, "MelvorBase:Strength")
+        .into_iter()
+        .map(|(_, k)| k)
+        .find(|k| k.attack_stance.as_deref() == Some("MelvorBase:Crush"))
+        .unwrap();
+    assert!(
+        kit.food
+            .as_ref()
+            .is_some_and(|f| f.item_id == "MelvorBase:Shrimp" && f.enabled)
+    );
+    let mut a = ActivityRate {
+        target: ChainTarget::Combat(CombatTarget::Enemy("MelvorBase:Golbin".into())),
+        action_setup: Some(kit),
+        ..Default::default()
+    };
+    let attack = BTreeSet::from(["MelvorBase:Attack".to_string()]);
+    assert!(projections::permitted(catalog, &p, &attack, &a));
+    a.action_setup.as_mut().unwrap().attack_stance = Some("MelvorBase:Offensive".into());
+    assert!(!projections::permitted(catalog, &p, &attack, &a));
+    a.target = ChainTarget::Combat(CombatTarget::SlayerMaster("MelvorBase:Kuren".into()));
+    assert!(!projections::permitted(
+        catalog,
+        &p,
+        &BTreeSet::from(["MelvorBase:Slayer".into()]),
+        &a
+    ));
+}
+
+#[test]
+fn renewable_kits_survive_a_looted_stack_and_exclusions_before_the_cap() {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    let Some(c) = crate::planner::guide::game::real_catalog() else {
+        return;
+    };
+    let mut p = PlayerProfile::default();
+    for (sid, lvl) in [
+        ("Woodcutting", 2),
+        ("Ranged", 21),
+        ("Hitpoints", 14),
+        ("Defence", 11),
+    ] {
+        p.set_skill_progress(
+            format!("MelvorBase:{sid}"),
+            lvl,
+            crate::skills::standard_xp_for_level(lvl),
+        );
+    }
+    p.set_item_statistic("MelvorBase:FishingItemGained", "MelvorBase:RawShrimp", 20.);
+    p.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+    p.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
+    p.enemy_statistics
+        .entry("MelvorBase:CombatEnemyKilled".into())
+        .or_default()
+        .insert("MelvorBase:Golbin".into(), 1.);
+    let combat = "MelvorBase:Combat";
+    let shrimp = "MelvorBase:Shrimp";
+    let lo = p.skill_loadouts.entry(combat.into()).or_default();
+    lo.food = Some(ConsumableSlotConfig::new(shrimp, DepletionMode::Deplete));
+    if let Some(prayers) = gear::prayer_sets(c, &p).first() {
+        p.skill_loadouts.get_mut(combat).unwrap().prayers = prayers.clone();
+    }
+    for (id, count) in [
+        ("Beef", 5),
+        ("StoneArrows", 100),
+        ("StingerArrow", 10),
+        ("NormalBow", 1),
+        ("StoneSword", 1),
+        ("AirWand", 1),
+    ] {
+        p.owned_pool
+            .set_bank_quantity(format!("MelvorBase:{id}"), count);
+    }
+    let excluded = BTreeSet::from(["MelvorBase:Defence".into(), "MelvorBase:Prayer".into()]);
+    let choices = gear::permitted_alternatives(c, &p, "MelvorBase:Ranged", &excluded);
+    assert!(choices.iter().all(|(_, k)| k.prayers.is_empty()
+        && !crate::chain::probes::combat_setup_excluded(c, k, &excluded)));
+    assert!(
+        choices.iter().any(|(_, k)| k
+            .equipment
+            .get("MelvorBase:Ammo")
+            .is_some_and(|id| id == "MelvorBase:StoneArrows")
+            && k.food.as_ref().is_some_and(|f| f.item_id == shrimp)),
+        "{choices:?}"
+    );
+    let defence = gear::alternatives(c, &p, "MelvorBase:Defence");
+    assert!(
+        defence
+            .iter()
+            .any(|(_, k)| k.food.as_ref().is_some_and(|f| f.item_id == shrimp))
+    );
+    assert_eq!(p.owned_pool.bank_quantity(shrimp), 0);
+    // The second ammo recipe is unlocked before its tips. A scarce drop
+    // or a higher Fletching level must not displace basic Stone Arrows.
+    p.set_skill_progress(
+        "MelvorBase:Fletching",
+        5,
+        crate::skills::standard_xp_for_level(5),
+    );
+    p.owned_pool.set_bank_quantity("MelvorBase:StoneArrows", 0);
+    assert!(crate::optimizer::ammo::refill(c, &p, "MelvorBase:CopperArrows", &excluded).is_some());
+    let available = gear::permitted_alternatives(c, &p, "MelvorBase:Ranged", &excluded);
+    assert!(available.iter().any(|(_, k)| {
+        k.equipment
+            .get("MelvorBase:Ammo")
+            .is_some_and(|id| id == "MelvorBase:StoneArrows")
+            && k.food.as_ref().is_some_and(|f| f.item_id == shrimp)
+    }));
+}
+
+#[test]
+fn combat_order_counts_only_the_remaining_xp_to_a_level_task() {
+    let Some(c) = crate::planner::guide::game::real_catalog() else {
+        return;
+    };
+    let skill = "MelvorBase:Ranged";
+    let task = &c.mastery_guild_tasks["MelvorBase:RangedTask4"];
+    let finish = standard_xp_for_level(30);
+    let mut p = PlayerProfile::default();
+    p.set_skill_progress(skill, 29, finish - 500.);
+    let activity = ActivityRate {
+        xp_per_hr: 250.,
+        is_safe_combat: true,
+        target: ChainTarget::Combat(CombatTarget::Enemy("MelvorBase:Golbin".into())),
+        ..Default::default()
+    };
+    assert_eq!(shared_fraction(c, &p, task, &activity, 1., 1.), 0.5);
+    assert_eq!(shared_fraction(c, &p, task, &activity, 3., 1.), 1.);
+}
+
+#[test]
+fn a_looted_crossbow_does_not_displace_the_best_producible_arrows() {
+    let Some(c) = crate::planner::guide::game::real_catalog() else {
+        return;
+    };
+    let mut p = PlayerProfile::default();
+    for (skill, level) in [
+        ("Ranged", 50),
+        ("Woodcutting", 5),
+        ("Fletching", 46),
+        ("Mining", 35),
+        ("Smithing", 35),
+        ("Hitpoints", 32),
+    ] {
+        p.set_skill_progress(
+            format!("MelvorBase:{skill}"),
+            level,
+            standard_xp_for_level(level),
+        );
+    }
+    p.enemy_statistics
+        .entry("MelvorBase:CombatEnemyKilled".into())
+        .or_default()
+        .insert("MelvorBase:Golbin".into(), 1.);
+    p.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+    p.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
+    for id in ["MelvorBase:OakBow", "MelvorBase:SteelCrossbow"] {
+        p.owned_pool.set_bank_quantity(id, 1);
+    }
+    let excluded = BTreeSet::new();
+    let ready = |id| {
+        crate::optimizer::ammo::refill(c, &p, id, &excluded)
+            .unwrap()
+            .ready
+    };
+    assert!(!ready("MelvorBase:AdamantArrows"));
+    assert!(ready("MelvorBase:MithrilArrows"));
+    let setups = gear::permitted_alternatives(c, &p, "MelvorBase:Ranged", &excluded);
+    for id in ["MelvorBase:StoneArrows", "MelvorBase:MithrilArrows"] {
+        assert!(
+            setups.iter().any(|(_, k)| k
+                .equipment
+                .get("MelvorBase:Weapon")
+                .is_some_and(|w| w == "MelvorBase:OakBow")
+                && k.equipment.get("MelvorBase:Ammo").is_some_and(|x| x == id)),
+            "missing {id} in {:?}",
+            setups.iter().map(|s| &s.0).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn projected_pet_chance_never_spends_the_points_or_reuses_a_rank_floor() {
+    let skill = "MelvorBase:Woodcutting";
+    let mut catalog = trees();
+    catalog
+        .mastery_guild_ranks
+        .get_mut("first")
+        .unwrap()
+        .point_percent_required = 0.30;
+    for r in catalog.woodcutting_recipes.values_mut() {
+        r.base_experience = 10.;
+    }
+    let pet = "Test:Beaver";
+    add_task(
+        &mut catalog,
+        skill,
+        "last_pet",
+        json!({
+            "Type":"MelvorBase:PetUnlocked","Data":{"Pet":pet}
+        }),
+    );
+    catalog.pet_xp_triggers.insert(
+        pet.into(),
+        mi2_data::PetXpTrigger {
+            skill_id: skill.into(),
+            scale_factor: 100.,
+        },
+    );
+    let mut p = PlayerProfile::default();
+    p.unlock_mastery_guild_rank(skill, "first");
+    let report = rush_with(&catalog, skill, p.clone());
+    assert_eq!(report.earned_points, 1);
+    assert_eq!(report.total_points, 3);
+    assert!(!report.can_reach_target);
+    assert_eq!(report.rush_points_gained, 1);
+    let pending = &report.pending_pets[0];
+    assert!(pending.required_for_target);
+    assert_eq!(pending.points, 1);
+    assert_eq!(pending.projected_xp, 50.);
+    assert!((pending.estimated_chance.unwrap() - (1. - (-0.5_f64).exp())).abs() < 1e-9);
+    assert!(
+        !report
+            .recommended_steps
+            .iter()
+            .any(|row| row.task_id == "last_pet")
+    );
+    catalog.pet_xp_triggers.get_mut(pet).unwrap().skill_id = "Other".into();
+    let unknown = rush_with(&catalog, skill, p.clone());
+    assert_eq!(unknown.pending_pets[0].estimated_chance, None);
+    p.owned_pets.insert(pet.into());
+    let earned = rush_with(&catalog, skill, p);
+    assert!(earned.pending_pets.is_empty());
+    assert!(earned.can_reach_target);
+    assert_eq!(earned.earned_points + earned.rush_points_gained, 3);
+}
+
+#[test]
+fn supplying_a_crop_and_logs_prices_the_longer_lane_and_credits_linked_xp_once() {
+    let Some(c) = crate::planner::guide::game::real_catalog() else {
+        return;
+    };
+    let mut p = PlayerProfile::default();
+    p.set_item_statistic(
+        "MelvorBase:WoodcuttingItemGained",
+        "MelvorBase:BirdNest",
+        1.,
+    );
+    p.set_item_statistic("MelvorBase:BankItemFound", "MelvorBase:PotatoSeed", 3.);
+    let farm = "MelvorBase:Farming";
+    let wood = "MelvorBase:Woodcutting";
+    let seed = "MelvorBase:PenrilHerbSeed";
+    let herb = "MelvorBase:PenrilHerb";
+    let log = "MelvorBase:NormalLog";
+    p.set_skill_progress(farm, 5, standard_xp_for_level(5));
+    p.farming.unlocked_plots.insert("MelvorBase:Herb1".into());
+    p.owned_pool.set_bank_quantity(seed, 2);
+    p.owned_pool.set_bank_quantity(herb, 7);
+    p.owned_pool.set_bank_quantity(log, 3);
+    let token = SimJobToken::new();
+    for (water, harvest) in [(false, 80.), (true, 90.)] {
+        p.farming.default_water_plots = water;
+        let mut prices = supplies::Estimator::new(c, &p, true, None, &token);
+        let planted = prices
+            .quote(
+                &supplies::Inputs {
+                    per_hour: BTreeMap::from([(herb.into(), harvest + 7.)]),
+                    ..Default::default()
+                },
+                1.,
+            )
+            .unwrap();
+        let split = prices
+            .quote_order(
+                &supplies::Inputs {
+                    per_hour: BTreeMap::from([(log.into(), 1203.)]),
+                    ..Default::default()
+                },
+                1.,
+                planted,
+            )
+            .unwrap();
+        assert!(
+            (split.hours - 3.).abs() < 1e-6,
+            "separate brews must pay both windows"
+        );
+        assert_eq!(split.stock[seed], 2);
+        let mut prev = supplies::Bill::default();
+        let mut state = p.clone();
+        for n in [1200., 3600.] {
+            let inputs = supplies::Inputs {
+                per_hour: BTreeMap::from([(log.into(), n + 3.), (herb.into(), harvest + 7.)]),
+                ..Default::default()
+            };
+            let mut bill = prices
+                .quote(&inputs, 1.)
+                .expect("affordable from two seeds");
+            assert!((bill.hours - 2_f64.max(n / 1200.)).abs() < 1e-6, "{bill:?}");
+            assert_eq!(bill.stock[seed], 2);
+            assert_eq!(bill.stock[herb], 7);
+            assert_eq!(bill.stock[log], 3);
+            assert!(bill.supplier_xp[farm] > 0. && bill.supplier_xp[wood] > 0.);
+            bill.commit(c, &mut state, &prev);
+            bill.project_suppliers(&mut state, &prev, "MelvorBase:Herblore");
+            bill.remember_supplier_levels(&state, "MelvorBase:Herblore");
+            let banked = supplies::Bill::default();
+            let expected = supplies::Bill::expected_supplier_levels(
+                c,
+                &p,
+                "MelvorBase:Herblore",
+                [&bill, &banked],
+            );
+            assert_eq!(expected.skills[wood], state.skill_level(wood));
+            assert_eq!(expected.skills[farm], state.skill_level(farm));
+            assert_eq!(
+                expected.skills["MelvorBase:Mining"],
+                p.skill_level("MelvorBase:Mining")
+            );
+            assert!(!expected.skills.contains_key("MelvorBase:Herblore"));
+            let mut ahead = state.clone();
+            ahead.set_skill_level(wood, state.skill_level(wood) + 1);
+            ahead.set_skill_level("MelvorBase:Mining", 12);
+            assert_ne!(expected.skills[wood], ahead.skill_level(wood));
+            assert_ne!(
+                expected.skills["MelvorBase:Mining"],
+                ahead.skill_level("MelvorBase:Mining")
+            );
+            assert_eq!(
+                state.skills[farm].xp,
+                standard_xp_for_level(5) + bill.supplier_xp[farm]
+            );
+            assert!((state.skills[wood].xp - bill.supplier_xp[wood]).abs() < 1e-7);
+            assert_eq!(state.owned_pool.bank_quantity(seed), 0);
+            let mut own = p.clone();
+            bill.project_suppliers(&mut own, &supplies::Bill::default(), farm);
+            assert_eq!(own.skills[farm].xp, p.skills[farm].xp);
+            prev = bill;
+        }
+    }
 }

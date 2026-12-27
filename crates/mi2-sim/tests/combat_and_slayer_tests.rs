@@ -2283,6 +2283,8 @@ fn test_dungeon_wave_progression_and_chest_drops() {
     assert_eq!(out.dungeon_clears, 3);
     // 3 clears × (2 wave-1 mobs + 1 wave-2 boss) = 9 kills
     assert_eq!(out.kills, 9);
+    assert_eq!(out.dungeon_enemy_kills["MelvorBase:Wave1Mob"], 6);
+    assert_eq!(out.dungeon_enemy_kills["MelvorBase:Wave2Boss"], 3);
     // Dungeon enemies do NOT drop individual loot (`Dungeon.EnemiesDropLoot == false`)
     assert_eq!(
         out.items_looted
@@ -3252,6 +3254,8 @@ fn test_live_catalog_combat_enemy_dungeon_and_slayer_master() {
     for sid in catalog.skills.keys() {
         profile.set_skill_level(sid, 50);
     }
+    profile.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+    profile.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
     profile
         .owned_pool
         .set_currency("MelvorBase:SlayerCoins", 10_000);
@@ -5979,6 +5983,10 @@ fn test_dungeon_death_preserves_earned_wave_kills() {
     assert_eq!(out.stop_reason, CombatStopReason::PlayerDied);
     assert_eq!(out.deaths, 1);
     assert_eq!(out.dungeon_clears, 0);
+    assert_eq!(
+        out.dungeon_enemy_kills,
+        BTreeMap::from([("MelvorBase:EasyWaveMob".into(), 2)])
+    );
     assert_eq!(
         out.kills, 2,
         "kills earned on Wave 1 before dying on Wave 2 must be preserved!"

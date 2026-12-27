@@ -387,7 +387,7 @@ function resolveMgTasks(profile: PlayerProfile, taskScope?: string | null): unkn
 function canProjectStats(
   profile: PlayerProfile,
   catalog: CatalogIndexDto | null,
-  mastery?: string,
+  mastery?: string | null,
 ): { gates: StatTargets; tasks: StatTargets | null } | null {
   const usage = catalog?.statistic_inputs;
   if (
@@ -396,6 +396,15 @@ function canProjectStats(
     profile.schema_version !== PROFILE_SCHEMA_VERSION
   ) {
     return null;
+  }
+  if (mastery === null) {
+    const tasks: StatTargets = Object.create(null);
+    for (const skill of Object.values(usage.mastery)) {
+      for (const [id, counters] of Object.entries(skill)) {
+        (tasks[id] ??= []).push(...counters);
+      }
+    }
+    return { gates: usage.gates, tasks };
   }
   const tasks = mastery === undefined ? null : usage.mastery[mastery];
   if (mastery !== undefined && !tasks) return null;
@@ -434,7 +443,8 @@ export interface FingerprintProjectionOptions {
   projectOutputStock?: boolean;
   target?: string | null;
   override?: SkillLoadout | null;
-  mastery?: string;
+  /** null includes all rank dependencies of funded routes. */
+  mastery?: string | null;
   taskScope?: string | null;
   scheduleSensitive?: boolean;
 }
@@ -539,8 +549,10 @@ export function buildProfileCatalogFingerprintInternal(
   f = writeField(ph, f, '"gamemode":', profile.gamemode);
   f = writeStatField(ph, f, '"huntAnimalStats":', profile.hunting_animal_statistics, statProj);
   f = writeField(ph, f, '"huntCollectablesFound":', profile.hunting_unique_collectables_found ?? 0);
+  f = writeField(ph, f, '"huntConfigs":', profile.hunting_animal_configs ?? {});
   f = writeField(ph, f, '"huntJournal":', profile.hunting_journal);
   f = writeField(ph, f, '"huntRareFound":', profile.hunting_unique_rare_species_found ?? 0);
+  f = writeField(ph, f, '"huntSelected":', profile.hunting_selected_animal ?? null);
   f = writeField(ph, f, '"huntSpeciesStats":', profile.hunting_species_statistics ?? null);
   f = writeField(ph, f, '"id":', profile.id);
   f = writeStatField(ph, f, '"itemStats":', profile.item_statistics, statProj);
@@ -556,6 +568,7 @@ export function buildProfileCatalogFingerprintInternal(
   f = writeField(ph, f, '"mgTasks":', mgTasks);
   f = writeField(ph, f, '"offlineCap":', profile.offline_cap_hours ?? null);
 
+  f = writeField(ph, f, '"overgrowth":', profile.woodcutting_overgrowth ?? {});
   // ownedPool: sorted keys bank_quantities, consumable_quantities, currencies, owned_items
   if (!f) ph.writeChar(0x2c);
   f = false;
@@ -591,11 +604,13 @@ export function buildProfileCatalogFingerprintInternal(
   f = writeSortedStringsField(ph, f, '"ranchLands":', profile.unlocked_ranching_lands);
   f = writeField(ph, f, '"ranching":', profile.ranching);
   f = writeField(ph, f, '"rareEv":', profile.active_rare_bonus_events ?? null);
+  f = writeField(ph, f, '"rareTimer":', profile.rare_bonus_timer_ticks ?? null);
   f = writeField(ph, f, '"schema":', profile.schema_version);
   f = writeField(ph, f, '"shop":', profile.shop_purchases);
   f = writeField(ph, f, '"simpleStats":', selectedSimpleStats(profile, catalog, !!statProj));
   f = writeField(ph, f, '"skills":', profile.skills);
   f = writeField(ph, f, '"slayer":', profile.slayer_preferences);
+  f = writeSortedStringsField(ph, f, '"slayerExtended":', profile.slayer_current_task_extended ?? []);
   f = writeStatField(ph, f, '"slayerStats":', profile.slayer_master_statistics, statProj);
   f = writeField(ph, f, '"tb":', profile.equipped_toolbelt_items);
   f = writeSortedStringsField(ph, f, '"thievDist":', profile.thieving_distractions);
@@ -605,7 +620,7 @@ export function buildProfileCatalogFingerprintInternal(
   ph.writeRaw(`},"v":${cacheVersion}}`);
 
   // 2. Stream `compatible` in exact sorted key order:
-  // catalog, eq, gamemode, loadouts, locks, mgBonuses, mgRanks, mgTasks, [schedule], schema, shop, tb, weather
+  // catalog, eq, gamemode, loadouts, locks, mgBonuses, mgRanks, mgTasks, overgrowth, [schedule], schema, shop, tb, weather
   const ch = new StableHasher();
   ch.writeChar(0x7b); // '{'
   let cf = true;
@@ -622,6 +637,7 @@ export function buildProfileCatalogFingerprintInternal(
   ch.writeNormalizedMasteryRanks(profile.mastery_guild_ranks);
 
   cf = writeField(ch, cf, '"mgTasks":', mgTasks);
+  cf = writeField(ch, cf, '"overgrowth":', profile.woodcutting_overgrowth ?? {});
   if (scheduleSensitive) {
     if (!cf) ch.writeChar(0x2c);
     cf = false;
@@ -774,8 +790,10 @@ export function createFingerprintPlan(
 
   const p7: string[] = [];
   pushField(p7, '"huntCollectablesFound":', profile.hunting_unique_collectables_found ?? 0);
+  pushField(p7, '"huntConfigs":', profile.hunting_animal_configs ?? {});
   pushField(p7, '"huntJournal":', profile.hunting_journal);
   pushField(p7, '"huntRareFound":', profile.hunting_unique_rare_species_found ?? 0);
+  pushField(p7, '"huntSelected":', profile.hunting_selected_animal ?? null);
   pushField(p7, '"huntSpeciesStats":', profile.hunting_species_statistics ?? null);
   pushField(p7, '"id":', profile.id);
   const chunk7 = `,${p7.join(",")},"itemStats":`;
@@ -787,7 +805,8 @@ export function createFingerprintPlan(
   p8.push(`"mgRanks":${mgRanksJson}`);
   const chunk8 = `,${p8.join(",")},"mgTasks":`;
 
-  const chunk9 = `,"offlineCap":${stableStringify(profile.offline_cap_hours ?? null)},"ownedPool":{"bank_quantities":`;
+  const overgrowthJson = stableStringify(profile.woodcutting_overgrowth ?? {});
+  const chunk9 = `,"offlineCap":${stableStringify(profile.offline_cap_hours ?? null)},"overgrowth":${overgrowthJson},"ownedPool":{"bank_quantities":`;
 
   const p10: string[] = [];
   p10.push(`"consumable_quantities":${stableStringify(consumables)}`);
@@ -811,6 +830,7 @@ export function createFingerprintPlan(
   pushSortedStringsField(p11, '"ranchLands":', profile.unlocked_ranching_lands);
   pushField(p11, '"ranching":', profile.ranching);
   pushField(p11, '"rareEv":', profile.active_rare_bonus_events ?? null);
+  pushField(p11, '"rareTimer":', profile.rare_bonus_timer_ticks ?? null);
   pushField(p11, '"schema":', profile.schema_version);
   pushField(p11, '"shop":', profile.shop_purchases);
   const buildChunk11 = (stats: PlayerProfile["simple_statistics"] | null) => {
@@ -818,6 +838,7 @@ export function createFingerprintPlan(
     pushField(parts, '"simpleStats":', stats);
     pushField(parts, '"skills":', profile.skills);
     pushField(parts, '"slayer":', profile.slayer_preferences);
+    pushSortedStringsField(parts, '"slayerExtended":', profile.slayer_current_task_extended ?? []);
     return `,${parts.join(",")},"slayerStats":`;
   };
   const rawStats = profile.simple_statistics ?? null;
@@ -850,12 +871,14 @@ export function createFingerprintPlan(
   pushField(cPostBase, '"shop":', profile.shop_purchases);
   pushField(cPostBase, '"tb":', profile.equipped_toolbelt_items);
   pushField(cPostBase, '"weather":', profile.time_weather);
-  const compatTailNoSchedule = `${cPostBase.length ? `,${cPostBase.join(",")}` : ""}}`;
+  const compatOvergrowth = `,"overgrowth":${overgrowthJson}`;
+  const compatTail = `${cPostBase.length ? `,${cPostBase.join(",")}` : ""}}`;
+  const compatTailNoSchedule = compatOvergrowth + compatTail;
 
   const schedParts: string[] = [];
   pushField(schedParts, '"afk":', profile.afk_schedule);
   pushField(schedParts, '"offlineCap":', profile.offline_cap_hours ?? null);
-  const compatTailWithSchedule = `,"schedule":{${schedParts.join(",")}}${compatTailNoSchedule}`;
+  const compatTailWithSchedule = `${compatOvergrowth},"schedule":{${schedParts.join(",")}}${compatTail}`;
 
   // Lazily populated caches scoped strictly to this plan.
   let baseProjectedBankJson: string | null = null;

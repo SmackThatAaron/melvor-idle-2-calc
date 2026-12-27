@@ -419,6 +419,7 @@ fn fights(
             catalog,
             profile,
             stance_skill,
+            &ctx.req.excluded_skills,
             Some(ctx.token),
         )
         .into_iter()

@@ -14,6 +14,7 @@
 //!   --seed S         Base RNG seed in decimal (default: 20261223)
 //!   --save PATH      Optional real `.sav` to include mutated variants of
 //!   --max-skills K   Max skills per randomized goal (default: 5; pass 25 for full-account fuzz)
+//!   --verbose        Show planner warnings and the paid steps for each replay
 //!   --no-fail-fast   Run all cases and summarize failures instead of stopping at first failure
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,29 +76,19 @@ fn pick_non_combat_skills(catalog: &GameCatalog) -> Vec<String> {
         .collect()
 }
 
-fn init_realistic_starter_base(catalog: &GameCatalog, p: &mut PlayerProfile) {
-    // Real new Melvor Idle 2 characters start at Hitpoints Lv 10 (100 HP) with starter
-    // Farming plot(s) and Ranching land/enclosure if available.
+fn set_level(p: &mut PlayerProfile, sid: &str, level: u32) {
+    let level = if sid == "MelvorBase:Hitpoints" {
+        level.max(10)
+    } else {
+        level
+    };
+    p.set_skill_progress(sid, level, mi2_sim::skills::standard_xp_for_level(level));
+}
+
+fn init_realistic_starter_base(p: &mut PlayerProfile) {
+    // Plots and pens must be unlocked and paid for by the simulated route.
     if p.skill_level("MelvorBase:Hitpoints") < 10 {
-        p.set_skill_level("MelvorBase:Hitpoints", 10);
-    }
-    if p.farming.unlocked_plots.is_empty() {
-        for plot_id in catalog.farming_plots.keys().take(4) {
-            p.farming.unlocked_plots.insert(plot_id.clone());
-        }
-    }
-    if p.ranching.unlocked_lands.is_empty()
-        && let Some(land_id) = catalog.ranching_lands.keys().next()
-        && let Some(enc_id) = catalog.ranching_enclosures.keys().next()
-    {
-        p.ranching.unlocked_lands.insert(land_id.clone());
-        p.ranching.enclosures.insert(
-            land_id.clone(),
-            mi2_data::profile::RanchingEnclosureAssignment {
-                enclosure_id: enc_id.clone(),
-                ..Default::default()
-            },
-        );
+        set_level(p, "MelvorBase:Hitpoints", 10);
     }
 }
 
@@ -109,10 +100,10 @@ fn mutate_profile(
 ) -> (&'static str, PlayerProfile) {
     let mode = rng.gen_range(0, if base_save.is_some() { 4 } else { 3 });
     match mode {
-        // 0: Fresh realistic starter account (HP 10, starter plots/enclosure, 0 GP)
+        // 0: Fresh realistic starter account (HP 10, no plots or pens, 0 GP)
         0 => {
             let mut p = PlayerProfile::default();
-            init_realistic_starter_base(catalog, &mut p);
+            init_realistic_starter_base(&mut p);
             ("fresh-starter", p)
         }
         // 1: Random mid-game account (levels 10..70, random GP)
@@ -120,9 +111,9 @@ fn mutate_profile(
             let mut p = PlayerProfile::default();
             for sid in all_skills {
                 let lvl = rng.gen_range(1, 75) as u32;
-                p.set_skill_level(sid, lvl);
+                set_level(&mut p, sid, lvl);
             }
-            init_realistic_starter_base(catalog, &mut p);
+            init_realistic_starter_base(&mut p);
             let gp = if rng.gen_bool(1, 3) {
                 0
             } else {
@@ -136,9 +127,9 @@ fn mutate_profile(
             let mut p = PlayerProfile::default();
             for sid in all_skills {
                 let lvl = rng.gen_range(20, 85) as u32;
-                p.set_skill_level(sid, lvl);
+                set_level(&mut p, sid, lvl);
             }
-            init_realistic_starter_base(catalog, &mut p);
+            init_realistic_starter_base(&mut p);
             p.owned_pool
                 .set_currency(GOLD, rng.gen_range(0, 100_000) as i64);
             // Inject a consumable potion with 0 stock into Combat & Mining loadouts!
@@ -166,7 +157,7 @@ fn mutate_profile(
                     let cur = p.skill_level(sid);
                     let delta = rng.gen_range(0, 21) as i32 - 10;
                     let next = (cur as i32 + delta).clamp(1, 95) as u32;
-                    p.set_skill_level(sid, next);
+                    set_level(&mut p, sid, next);
                 }
             }
             if rng.gen_bool(1, 3) {
@@ -198,6 +189,7 @@ fn main() {
         .windows(2)
         .find(|w| w[0] == "--save")
         .map(|w| w[1].clone());
+    let verbose = args.iter().any(|a| a == "--verbose");
     let fail_fast = !args.iter().any(|a| a == "--no-fail-fast");
 
     let t0 = Instant::now();
@@ -352,6 +344,12 @@ fn main() {
                 case_errors.push(format!("Engine returned Err: {e}"));
             }
             Ok(Ok(report)) => {
+                if verbose {
+                    eprintln!(
+                        "seed={case_seed} targets={targets:?} warnings={:?} rejected={:?}",
+                        report.warnings, report.rejected
+                    );
+                }
                 let Some(guide) = report.guide else {
                     case_errors.push("Missing report.guide".into());
                     continue;
@@ -364,6 +362,23 @@ fn main() {
 
                 if let Some(fastest) = guide.fastest {
                     let route = &fastest.route;
+                    if verbose {
+                        eprintln!(
+                            "   completed {}/{} warnings={:?}",
+                            route.completed, route.trials, route.warnings
+                        );
+                        for s in &route.steps {
+                            eprintln!(
+                                "   {:.3}..{:.3} {} × {} spent={:?} xp={:?}",
+                                s.start_hours,
+                                s.finish_hours,
+                                s.step.label,
+                                s.step.actions,
+                                s.step.inputs,
+                                s.step.xp_by_skill
+                            );
+                        }
+                    }
                     if !fastest.total_hours.is_finite() || fastest.total_hours < 0.0 {
                         case_errors.push(format!(
                             "Non-finite/negative total_hours={}",

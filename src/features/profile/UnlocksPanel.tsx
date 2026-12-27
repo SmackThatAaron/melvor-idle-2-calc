@@ -2331,6 +2331,26 @@ export function UnlocksPanel({
                       </span>
                     </div>
 
+                    {cfg.current_task_enemy && cfg.current_task_length > cfg.current_task_progress && (
+                      <label className="flex flex-wrap items-center gap-2 text-xs text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={!!cfg.resume_current_task}
+                          onChange={(e) => updateSlayerMaster(activeMaster.id, (cur) => ({
+                            ...cur, resume_current_task: e.target.checked,
+                          }))}
+                        />
+                        <span>
+                          Resume {enemyMap.get(cfg.current_task_enemy)?.display_name ?? shortEntityId(cfg.current_task_enemy)}
+                          {" "}({cfg.current_task_progress}/{cfg.current_task_length}
+                          {profile.slayer_current_task_extended?.includes(activeMaster.id) ? ", extended" : ""})
+                        </span>
+                        <span className="text-slate-400">
+                          Matching kills in finite fights also count. A fixed enemy order assumes you stay on that enemy after reassignment. Rate estimates use fresh tasks.
+                        </span>
+                      </label>
+                    )}
+
                     <div className="max-h-72 overflow-y-auto rounded border border-slate-800">
                       <table className="w-full text-left text-xs">
                         <thead className="sticky top-0 bg-slate-950 text-[11px] text-slate-400">

@@ -1,3 +1,5 @@
+#[path = "support/skill_access.rs"]
+mod skill_access;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -2827,6 +2829,7 @@ fn test_live_catalog_supply_chain_rankings_auto_equip_and_combat_lab() {
 
     // Build a mid-level player profile unlocked for starter skills & combat
     let mut profile = PlayerProfile::default();
+    skill_access::earn_skill_access(&mut profile);
     for skill_id in catalog.skills.keys() {
         profile.set_skill_level(skill_id, 30);
     }
@@ -10222,6 +10225,7 @@ fn live_hunting_no_bank_craft_ups_and_expanded_upgrade_roi() {
         return;
     };
     let mut profile = PlayerProfile::default();
+    skill_access::earn_skill_access(&mut profile);
     for sk in catalog.skills.keys() {
         profile.set_skill_level(sk, 80);
     }

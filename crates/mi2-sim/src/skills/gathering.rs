@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use mi2_data::GameCatalog;
 use mi2_data::profile::{PlayerProfile, SkillLoadout};
 use mi2_data::requirements::evaluate_requirements;
@@ -33,13 +31,13 @@ struct WoodcuttingCache {
     xp_per_cut: f64,
     on_hit_items: Vec<WoodcuttingDropSpec>,
     on_cut_items: Vec<WoodcuttingDropSpec>,
-    overgrowth_chances: Vec<(String, f64)>,
+    overgrowth_chances: Vec<(String, f64, Vec<String>)>,
 }
 
 fn build_woodcutting_cache(
-    rt: &SimRuntime<'_>,
+    rt: &mut SimRuntime<'_>,
     recipe: &mi2_data::WoodcuttingRecipe,
-    active_overgrowth: &BTreeMap<String, u32>,
+    active_overgrowth: &mi2_data::profile::OvergrowthStacks,
 ) -> WoodcuttingCache {
     let mut ctx = rt.base_modifier_context().with_recipe(&recipe.id);
     if let Some(cat) = &recipe.category {
@@ -47,7 +45,9 @@ fn build_woodcutting_cache(
     }
     ctx.subcategory_id = recipe.subcategory.clone();
     ctx.active_overgrowth_effects = active_overgrowth
-        .iter()
+        .get(&recipe.id)
+        .into_iter()
+        .flatten()
         .filter(|&(_, &stacks)| stacks > 0)
         .map(|(id, _)| id.clone())
         .collect();
@@ -112,11 +112,6 @@ fn build_woodcutting_cache(
 
     let mut overgrowth_chances = Vec::new();
     for eff in rt.catalog.overgrowth_effects.values() {
-        let cat_matches = !eff.applies_to_category.is_empty()
-            && recipe.category.as_deref() == Some(eff.applies_to_category.as_str());
-        if !cat_matches {
-            continue;
-        }
         let mut eff_ctx = ctx.clone();
         eff_ctx.effect = Some(eff.id.clone());
         let [app_chance] = rt.components(
@@ -125,7 +120,21 @@ fn build_woodcutting_cache(
             ["ApplicationChance"],
         );
         if app_chance > 0.0 {
-            overgrowth_chances.push((eff.id.clone(), app_chance));
+            // The source category gates the roll. AppliesToCategory describes
+            // receivers. Rebuild this list at level changes, never per hit.
+            let receivers = rt
+                .catalog
+                .woodcutting_recipes
+                .values()
+                .filter(|other| {
+                    other.category.as_ref() == Some(&eff.applies_to_category)
+                        && rt.entry_unlocked_slice(
+                            &rt.catalog.effective_woodcutting_recipe_requirements(other),
+                        )
+                })
+                .map(|r| r.id.clone())
+                .collect();
+            overgrowth_chances.push((eff.id.clone(), app_chance, receivers));
         }
     }
 
@@ -178,10 +187,10 @@ pub(crate) fn simulate_woodcutting(
     }
     let mut access = rt.track_required_access(&[&effective_reqs]);
 
-    let mut active_overgrowth: BTreeMap<String, u32> = BTreeMap::new();
+    let mut active_overgrowth = profile.woodcutting_overgrowth.clone();
     let mut cache = match shared {
-        Some(s) => s.get_or_init(|| build_woodcutting_cache(&rt, recipe, &active_overgrowth)),
-        None => std::sync::Arc::new(build_woodcutting_cache(&rt, recipe, &active_overgrowth)),
+        Some(s) => s.get_or_init(|| build_woodcutting_cache(&mut rt, recipe, &active_overgrowth)),
+        None => std::sync::Arc::new(build_woodcutting_cache(&mut rt, recipe, &active_overgrowth)),
     };
     rt.clear_stats_dirty();
 
@@ -207,7 +216,8 @@ pub(crate) fn simulate_woodcutting(
                 break;
             }
             let old_max = cache.max_health;
-            cache = std::sync::Arc::new(build_woodcutting_cache(&rt, recipe, &active_overgrowth));
+            cache =
+                std::sync::Arc::new(build_woodcutting_cache(&mut rt, recipe, &active_overgrowth));
             rt.clear_stats_dirty();
             if !need_reset && cache.max_health != old_max {
                 tree_hp = tree_hp.min(cache.max_health).max(1);
@@ -257,21 +267,20 @@ pub(crate) fn simulate_woodcutting(
         rt.woodcutting_damage_dealt += dmg.max(0) as u64;
         tree_hp = (tree_hp - dmg).max(0);
 
-        // Overgrowth effects roll on hit (skip non-matching categories)
-        for (eff_id, app_chance) in &cache.overgrowth_chances {
-            let cat_ok = catalog.overgrowth_effects.get(eff_id).is_some_and(|eff| {
-                !eff.applies_to_category.is_empty()
-                    && recipe.category.as_deref() == Some(eff.applies_to_category.as_str())
-            });
-            if !cat_ok {
-                continue;
-            }
-            if roll_chance(rng, *app_chance) {
-                let entry = active_overgrowth.entry(eff_id.clone()).or_insert(0);
-                if *entry == 0 {
-                    rt.mark_stats_dirty();
+        // One shared hit roll adds duration to every currently unlocked receiver.
+        for (effect, chance, receivers) in &cache.overgrowth_chances {
+            if roll_chance(rng, *chance) {
+                for id in receivers {
+                    let stacks = active_overgrowth
+                        .entry(id.clone())
+                        .or_default()
+                        .entry(effect.clone())
+                        .or_default();
+                    if id == recipe_id && *stacks == 0 {
+                        rt.mark_stats_dirty();
+                    }
+                    *stacks = stacks.saturating_add(1);
                 }
-                *entry += 1;
             }
         }
 
@@ -325,19 +334,17 @@ pub(crate) fn simulate_woodcutting(
             }
             rt.add_active_skill_xp(cache.xp_per_cut, rng);
 
-            // Decrement overgrowth stacks on cut (`WoodcuttingTree.OnCut`)
-            let mut expired = Vec::new();
-            for (eff_id, stacks) in &mut active_overgrowth {
-                *stacks = stacks.saturating_sub(1);
-                if *stacks == 0 {
-                    expired.push(eff_id.clone());
+            if let Some(effects) = active_overgrowth.get_mut(recipe_id) {
+                effects.retain(|_, stacks| {
+                    *stacks = stacks.saturating_sub(1);
+                    if *stacks == 0 {
+                        rt.mark_stats_dirty();
+                    }
+                    *stacks > 0
+                });
+                if effects.is_empty() {
+                    active_overgrowth.remove(recipe_id);
                 }
-            }
-            if !expired.is_empty() {
-                for id in expired {
-                    active_overgrowth.remove(&id);
-                }
-                rt.mark_stats_dirty();
             }
 
             access.snapshot_before(&rt);
@@ -371,13 +378,15 @@ pub(crate) fn simulate_woodcutting(
         );
     }
     if rt.is_stats_dirty() {
-        cache = std::sync::Arc::new(build_woodcutting_cache(&rt, recipe, &active_overgrowth));
+        cache = std::sync::Arc::new(build_woodcutting_cache(&mut rt, recipe, &active_overgrowth));
     }
     let final_stats = match std::sync::Arc::try_unwrap(cache) {
         Ok(c) => c.stats,
         Err(c) => c.stats.clone(),
     };
-    rt.finish(final_stats)
+    let mut out = rt.finish(final_stats);
+    out.final_overgrowth = Some(active_overgrowth);
+    out
 }
 
 // ==================== Mining (docs/formula-spec.md §5.3) ====================
@@ -919,7 +928,6 @@ pub(crate) fn simulate_fishing(
         }
         rt.sub_actions_performed += 1;
         rt.actions_completed += 1;
-        rt.successful_actions += 1;
 
         let mut obtained_item_id: Option<&str> = None;
         let mut caught_junk = false;
@@ -991,6 +999,11 @@ pub(crate) fn simulate_fishing(
                 }
                 obtained_item_id = Some(prod.item_id.as_str());
             }
+        }
+
+        // RecipeFished reports the primary item even if junk was converted to GP.
+        if obtained_item_id.is_some() && obtained_item_id != recipe.junk_item.as_deref() {
+            rt.successful_actions += 1;
         }
 
         // 3. Special items pass (+ optional second pass)

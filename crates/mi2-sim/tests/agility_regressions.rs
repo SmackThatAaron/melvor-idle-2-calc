@@ -177,6 +177,7 @@ fn midnight_escape_is_attainable_with_three_light_pieces() {
 
     let mut profile = PlayerProfile::default();
     profile.set_skill_level(AGILITY, 90);
+    profile.set_skill_level("MelvorBase:Cooking", 15);
     profile.unlock_astrology_major_node("MelvorBase:Ko", "MelvorBase:KoMajor4");
     for technique in catalog.agility_techniques.values() {
         profile.set_agility_technique_level(&technique.id, technique.level_cap);

@@ -3,6 +3,9 @@
 //! action separately for the activity actually chosen.
 #[derive(Debug, Clone, Copy)]
 struct Drop {
+    /// None means one opportunity per whole action. Trees, rocks and
+    /// multi-stage heists can instead roll once per hit or successful stage.
+    trials_per_hour: Option<f64>,
     events_per_hour: f64,
     quantity: f64,
     double: f64,
@@ -43,6 +46,7 @@ enum Products {
 #[derive(Debug, Clone)]
 struct ItemRoll {
     id: String,
+    trials_per_hour: f64,
     events: f64,
     probabilities: Vec<f64>,
 }
@@ -95,14 +99,29 @@ pub(super) struct Payouts {
     items: Vec<(String, Drop)>,
     products: Option<Products>,
     pub(super) cooked_per_hour: Option<f64>,
+    pub(super) catches_per_hour: f64,
+    pub(super) sacrificed_per_hour: Vec<(String, f64)>,
+    pub(super) overgrowth: Option<Box<super::overgrowth::Projection>>,
 }
 
 impl Payouts {
     pub(super) fn add(&mut self, id: &str, events_per_hour: f64, quantity: f64, double: f64) {
+        self.add_at_rate(id, None, events_per_hour, quantity, double);
+    }
+
+    pub(super) fn add_at_rate(
+        &mut self,
+        id: &str,
+        trials_per_hour: Option<f64>,
+        events_per_hour: f64,
+        quantity: f64,
+        double: f64,
+    ) {
         if events_per_hour > 0. && quantity > 0. {
             self.items.push((
                 id.into(),
                 Drop {
+                    trials_per_hour,
                     events_per_hour,
                     quantity,
                     double,
@@ -116,6 +135,7 @@ impl Payouts {
     pub(super) fn add_roll(
         &mut self,
         id: &str,
+        trials_per_hour: f64,
         events: f64,
         [lo, hi]: [i64; 2],
         [a, b]: [f64; 2],
@@ -126,7 +146,7 @@ impl Payouts {
             return;
         }
         if lo == hi && b == 0. {
-            self.add(id, events, quantity(lo) as f64, a);
+            self.add_at_rate(id, Some(trials_per_hour), events, quantity(lo) as f64, a);
             return;
         }
         let scale = 1. / (hi - lo + 1) as f64;
@@ -154,10 +174,44 @@ impl Payouts {
         if probabilities.len() > 1 {
             self.rolls.push(ItemRoll {
                 id: id.into(),
+                trials_per_hour,
                 events,
                 probabilities,
             });
         }
+    }
+
+    // For one qualifying drop, expected remaining work is the chance
+    // of still needing the first hit. Multiplicity and doubling do not help.
+    pub(super) fn miss_probability(
+        &self,
+        id: &str,
+        steady: f64,
+        per_hour: f64,
+        actions: f64,
+    ) -> Option<f64> {
+        let (trials, hits, rate) =
+            if let Some((_, drop)) = self.items.iter().find(|(item, _)| item == id) {
+                (
+                    drop.trials_per_hour.unwrap_or(per_hour),
+                    drop.events_per_hour,
+                    drop.rate(),
+                )
+            } else {
+                let roll = self.rolls.iter().find(|r| r.id == id)?;
+                // A quantity range can include zero even on a winning table roll.
+                (
+                    roll.trials_per_hour,
+                    roll.events * (1. - roll.probabilities[0]),
+                    roll.rate(),
+                )
+            };
+        if per_hour <= 0. || actions <= 0. || trials <= 0. || (rate - steady).abs() > 1e-10 * steady
+        {
+            return None;
+        }
+        let opportunities = actions * trials / per_hour;
+        Some((1. - hits / trials).clamp(0., 1.).powf(opportunities))
     }
 
     pub(super) fn item_rate(&self, id: &str, goal: f64, steady: f64) -> f64 {
@@ -167,14 +221,16 @@ impl Payouts {
             && let Some((_, drop)) = self.items.iter().find(|(item, _)| item == id)
             && (drop.rate() - steady).abs() <= 1e-10 * steady
         {
-            return drop.completion_rate(goal);
+            // A fraction of one unit represents the probability we still
+            // need a first hit. Charge that fraction of a whole-hit stop.
+            return drop.completion_rate(goal.max(1.));
         }
         if goal > 0.
             && steady > 0.
             && let Some(roll) = self.rolls.iter().find(|r| r.id == id)
             && (roll.rate() - steady).abs() <= 1e-10 * steady
         {
-            return roll.completion_rate(goal);
+            return roll.completion_rate(goal.max(1.));
         }
         steady
     }
@@ -332,9 +388,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_drop_residual_charges_only_on_missed_trials() {
+        let mut payouts = Payouts::default();
+        payouts.add("clam", 5., 1., 1.);
+        let residual = payouts.miss_probability("clam", 10., 1000., 200.).unwrap();
+        assert!((residual - 0.995_f64.powi(200)).abs() < 1e-12);
+        assert_eq!(payouts.item_rate("clam", residual, 10.), 5.);
+        assert_eq!(payouts.miss_probability("clam", 12., 1000., 200.), None);
+    }
+
+    #[test]
+    fn first_drop_uses_hit_and_stage_opportunities_even_for_variable_packs() {
+        let mut payouts = Payouts::default();
+        payouts.add_at_rate("gem", Some(1000.), 100., 1., 0.);
+        payouts.add_roll("pack", 1000., 100., [1, 3], [1., 0.], |q| q as usize);
+        payouts.add_roll("empty", 1000., 200., [0, 1], [0., 0.], |q| q as usize);
+        for (id, rate) in [("gem", 100.), ("pack", 400.), ("empty", 100.)] {
+            let miss = payouts.miss_probability(id, rate, 100., 1.).unwrap();
+            assert!((miss - 0.9_f64.powi(10)).abs() < 1e-12, "{id}: {miss}");
+        }
+    }
+
+    #[test]
     fn doubled_rewards_count_whole_successes_and_misses() {
         for d in [0., 0.01, 0.5, 0.9999, 1.] {
             let drop = Drop {
+                trials_per_hour: None,
                 events_per_hour: 30.,
                 quantity: 3.,
                 double: d,
@@ -371,12 +450,12 @@ mod tests {
         let mut rolls = Payouts::default();
         // 20 completion rolls per hour, one chance in 20. A successful
         // roll awards 2-4 units, so a one-unit gap still takes an hour.
-        rolls.add_roll("fragment", 1., [2, 4], [0., 0.], |x| x as usize);
+        rolls.add_roll("fragment", 1., 1., [2, 4], [0., 0.], |x| x as usize);
         assert_eq!(rolls.item_rate("fragment", 1., 3.), 1.);
         assert_eq!(rolls.item_rate("fragment", 2., 3.), 2.);
         // One more drop is required only when the first pack is two.
         assert!((rolls.item_rate("fragment", 3., 3.) - 2.25).abs() < 1e-12);
-        rolls.add_roll("bone", 10., [0, 1], [0.5, 0.5], |x| x as usize);
+        rolls.add_roll("bone", 10., 10., [0, 1], [0.5, 0.5], |x| x as usize);
         assert_eq!(rolls.item_rate("bone", 1., 11.25), 5.);
         assert_eq!(rolls.item_rate("bone", 0., 11.25), 11.25);
     }

@@ -302,10 +302,15 @@ function isPhaseDone(
   const advances = Object.entries(phase.skills_advanced);
   const unlocks = phase.unlocks_gained;
 
-  if (phase.kind === "Mastery" && unlocks.length > 0) {
-    return unlocks.every((u) =>
-      isUnlockSatisfied(u, profile, enclosureUpgrades, masteryRanks),
-    );
+  if (phase.kind === "Mastery") {
+    // A different weapon, supply source or plot can reach the same rank.
+    // Only the guild awards are required once they appear in the phase.
+    const ranks = unlocks.filter((u) => u.id.startsWith("guild:"));
+    if (ranks.length > 0) {
+      return ranks.every((u) =>
+        isUnlockSatisfied(u, profile, enclosureUpgrades, masteryRanks),
+      );
+    }
   }
   if (unlocks.length > 0 && checkpoints.length === 0 && advances.length === 0) {
     return unlocks.every((u) =>
@@ -538,9 +543,7 @@ export function syncGuideWithProfile(
         passive_directives:
           baseNext.passive_directives.length > 0
             ? baseNext.passive_directives
-            : activePhase.passive_directives.length > 0
-              ? activePhase.passive_directives
-              : strategy.passive_summary.slice(0, 4),
+            : activePhase.passive_directives.slice(0, 4),
       };
     } else if (activeStep) {
       const laterConsumed = new Set<string>();
@@ -590,10 +593,7 @@ export function syncGuideWithProfile(
         ),
         collect_targets: collectTargets,
         collect_required: collectRequired,
-        passive_directives:
-          activePhase.passive_directives.length > 0
-            ? activePhase.passive_directives
-            : strategy.passive_summary.slice(0, 4),
+        passive_directives: activePhase.passive_directives.slice(0, 4),
         upcoming_unlock:
           nextUnlockPhase?.unlocks_gained[0]?.label ??
           strategy.what_to_do_next?.upcoming_unlock ??
@@ -615,10 +615,7 @@ export function syncGuideWithProfile(
         next_interaction_hours: 0,
         collect_targets: {},
         collect_required: {},
-        passive_directives:
-          activePhase.passive_directives.length > 0
-            ? activePhase.passive_directives
-            : strategy.passive_summary.slice(0, 4),
+        passive_directives: activePhase.passive_directives.slice(0, 4),
         upcoming_unlock: activePhase.unlocks_gained[0]?.label ?? null,
         reason: `Synced with your save (${completedPhases}/${strategy.macro_phases.length} phases complete) — claim ready milestone.`,
       };

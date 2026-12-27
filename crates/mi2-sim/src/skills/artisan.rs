@@ -486,12 +486,16 @@ pub(crate) fn simulate_artisan(
                 rt.pay_costs(&cache.item_costs, &cache.currency_costs);
             }
 
-            if let Some(mode) = sacrificial_mode {
+            // RecipeCreated grants nominal steps once, including any skipped steps.
+            rt.completed_artisan_steps += recipe.steps.max(0) as u64;
+            let sacrificed = if let Some(mode) = sacrificial_mode {
                 apply_sacrificial_anvil_rewards(mode, recipe, &cache, &mut rt, rng);
+                true
             } else if let Some(mode) = astral_mode
                 && roll_chance(rng, astral_offering_chance(recipe.steps))
             {
                 apply_astral_offerings_rewards(mode, recipe, &cache, &mut rt, rng);
+                true
             } else {
                 if fast_products {
                     let mask = stop_mask.unwrap_or(0);
@@ -523,6 +527,17 @@ pub(crate) fn simulate_artisan(
                     }
                 }
                 rt.add_active_skill_xp(cache.xp_per_craft, rng);
+                false
+            };
+            // The alternate payout emits a custom ItemAdded with the first modified
+            // product. Sale multipliers and doubled wallet payouts don't change it.
+            if sacrificed
+                && let Some(first) = recipe.products.first()
+                && let Some(product) = cache.products.iter().find(|p| p.item_id == first.item_id)
+            {
+                *rt.sacrificed_products
+                    .entry(product.item_id.clone())
+                    .or_default() += product.quantity;
             }
 
             access.snapshot_before(&rt);

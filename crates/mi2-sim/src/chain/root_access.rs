@@ -54,9 +54,9 @@ pub(super) fn combat(
         CombatTarget::Dungeon(id) => Ok(evaluate(
             &catalog.effective_dungeon_requirements(&catalog.dungeons[id]),
         )),
-        CombatTarget::SlayerMaster(id) => {
-            Ok(evaluate(&catalog.slayer_masters[id].unlock_requirements))
-        }
+        CombatTarget::SlayerMaster(id) => Ok(evaluate(
+            &catalog.effective_slayer_master_requirements(&catalog.slayer_masters[id]),
+        )),
         CombatTarget::Enemy(id) | CombatTarget::EnemyInArea { enemy_id: id, .. } => {
             let SourceKind::CombatDrop { area_ids, .. } = kind else {
                 unreachable!()

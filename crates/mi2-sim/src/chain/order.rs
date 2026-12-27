@@ -10,7 +10,7 @@ use crate::{
     combat::CombatTrialOutcome,
     skills::{SkillTrialOutcome, StopReason},
 };
-use mi2_data::profile::SkillLoadout;
+use mi2_data::profile::{OvergrowthStacks, SkillLoadout};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +31,80 @@ pub(super) fn needs_survival_check(catalog: &GameCatalog, node: &ResolvedDagNode
 }
 
 impl ResolvedDagPlan {
+    pub(super) fn probes_drop(&self, node: &ResolvedDagNode) -> bool {
+        self.order_probe.is_some_and(|p| !p.check_survival)
+            && !self.observe_mastery
+            && !node.is_combat_activity()
+            && matches!(node.source_kind, SourceKind::CombatDrop { .. })
+    }
+
+    /// A one-item rare roll can take thousands of kills. Only a frozen
+    /// price may sample it. Stock windows and real progress use every event.
+    pub(super) fn drop_probe(
+        &self,
+        catalog: &GameCatalog,
+        node: &ResolvedDagNode,
+        kit: &SkillLoadout,
+        target: &crate::combat::CombatTarget,
+        needed: u64,
+    ) -> Option<(u64, u64)> {
+        if !self.probes_drop(node) {
+            return None;
+        }
+        let crate::combat::CombatTarget::EnemyInArea { enemy_id, area_id } = target else {
+            return None;
+        };
+        let kills = crate::mastery::expected_drop_kills(
+            catalog,
+            &self.active_working_profile,
+            kit,
+            enemy_id,
+            area_id,
+            &node.item_id,
+            needed,
+        )?;
+        (kills > 24).then_some((kills, 16))
+    }
+
+    /// Only a provisional order may use a stabilized hunting rate. A
+    /// small stack of Feathers is a handful of catches, so sample by
+    /// expected catches, not by the number of individual drops.
+    pub(super) fn hunting_sample(
+        &self,
+        catalog: &GameCatalog,
+        node: &ResolvedDagNode,
+        animal_id: &str,
+        ledger: &TrialStockLedger,
+        needed: u64,
+    ) -> Option<(u64, bool)> {
+        if self.observe_mastery
+            || self.order_probe.is_none_or(|p| p.check_survival)
+            || self.hunt_sample.is_some()
+        {
+            return None;
+        }
+        let animal = catalog.hunting_animals.get(animal_id)?;
+        if !animal.log_to_journal {
+            return None;
+        }
+        let mean = animal
+            .products
+            .iter()
+            .filter(|p| p.item_id == node.item_id)
+            .map(|p| p.quantity.max(0) as f64 * p.chance.clamp(0., 1.))
+            .sum::<f64>();
+        if mean <= 0. {
+            return None;
+        }
+        let growing = ledger
+            .active
+            .hunting_journal
+            .get(animal_id)
+            .is_none_or(|j| j.journal_level < crate::skills::HUNTING_JOURNAL_LEVEL_CAP);
+        let units = (128. * mean).ceil().max(1.) as u64;
+        Some((needed.min(units), growing))
+    }
+
     pub(super) fn probe_units(
         &self,
         catalog: &GameCatalog,
@@ -40,8 +114,28 @@ impl ResolvedDagPlan {
         let Some(probe) = self.order_probe else {
             return needed;
         };
-        if probe.check_survival && needs_survival_check(catalog, node) {
+        // A partial probe cannot project actual mastery events or finite
+        // Overgrowth stacks. Use whole batches in stateful routes.
+        if self.observe_mastery || (probe.check_survival && needs_survival_check(catalog, node)) {
             return needed;
+        }
+        if node.skill_id.as_deref() == Some("MelvorBase:Woodcutting") {
+            // Imported boosts and stock-lifetime quotes keep the exact cut history.
+            // In provisional estimates, carry new stacks across tree/bush nodes and
+            // split the forecast at depletion (see Scale::project_overgrowth).
+            if probe.check_survival
+                || self.nodes.iter().any(|n| {
+                    n.skill_id.as_deref() == Some("MelvorBase:Woodcutting")
+                        && !matches!(&n.source_kind, SourceKind::Gathering {recipe_id, ..}
+                            if !self.active_working_profile.woodcutting_overgrowth.contains_key(recipe_id))
+                })
+            {
+                return needed;
+            }
+            // A seed order can require tens of thousands of nests. Draw
+            // enough whole drops to keep a single lucky nest from defining
+            // the rate of a long order.
+            return needed.min(128);
         }
         // A rare loot target may cost hundreds of fights per sample. Carry
         // the original pilot's time budget down the branch. A regular
@@ -110,6 +204,42 @@ impl Scale {
             // The first sample already happened and must never be erased.
             self.total = self.sampled.saturating_mul((free / spent).max(1));
         }
+    }
+
+    /// Project only changes during this sample. A receiver can exhaust a
+    /// previously generated stack halfway through the order. Restrict the
+    /// entire batch first so drops, elapsed time and all effects stay in sync.
+    fn project_overgrowth(&mut self, before: &OvergrowthStacks, after: &mut OvergrowthStacks) {
+        for (recipe, effects) in before {
+            for (effect, &start) in effects {
+                let end = after
+                    .get(recipe)
+                    .and_then(|m| m.get(effect))
+                    .copied()
+                    .unwrap_or(0);
+                let spent = u64::from(start.saturating_sub(end));
+                self.restrict(u64::from(start), spent, spent);
+            }
+        }
+        after.retain(|recipe, effects| {
+            effects.retain(|effect, end| {
+                let start = before
+                    .get(recipe)
+                    .and_then(|m| m.get(effect))
+                    .copied()
+                    .unwrap_or(0);
+                let delta = self
+                    .count(u64::from(start.abs_diff(*end)))
+                    .min(u64::from(u32::MAX)) as u32;
+                *end = if *end > start {
+                    start.saturating_add(delta)
+                } else {
+                    start.saturating_sub(delta)
+                };
+                *end > 0
+            });
+            !effects.is_empty()
+        });
     }
 
     fn experience(&self, xp: &mut BTreeMap<String, f64>) {
@@ -371,6 +501,9 @@ impl Projection<'_> {
             }
             scale.restrict(available, spent, peak);
         }
+        if let Some(after) = result.final_overgrowth.as_mut() {
+            scale.project_overgrowth(&self.ledger.active.woodcutting_overgrowth, after);
+        }
         let split = scale.total < needed;
         if split {
             for slot in [
@@ -417,6 +550,27 @@ impl Projection<'_> {
         };
         Scale::for_output(needed, probe, made, units)
             .is_some_and(|scale| self.scale_skill_batch(scale, result, batch_kit, None))
+    }
+
+    pub(super) fn project_drop_order(
+        &self,
+        result: &mut CombatTrialOutcome,
+        kit: &SkillLoadout,
+        total: u64,
+        sampled: u64,
+        needed: u64,
+    ) {
+        // Discard random jackpots from the short sample. A death or a
+        // shortage cannot be extrapolated into a successful order.
+        result.items_looted.clear();
+        if result.deaths > 0 || result.kills != sampled {
+            return;
+        }
+        if !self.combat(Scale { total, sampled }, result, kit) {
+            result
+                .items_looted
+                .insert(self.node.item_id.clone(), needed);
+        }
     }
 
     pub(super) fn project_loot(
@@ -490,6 +644,205 @@ impl Projection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provisional_mixed_woodcutting_scales_only_net_stacks_and_splits_at_depletion() {
+        let stacks = |n| {
+            OvergrowthStacks::from([
+                ("Bush".into(), BTreeMap::from([("Bonus".into(), n)])),
+                ("Other".into(), BTreeMap::from([("Bonus".into(), 9)])),
+            ])
+        };
+        let mut trees = Scale {
+            total: 500,
+            sampled: 100,
+        };
+        let mut generated = stacks(5);
+        trees.project_overgrowth(&stacks(3), &mut generated);
+        assert_eq!(generated, stacks(13));
+        let mut bushes = Scale {
+            total: 50,
+            sampled: 5,
+        };
+        let mut remaining = stacks(8);
+        bushes.project_overgrowth(&generated, &mut remaining);
+        assert_eq!(bushes.total, 10);
+        assert_eq!(remaining, stacks(3));
+        let mut exhausted = remaining.clone();
+        exhausted.remove("Bush");
+        let mut next = Scale {
+            total: 40,
+            sampled: 5,
+        };
+        next.project_overgrowth(&remaining, &mut exhausted);
+        assert_eq!(next.total, 5);
+        assert!(!exhausted.contains_key("Bush"));
+        assert_eq!(exhausted["Other"]["Bonus"], 9);
+        next.total = 35;
+        next.project_overgrowth(&exhausted.clone(), &mut exhausted);
+        assert_eq!(next.total, 35);
+    }
+
+    #[test]
+    fn seed_quotes_sample_trees_but_never_skip_finite_overgrowth_or_paid_cuts() {
+        use crate::chain::{ChainRequest, ChainTarget, resolve_dag_plan};
+        let Some(c) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let item_id = "MelvorBase:NormalLog".to_string();
+        let req = ChainRequest::new(Default::default(), ChainTarget::Item { item_id });
+        let mut plan = resolve_dag_plan(c, &req, None).unwrap();
+        let root = plan.root_idx;
+        assert_eq!(plan.probe_units(c, &plan.nodes[root], 10000), 10000);
+        plan.order_probe = Some(OrderProbe {
+            units: 20,
+            requested: 10000,
+            check_survival: false,
+        });
+        assert_eq!(plan.probe_units(c, &plan.nodes[root], 10000), 128);
+        plan.observe_mastery = true;
+        assert_eq!(plan.probe_units(c, &plan.nodes[root], 10000), 10000);
+        plan.observe_mastery = false;
+        plan.order_probe.as_mut().unwrap().check_survival = true;
+        assert_eq!(plan.probe_units(c, &plan.nodes[root], 10000), 10000);
+        plan.order_probe.as_mut().unwrap().check_survival = false;
+        let receiver = c
+            .woodcutting_recipes
+            .values()
+            .find(|recipe| {
+                c.overgrowth_effects
+                    .values()
+                    .any(|eff| recipe.category.as_ref() == Some(&eff.applies_to_category))
+            })
+            .unwrap();
+        let mut bush = plan.nodes[root].clone();
+        bush.source_kind = SourceKind::Gathering {
+            recipe_id: receiver.id.clone(),
+            skill_id: "MelvorBase:Woodcutting".into(),
+        };
+        plan.nodes.push(bush.clone());
+        assert_eq!(plan.probe_units(c, &plan.nodes[root], 10000), 128);
+        assert_eq!(plan.probe_units(c, &plan.nodes[1], 10000), 128);
+        plan.nodes = vec![bush.clone()];
+        assert_eq!(plan.probe_units(c, &plan.nodes[0], 10000), 128);
+        bush.item_id = "MelvorBase:Stick".into();
+        plan.nodes.push(bush);
+        assert_eq!(plan.probe_units(c, &plan.nodes[1], 333_033_181), 128);
+        plan.active_working_profile.woodcutting_overgrowth.insert(
+            receiver.id.clone(),
+            BTreeMap::from([("MelvorBase:BushOvergrowth".into(), 2)]),
+        );
+        assert_eq!(plan.probe_units(c, &plan.nodes[0], 10000), 10000);
+    }
+
+    #[test]
+    fn a_frozen_drop_price_cannot_open_more_survey_findings_than_are_available() {
+        use crate::chain::{
+            CalcMode, ChainRequest, ChainTarget, resolve_dag_plan, simulate_chain_trial,
+        };
+        let Some(c) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let item = "MelvorBase:RawBeef";
+        let pack = "MelvorBase:SmallSurveyFindings";
+        let mut req = ChainRequest::new(
+            Default::default(),
+            ChainTarget::Item {
+                item_id: item.into(),
+            },
+        );
+        req.mode = CalcMode::TargetQuantity(10000);
+        req.use_bank_for_submaterials = true;
+        req.profile.owned_pool.set_bank_quantity(pack, 4);
+        let mut plan = resolve_dag_plan(c, &req, None).unwrap();
+        let root = plan.root_idx;
+        let child = plan.nodes[root].child_for_item[pack];
+        assert!(matches!(
+            plan.nodes[child].source_kind,
+            SourceKind::UseBankStock
+        ));
+        plan.order_probe = Some(OrderProbe {
+            units: 1,
+            requested: 10000,
+            check_survival: false,
+        });
+        for n in [0, 4] {
+            plan.active_working_profile
+                .owned_pool
+                .set_bank_quantity(pack, n);
+            let sample = simulate_chain_trial(c, &req, &plan, None, 345, false);
+            assert!(sample.incomplete);
+            assert_eq!(sample.node_samples[root].actions_completed, n as f64);
+            assert_eq!(sample.node_samples[child].qty_from_bank, n as f64);
+        }
+    }
+
+    #[test]
+    fn a_rare_drop_quote_prices_all_kills_without_granting_a_paid_drop() {
+        use crate::chain::{ChainRequest, ChainTarget, resolve_dag_plan};
+        use crate::combat::CombatTarget;
+        let Some(c) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let req = ChainRequest::new(
+            Default::default(),
+            ChainTarget::Item {
+                item_id: "MelvorBase:NormalLog".into(),
+            },
+        );
+        let mut plan = resolve_dag_plan(c, &req, None).unwrap();
+        let area = "MelvorBase:SlimeForest".to_string();
+        let enemy = "MelvorBase:RedSlime".to_string();
+        let id = "MelvorBase:AmuletOfRanged";
+        let target = CombatTarget::EnemyInArea {
+            enemy_id: enemy.clone(),
+            area_id: area.clone(),
+        };
+        let mut node = test_thieving_node(id, Default::default(), Default::default());
+        node.source_kind = SourceKind::CombatDrop {
+            enemy_id: enemy,
+            area_ids: vec![area],
+        };
+        let kit = SkillLoadout::default();
+        assert_eq!(plan.drop_probe(c, &node, &kit, &target, 1), None);
+        plan.order_probe = Some(OrderProbe {
+            units: 1,
+            requested: 1,
+            check_survival: false,
+        });
+        // Red Slime rolls a table 25% of the time. The amulet has weight 1 of 8.
+        let (total, sampled) = plan.drop_probe(c, &node, &kit, &target, 1).unwrap();
+        assert_eq!(total, 32);
+        let ledger = TrialStockLedger::from_profile(&req.profile);
+        let projection = Projection {
+            catalog: c,
+            node: &node,
+            ledger: &ledger,
+        };
+        for deaths in [0, 1] {
+            let mut result = CombatTrialOutcome {
+                elapsed_hours: sampled as f64,
+                kills: sampled,
+                deaths,
+                items_looted: BTreeMap::from([("test:Jackpot".into(), 2)]),
+                ..Default::default()
+            };
+            projection.project_drop_order(&mut result, &kit, total, sampled, 1);
+            assert_eq!(
+                result.items_looted.get(id).copied().unwrap_or(0),
+                1 - deaths
+            );
+            assert!(!result.items_looted.contains_key("test:Jackpot"));
+            if deaths == 0 {
+                assert_eq!(result.elapsed_hours, 32.);
+            }
+        }
+        plan.order_probe.as_mut().unwrap().check_survival = true;
+        assert_eq!(plan.drop_probe(c, &node, &kit, &target, 1), None);
+        plan.order_probe.as_mut().unwrap().check_survival = false;
+        plan.observe_mastery = true;
+        assert_eq!(plan.drop_probe(c, &node, &kit, &target, 1), None);
+    }
 
     #[test]
     fn a_short_stack_limits_the_sample_and_keeps_a_preserved_last_charge() {

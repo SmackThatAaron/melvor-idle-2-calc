@@ -219,11 +219,10 @@ pub(super) fn species_rates<'a>(
     let mut total = 0.;
     let mut weights = BTreeMap::new();
     for entry in &animal.rare_species {
-        let Some(sp) = catalog.hunting_animal_species.get(&entry.species_id) else {
-            continue;
-        };
         if entry.weight > 0.
-            && evaluate_requirements(&sp.requirements, profile, catalog).is_unlocked()
+            && catalog
+                .hunting_animal_species
+                .contains_key(&entry.species_id)
         {
             total += entry.weight;
             *weights.entry(entry.species_id.as_str()).or_insert(0.) += entry.weight;

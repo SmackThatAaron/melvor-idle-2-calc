@@ -935,8 +935,9 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     profile.mastery_guild_task_progress = {
       "MelvorBase:Hunting": { task: { progress: 1, completed: false, trigger_met: false } },
     };
-    expect(await warm()).toEqual(["prewarm_mastery_rush"]);
-    expect(mockInvoke.mock.calls[0][1].req.skill_id).toBe("MelvorBase:Hunting");
+    expect((await warm()).sort()).toEqual(["plan_route", "plan_route", "prewarm_mastery_rush"]);
+    expect(mockInvoke.mock.calls.find(([command]) => command === "prewarm_mastery_rush")?.[1].req.skill_id)
+      .toBe("MelvorBase:Hunting");
     bank.Goal++;
     expect((await warm()).sort()).toEqual(["plan_route", "plan_route", "prewarm_quest_progression"]);
     delete bank.Junk;
