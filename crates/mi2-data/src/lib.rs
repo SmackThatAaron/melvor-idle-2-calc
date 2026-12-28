@@ -1759,6 +1759,10 @@ pub struct GameCatalog {
     #[serde(default)]
     pub ranching_categories: BTreeMap<String, RecipeCategory>,
     pub ranching_lands: BTreeMap<String, RanchingLand>,
+    /// Canonical `EntityConfig.Ranching.Land` order from the game catalog (`Land1`, `Land2`, ..., `Land12`),
+    /// matching DLL `RanchingPassiveComponent.ActiveLand` iteration order.
+    #[serde(default)]
+    pub ranching_land_order: Vec<String>,
     pub ranching_enclosures: BTreeMap<String, RanchingEnclosure>,
     pub ranching_enclosure_upgrades: BTreeMap<String, RanchingEnclosureUpgrade>,
     pub ranching_animals: BTreeMap<String, RanchingAnimal>,
@@ -4575,6 +4579,8 @@ pub fn load_catalog_from_str(
     }
 
     // Ranching
+    catalog.ranching_land_order =
+        extract_entity_config_ids(&raw.entity_config, "MelvorBase:Ranching", "Land");
     for l in &raw.objects.ranching_land {
         let id = qualify(&ns, &l.id);
         let p = format!("RanchingLand.{id}");

@@ -5,7 +5,7 @@ use super::*;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Fight {
@@ -195,26 +195,180 @@ fn hash_projection_key(
     h.finish()
 }
 
-/// Only concurrently scored *identical* profiles may share the provisional
-/// order book. It never owns the book, its resolved chains, or a paid trial.
-/// Source overrides, safety retries, and bank policy affect the answer.
+const ORDERS_RETENTION_LIMIT: usize = 128;
+const REPORTS_RETENTION_LIMIT: usize = 64;
+
+/// Bounded strong retention of identical provisional order books for the request
+/// lifetime. Never stores cancelled work or paid trials. Source overrides,
+/// safety retries, and bank policy are all part of the exact equality key.
 struct LivePrices {
+    hash: u64,
     profile: PlayerProfile,
     use_bank: bool,
     exclusions: BTreeSet<String>,
     avoided: BTreeSet<String>,
     reserved: BTreeSet<String>,
-    orders: Weak<supplies::Orders>,
+    orders: Arc<supplies::Orders>,
+}
+
+fn hash_orders_key(
+    profile: &PlayerProfile,
+    use_bank: bool,
+    exclusions: &BTreeSet<String>,
+    avoided: &BTreeSet<String>,
+    reserved: &BTreeSet<String>,
+) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    use_bank.hash(&mut h);
+    exclusions.hash(&mut h);
+    avoided.hash(&mut h);
+    reserved.hash(&mut h);
+    crate::chain::probes::hash_profile_bucket(profile, &mut h);
+    h.finish()
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct ReportKey {
+    pub(super) profile: PlayerProfile,
+    pub(super) skill_id: String,
+    pub(super) target_rank_id: Option<String>,
+    pub(super) use_bank_stock: bool,
+    pub(super) include_locked: bool,
+    pub(super) min_thieving_bits: Option<u64>,
+    pub(super) handoff_cost_bits: u64,
+    pub(super) initial_hours_bits: u64,
+    pub(super) quote_limit_bits: Option<u64>,
+    pub(super) excluded_skills: BTreeSet<String>,
+    pub(super) avoided_sources: BTreeSet<String>,
+    pub(super) reserved_outputs: BTreeSet<String>,
+    pub(super) excluded_fights: Vec<Fight>,
+    pub(super) ranching: crate::passive::RanchContinuation,
+}
+
+fn canon_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+impl ReportKey {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        req: &MasteryRushRequest,
+        handoff_cost: f64,
+        probes: &ProbeBook,
+        ranching: &crate::passive::RanchContinuation,
+        initial_hours: f64,
+        quote_limit: Option<f64>,
+        excluded_fights: &[Fight],
+    ) -> Self {
+        Self {
+            profile: req.profile.clone(),
+            skill_id: req.skill_id.clone(),
+            target_rank_id: req.target_rank_id.clone(),
+            use_bank_stock: req.use_bank_stock,
+            include_locked: req.include_locked,
+            min_thieving_bits: req.min_thieving_success_chance.map(canon_f64_bits),
+            handoff_cost_bits: canon_f64_bits(handoff_cost),
+            initial_hours_bits: canon_f64_bits(initial_hours),
+            quote_limit_bits: quote_limit.map(canon_f64_bits),
+            excluded_skills: probes.excluded_skills.clone(),
+            avoided_sources: probes.avoided_sources.clone(),
+            reserved_outputs: probes.reserved_outputs.clone(),
+            excluded_fights: excluded_fights.to_vec(),
+            ranching: ranching.clone(),
+        }
+    }
+
+    fn hash_key(&self) -> u64 {
+        let mut h = rustc_hash::FxHasher::default();
+        self.skill_id.hash(&mut h);
+        self.target_rank_id.hash(&mut h);
+        self.use_bank_stock.hash(&mut h);
+        self.include_locked.hash(&mut h);
+        self.min_thieving_bits.hash(&mut h);
+        self.handoff_cost_bits.hash(&mut h);
+        self.initial_hours_bits.hash(&mut h);
+        self.quote_limit_bits.hash(&mut h);
+        self.excluded_skills.hash(&mut h);
+        self.avoided_sources.hash(&mut h);
+        self.reserved_outputs.hash(&mut h);
+        self.excluded_fights.len().hash(&mut h);
+        self.ranching.reserved.hash(&mut h);
+        crate::chain::probes::hash_profile_bucket(&self.profile, &mut h);
+        h.finish()
+    }
+}
+
+struct ReportEntry {
+    hash: u64,
+    key: ReportKey,
+    report: Arc<MasteryRushReport>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Projections {
-    pricing: Arc<std::sync::Mutex<VecDeque<LivePrices>>>,
+    pricing: Arc<Mutex<VecDeque<LivePrices>>>,
     snapshots: Arc<RwLock<SnapshotMap>>,
+    reports: Arc<Mutex<VecDeque<ReportEntry>>>,
+    pub(crate) planner_cache: Arc<crate::planner::ledger::SharedPlannerCaches>,
     pub(crate) excluded: Vec<Fight>,
 }
 
 impl Projections {
+    pub(super) fn get_or_compute_report(
+        &self,
+        key: ReportKey,
+        token: &SimJobToken,
+        compute: impl FnOnce() -> Result<MasteryRushReport, SimError>,
+    ) -> Result<MasteryRushReport, SimError> {
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled);
+        }
+        let hash = key.hash_key();
+        if let Ok(mut guard) = self.reports.lock()
+            && let Some(pos) = guard.iter().position(|e| e.hash == hash && e.key == key)
+        {
+            let hit = Arc::clone(&guard[pos].report);
+            if pos + 1 < guard.len()
+                && let Some(entry) = guard.remove(pos)
+            {
+                guard.push_back(entry);
+            }
+            return Ok((*hit).clone());
+        }
+        let report = compute()?;
+        if !token.is_cancelled() {
+            let _evicted = if let Ok(mut guard) = self.reports.lock() {
+                if let Some(pos) = guard.iter().position(|e| e.hash == hash && e.key == key) {
+                    if pos + 1 < guard.len()
+                        && let Some(entry) = guard.remove(pos)
+                    {
+                        guard.push_back(entry);
+                    }
+                    None
+                } else {
+                    let evicted = if guard.len() >= REPORTS_RETENTION_LIMIT {
+                        guard.pop_front()
+                    } else {
+                        None
+                    };
+                    guard.push_back(ReportEntry {
+                        hash,
+                        key,
+                        report: Arc::new(report.clone()),
+                    });
+                    evicted
+                }
+            } else {
+                None
+            };
+        }
+        Ok(report)
+    }
+
     pub(super) fn orders(
         &self,
         profile: &PlayerProfile,
@@ -224,33 +378,50 @@ impl Projections {
         if !self.excluded.is_empty() || probes.is_cancelled() {
             return Arc::default();
         }
+        let hash = hash_orders_key(
+            profile,
+            use_bank,
+            &probes.excluded_skills,
+            &probes.avoided_sources,
+            &probes.reserved_outputs,
+        );
         let Ok(mut books) = self.pricing.lock() else {
             return Arc::default();
         };
-        books.retain(|b| b.orders.strong_count() > 0);
-        for b in books.iter().rev() {
-            if b.use_bank == use_bank
+        if let Some(pos) = books.iter().rposition(|b| {
+            b.hash == hash
+                && b.use_bank == use_bank
                 && b.exclusions == probes.excluded_skills
                 && b.avoided == probes.avoided_sources
                 && b.reserved == probes.reserved_outputs
                 && b.profile == *profile
-                && let Some(orders) = b.orders.upgrade()
+        }) {
+            let orders = Arc::clone(&books[pos].orders);
+            // Move hit to back (LRU) so active books stay retained across stages/pilots.
+            if pos + 1 < books.len()
+                && let Some(entry) = books.remove(pos)
             {
-                return orders;
+                books.push_back(entry);
             }
+            return orders;
         }
         let orders = Arc::default();
-        if books.len() >= PROJECTIONS_LIMIT {
-            books.pop_front();
-        }
+        let evicted = if books.len() >= ORDERS_RETENTION_LIMIT {
+            books.pop_front()
+        } else {
+            None
+        };
         books.push_back(LivePrices {
+            hash,
             profile: profile.clone(),
             use_bank,
             exclusions: probes.excluded_skills.clone(),
             avoided: probes.avoided_sources.clone(),
             reserved: probes.reserved_outputs.clone(),
-            orders: Arc::downgrade(&orders),
+            orders: Arc::clone(&orders),
         });
+        drop(books);
+        drop(evicted);
         orders
     }
 
@@ -294,6 +465,7 @@ impl Projections {
                 threshold,
                 excluded_skills,
                 cache,
+                None,
                 token,
             )?);
             if token.is_cancelled() {
@@ -393,8 +565,28 @@ mod tests {
             &prices,
             &probes.guild.orders(&profile, true, &probes)
         ));
+        let original_ptr = Arc::as_ptr(&prices);
         drop(prices);
+        // Bounded strong retention keeps the book alive across short-lived callers...
+        assert!(weak.upgrade().is_some());
+        let reused = probes
+            .guild
+            .orders(&PlayerProfile::default(), true, &probes);
+        assert_eq!(Arc::as_ptr(&reused), original_ptr);
+        drop(reused);
+        // ...and evicts & releases it once capacity (`ORDERS_RETENTION_LIMIT`) is exceeded.
+        for qty in 2..=(ORDERS_RETENTION_LIMIT as u64 + 4) {
+            let mut p = PlayerProfile::default();
+            p.owned_pool.set_bank_quantity("MelvorBase:Coal", qty);
+            let _ = probes.guild.orders(&p, true, &probes);
+        }
         assert!(weak.upgrade().is_none());
+        // Dropping the owning `Projections` releases all retained books as well.
+        let last = probes.guild.orders(&profile, true, &probes);
+        let last_weak = Arc::downgrade(&last);
+        drop(last);
+        drop(probes);
+        assert!(last_weak.upgrade().is_none());
     }
 
     #[test]

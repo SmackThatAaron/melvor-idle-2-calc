@@ -324,6 +324,68 @@ impl MicroBracketCache {
         }
     }
 
+    /// Creates a shared simulation cache whose completed ranking rows persist atomically per
+    /// profile under `sim_cache_dir`, scoped to `catalog_tag`.
+    pub fn with_ranking_persistence(
+        sim_cache_dir: std::path::PathBuf,
+        catalog_tag: String,
+    ) -> Self {
+        Self {
+            rankings: crate::runner::ranking_cache::RankingCache::with_persistence(
+                sim_cache_dir,
+                catalog_tag,
+            ),
+            prices: Default::default(),
+            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            clear_epoch: AtomicU64::new(0),
+            sample_count: DEFAULT_BRACKET_SAMPLE_COUNT,
+            max_entries_per_shard: DEFAULT_MAX_ENTRIES_PER_SHARD,
+            entries: std::array::from_fn(|_| RwLock::new(ShardEntries::default())),
+            in_flight: Mutex::new(FxHashMap::default()),
+        }
+    }
+
+    /// Returns hit/miss counters from the most recently published ranking scan.
+    pub fn last_ranking_scan_stats(&self) -> crate::runner::ranking_cache::RankingCacheStats {
+        self.rankings.last_scan_stats()
+    }
+
+    /// Removes cached ranking rows (in-memory and on disk) belonging to `profile_id`.
+    pub fn clear_profile(&self, profile_id: &str) {
+        self.rankings.clear_profile(profile_id);
+    }
+
+    /// Retires persisted ranking cache writes under its filesystem lock before catalog replacement.
+    pub fn retire_and_drain(&self) {
+        self.rankings.retire_and_drain();
+    }
+
+    /// Clears all in-memory simulation caches and deletes all persisted ranking cache files.
+    pub fn clear_all_persisted(&self) {
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        self.rankings.clear_all_persisted();
+        self.prices.clear();
+        for shard in &self.entries {
+            if let Ok(mut guard) = shard.write() {
+                guard.clear();
+            }
+        }
+        if let Ok(mut in_flight) = self.in_flight.lock() {
+            in_flight.clear();
+        }
+    }
+
+    /// Deletes persisted ranking cache files for `profile_id` directly from `sim_cache_dir`
+    /// (safe to call even before a catalog/cache instance is initialized).
+    pub fn delete_persisted_profile_files(sim_cache_dir: &std::path::Path, profile_id: &str) {
+        crate::runner::ranking_cache::persist::delete_profile_snapshots(sim_cache_dir, profile_id);
+    }
+
+    /// Deletes all persisted ranking cache files directly from `sim_cache_dir`.
+    pub fn delete_all_persisted_files(sim_cache_dir: &std::path::Path) {
+        crate::runner::ranking_cache::persist::delete_all_snapshots(sim_cache_dir);
+    }
+
     pub fn sample_count(&self) -> usize {
         self.sample_count
     }
@@ -379,7 +441,7 @@ impl MicroBracketCache {
             return None;
         }
 
-        let eff_slayer = !is_dungeon && cfg.fighting_slayer_task;
+        let eff_slayer = cfg.fighting_slayer_task;
         let eff_master = eff_slayer
             .then_some(cfg.slayer_master_id.as_deref())
             .flatten();
@@ -1237,7 +1299,7 @@ fn build_bracket_key_with_hashes(
     cfg: &CombatSimConfig,
     env_hash: u64,
 ) -> MicroBracketKey {
-    let eff_slayer = !is_dungeon && cfg.fighting_slayer_task;
+    let eff_slayer = cfg.fighting_slayer_task;
     let eff_master = eff_slayer.then(|| cfg.slayer_master_id.clone()).flatten();
     MicroBracketKey {
         target_id: target_id.to_string(),

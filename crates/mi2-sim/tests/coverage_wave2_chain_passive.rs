@@ -2843,6 +2843,7 @@ fn passive_ranching_pet_xp_consumable_breeding_and_repair_exhaustion_halt() {
                 enclosure_id: "pen1".into(),
                 maintenance: 0.0,
                 custom_ticks: Some(1),
+                breed_ticks: None,
                 animals: vec![RanchingAnimalSnapshot {
                     animal_id: "cow".into(),
                     variant_id: Some("var_base".into()),

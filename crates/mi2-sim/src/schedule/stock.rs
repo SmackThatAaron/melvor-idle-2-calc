@@ -67,6 +67,10 @@ impl BlockSupplyPlan {
 pub(super) struct CycleState {
     pub profile: PlayerProfile,
     pub inventory: ScheduleStock,
+    /// Ordinary (non-quantity) equipment lost on an unprotected death with no spare
+    /// replacement in `inventory`. Stripped from subsequent block loadouts until a
+    /// replacement copy is produced/acquired.
+    pub lost_equipment: BTreeSet<String>,
     pub orders: Vec<ShopOrder>,
     pub trade_value: f64,
     pub passive: production::Production,
@@ -100,6 +104,7 @@ impl CycleState {
         Self {
             profile,
             inventory,
+            lost_equipment: BTreeSet::new(),
             orders: Vec::new(),
             trade_value: 0.,
             passive: Default::default(),
@@ -183,6 +188,7 @@ pub(super) struct BalanceChange {
     pub slayer_task: Option<crate::combat::SlayerTaskUpdate>,
     items: BTreeMap<String, i128>,
     currencies: BTreeMap<String, i128>,
+    lost_equipment: BTreeMap<String, u64>,
 }
 impl BalanceChange {
     pub fn produce(&mut self, id: &str, n: u64) {
@@ -190,6 +196,9 @@ impl BalanceChange {
     }
     pub fn use_item(&mut self, id: &str, n: u64) {
         *self.items.entry(id.into()).or_default() -= i128::from(n);
+    }
+    pub fn lose_equipment(&mut self, id: &str, n: u64) {
+        *self.lost_equipment.entry(id.into()).or_default() += n;
     }
     pub fn earn(&mut self, id: &str, n: u64) {
         *self.currencies.entry(id.into()).or_default() += i128::from(n);
@@ -212,6 +221,40 @@ impl BalanceChange {
                 state
                     .inventory
                     .insert(id.clone(), n.min(i128::from(u64::MAX)) as u64);
+            }
+        }
+        for (id, &lost_qty) in &self.lost_equipment {
+            if lost_qty == 0 {
+                continue;
+            }
+            let spares = state.inventory.get(id).copied().unwrap_or(0);
+            if spares >= lost_qty {
+                let rem = spares - lost_qty;
+                if rem == 0 {
+                    state.inventory.remove(id);
+                } else {
+                    state.inventory.insert(id.clone(), rem);
+                }
+            } else {
+                state.inventory.remove(id);
+                state.lost_equipment.insert(id.clone());
+            }
+        }
+        // If a previously lost equipment item is newly acquired in a later block,
+        // consume 1 copy from inventory to re-equip it.
+        for (id, delta) in &self.items {
+            if *delta > 0
+                && !self.lost_equipment.contains_key(id)
+                && state.lost_equipment.contains(id)
+                && let Some(&have) = state.inventory.get(id)
+                && have >= 1
+            {
+                if have == 1 {
+                    state.inventory.remove(id);
+                } else {
+                    state.inventory.insert(id.clone(), have - 1);
+                }
+                state.lost_equipment.remove(id);
             }
         }
         for (id, delta) in &self.currencies {

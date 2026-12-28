@@ -39,7 +39,29 @@ pub(super) fn remaining(ticks: Option<u32>, elapsed: f64, interval: f64) -> f64 
         return left;
     }
     let phase = left.rem_euclid(interval);
-    if phase <= TIME_EPS { interval } else { phase }
+    if phase <= TIME_EPS || (interval - phase).abs() <= TIME_EPS {
+        interval
+    } else {
+        phase
+    }
+}
+
+/// Like [`remaining`], except a periodic timer whose deadline falls exactly on `elapsed`
+/// returns `0.0` so the boundary event fires at `start_hours` instead of skipping a full interval.
+pub(super) fn remaining_due(ticks: Option<u32>, elapsed: f64, interval: f64) -> f64 {
+    let Some(ticks) = ticks.filter(|&t| t > 0) else {
+        return interval;
+    };
+    let left = f64::from(ticks) / TICKS_PER_HOUR - elapsed;
+    if left > TIME_EPS {
+        return left;
+    }
+    let phase = left.rem_euclid(interval);
+    if phase <= TIME_EPS || (interval - phase).abs() <= TIME_EPS {
+        0.0
+    } else {
+        phase
+    }
 }
 
 pub(super) fn animal(
@@ -57,18 +79,31 @@ pub(super) fn animal(
         }
     };
     ActiveAnimalSim {
+        order_idx: 0,
         variant_id: a
             .variant_id
             .clone()
             .or_else(|| species.base_variant.clone()),
         grew_up: a.variant_ticks <= 0.,
         hunger: a.hunger.max(0.),
-        safety: Some(a.safety.max(0.)),
-        satisfaction: a.satisfaction,
+        // Per DLL `ActiveRanchingAnimal.OnSaveLoaded -> UpdateSafety`:
+        // loaded safety is immediately overwritten with `Enclosure.Maintenance`.
+        safety: None,
+        // Per DLL `ActiveRanchingAnimal.OnSaveLoaded -> UpdateFinalStats -> UpdateSatisfaction`:
+        // saved `satisfaction` is the total, which is recomputed from 0.0 on load.
+        satisfaction: 0.0,
         wants_pets: species.requires_pets && a.wants_pets,
         pet_count: a.pet_count.max(0) as u32,
         is_sick: a.is_sick,
         active_treats: a.active_treats.clone(),
+        applied_treats: a.active_treats.clone(),
+        pending_treat_sync: false,
+        pending_init_treat: None,
+        deferred_pet_aged_one_tick: false,
+        // Per DLL `ActiveRanchingEnclosure.ReadFrom()`: save-loaded animals are NOT subscribed
+        // to `AnimalFed`, unlike animals created via `AddNewAnimal`.
+        fed_event_subscribed: false,
+        deferred_auto_buy_at_death: None,
         grow_up_time: deadline(a.variant_ticks),
         death_time: deadline(a.lifespan_ticks),
         next_pet_time: if species.requires_pets {
@@ -112,6 +147,7 @@ mod tests {
                     enclosure_id: "Pen".into(),
                     maintenance: 0.9,
                     custom_ticks: Some(120),
+                    breed_ticks: None,
                     animals: vec![RanchingAnimalSnapshot {
                         animal_id: "Pig".into(),
                         hunger: 0.6,
@@ -150,8 +186,9 @@ mod tests {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
         let first =
             simulate_passive_trial_at(&catalog, &profile, &plan(&catalog, &profile), &mut rng, 0.);
-        // floor(10 * (.6*.3 + .55*.3 + (.1+.5+.4+.2)*.4 - .3))
-        assert_eq!(first.products["Meat"], 5);
+        // DLL `OnSaveLoaded -> UpdateSafety` sets safety = maintenance (0.9 >= 0.75 -> eff_safety = 1.0):
+        // floor(10 * (.6*.3 + 1.0*.3 + (.5+.4+.2)*.4 - .3)) = floor(6.2) = 6
+        assert_eq!(first.products["Meat"], 6);
         assert_eq!(first.ingredients_consumed["grain"], 3);
         assert!(!first.ingredients_consumed.contains_key("apple"));
         let pen = &first.successor_ranching.lands["A"];
@@ -233,7 +270,7 @@ mod tests {
             0.,
             Some(&BTreeMap::from([(id, start)])),
         );
-        assert_eq!(direct.products["Meat"], 5);
+        assert_eq!(direct.products["Meat"], 6);
         assert_eq!(after_prep.products, direct.products);
         assert_eq!(after_prep.ingredients_consumed, direct.ingredients_consumed);
         assert_eq!(after_prep.demand_wall_hours, direct.demand_wall_hours);

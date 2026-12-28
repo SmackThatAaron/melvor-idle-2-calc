@@ -40,7 +40,7 @@ function isTauriDesktop(): boolean {
 }
 
 // Reports from earlier engines cannot be used as provisional results either.
-const CACHE_VERSION = 49;
+const CACHE_VERSION = 51;
 const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
 const DISK_BUCKET_PREFIX = `v${CACHE_VERSION}_`;
 
@@ -1287,6 +1287,11 @@ export function invalidateSimCacheForProfile(profileId: string): void {
     deletedDuringLoad.add(profileId);
     void initSimCachePersistence();
   }
+  if (isTauriDesktop()) {
+    void loadIpcModule()
+      .then((m) => m.clearNativeSimCacheForProfile?.(profileId))
+      .catch(() => {});
+  }
   for (const [bucket, maxEntries] of ALL_BUCKETS) {
     hydrateBucketSync(bucket);
     const map = memoryBuckets[bucket];
@@ -1325,6 +1330,11 @@ export function clearSimCache(): void {
       // Ignore storage errors cleanly.
     }
     if (isTauriDesktop()) scheduleDiskBucketWrite(bucket, "delete");
+  }
+  if (isTauriDesktop()) {
+    void loadIpcModule()
+      .then((m) => m.clearNativeSimCache?.())
+      .catch(() => {});
   }
 }
 

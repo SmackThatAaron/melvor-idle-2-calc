@@ -747,6 +747,7 @@ pub(crate) struct SimRuntime<'a> {
     pub astrology_bonus_slot_occupied: bool,
     pub active_rare_bonus_event: Option<ActiveRareBonusEvent>,
     pub rare_event_timer_ticks: u64,
+    deferred_rare_tick: bool,
     pub milestones: Vec<LevelMilestone>,
 
     // Fine-grained counters for Mastery Guild goal hint matching
@@ -1126,6 +1127,7 @@ impl<'a> SimRuntime<'a> {
             astrology_bonus_slot_occupied,
             active_rare_bonus_event,
             rare_event_timer_ticks,
+            deferred_rare_tick: false,
             milestones: Vec::new(),
             woodcutting_damage_dealt: 0,
             woodcutting_double_damage_procs: 0,
@@ -1478,6 +1480,53 @@ impl<'a> SimRuntime<'a> {
             return false;
         }
         true
+    }
+
+    /// Advances an action countdown matching DLL entity tick order where `Action.Tick()`
+    /// executes BEFORE `RareEvents.Tick()` on the completion tick: ticks `1..=step-1` advance
+    /// the rare-event timer immediately (so mid-action expiry removes modifiers before the
+    /// action fires), while the completion tick's `RareEvents.Tick()` is deferred until the
+    /// caller invokes [`Self::flush_deferred_rare_tick`] after `ActionTimerFiredHandler`.
+    #[inline(always)]
+    pub fn advance_ticks_for_action(&mut self, step_ticks: u64) -> bool {
+        if self.active_rare_bonus_event.is_none() {
+            return self.advance_ticks(step_ticks);
+        }
+        if let Some(t) = self.cfg.cancel_token.as_ref() {
+            if (self.advance_calls & 63) == 0 && t.is_cancelled_relaxed() {
+                self.stop_reason = Some(StopReason::Cancelled);
+                return false;
+            }
+            self.advance_calls = self.advance_calls.wrapping_add(1);
+        }
+        let requested = step_ticks.max(1);
+        let step = requested.min(
+            self.effective_limit_ticks
+                .saturating_sub(self.elapsed_ticks),
+        );
+        self.elapsed_ticks += step;
+        if step < requested {
+            self.advance_rare_event_timer_slow(step);
+            self.stop_reason = Some(self.effective_limit_reason);
+            return false;
+        }
+        if step > 1 {
+            self.advance_rare_event_timer_slow(step - 1);
+        }
+        self.deferred_rare_tick = true;
+        true
+    }
+
+    /// Flushes the 1-tick rare-event advancement deferred by [`Self::advance_ticks_for_action`]
+    /// so same-tick rare-bonus expiry runs AFTER `ActionTimerFiredHandler`.
+    #[inline(always)]
+    pub fn flush_deferred_rare_tick(&mut self) {
+        if self.deferred_rare_tick {
+            self.deferred_rare_tick = false;
+            if self.active_rare_bonus_event.is_some() {
+                self.advance_rare_event_timer_slow(1);
+            }
+        }
     }
 
     /// Checks non-time stop conditions (`Actions`, `TargetItemQty`, `TargetSkillXp`, `TargetLevel`,
@@ -2124,6 +2173,7 @@ impl<'a> SimRuntime<'a> {
 
     /// Finalizes the simulation runtime into a complete [`SkillTrialOutcome`].
     pub fn finish(mut self, final_stats: AggregatedStats) -> SkillTrialOutcome {
+        self.flush_deferred_rare_tick();
         if self.active_xp_gained > 0.0 {
             accumulate(&mut self.xp_gained, &self.skill_id, self.active_xp_gained);
             self.active_xp_gained = 0.0;

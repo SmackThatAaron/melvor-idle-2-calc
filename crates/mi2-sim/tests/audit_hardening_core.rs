@@ -1049,7 +1049,10 @@ fn test_h2_agil_1_agility_course_completion_drains_aurora() {
         )
     };
 
-    // 2-obstacle path: 1 obstacle attempt (Obs1) + 1 course completion (Obs2) = 2 Aurora charges per course.
+    // Per DLL `AgilityObstacleAttemptedEventArgs` (`isSubAction: true`) and
+    // `AgilityActionComponent.CourseCompletedHandler` (does not publish `EventBus.ActionPerformed`),
+    // `GlobalActionPerformed` triggers requiring `IsSubAction: false` (e.g. Aurora) must NOT drain
+    // charges on obstacle attempts or course completions.
     let out_two = run_courses("test:PathTwo", 2, false);
     assert_eq!(out_two.actions_completed, 2);
     assert_eq!(
@@ -1057,11 +1060,10 @@ fn test_h2_agil_1_agility_course_completion_drains_aurora() {
             .final_active_astrology_bonus_event
             .as_ref()
             .map(|e| e.charges_left),
-        Some(16),
-        "H2-AGIL-1: 2-obstacle Agility course must drain 2 Aurora charges per course (20 - 4 = 16)"
+        Some(20),
+        "DLL parity: 2-obstacle Agility course must not drain IsSubAction=false Aurora charges"
     );
 
-    // 1-obstacle path (normal): 1 course completion = 1 Aurora charge per course.
     let out_one = run_courses("test:PathOne", 3, false);
     assert_eq!(out_one.actions_completed, 3);
     assert_eq!(
@@ -1069,11 +1071,10 @@ fn test_h2_agil_1_agility_course_completion_drains_aurora() {
             .final_active_astrology_bonus_event
             .as_ref()
             .map(|e| e.charges_left),
-        Some(17),
-        "H2-AGIL-1: 1-obstacle Agility course must drain 1 Aurora charge per course (20 - 3 = 17)"
+        Some(20),
+        "DLL parity: 1-obstacle Agility course must not drain IsSubAction=false Aurora charges"
     );
 
-    // 1-obstacle path with shortcut: skips Obs1 and completes via complete_agility_path -> 1 Aurora charge per course.
     let out_shortcut = run_courses("test:PathOne", 3, true);
     assert_eq!(out_shortcut.actions_completed, 3);
     assert_eq!(
@@ -1081,8 +1082,8 @@ fn test_h2_agil_1_agility_course_completion_drains_aurora() {
             .final_active_astrology_bonus_event
             .as_ref()
             .map(|e| e.charges_left),
-        Some(17),
-        "H2-AGIL-1: 1-obstacle shortcut Agility course must drain 1 Aurora charge per course (20 - 3 = 17)"
+        Some(20),
+        "DLL parity: 1-obstacle shortcut Agility course must not drain IsSubAction=false Aurora charges"
     );
 }
 
@@ -6595,16 +6596,17 @@ fn c4_dungeon_strips_fighting_slayer_task_across_snapshot_cache_and_combat_lab()
         true,
         &cfg_slayer,
     );
+    // Per DLL `ActiveSlayerMaster.EnemyKilledHandler`, dungeon enemies DO progress active Slayer
+    // tasks and receive `FightingSlayerTaskCondition` modifiers across snapshot, bracket cache,
+    // and Combat Lab.
     assert!(snap_enemy.fighting_slayer_task);
-    assert!(!snap_dungeon.fighting_slayer_task);
-    assert!(
-        snap_enemy.base_player_live.max_hit > snap_dungeon.base_player_live.max_hit + 400,
-        "Dungeon snapshot must strip FightingSlayerTask bonus (enemy={}, dungeon={})",
-        snap_enemy.base_player_live.max_hit,
-        snap_dungeon.base_player_live.max_hit
+    assert!(snap_dungeon.fighting_slayer_task);
+    assert_eq!(
+        snap_enemy.base_player_live.max_hit, snap_dungeon.base_player_live.max_hit,
+        "Dungeon snapshot must retain FightingSlayerTask bonus matching DLL"
     );
 
-    // MicroBracketCache key normalization: dungeon with fighting_slayer_task true vs false share same normalized key.
+    // MicroBracketCache key distinguishes fighting_slayer_task true vs false in dungeons.
     let cfg_plain = CombatSimConfig::default();
     let mask_plain = ActiveConsumableMask::initial(&cat, &prof, &lo, &cfg_plain);
     let k_true = mi2_sim::combat::cache::build_bracket_key(
@@ -6625,11 +6627,11 @@ fn c4_dungeon_strips_fighting_slayer_task_across_snapshot_cache_and_combat_lab()
         true,
         &cfg_plain,
     );
-    assert!(!k_true.fighting_slayer_task);
-    assert_eq!(k_true.slayer_master_id, None);
-    assert_eq!(k_true, k_false);
+    assert!(k_true.fighting_slayer_task);
+    assert_eq!(k_true.slayer_master_id.as_deref(), Some("MelvorBase:Easy"));
+    assert_ne!(k_true, k_false);
 
-    // SimRunner::run_combat_lab parity on Dungeon with fighting_slayer_task = true vs false.
+    // SimRunner::run_combat_lab on Dungeon with fighting_slayer_task = true vs false.
     let runner = SimRunner::new(Arc::new(cat), prof.clone());
     let token = SimJobToken::new();
     let rep_slayer = runner
@@ -6666,7 +6668,7 @@ fn c4_dungeon_strips_fighting_slayer_task_across_snapshot_cache_and_combat_lab()
     assert_eq!(
         rep_slayer.dungeon_clears_per_hr.to_bits(),
         rep_plain.dungeon_clears_per_hr.to_bits(),
-        "Dungeon CombatLab must produce bit-identical clears/hr regardless of fighting_slayer_task"
+        "Dungeon CombatLab blanket fighting_slayer_task flag stays disabled without a matching active assignment"
     );
 }
 

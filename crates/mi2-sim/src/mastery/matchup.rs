@@ -848,6 +848,7 @@ mod tests {
             0.,
             &Default::default(),
             None,
+            None,
             &SimJobToken::new(),
         )
         .unwrap();

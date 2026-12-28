@@ -230,8 +230,7 @@ fn achieved(
                 profile.ranching_animal_statistic(
                     d["Statistic"].as_str().unwrap_or_default(),
                     d["Animal"].as_str().unwrap_or_default(),
-                ) + 1e-9
-                    >= target
+                ) >= target
             }
             Some("MelvorBase:SlayerMasterStatistic") => {
                 profile.slayer_master_statistic(
@@ -1607,6 +1606,1095 @@ mod tests {
             3.
         );
         assert_eq!(path.ledger.profile.agility_techniques["jump"].level, 2);
+    }
+
+    #[test]
+    fn v40_p1_3_parallel_mastery_ranching_settles_component_once() {
+        use mi2_data::{CostBundle, ItemQty, RanchingAnimal, RanchingEnclosure};
+        let goals = [
+            json!({"Type":"MelvorBase:RanchingAnimalStatistic","Data":{"Statistic":"MelvorBase:RanchingAnimalTimeSpentAliveStatistic","Animal":"Chicken","Value":2}}),
+            json!({"Type":"MelvorBase:RanchingAnimalStatistic","Data":{"Statistic":"MelvorBase:RanchingAnimalTimeSpentAliveStatistic","Animal":"Sheep","Value":2}}),
+        ];
+        let mut profile = PlayerProfile::default();
+        profile.ranching.unlocked_lands.insert("Land1".into());
+        profile.ranching.unlocked_lands.insert("Land2".into());
+        profile.ranching.enclosures.insert(
+            "Land1".into(),
+            mi2_data::profile::RanchingEnclosureAssignment {
+                enclosure_id: "ChickenCoopI".into(),
+                active_upgrades: BTreeSet::new(),
+                animals: vec![mi2_data::profile::RanchingAnimalSlot {
+                    animal_id: "Chicken".into(),
+                    variant_id: Some("ChickenAdult".into()),
+                    count: 2,
+                }],
+                auto_buy_animals: BTreeSet::new(),
+            },
+        );
+        profile.ranching.enclosures.insert(
+            "Land2".into(),
+            mi2_data::profile::RanchingEnclosureAssignment {
+                enclosure_id: "CowSheepI".into(),
+                active_upgrades: BTreeSet::new(),
+                animals: vec![mi2_data::profile::RanchingAnimalSlot {
+                    animal_id: "Sheep".into(),
+                    variant_id: Some("SheepAdult".into()),
+                    count: 2,
+                }],
+                auto_buy_animals: BTreeSet::new(),
+            },
+        );
+        let mk_snap = |aid: &str| mi2_data::profile::RanchingAnimalSnapshot {
+            animal_id: aid.into(),
+            variant_id: Some(format!("{aid}Adult")),
+            hunger: 1.0,
+            safety: 1.0,
+            satisfaction: 0.0,
+            wants_pets: false,
+            pet_count: 1,
+            is_sick: false,
+            active_treats: BTreeSet::new(),
+            variant_ticks: 0.0,
+            lifespan_ticks: 6000.0,
+            pet_ticks: 2880.0,
+        };
+        profile.ranching.snapshot = Some(mi2_data::profile::RanchingSnapshot {
+            product_ticks: Some(216_000), // exact 1.0h!
+            food_ticks: Some(216_000),
+            maintenance_ticks: Some(216_000),
+            treat_ticks: Some(216_000),
+            lands: BTreeMap::from([
+                (
+                    "Land1".into(),
+                    mi2_data::profile::RanchingLandSnapshot {
+                        enclosure_id: "ChickenCoopI".into(),
+                        maintenance: 1.0,
+                        custom_ticks: None,
+                        breed_ticks: None,
+                        animals: vec![mk_snap("Chicken"), mk_snap("Chicken")],
+                    },
+                ),
+                (
+                    "Land2".into(),
+                    mi2_data::profile::RanchingLandSnapshot {
+                        enclosure_id: "CowSheepI".into(),
+                        maintenance: 1.0,
+                        custom_ticks: None,
+                        breed_ticks: None,
+                        animals: vec![mk_snap("Sheep"), mk_snap("Sheep")],
+                    },
+                ),
+            ]),
+        });
+        let mut catalog = GameCatalog {
+            ranching_land_order: vec!["Land1".into(), "Land2".into()],
+            ..Default::default()
+        };
+        catalog.ranching_enclosures.insert(
+            "ChickenCoopI".into(),
+            RanchingEnclosure {
+                id: "ChickenCoopI".into(),
+                display_name: "ChickenCoopI".into(),
+                icon: String::new(),
+                category: None,
+                animal_limit: 2,
+                animals: vec!["Chicken".into()],
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.ranching_enclosures.insert(
+            "CowSheepI".into(),
+            RanchingEnclosure {
+                id: "CowSheepI".into(),
+                display_name: "CowSheepI".into(),
+                icon: String::new(),
+                category: None,
+                animal_limit: 2,
+                animals: vec!["Sheep".into()],
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mk_animal = |id: &str, prod: &str| RanchingAnimal {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            icon: String::new(),
+            category: None,
+            requirements: vec![],
+            display_requirements: vec![],
+            purchase_costs: CostBundle::default(),
+            base_experience: 10.0,
+            lifespan_interval: 36_000_000.0,
+            product_interval: 3_600_000.0,
+            base_variant: Some(format!("{id}Child")),
+            base_variant_interval: 10_800_000.0,
+            variants: vec![],
+            eats: vec![],
+            products: vec![ItemQty {
+                item_id: prod.into(),
+                quantity: 5,
+            }],
+            treats: vec![],
+            requires_pets: false,
+            pack_satisfaction_bonuses: vec![],
+        };
+        catalog
+            .ranching_animals
+            .insert("Chicken".into(), mk_animal("Chicken", "Egg"));
+        catalog
+            .ranching_animals
+            .insert("Sheep".into(), mk_animal("Sheep", "Wool"));
+        for (i, goal) in goals.iter().enumerate() {
+            let id = format!("task{i}");
+            catalog.mastery_guild_tasks.insert(
+                id.clone(),
+                MasteryGuildTask {
+                    id,
+                    skill_id: Some("MelvorBase:Ranching".into()),
+                    category: "Novice".into(),
+                    custom_description: None,
+                    goal: None,
+                    condition_goal: Some(goal.clone()),
+                    has_trigger_goal: false,
+                    linked_task: None,
+                },
+            );
+        }
+        catalog.mastery_guild_ranks.insert(
+            "rank".into(),
+            MasteryGuildRank {
+                id: "rank".into(),
+                skill_id: Some("MelvorBase:Ranching".into()),
+                display_name: "Rank".into(),
+                point_percent_required: 1.,
+            },
+        );
+        let runner = SimRunner::new(catalog.into(), profile.clone());
+        let req = PlannerRequest {
+            profile,
+            goal: Goal::Mastery {
+                skill_id: "MelvorBase:Ranching".into(),
+                rank_id: Some("rank".into()),
+                min_thieving_success_chance: None,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.,
+            excluded_skills: Default::default(),
+            deep: false,
+        };
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: Default::default(),
+        };
+        let mk_row = |task_id: &str, animal_id: &str, parallel_pen: bool| {
+            let mut row = MasteryRushTaskRow {
+                task_id: task_id.into(),
+                category_id: "Novice".into(),
+                category_name: "Novice".into(),
+                points: 1,
+                title: format!("{animal_id} alive"),
+                detail: String::new(),
+                current_progress: 0.0,
+                target_progress: 2.0,
+                remaining_progress: 2.0,
+                status: crate::mastery::MasteryTaskStatus::Ready,
+                lock_reason: None,
+                linked_chain_root_id: None,
+                best_activity_name: Some(animal_id.into()),
+                best_activity_icon: None,
+                best_activity_target: Some(ChainTarget::Passive(
+                    crate::passive::PassiveTarget::Ranching {
+                        animal_id: animal_id.into(),
+                        target_item_id: None,
+                    },
+                )),
+                priority_fish_name: None,
+                progress_per_hour: 2.0,
+                estimated_hours: 1.0,
+                incremental_hours: 1.0,
+                points_per_hour: 1.0,
+                hours_per_point: 1.0,
+                supply_bill: Default::default(),
+                includes_upstream_crafting: false,
+                upstream_time_share: 0.0,
+                active_hours: 1.0,
+                prep_hours: 0.0,
+                bank_inputs: Vec::new(),
+                prep_steps: Vec::new(),
+                in_recommended_plan: true,
+                cumulative_hours: 1.0,
+                cumulative_points: 1,
+                unlocked_at_level: None,
+                level_after_step: None,
+                xp_gained_during_step: 0.0,
+                thieving_advisory: None,
+            };
+            row.supply_bill.active_hours = 1.0;
+            row.supply_bill.parallel_pen = parallel_pen;
+            row
+        };
+        let op = Op::Task(Box::new(Task {
+            skill: "MelvorBase:Ranching".into(),
+            label: "Chicken + Sheep".into(),
+            rows: vec![
+                mk_row("task0", "Chicken", false),
+                mk_row("task1", "Sheep", true),
+            ],
+            milestone: None,
+            combat: None,
+        }));
+        let mut path = Path::new(&req);
+        ctx.advance(&mut path, &op, 0).unwrap();
+        assert_eq!(
+            path.ledger.steps.len(),
+            2,
+            "v40 P1 #3: must execute Chicken and Sheep together in ONE unified parallel batch (quoted.len() == 2), got {:?}",
+            path.ledger
+                .steps
+                .iter()
+                .map(|s| (&s.step.activity_id, s.start_hours, s.finish_hours))
+                .collect::<Vec<_>>()
+        );
+        // 2 Chickens + 2 Sheep running together for 1.0h -> 1 global product tick:
+        // Each animal has happiness 0.96 -> 2 * 5 * 0.96 = 9.6 -> floor = 9 Eggs and 9 Wool (NOT 18!),
+        // and 4 animals * 10 * 0.96 XP = 38.4 XP (NOT doubled 76.8!).
+        let eggs = path.ledger.profile.owned_pool.bank_quantity("Egg");
+        let wool = path.ledger.profile.owned_pool.bank_quantity("Wool");
+        let xp = path
+            .ledger
+            .profile
+            .skills
+            .get("MelvorBase:Ranching")
+            .map_or(0.0, |s| s.xp);
+        assert_eq!(
+            eggs, 9,
+            "v40 P1 #3: parallel Ranching replay must settle Eggs once (9, NOT doubled 18), got {eggs}"
+        );
+        assert_eq!(
+            wool, 9,
+            "v40 P1 #3: parallel Ranching replay must settle Wool once (9, NOT doubled 18), got {wool}"
+        );
+        assert!(
+            (xp - 38.4).abs() < 1e-6,
+            "v40 P1 #3: parallel Ranching replay must settle Ranching XP once (38.4, NOT doubled 76.8), got {xp}"
+        );
+    }
+
+    #[test]
+    fn v41_p1_3_unified_parallel_ranching_extends_when_unified_seed_does_not_double() {
+        use mi2_data::profile::{ConsumableSlotConfig, DepletionMode, SkillLoadout};
+        use mi2_data::{
+            CostBundle, CurrencyQty, Item, ItemCapabilities, ItemQty, RanchingAnimal,
+            RanchingEnclosure,
+        };
+        // Two adult Chickens on Land1 (3 Eggs remaining), two adult Sheep on Land2 (8 Wool
+        // remaining), 5% doubling potion (`Infinite` / sufficient stock), unified seed 45:
+        // independent Sheep quote uses seed 46 whose 9th draw (0.0434) doubles Wool to 11 in 1h,
+        // while unified seed 45 does NOT double in 1h (7 Wool). Unified replay MUST extend Sheep
+        // to 2h and complete both tasks instead of failing the threshold check!
+        let mut catalog = GameCatalog {
+            ranching_land_order: vec!["Land1".into(), "Land2".into()],
+            ..Default::default()
+        };
+        catalog.ranching_enclosures.insert(
+            "ChickenCoopI".into(),
+            RanchingEnclosure {
+                id: "ChickenCoopI".into(),
+                display_name: "ChickenCoopI".into(),
+                icon: String::new(),
+                category: None,
+                animal_limit: 2,
+                animals: vec!["Chicken".into()],
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.ranching_enclosures.insert(
+            "CowSheepI".into(),
+            RanchingEnclosure {
+                id: "CowSheepI".into(),
+                display_name: "CowSheepI".into(),
+                icon: String::new(),
+                category: None,
+                animal_limit: 2,
+                animals: vec!["Sheep".into()],
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.ranching_animals.insert(
+            "Chicken".into(),
+            RanchingAnimal {
+                id: "Chicken".into(),
+                display_name: "Chicken".into(),
+                display_name_plural: None,
+                icon: String::new(),
+                category: None,
+                requirements: vec![],
+                display_requirements: vec![],
+                purchase_costs: CostBundle::default(),
+                base_experience: 10.0,
+                lifespan_interval: 36_000_000.0,
+                product_interval: 3_600_000.0,
+                base_variant: Some("ChickenChild".into()),
+                base_variant_interval: 10_800_000.0,
+                variants: vec![],
+                eats: vec![],
+                products: vec![
+                    ItemQty {
+                        item_id: "Egg".into(),
+                        quantity: 2,
+                    },
+                    ItemQty {
+                        item_id: "Feathers".into(),
+                        quantity: 4,
+                    },
+                    ItemQty {
+                        item_id: "RawChicken".into(),
+                        quantity: 1,
+                    },
+                    ItemQty {
+                        item_id: "Fertiliser".into(),
+                        quantity: 1,
+                    },
+                ],
+                treats: vec![],
+                requires_pets: false,
+                pack_satisfaction_bonuses: vec![],
+            },
+        );
+        catalog.ranching_animals.insert(
+            "Sheep".into(),
+            RanchingAnimal {
+                id: "Sheep".into(),
+                display_name: "Sheep".into(),
+                display_name_plural: None,
+                icon: String::new(),
+                category: None,
+                requirements: vec![],
+                display_requirements: vec![],
+                purchase_costs: CostBundle::default(),
+                base_experience: 10.0,
+                lifespan_interval: 36_000_000.0,
+                product_interval: 3_600_000.0,
+                base_variant: Some("SheepChild".into()),
+                base_variant_interval: 10_800_000.0,
+                variants: vec![],
+                eats: vec![],
+                products: vec![
+                    ItemQty {
+                        item_id: "Wool".into(),
+                        quantity: 4,
+                    },
+                    ItemQty {
+                        item_id: "RawMeat".into(),
+                        quantity: 2,
+                    },
+                    ItemQty {
+                        item_id: "Fertiliser".into(),
+                        quantity: 2,
+                    },
+                ],
+                treats: vec![],
+                requires_pets: false,
+                pack_satisfaction_bonuses: vec![],
+            },
+        );
+        let toolbelt: mi2_data::ToolbeltCapability = serde_json::from_value(json!({
+            "fits_in_slot": "MelvorBase:RanchingPotion",
+            "requirements": [],
+            "bonuses": {
+                "global": [],
+                "component": [{
+                    "stat": {
+                        "stats_type": "MelvorBase:RanchingAction",
+                        "name": "DoublingChance"
+                    },
+                    "value": 0.05,
+                    "from_context": null,
+                    "condition": null,
+                    "local_context": {
+                        "Component": {
+                            "Entity": "MelvorBase:Ranching",
+                            "Component": "Passive"
+                        },
+                        "Animal": null,
+                        "Item": null
+                    },
+                    "scaling": null
+                }],
+                "combat_effect": []
+            },
+            "can_equip_quantity": true,
+            "consumes_on": []
+        }))
+        .unwrap();
+        catalog.items.insert(
+            "DoublePot".into(),
+            Item {
+                id: "DoublePot".into(),
+                display_name: "DoublePot".into(),
+                display_name_plural: None,
+                icon: String::new(),
+                description: None,
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 0,
+                },
+                bank_tags: vec![],
+                capabilities: ItemCapabilities {
+                    toolbelt: Some(toolbelt),
+                    ..Default::default()
+                },
+                ignore_completion: false,
+            },
+        );
+        let goals = [
+            json!({"Type":"MelvorBase:ItemStatistic","Data":{"Statistic":"MelvorBase:BankItemFound","Item":"Egg","Value":3}}),
+            json!({"Type":"MelvorBase:ItemStatistic","Data":{"Statistic":"MelvorBase:BankItemFound","Item":"Wool","Value":8}}),
+        ];
+        for (i, goal) in goals.iter().enumerate() {
+            let id = format!("task{i}");
+            catalog.mastery_guild_tasks.insert(
+                id.clone(),
+                MasteryGuildTask {
+                    id,
+                    skill_id: Some("MelvorBase:Ranching".into()),
+                    category: "Novice".into(),
+                    custom_description: None,
+                    goal: None,
+                    condition_goal: Some(goal.clone()),
+                    has_trigger_goal: false,
+                    linked_task: None,
+                },
+            );
+        }
+        catalog.mastery_guild_ranks.insert(
+            "rank".into(),
+            MasteryGuildRank {
+                id: "rank".into(),
+                skill_id: Some("MelvorBase:Ranching".into()),
+                display_name: "Rank".into(),
+                point_percent_required: 1.,
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity("DoublePot", 100);
+        profile.owned_pool.set_consumable_quantity("DoublePot", 100);
+        profile.skill_loadouts.insert(
+            "MelvorBase:Ranching".into(),
+            SkillLoadout {
+                potion: Some(ConsumableSlotConfig::new(
+                    "DoublePot",
+                    DepletionMode::Infinite,
+                )),
+                ..Default::default()
+            },
+        );
+        profile.ranching.unlocked_lands.insert("Land1".into());
+        profile.ranching.unlocked_lands.insert("Land2".into());
+        profile.ranching.enclosures.insert(
+            "Land1".into(),
+            mi2_data::profile::RanchingEnclosureAssignment {
+                enclosure_id: "ChickenCoopI".into(),
+                active_upgrades: BTreeSet::new(),
+                animals: vec![mi2_data::profile::RanchingAnimalSlot {
+                    animal_id: "Chicken".into(),
+                    variant_id: Some("ChickenAdult".into()),
+                    count: 2,
+                }],
+                auto_buy_animals: BTreeSet::new(),
+            },
+        );
+        profile.ranching.enclosures.insert(
+            "Land2".into(),
+            mi2_data::profile::RanchingEnclosureAssignment {
+                enclosure_id: "CowSheepI".into(),
+                active_upgrades: BTreeSet::new(),
+                animals: vec![mi2_data::profile::RanchingAnimalSlot {
+                    animal_id: "Sheep".into(),
+                    variant_id: Some("SheepAdult".into()),
+                    count: 2,
+                }],
+                auto_buy_animals: BTreeSet::new(),
+            },
+        );
+        let mk_snap = |aid: &str| mi2_data::profile::RanchingAnimalSnapshot {
+            animal_id: aid.into(),
+            variant_id: Some(format!("{aid}Adult")),
+            hunger: 1.0,
+            safety: 1.0,
+            satisfaction: 0.0,
+            wants_pets: false,
+            pet_count: 1,
+            is_sick: false,
+            active_treats: BTreeSet::new(),
+            variant_ticks: 0.0,
+            lifespan_ticks: 6000.0,
+            pet_ticks: 2880.0,
+        };
+        profile.ranching.snapshot = Some(mi2_data::profile::RanchingSnapshot {
+            product_ticks: Some(216_000),
+            food_ticks: Some(216_000),
+            maintenance_ticks: Some(216_000),
+            treat_ticks: Some(216_000),
+            lands: BTreeMap::from([
+                (
+                    "Land1".into(),
+                    mi2_data::profile::RanchingLandSnapshot {
+                        enclosure_id: "ChickenCoopI".into(),
+                        maintenance: 1.0,
+                        custom_ticks: None,
+                        breed_ticks: None,
+                        animals: vec![mk_snap("Chicken"), mk_snap("Chicken")],
+                    },
+                ),
+                (
+                    "Land2".into(),
+                    mi2_data::profile::RanchingLandSnapshot {
+                        enclosure_id: "CowSheepI".into(),
+                        maintenance: 1.0,
+                        custom_ticks: None,
+                        breed_ticks: None,
+                        animals: vec![mk_snap("Sheep"), mk_snap("Sheep")],
+                    },
+                ),
+            ]),
+        });
+        let runner = SimRunner::new(catalog.into(), profile.clone());
+        let req = PlannerRequest {
+            profile,
+            goal: Goal::Mastery {
+                skill_id: "MelvorBase:Ranching".into(),
+                rank_id: Some("rank".into()),
+                min_thieving_success_chance: None,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.,
+            excluded_skills: Default::default(),
+            deep: false,
+        };
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: Default::default(),
+        };
+        let mk_row = |task_id: &str,
+                      title: &str,
+                      animal_id: &str,
+                      item_id: &str,
+                      target: f64,
+                      parallel_pen: bool| {
+            let mut row = MasteryRushTaskRow {
+                task_id: task_id.into(),
+                category_id: "Novice".into(),
+                category_name: "Novice".into(),
+                points: 1,
+                title: title.into(),
+                detail: String::new(),
+                current_progress: 0.0,
+                target_progress: target,
+                remaining_progress: target,
+                status: crate::mastery::MasteryTaskStatus::Ready,
+                lock_reason: None,
+                linked_chain_root_id: None,
+                best_activity_name: Some(animal_id.into()),
+                best_activity_icon: None,
+                best_activity_target: Some(ChainTarget::Passive(
+                    crate::passive::PassiveTarget::Ranching {
+                        animal_id: animal_id.into(),
+                        target_item_id: Some(item_id.into()),
+                    },
+                )),
+                priority_fish_name: None,
+                progress_per_hour: target,
+                estimated_hours: 1.0,
+                incremental_hours: 1.0,
+                points_per_hour: 1.0,
+                hours_per_point: 1.0,
+                supply_bill: Default::default(),
+                includes_upstream_crafting: false,
+                upstream_time_share: 0.0,
+                active_hours: 1.0,
+                prep_hours: 0.0,
+                bank_inputs: Vec::new(),
+                prep_steps: Vec::new(),
+                in_recommended_plan: true,
+                cumulative_hours: 1.0,
+                cumulative_points: 1,
+                unlocked_at_level: None,
+                level_after_step: None,
+                xp_gained_during_step: 0.0,
+                thieving_advisory: None,
+            };
+            row.supply_bill.active_hours = 1.0;
+            row.supply_bill.parallel_pen = parallel_pen;
+            row
+        };
+        let mk_parallel_op = |egg_target: f64, wool_target: f64| {
+            let row0 = mk_row("task0", "Eggs", "Chicken", "Egg", egg_target, false);
+            let row1 = mk_row("task1", "Wool", "Sheep", "Wool", wool_target, true);
+            Op::Task(Box::new(Task {
+                skill: "MelvorBase:Ranching".into(),
+                label: "Chicken + Sheep".into(),
+                rows: vec![row0, row1],
+                milestone: None,
+                combat: None,
+            }))
+        };
+        let op45 = mk_parallel_op(3.0, 8.0);
+        let mut replay = Path::new(&req);
+        ctx.advance(&mut replay, &op45, 45).unwrap();
+        assert_eq!(
+            replay.ledger.steps.len(),
+            2,
+            "v41 P1 #3: seed 45 must execute both Chicken and Sheep in one parallel batch (quoted.len() == 2), got {:?}",
+            replay
+                .ledger
+                .steps
+                .iter()
+                .map(|s| (&s.step.activity_id, s.start_hours, s.finish_hours))
+                .collect::<Vec<_>>()
+        );
+        let chicken45 = replay
+            .ledger
+            .steps
+            .iter()
+            .find(|s| s.step.activity_id == "Chicken")
+            .expect("Chicken step");
+        let sheep45 = replay
+            .ledger
+            .steps
+            .iter()
+            .find(|s| s.step.activity_id == "Sheep")
+            .expect("Sheep step");
+        assert!(
+            (chicken45.finish_hours - 1.0).abs() < 1e-3,
+            "v41 P1 #3: Chicken finishes at 1.0h on seed 45, got {}h",
+            chicken45.finish_hours
+        );
+        assert!(
+            (sheep45.finish_hours - 2.0).abs() < 1e-3,
+            "v41 P1 #3: Sheep extends to 2.0h on seed 45, got {}h",
+            sheep45.finish_hours
+        );
+        assert!(
+            (replay.cost() - 2.0).abs() < 1e-3,
+            "v41 P1 #3: unified seed 45 must extend Sheep to 2.0h when independent seed 46 doubled but seed 45 did not, got {}h",
+            replay.cost()
+        );
+        assert!(replay.ledger.profile.owned_pool.bank_quantity("Wool") >= 8);
+        assert!(replay.ledger.profile.owned_pool.bank_quantity("Egg") >= 3);
+
+        // v42 P1 #3 (inverse): require 4 Eggs and 8 Wool with unified seed 200.
+        // Seed 200 doubles BOTH Egg (draw 1) and Wool (draw 12) in 1 hour (5 Eggs, 11 Wool),
+        // while independent seed 201 doubles neither (would quote 2 hours). Unified replay MUST
+        // finish both jobs in exact 1.0 hour (NOT 2.0 hours with extra production/XP)!
+        let mut req200 = req.clone();
+        let mut cat200: GameCatalog = (**runner.catalog()).clone();
+        cat200
+            .mastery_guild_tasks
+            .get_mut("task0")
+            .unwrap()
+            .condition_goal = Some(
+            json!({"Type":"MelvorBase:ItemStatistic","Data":{"Statistic":"MelvorBase:BankItemFound","Item":"Egg","Value":4}}),
+        );
+        let runner200 = SimRunner::new(cat200.into(), req200.profile.clone());
+        req200.profile = req.profile.clone();
+        let ctx200 = Context {
+            runner: &runner200,
+            req: &req200,
+            token: &SimJobToken::new(),
+            plans: Default::default(),
+        };
+        let op200 = mk_parallel_op(4.0, 8.0);
+        let mut replay200 = Path::new(&req200);
+        ctx200.advance(&mut replay200, &op200, 200).unwrap();
+        assert_eq!(
+            replay200.ledger.steps.len(),
+            2,
+            "v42 P1 #3: seed 200 must execute both Chicken and Sheep in one parallel batch (quoted.len() == 2), got {:?}",
+            replay200
+                .ledger
+                .steps
+                .iter()
+                .map(|s| (&s.step.activity_id, s.start_hours, s.finish_hours))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            (replay200.cost() - 1.0).abs() < 1e-3,
+            "v42 P1 #3: unified seed 200 doubles both Egg and Wool in 1.0h -> must finish in 1.0h (NOT 2.0h from seed 201), got {}h, eggs={}, wool={}, steps={:?}",
+            replay200.cost(),
+            replay200.ledger.profile.owned_pool.bank_quantity("Egg"),
+            replay200.ledger.profile.owned_pool.bank_quantity("Wool"),
+            replay200
+                .ledger
+                .steps
+                .iter()
+                .map(|s| (
+                    &s.step.activity_id,
+                    s.start_hours,
+                    s.finish_hours,
+                    &s.step.outputs
+                ))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            replay200.ledger.profile.owned_pool.bank_quantity("Egg"),
+            5,
+            "v42 P1 #3: 1.0h on seed 200 yields exact 5 Eggs (no extra 2nd hour)"
+        );
+        assert_eq!(
+            replay200.ledger.profile.owned_pool.bank_quantity("Wool"),
+            11,
+            "v42 P1 #3: 1.0h on seed 200 yields exact 11 Wool (no extra 2nd hour)"
+        );
+    }
+
+    /// v43 P1 #3 + v44 P1 #3:
+    /// 1. With a 119-animal-minute threshold (`119.0 / 60.0` hours), 2 animals reach 120
+    ///    animal-minutes (`1.9999999999999978 >= 119/60`) at exact 59m59s (`215,940` ticks): the
+    ///    exact integer game-tick search must NOT snap upward to 60m00s (`216,000` ticks) and pull
+    ///    in an unearned hourly product/XP tick.
+    /// 2. With a 2.0-hour threshold, DLL individual addition of `TimeSpan.FromMilliseconds(60000).TotalHours`
+    ///    (`1.0 / 60.0`) yields `1.9999999999999978 < 2.0` after 120 additions, so the exact DLL
+    ///    predicate (no tolerance) MUST run to the 61st custom minute tick at 60m59s (`219,540`
+    ///    ticks), crossing the 60m00s product tick and earning 9 Eggs, 9 Wool, and 38.4 XP.
+    #[test]
+    fn v43_p1_3_parallel_ranching_tick_search_does_not_snap_upward_into_product_tick() {
+        use mi2_data::{CostBundle, ItemQty, RanchingAnimal, RanchingEnclosure};
+        let target_119 = 119.0 / 60.0;
+        let run_case = |target_hours: f64| {
+            let goals = [
+                json!({"Type":"MelvorBase:RanchingAnimalStatistic","Data":{"Statistic":"MelvorBase:RanchingAnimalTimeSpentAliveStatistic","Animal":"Chicken","Value":target_hours}}),
+                json!({"Type":"MelvorBase:RanchingAnimalStatistic","Data":{"Statistic":"MelvorBase:RanchingAnimalTimeSpentAliveStatistic","Animal":"Sheep","Value":target_hours}}),
+            ];
+            let mut catalog = GameCatalog {
+                ranching_land_order: vec!["Land1".into(), "Land2".into()],
+                ..Default::default()
+            };
+            catalog.ranching_enclosures.insert(
+                "ChickenCoopI".into(),
+                RanchingEnclosure {
+                    id: "ChickenCoopI".into(),
+                    display_name: "ChickenCoopI".into(),
+                    icon: String::new(),
+                    category: None,
+                    animal_limit: 2,
+                    animals: vec!["Chicken".into()],
+                    costs: CostBundle::default(),
+                    upgrades_to: None,
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+            catalog.ranching_enclosures.insert(
+                "CowSheepI".into(),
+                RanchingEnclosure {
+                    id: "CowSheepI".into(),
+                    display_name: "CowSheepI".into(),
+                    icon: String::new(),
+                    category: None,
+                    animal_limit: 2,
+                    animals: vec!["Sheep".into()],
+                    costs: CostBundle::default(),
+                    upgrades_to: None,
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+            let mk_animal = |id: &str, prod: &str| RanchingAnimal {
+                id: id.into(),
+                display_name: id.into(),
+                display_name_plural: None,
+                icon: String::new(),
+                category: None,
+                requirements: vec![],
+                display_requirements: vec![],
+                purchase_costs: CostBundle::default(),
+                base_experience: 10.0,
+                lifespan_interval: 36_000_000.0,
+                product_interval: 3_600_000.0,
+                base_variant: Some(format!("{id}Child")),
+                base_variant_interval: 10_800_000.0,
+                variants: vec![],
+                eats: vec![],
+                products: vec![ItemQty {
+                    item_id: prod.into(),
+                    quantity: 5,
+                }],
+                treats: vec![],
+                requires_pets: false,
+                pack_satisfaction_bonuses: vec![],
+            };
+            catalog
+                .ranching_animals
+                .insert("Chicken".into(), mk_animal("Chicken", "Egg"));
+            catalog
+                .ranching_animals
+                .insert("Sheep".into(), mk_animal("Sheep", "Wool"));
+            for (i, goal) in goals.iter().enumerate() {
+                let id = format!("task{i}");
+                catalog.mastery_guild_tasks.insert(
+                    id.clone(),
+                    MasteryGuildTask {
+                        id,
+                        skill_id: Some("MelvorBase:Ranching".into()),
+                        category: "Novice".into(),
+                        custom_description: None,
+                        goal: None,
+                        condition_goal: Some(goal.clone()),
+                        has_trigger_goal: false,
+                        linked_task: None,
+                    },
+                );
+            }
+            catalog.mastery_guild_ranks.insert(
+                "rank".into(),
+                MasteryGuildRank {
+                    id: "rank".into(),
+                    skill_id: Some("MelvorBase:Ranching".into()),
+                    display_name: "Rank".into(),
+                    point_percent_required: 1.,
+                },
+            );
+            let mut profile = PlayerProfile::default();
+            profile.ranching.unlocked_lands.insert("Land1".into());
+            profile.ranching.unlocked_lands.insert("Land2".into());
+            profile.ranching.enclosures.insert(
+                "Land1".into(),
+                mi2_data::profile::RanchingEnclosureAssignment {
+                    enclosure_id: "ChickenCoopI".into(),
+                    active_upgrades: BTreeSet::new(),
+                    animals: vec![mi2_data::profile::RanchingAnimalSlot {
+                        animal_id: "Chicken".into(),
+                        variant_id: Some("ChickenAdult".into()),
+                        count: 2,
+                    }],
+                    auto_buy_animals: BTreeSet::new(),
+                },
+            );
+            profile.ranching.enclosures.insert(
+                "Land2".into(),
+                mi2_data::profile::RanchingEnclosureAssignment {
+                    enclosure_id: "CowSheepI".into(),
+                    active_upgrades: BTreeSet::new(),
+                    animals: vec![mi2_data::profile::RanchingAnimalSlot {
+                        animal_id: "Sheep".into(),
+                        variant_id: Some("SheepAdult".into()),
+                        count: 2,
+                    }],
+                    auto_buy_animals: BTreeSet::new(),
+                },
+            );
+            let mk_snap = |aid: &str| mi2_data::profile::RanchingAnimalSnapshot {
+                animal_id: aid.into(),
+                variant_id: Some(format!("{aid}Adult")),
+                hunger: 1.0,
+                safety: 1.0,
+                satisfaction: 0.0,
+                wants_pets: false,
+                pet_count: 1,
+                is_sick: false,
+                active_treats: BTreeSet::new(),
+                variant_ticks: 0.0,
+                lifespan_ticks: 6000.0,
+                pet_ticks: 2880.0,
+            };
+            profile.ranching.snapshot = Some(mi2_data::profile::RanchingSnapshot {
+                product_ticks: Some(216_000), // 60m00s
+                food_ticks: Some(216_000),
+                maintenance_ticks: Some(216_000),
+                treat_ticks: Some(216_000),
+                lands: BTreeMap::from([
+                    (
+                        "Land1".into(),
+                        mi2_data::profile::RanchingLandSnapshot {
+                            enclosure_id: "ChickenCoopI".into(),
+                            maintenance: 1.0,
+                            custom_ticks: Some(3_540), // 59s -> 60th minute tick at 59m59s (215,940 ticks)
+                            breed_ticks: None,
+                            animals: vec![mk_snap("Chicken"), mk_snap("Chicken")],
+                        },
+                    ),
+                    (
+                        "Land2".into(),
+                        mi2_data::profile::RanchingLandSnapshot {
+                            enclosure_id: "CowSheepI".into(),
+                            maintenance: 1.0,
+                            custom_ticks: Some(3_540), // 59s -> 60th minute tick at 59m59s (215,940 ticks)
+                            breed_ticks: None,
+                            animals: vec![mk_snap("Sheep"), mk_snap("Sheep")],
+                        },
+                    ),
+                ]),
+            });
+            let runner = SimRunner::new(catalog.into(), profile.clone());
+            let req = PlannerRequest {
+                profile,
+                goal: Goal::Mastery {
+                    skill_id: "MelvorBase:Ranching".into(),
+                    rank_id: Some("rank".into()),
+                    min_thieving_success_chance: None,
+                },
+                max_upgrades: 0,
+                setup_hours: 0.,
+                excluded_skills: Default::default(),
+                deep: false,
+            };
+            let ctx = Context {
+                runner: &runner,
+                req: &req,
+                token: &SimJobToken::new(),
+                plans: Default::default(),
+            };
+            let mk_row = |task_id: &str, animal_id: &str, parallel_pen: bool| {
+                let mut row = MasteryRushTaskRow {
+                    task_id: task_id.into(),
+                    category_id: "Novice".into(),
+                    category_name: "Novice".into(),
+                    points: 1,
+                    title: format!("{animal_id} alive"),
+                    detail: String::new(),
+                    current_progress: 0.0,
+                    target_progress: target_hours,
+                    remaining_progress: target_hours,
+                    status: crate::mastery::MasteryTaskStatus::Ready,
+                    lock_reason: None,
+                    linked_chain_root_id: None,
+                    best_activity_name: Some(animal_id.into()),
+                    best_activity_icon: None,
+                    best_activity_target: Some(ChainTarget::Passive(
+                        crate::passive::PassiveTarget::Ranching {
+                            animal_id: animal_id.into(),
+                            target_item_id: None,
+                        },
+                    )),
+                    priority_fish_name: None,
+                    progress_per_hour: 2.0,
+                    estimated_hours: 1.0,
+                    incremental_hours: 1.0,
+                    points_per_hour: 1.0,
+                    hours_per_point: 1.0,
+                    supply_bill: Default::default(),
+                    includes_upstream_crafting: false,
+                    upstream_time_share: 0.0,
+                    active_hours: 1.0,
+                    prep_hours: 0.0,
+                    bank_inputs: Vec::new(),
+                    prep_steps: Vec::new(),
+                    in_recommended_plan: true,
+                    cumulative_hours: 1.0,
+                    cumulative_points: 1,
+                    unlocked_at_level: None,
+                    level_after_step: None,
+                    xp_gained_during_step: 0.0,
+                    thieving_advisory: None,
+                };
+                row.supply_bill.active_hours = 1.0;
+                row.supply_bill.parallel_pen = parallel_pen;
+                row
+            };
+            let op = Op::Task(Box::new(Task {
+                skill: "MelvorBase:Ranching".into(),
+                label: "Chicken + Sheep".into(),
+                rows: vec![
+                    mk_row("task0", "Chicken", false),
+                    mk_row("task1", "Sheep", true),
+                ],
+                milestone: None,
+                combat: None,
+            }));
+            let mut replay = Path::new(&req);
+            ctx.advance(&mut replay, &op, 0).unwrap();
+            replay
+        };
+
+        // Case 1 (v43 P1 #3): 119 animal-minute threshold finishes at exact 59m59s (215,940 ticks),
+        // without snapping upward into the 60m00s product/XP tick.
+        let replay_119 = run_case(target_119);
+        assert_eq!(
+            replay_119.ledger.steps.len(),
+            2,
+            "v43 P1 #3: must execute Chicken and Sheep together in one parallel batch"
+        );
+        let expected_59m59s = 215_940.0 / 216_000.0;
+        assert!(
+            (replay_119.cost() - expected_59m59s).abs() < 1e-6,
+            "v43 P1 #3: 119-minute goal must finish at exact 59m59s ({expected_59m59s}h, NOT snapped upward to 1.0h), got {}h",
+            replay_119.cost()
+        );
+        assert_eq!(
+            replay_119.ledger.profile.owned_pool.bank_quantity("Egg"),
+            0,
+            "v43 P1 #3: finishing at 59m59s must NOT pull in 60m00s Eggs"
+        );
+        assert_eq!(
+            replay_119.ledger.profile.owned_pool.bank_quantity("Wool"),
+            0,
+            "v43 P1 #3: finishing at 59m59s must NOT pull in 60m00s Wool"
+        );
+        let xp_119 = replay_119
+            .ledger
+            .profile
+            .skills
+            .get("MelvorBase:Ranching")
+            .map_or(0.0, |s| s.xp);
+        assert_eq!(
+            xp_119, 0.0,
+            "v43 P1 #3: finishing at 59m59s must NOT pull in 60m00s Ranching XP, got {xp_119}"
+        );
+
+        // Case 2 (v44 P1 #3): 2.0-hour threshold requires 121 individual DLL additions of
+        // `1.0 / 60.0` (120 additions = 1.9999999999999978 < 2.0), so with 2 animals it completes
+        // on the 61st custom tick at 60m59s (219,540 ticks), crossing the 60m00s product tick.
+        let replay_2h = run_case(2.0);
+        let expected_60m59s = 219_540.0 / 216_000.0;
+        assert!(
+            (replay_2h.cost() - expected_60m59s).abs() < 1e-6,
+            "v44 P1 #3: 2.0h DLL threshold must complete at 60m59s ({expected_60m59s}h), got {}h",
+            replay_2h.cost()
+        );
+        assert_eq!(
+            replay_2h.ledger.profile.owned_pool.bank_quantity("Egg"),
+            9,
+            "v44 P1 #3: 60m59s crosses 60m00s product tick -> 9 Eggs"
+        );
+        assert_eq!(
+            replay_2h.ledger.profile.owned_pool.bank_quantity("Wool"),
+            9,
+            "v44 P1 #3: 60m59s crosses 60m00s product tick -> 9 Wool"
+        );
+        let xp_2h = replay_2h
+            .ledger
+            .profile
+            .skills
+            .get("MelvorBase:Ranching")
+            .map_or(0.0, |s| s.xp);
+        assert!(
+            (xp_2h - 38.4).abs() < 1e-6,
+            "v44 P1 #3: 60m59s crosses 60m00s product tick -> 38.4 XP, got {xp_2h}"
+        );
+        assert!(
+            replay_2h.ledger.profile.ranching_animal_statistic(
+                "MelvorBase:RanchingAnimalTimeSpentAliveStatistic",
+                "Chicken",
+            ) >= 2.0,
+            "v44 P1 #3: final Chicken stat must satisfy exact >= 2.0 without tolerance"
+        );
     }
 }
 

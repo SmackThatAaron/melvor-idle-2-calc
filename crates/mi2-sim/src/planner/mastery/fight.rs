@@ -91,6 +91,13 @@ fn hash_fight_stop(stop: &Stop, h: &mut rustc_hash::FxHasher) {
             item_id.hash(h);
             quantity.hash(h);
         }
+        Stop::TargetCurrencyQty {
+            currency_id,
+            quantity,
+        } => {
+            currency_id.hash(h);
+            quantity.hash(h);
+        }
         Stop::MasteryTasks(tasks) => tasks.hash(h),
         Stop::TargetLevel {
             skill_id,

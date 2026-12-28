@@ -486,28 +486,26 @@ impl Batch {
             deep: ctx.req.deep,
             guard_hours_bits,
         };
-        let cached = ctx.plans.get_calibration(hash, &key);
-        let order = match cached {
-            Some(Ok(buf)) => buf,
-            Some(Err(err)) => return Err(self.format_calib_err(err)),
-            None => {
-                let measured = self.measure_inner(ctx, profile, ProgressionMode::Dynamic, SEED);
-                match measured {
-                    Ok(buf) => {
-                        if !ctx.token.is_cancelled() {
-                            ctx.plans.put_calibration(hash, key, Ok(buf.clone()));
-                        }
-                        buf
-                    }
-                    Err(MeasureErr::Cancelled) => return Err(SimError::Cancelled),
-                    Err(MeasureErr::Calib(err)) => {
-                        if !ctx.token.is_cancelled() {
-                            ctx.plans.put_calibration(hash, key, Err(err));
-                        }
-                        return Err(self.format_calib_err(err));
-                    }
-                }
-            }
+        let order = match ctx
+            .plans
+            .probes
+            .guild
+            .planner_cache
+            .get_or_compute_calibration(
+                hash,
+                key,
+                ctx.token,
+                || MeasureErr::Cancelled,
+                || match self.measure_inner(ctx, profile, ProgressionMode::Dynamic, SEED) {
+                    Ok(buf) => Ok(Ok(buf)),
+                    Err(MeasureErr::Calib(err)) => Ok(Err(err)),
+                    Err(MeasureErr::Cancelled) => Err(MeasureErr::Cancelled),
+                },
+            ) {
+            Ok(Ok(buf)) => buf,
+            Ok(Err(err)) => return Err(self.format_calib_err(err)),
+            Err(MeasureErr::Cancelled) => return Err(SimError::Cancelled),
+            Err(MeasureErr::Calib(err)) => return Err(self.format_calib_err(err)),
         };
         if order
             .as_ref()
@@ -650,6 +648,12 @@ impl Batch {
                     return Err(MeasureErr::Calib(ledger::CalibErr::StillFailedAfterFood));
                 }
             }
+            let simple_no_death = food.is_none()
+                && required_access.is_empty()
+                && !matches!(
+                    self.target,
+                    SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
+                );
             let checks = (0..trials)
                 .into_par_iter()
                 .map(|j| {
@@ -659,10 +663,13 @@ impl Batch {
                     if full.deaths > 0 {
                         return Err(MeasureErr::Calib(ledger::CalibErr::FullSupplyDeath));
                     }
+                    let need = self.batch_demand_with_access(&full, &required_access);
+                    if simple_no_death && (!self.finished(&full) || !covers(&recommended, &need)) {
+                        return Ok((false, need, None));
+                    }
                     // A fallback to unbaited hunting or the loss of a food
                     // bonus can change success on the very same roll.
                     let out = finite_trials.run(&mut Xoshiro256PlusPlus::seed_from_u64(seed));
-                    let need = self.batch_demand_with_access(&full, &required_access);
                     let fatal = out.deaths > 0;
                     if fatal
                         && !food.is_some_and(|f| {

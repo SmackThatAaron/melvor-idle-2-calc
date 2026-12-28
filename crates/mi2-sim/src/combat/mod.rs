@@ -35,7 +35,6 @@ pub(crate) use tick::{
 };
 
 use cache::{apply_bootstrapped_sample_to_session, can_safely_bootstrap_next};
-use dungeon::run_dungeon_clear;
 use slayer::run_slayer_master_trial;
 use tick::{
     ActiveConsumableMask, CombatSessionState, FightStaticSnapshot,
@@ -111,6 +110,10 @@ pub enum CombatStopCondition {
         item_id: String,
         quantity: u64,
     },
+    TargetCurrencyQty {
+        currency_id: String,
+        quantity: u64,
+    },
     /// All required increments must be earned by qualifying events.
     MasteryTasks(Vec<(String, u64)>),
     TargetLevel {
@@ -127,6 +130,10 @@ pub enum SlayerStopCondition {
     Kills(u64),
     TargetItemQty {
         item_id: String,
+        quantity: u64,
+    },
+    TargetCurrencyQty {
+        currency_id: String,
         quantity: u64,
     },
     /// All required increments must be earned by qualifying events.
@@ -181,6 +188,11 @@ pub struct CombatSimConfig {
     /// Local job control only. Never serialize a job or include it in outcome keys.
     #[serde(skip)]
     pub cancel_token: Option<crate::runner::SimJobToken>,
+    /// When `true` (finite AFK blocks), respect `SlayerMasterPreferences.auto_slayer`:
+    /// after completing a task with Auto Slayer off, assign the next task but remain
+    /// fighting the current enemy until a manual check-in occurs.
+    #[serde(skip)]
+    pub enforce_auto_slayer: bool,
     #[serde(default)]
     pub progression_mode: ProgressionMode,
     #[serde(default = "default_true")]
@@ -217,6 +229,7 @@ impl Default for CombatSimConfig {
     fn default() -> Self {
         Self {
             cancel_token: None,
+            enforce_auto_slayer: false,
             progression_mode: ProgressionMode::Dynamic,
             stop_on_death: true,
             max_duration_hours: DEFAULT_MAX_DURATION_HOURS,
@@ -541,6 +554,19 @@ impl CombatTrialOutcome {
                 if self.dungeon_clears > 0 {
                     events.push(CombatCompletion::Dungeon(id.clone(), self.dungeon_clears));
                 }
+                for (master_id, &n) in &self.slayer_master_tasks_completed {
+                    if n > 0 {
+                        events.push(CombatCompletion::Master(master_id.clone(), n));
+                    }
+                }
+                for (enemy_id, entry) in &self.slayer_per_enemy {
+                    if entry.tasks_completed > 0 {
+                        events.push(CombatCompletion::EnemyTasks(
+                            enemy_id.clone(),
+                            entry.tasks_completed,
+                        ));
+                    }
+                }
                 events
             }
             CombatTarget::SlayerMaster(id) => {
@@ -589,6 +615,16 @@ pub struct CombatTrialOutcome {
     /// Internal loot servings cancelled out by `into_inventory()`.
     #[serde(skip)]
     pub reused_food_consumed: u64,
+    /// Gross looted runes later cast during the same trial. Included in both
+    /// `items_looted` and `runes_consumed`, never a second bank debit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runes_from_loot: BTreeMap<String, u64>,
+    /// Internal looted runes cancelled out by `into_inventory()`.
+    #[serde(skip)]
+    pub reused_runes_consumed: BTreeMap<String, u64>,
+    /// Items lost on unprotected deaths (`NoDeathPenalty == false`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub items_lost_on_death: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub food_consumed_by_item: BTreeMap<String, u64>,
     #[serde(skip)]
@@ -600,6 +636,11 @@ pub struct CombatTrialOutcome {
     pub dungeon_enemy_kills: BTreeMap<String, u64>,
     #[serde(skip)]
     pub slayer_per_enemy: BTreeMap<String, SlayerEnemyBreakdown>,
+    #[serde(skip)]
+    pub slayer_master_tasks_completed: BTreeMap<String, u64>,
+    /// Slayer master extension + reroll fees debited during the run, keyed by reward currency ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slayer_fees: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ammo_consumed_by_item: BTreeMap<String, u64>,
     /// Exact external `Deplete`-mode debits accrued during Slayer (and projected combat)
@@ -720,6 +761,15 @@ pub struct SlayerTaskOutcome {
     /// Internal loot servings cancelled out by `into_inventory()`.
     #[serde(skip)]
     pub reused_food_consumed: u64,
+    /// Gross looted runes later cast during the same trial.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runes_from_loot: BTreeMap<String, u64>,
+    /// Internal looted runes cancelled out by `into_inventory()`.
+    #[serde(skip)]
+    pub reused_runes_consumed: BTreeMap<String, u64>,
+    /// Items lost on unprotected deaths (`NoDeathPenalty == false`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub items_lost_on_death: BTreeMap<String, u64>,
     /// Peak starting stock needed to fund each Auto-Eat batch before preservation.
     #[serde(default)]
     pub food_required: u64,
@@ -776,6 +826,8 @@ pub struct SlayerTaskOutcome {
     /// Effective post-modifier maximum task length (`SlayerTasksStats.MaxTaskLength`).
     #[serde(default)]
     pub max_task_length: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reward_currency: String,
     pub milestones: Vec<LevelMilestone>,
     pub used_cache: bool,
 }
@@ -832,7 +884,7 @@ pub fn simulate_combat_trial_with_config(
     )
 }
 
-type Opening = BTreeMap<(String, String, Option<String>, bool), FightStaticSnapshot>;
+type Opening = BTreeMap<tick::SnapshotCacheKey, FightStaticSnapshot>;
 
 fn initial_session(
     catalog: &GameCatalog,
@@ -1010,6 +1062,12 @@ fn simulate_from_start(
                         &mut out.items_looted,
                         &mut out.food_from_loot,
                     );
+                    let rune_deducts = food::settle_rune_costs_borrowed(
+                        catalog,
+                        drawn,
+                        &mut out.items_looted,
+                        &mut out.runes_from_loot,
+                    );
                     food::deposit_loot_items(catalog, &mut session, loot_items);
                     out.food_exhausted |= emptied;
                     let food_deduct = if avail > 0 {
@@ -1046,6 +1104,7 @@ fn simulate_from_start(
                         eff_req,
                         eff_cons,
                         food_deduct,
+                        &rune_deducts,
                         &mut consumed_by_item,
                     );
                     (drawn.survived, drawn.stalled_cannot_attack)
@@ -1073,6 +1132,7 @@ fn simulate_from_start(
                         &mut sample,
                         &mut out.items_looted,
                         &mut out.food_from_loot,
+                        &mut out.runes_from_loot,
                     );
                     if sample.food_consumed > 0
                         && let Some(food) = &session.base_loadout.food
@@ -1164,6 +1224,7 @@ fn simulate_from_start(
                 return invalid_outcome(target);
             }
 
+            let mut dungeon_tasks = slayer::MatchingTask::find_all(catalog, profile, cfg);
             loop {
                 if cfg.cancelled() {
                     out.stop_reason = CombatStopReason::Cancelled;
@@ -1186,8 +1247,17 @@ fn simulate_from_start(
                     _ => None,
                 };
                 let full_clear_needed = max_kills_rem.is_none_or(|kr| kr >= enemies_per_clear);
+                let has_matching_task = dungeon_tasks.iter().any(|t| {
+                    dungeon
+                        .waves
+                        .iter()
+                        .filter(|w| w.count > 0)
+                        .flat_map(|w| &w.enemies)
+                        .any(|e| t.matches_enemy(&e.enemy_id))
+                });
 
-                let cache_eligible = session.guild.is_none()
+                let cache_eligible = !has_matching_task
+                    && session.guild.is_none()
                     && session.active_astrology_bonus_event.is_none()
                     && session.active_rare_bonus_event.is_none()
                     && session.player_effects.player.is_empty()
@@ -1239,6 +1309,12 @@ fn simulate_from_start(
                         &mut out.items_looted,
                         &mut out.food_from_loot,
                     );
+                    let rune_deducts = food::settle_rune_costs_borrowed(
+                        catalog,
+                        drawn,
+                        &mut out.items_looted,
+                        &mut out.runes_from_loot,
+                    );
                     food::deposit_loot_items(catalog, &mut session, loot_items);
                     out.food_exhausted |= emptied;
                     let food_deduct = if avail > 0 {
@@ -1275,17 +1351,31 @@ fn simulate_from_start(
                         eff_req,
                         eff_cons,
                         food_deduct,
+                        &rune_deducts,
                         &mut consumed_by_item,
                     );
                     (drawn.survived, drawn.stalled_cannot_attack)
                 } else {
-                    let (mut sample, snap) = run_dungeon_clear(
+                    let prior_loot = has_matching_task.then(|| out.items_looted.clone());
+                    let stop_currency = match &duration_or_kills {
+                        CombatStopCondition::TargetCurrencyQty {
+                            currency_id,
+                            quantity,
+                        } => Some((currency_id.as_str(), *quantity)),
+                        _ => None,
+                    };
+                    let (mut sample, snap) = dungeon::run_dungeon_clear_with_tasks(
                         catalog,
                         &mut session,
                         dungeon,
                         cfg,
                         remaining_ticks,
                         max_kills_rem,
+                        stop_currency,
+                        &mut dungeon_tasks,
+                        &mut out,
+                        &consumed_by_item,
+                        prior_loot.as_ref(),
                         rng,
                     );
                     if let Some(s_snap) = snap {
@@ -1302,6 +1392,7 @@ fn simulate_from_start(
                         &mut sample,
                         &mut out.items_looted,
                         &mut out.food_from_loot,
+                        &mut out.runes_from_loot,
                     );
                     if sample.food_consumed > 0
                         && let Some(food) = &session.base_loadout.food
@@ -1439,6 +1530,13 @@ pub(crate) fn slayer_stop_condition(stop: &CombatStopCondition) -> SlayerStopCon
                 quantity: *quantity,
             }
         }
+        CombatStopCondition::TargetCurrencyQty {
+            currency_id,
+            quantity,
+        } => SlayerStopCondition::TargetCurrencyQty {
+            currency_id: currency_id.clone(),
+            quantity: *quantity,
+        },
         CombatStopCondition::TargetLevel {
             skill_id,
             target_level,
@@ -1496,6 +1594,14 @@ pub(crate) fn project_slayer_outcome(sl: SlayerTaskOutcome) -> CombatTrialOutcom
         }
     }
 
+    let mut slayer_fees = BTreeMap::new();
+    let total_slayer_fee = sl
+        .slayer_coins_spent_rerolls
+        .saturating_add(sl.slayer_coins_spent_extensions);
+    if total_slayer_fee > 0 && !sl.reward_currency.is_empty() {
+        slayer_fees.insert(sl.reward_currency, total_slayer_fee);
+    }
+
     CombatTrialOutcome {
         target: CombatTarget::SlayerMaster(sl.master_id),
         stop_reason: sl.stop_reason,
@@ -1528,6 +1634,9 @@ pub(crate) fn project_slayer_outcome(sl: SlayerTaskOutcome) -> CombatTrialOutcom
         food_consumed: sl.food_consumed,
         food_from_loot: sl.food_from_loot,
         reused_food_consumed: sl.reused_food_consumed,
+        runes_from_loot: sl.runes_from_loot,
+        reused_runes_consumed: sl.reused_runes_consumed,
+        items_lost_on_death: sl.items_lost_on_death,
         food_consumed_by_item: sl.food_consumed_by_item,
         food_required_by_item: sl.food_required_by_item,
         slayer_fought_enemies: sl
@@ -1537,6 +1646,7 @@ pub(crate) fn project_slayer_outcome(sl: SlayerTaskOutcome) -> CombatTrialOutcom
             .map(|(eid, _)| eid.clone())
             .collect(),
         slayer_per_enemy: sl.per_enemy,
+        slayer_fees,
         food_required: sl.food_required,
         food_per_hr: sl.food_per_hr,
         prayer_points_consumed: sl.prayer_points_consumed,
@@ -1568,5 +1678,34 @@ pub(crate) fn project_slayer_outcome(sl: SlayerTaskOutcome) -> CombatTrialOutcom
         milestones: sl.milestones,
         used_cache: sl.used_cache,
         ..CombatTrialOutcome::default()
+    }
+}
+
+#[cfg(test)]
+mod dungeon_completion_tests {
+    use super::*;
+
+    #[test]
+    fn dungeon_completions_emit_slayer_master_and_enemy_task_events() {
+        let mut out = CombatTrialOutcome {
+            target: CombatTarget::Dungeon("MelvorBase:HobgolbinCamp".into()),
+            dungeon_clears: 1,
+            ..Default::default()
+        };
+        out.dungeon_enemy_kills
+            .insert("MelvorBase:Golbin".into(), 2);
+        out.slayer_master_tasks_completed
+            .insert("MelvorBase:Kuren".into(), 1);
+        out.slayer_per_enemy.insert(
+            "MelvorBase:Golbin".into(),
+            SlayerEnemyBreakdown {
+                enemy_id: "MelvorBase:Golbin".into(),
+                tasks_completed: 1,
+                ..Default::default()
+            },
+        );
+        let comps = out.completions();
+        assert!(comps.contains(&CombatCompletion::Master("MelvorBase:Kuren".into(), 1)));
+        assert!(comps.contains(&CombatCompletion::EnemyTasks("MelvorBase:Golbin".into(), 1)));
     }
 }

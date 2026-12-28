@@ -271,15 +271,26 @@ pub(crate) fn simulate_woodcutting(
         for (effect, chance, receivers) in &cache.overgrowth_chances {
             if roll_chance(rng, *chance) {
                 for id in receivers {
-                    let stacks = active_overgrowth
-                        .entry(id.clone())
-                        .or_default()
-                        .entry(effect.clone())
-                        .or_default();
-                    if id == recipe_id && *stacks == 0 {
-                        rt.mark_stats_dirty();
+                    if let Some(effects) = active_overgrowth.get_mut(id.as_str()) {
+                        if let Some(stacks) = effects.get_mut(effect.as_str()) {
+                            if id == recipe_id && *stacks == 0 {
+                                rt.mark_stats_dirty();
+                            }
+                            *stacks = stacks.saturating_add(1);
+                        } else {
+                            if id == recipe_id {
+                                rt.mark_stats_dirty();
+                            }
+                            effects.insert(effect.clone(), 1);
+                        }
+                    } else {
+                        if id == recipe_id {
+                            rt.mark_stats_dirty();
+                        }
+                        let mut m = std::collections::BTreeMap::new();
+                        m.insert(effect.clone(), 1);
+                        active_overgrowth.insert(id.clone(), m);
                     }
-                    *stacks = stacks.saturating_add(1);
                 }
             }
         }
@@ -566,6 +577,15 @@ pub(crate) fn simulate_mining(
         ..Default::default()
     };
 
+    // Per DLL `TickTimer.Tick()` + `MiningActionComponent`:
+    // `ActionTimer` has `AutoRestart = true` and only updates `WaitTime` in `SelectRock`
+    // and at the end of `ActionTimerFiredHandler` (AFTER `TickTimer.Start()` already armed the
+    // next countdown from the previous `WaitTime`), while `RareEvents.Tick()` runs AFTER
+    // `Action.Tick()`. Separate `timer_wait_ticks` (`_waitTicks`) from
+    // `scheduled_interval_ticks` (`_ticksLeft`) to match every boundary to the single tick.
+    let mut timer_wait_ticks = cache.interval_ticks;
+    let mut scheduled_interval_ticks = timer_wait_ticks;
+
     while match primary_goal {
         Some(goal) if primary_produced < goal => rt.stop_reason.is_none(),
         Some(_) => {
@@ -593,8 +613,19 @@ pub(crate) fn simulate_mining(
             }
         }
 
-        if !rt.advance_ticks(cache.interval_ticks) {
+        if !rt.advance_ticks_for_action(scheduled_interval_ticks) {
             break;
+        }
+        // `TickTimer.Tick()` auto-restarts `_ticksLeft = _waitTicks` BEFORE `Fired` runs.
+        scheduled_interval_ticks = timer_wait_ticks;
+        // If a timer-based rare bonus event expired strictly BEFORE the completion tick,
+        // rebuild `cache` so this hit's drops/XP/interval reflect post-expiry stats.
+        if rt.is_stats_dirty() {
+            cache = std::sync::Arc::new(build_mining_cache(&rt, recipe));
+            rt.clear_stats_dirty();
+            if progress < cache.min_prospecting {
+                progress = cache.min_prospecting;
+            }
         }
         rt.sub_actions_performed += 1;
 
@@ -672,6 +703,23 @@ pub(crate) fn simulate_mining(
             rt.emit_trigger(&hit_event, rng);
         }
         access.record_after(&mut rt);
+
+        // End of `ActionTimerFiredHandler`: update `ActionTimer.WaitTime` from current stats
+        // BEFORE `RareEvents.Tick()` runs on the completion tick.
+        if rt.is_stats_dirty() {
+            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                rt.flush_deferred_rare_tick();
+                break;
+            }
+            cache = std::sync::Arc::new(build_mining_cache(&rt, recipe));
+            rt.clear_stats_dirty();
+            if progress < cache.min_prospecting {
+                progress = cache.min_prospecting;
+            }
+        }
+        timer_wait_ticks = cache.interval_ticks;
+        rt.flush_deferred_rare_tick();
     }
 
     if buffered_primary > 0 {

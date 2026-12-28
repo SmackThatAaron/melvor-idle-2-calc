@@ -154,11 +154,23 @@ pub(super) fn fastest<'a>(
                     .is_none_or(|adv| adv.meets_threshold)
         })
         .filter_map(|a| {
-            let active = a.batch_hours.unwrap_or(xp / a.xp_per_hr);
+            let active = if let Some(h) = a.batch_hours {
+                h
+            } else {
+                match finite_consumables::hours_for_xp(a, xp) {
+                    finite_consumables::Query::Unreachable => return None,
+                    finite_consumables::Query::Value(h) => h,
+                    finite_consumables::Query::NoProjection => xp / a.xp_per_hr,
+                }
+            };
             if active > limit {
                 return None;
             }
-            let bill = prices.quote(&a.inputs, active)?;
+            let bill = match finite_consumables::blended(a, active) {
+                finite_consumables::Query::Unreachable => return None,
+                finite_consumables::Query::Value(bl) => prices.quote(&bl.inputs, active)?,
+                finite_consumables::Query::NoProjection => prices.quote(&a.inputs, active)?,
+            };
             Some((a, active + bill.hours, bill))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -242,7 +254,12 @@ pub(super) fn compare(
         let mut future = profile.clone();
         bill.commit(catalog, &mut future, &Default::default());
         bill.project_suppliers(&mut future, &Default::default(), skill);
+        finite_consumables::advance(&mut future, skill, act, active);
         future.set_skill_progress(skill, level, target_xp);
+        let bridge_actions = match finite_consumables::actions_in_hours(act, active) {
+            finite_consumables::Query::Value(n) => n,
+            _ => active * act.actions_per_hr,
+        };
         let mut prog = progress.clone();
         credit_incidental_task_progress(
             catalog,
@@ -250,12 +267,13 @@ pub(super) fn compare(
             done,
             act,
             active,
-            active * act.actions_per_hr,
+            bridge_actions,
             &mut prog,
             &mut future,
             None,
             None,
             false,
+            None,
         );
         let mut completed = done.clone();
         let mut need = remaining;

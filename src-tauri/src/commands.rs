@@ -460,14 +460,26 @@ impl AppState {
             message,
         };
 
-        // Cancel any in-flight simulations against the old catalog before swapping to the new patch.
+        // Cancel any in-flight simulations against the old catalog before swapping to the new patch,
+        // and retire the previous cache under its filesystem lock so no old snapshot rename can
+        // race the replacement cache's directory access.
         let _ = self.jobs.cancel(SimChannel::All);
+        if let Some((_, old_cache)) = self.catalog_snapshot() {
+            old_cache.retire_and_drain();
+        }
 
         // Atomically swap (catalog, fresh micro-bracket cache, sync_status) under one lock so
         // readers never observe a mismatched catalog/cache/fingerprint triple.
         {
             let mut guard = self.synced_state.write().unwrap_or_else(|e| e.into_inner());
-            guard.catalog = Some((Arc::new(catalog), Arc::new(MicroBracketCache::new())));
+            if let Some((_, old_cache)) = guard.catalog.as_ref() {
+                old_cache.retire_and_drain();
+            }
+            let cache = MicroBracketCache::with_ranking_persistence(
+                self.paths.sim_cache_dir(),
+                bundle.fingerprint.cache_key(),
+            );
+            guard.catalog = Some((Arc::new(catalog), Arc::new(cache)));
             guard.sync_status = status.clone();
         }
 
@@ -575,7 +587,12 @@ impl AppState {
 
     pub fn delete_profile_core(&self, profile_id: &str) -> Result<(), String> {
         let _profile_guard = self.profile_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        store_delete_profile(&self.paths.profiles_dir, profile_id).map_err(|e| e.to_string())
+        let res =
+            store_delete_profile(&self.paths.profiles_dir, profile_id).map_err(|e| e.to_string());
+        if res.is_ok() {
+            self.clear_native_sim_cache_for_profile_core(profile_id);
+        }
+        res
     }
 
     pub fn discover_local_saves_core(&self) -> Vec<DiscoveredSave> {
@@ -1084,6 +1101,30 @@ impl AppState {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err.to_string()),
         }
+    }
+
+    pub fn clear_native_sim_cache_core(&self) {
+        let _ = self.jobs.cancel(SimChannel::All);
+        let _guard = self
+            .sim_cache_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, cache)) = self.catalog_snapshot() {
+            cache.clear_all_persisted();
+        }
+        MicroBracketCache::delete_all_persisted_files(&self.paths.sim_cache_dir());
+    }
+
+    pub fn clear_native_sim_cache_for_profile_core(&self, profile_id: &str) {
+        let _ = self.jobs.cancel(SimChannel::All);
+        let _guard = self
+            .sim_cache_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, cache)) = self.catalog_snapshot() {
+            cache.clear_profile(profile_id);
+        }
+        MicroBracketCache::delete_persisted_profile_files(&self.paths.sim_cache_dir(), profile_id);
     }
 }
 
@@ -1611,6 +1652,29 @@ pub async fn delete_sim_cache_bucket(
 ) -> Result<(), String> {
     let st = Arc::clone(state.inner());
     run_blocking(move || st.delete_sim_cache_bucket_core(&bucket)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn clear_native_sim_cache(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || {
+        st.clear_native_sim_cache_core();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn clear_native_sim_cache_for_profile(
+    state: tauri::State<'_, Arc<AppState>>,
+    profile_id: String,
+) -> Result<(), String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || {
+        st.clear_native_sim_cache_for_profile_core(&profile_id);
+        Ok(())
+    })
+    .await
 }
 
 // Only copy calculator preferences. The new save owns the assignment,

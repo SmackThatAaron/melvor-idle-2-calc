@@ -599,10 +599,12 @@ fn emit_agility_obstacle_attempted(
     rng: &mut Xoshiro256PlusPlus,
 ) {
     if rt.has_triggers() {
+        // Per DLL `AgilityObstacleAttemptedEventArgs`: `isSubAction: true`, so
+        // `GlobalActionPerformed` triggers requiring `IsSubAction: false` (e.g. Aurora) do not fire.
         rt.emit_trigger(
             &TriggerEvent {
                 kind: "MelvorBase:AgilityObstacleAttempted",
-                global_action_sub: Some(false),
+                global_action_sub: Some(true),
                 course_id: Some(&course.id),
                 path_id: Some(&path.id),
                 obstacle_id: Some(obstacle_id),
@@ -746,6 +748,8 @@ pub(crate) fn simulate_agility(
     } else {
         BTreeMap::new()
     };
+
+    let mut armed_step_ticks: Option<u64> = None;
 
     'course: while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
@@ -892,9 +896,20 @@ pub(crate) fn simulate_agility(
         }
 
         last_obs_idx = obs_idx;
-        let step_ticks = cache.obstacles[obs_idx].interval_ticks;
-        if !rt.advance_ticks(step_ticks) {
+        let step_ticks = armed_step_ticks
+            .take()
+            .unwrap_or(cache.obstacles[obs_idx].interval_ticks);
+        if !rt.advance_ticks_for_action(step_ticks) {
             break;
+        }
+        // If a timer-based rare bonus event (e.g. `AgilityAurora`) expired strictly BEFORE
+        // the completion tick, rebuild `cache` immediately so completion XP, doubling, and
+        // success rolls reflect post-expiry stats (same-tick expiry is deferred until after
+        // `ActionTimerFiredHandler` via `flush_deferred_rare_tick`).
+        if rt.is_stats_dirty() {
+            cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
+            check_timing = true;
+            rt.clear_stats_dirty();
         }
         course_ticks += step_ticks;
         rt.sub_actions_performed += 1;
@@ -1004,19 +1019,57 @@ pub(crate) fn simulate_agility(
                     died_and_stop = true;
                 }
             }
-            let repeat_failed = !died_and_stop && roll_chance(rng, obs_c.repeat_failed_chance);
+            // Per DLL `ActiveAgilityCoursePath.OnObstacleFailed`: emit `AgilityObstacleAttempted`
+            // (which may consume and unequip the final potion charge) BEFORE rolling
+            // `RepeatFailedObstacleChance`, so depleted potions never retain retry bonuses.
             let fail_oid = obs_c.obstacle_id.clone();
             access.snapshot_before(&rt);
             emit_agility_obstacle_attempted(&mut rt, course, path, &fail_oid, false, rng);
             access.record_after(&mut rt);
 
             if died_and_stop {
+                rt.flush_deferred_rare_tick();
                 break;
             }
 
+            if rt.is_stats_dirty() {
+                cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
+                check_timing = true;
+                rt.clear_stats_dirty();
+            }
+            let repeat_failed = roll_chance(rng, cache.obstacles[obs_idx].repeat_failed_chance);
             if !repeat_failed {
                 need_start_course = true;
             }
+        }
+
+        // End of `AgilityActionComponent.ActionTimerFiredHandler`: `StartWithInterval` arms the
+        // next obstacle's countdown BEFORE `RareEvents.Tick()` runs on the completion tick.
+        if rt.is_stats_dirty() {
+            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                rt.flush_deferred_rare_tick();
+                break 'course;
+            }
+            cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
+            check_timing = true;
+            rt.clear_stats_dirty();
+        }
+        let next_armed_obs = if need_start_course {
+            cache.obstacles.iter().position(|o| !o.shortcut_created)
+        } else {
+            cache
+                .obstacles
+                .iter()
+                .enumerate()
+                .skip(obs_idx)
+                .find(|(_, o)| !o.shortcut_created)
+                .map(|(i, _)| i)
+        };
+        let pre_rare_interval = next_armed_obs.map(|i| cache.obstacles[i].interval_ticks);
+        rt.flush_deferred_rare_tick();
+        if rt.is_stats_dirty() {
+            armed_step_ticks = pre_rare_interval;
         }
     }
 
@@ -1074,10 +1127,12 @@ fn complete_agility_path(
         add_agility_technique_xp(rt, tid, xp, cache);
     }
     if rt.has_triggers() {
+        // Per DLL `AgilityActionComponent.CourseCompletedHandler`: invokes only the local
+        // course-completed event (does not publish `EventBus.ActionPerformed`).
         rt.emit_trigger(
             &TriggerEvent {
                 kind: "MelvorBase:AgilityCourseCompleted",
-                global_action_sub: Some(false),
+                global_action_sub: None,
                 course_id: Some(&course.id),
                 path_id: Some(&path.id),
                 location_id: Some(&course.location),

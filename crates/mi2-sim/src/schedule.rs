@@ -725,8 +725,10 @@ pub fn evaluate_afk_schedule_plan(
     let offline_cap = effective_offline_cap_hours(schedule, profile);
     let trials = trials.clamp(4, 256);
 
+    let mut effective_profile = profile.clone();
+    effective_profile.afk_schedule = schedule.clone();
     let mut state = Ledgers::new(
-        CycleState::new(catalog, profile, assignments, false),
+        CycleState::new(catalog, &effective_profile, assignments, false),
         trials,
     );
 
@@ -822,6 +824,41 @@ pub(crate) struct Preparation {
 }
 
 /// Measure actual work on finite balances, then advance only this cycle's ledger.
+fn strip_lost_equipment<'a>(
+    loadout: &'a SkillLoadout,
+    lost: &BTreeSet<String>,
+) -> std::borrow::Cow<'a, SkillLoadout> {
+    if lost.is_empty()
+        || !loadout
+            .equipment
+            .values()
+            .any(|item_id| lost.contains(item_id))
+    {
+        return std::borrow::Cow::Borrowed(loadout);
+    }
+    let mut out = loadout.clone();
+    out.equipment.retain(|_, item_id| !lost.contains(item_id));
+    std::borrow::Cow::Owned(out)
+}
+
+fn strip_lost_equipment_from_profile<'a>(
+    profile: &'a PlayerProfile,
+    lost: &BTreeSet<String>,
+) -> std::borrow::Cow<'a, PlayerProfile> {
+    if lost.is_empty() {
+        return std::borrow::Cow::Borrowed(profile);
+    }
+    let mut out = profile.clone();
+    for lo in out
+        .skill_loadouts
+        .values_mut()
+        .chain(out.slayer_preferences.enemy_loadouts.values_mut())
+    {
+        lo.equipment.retain(|_, item_id| !lost.contains(item_id));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn simulate_single_block(
     catalog: &GameCatalog,
@@ -874,12 +911,15 @@ fn simulate_single_block(
     let mut supplies = if let Some((runner, prep)) = validate {
         // Access gates depend on the configured modes. Only the independent
         // demand probe may promote the consumables it needs.
+        let check_loadout = strip_lost_equipment(&block_loadout, &state.lost_equipment);
+        let check_profile =
+            strip_lost_equipment_from_profile(&state.profile, &state.lost_equipment);
         crate::planner::check_block(
             runner,
-            &state.profile,
+            check_profile.as_ref(),
             prep,
             step,
-            &block_loadout,
+            check_loadout.as_ref(),
             effective_cap,
             seed ^ 0xB1CE_6A7E,
             token,
@@ -913,6 +953,9 @@ fn simulate_single_block(
                         state.sync_balances();
                         continue;
                     }
+                    let state_lost = state.lost_equipment.clone();
+                    let state_block_lo = strip_lost_equipment(&block_loadout, &state_lost);
+                    let state_inf_lo = strip_lost_equipment(&inf_loadout, &state_lost);
                     offers.buy_for_actions(catalog, state, |profile, limit| {
                         if token.is_cancelled() {
                             return Err(SimError::Cancelled);
@@ -921,10 +964,11 @@ fn simulate_single_block(
                         if let Some(actions) = limit {
                             settings.stop_condition = StopCondition::Actions(actions);
                         }
+                        let eff_profile = strip_lost_equipment_from_profile(profile, &state_lost);
                         let probe = simulate_skill_trial(
                             catalog,
-                            profile,
-                            &inf_loadout,
+                            eff_profile.as_ref(),
+                            state_inf_lo.as_ref(),
                             target,
                             &settings,
                             &mut Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xB01D_5A1E),
@@ -933,11 +977,13 @@ fn simulate_single_block(
                             return Err(SimError::Cancelled);
                         }
                         let mut inputs = crate::stock::skill_costs(&probe);
-                        for (id, qty) in crate::stock::skill_consumables(&probe, &block_loadout) {
+                        for (id, qty) in
+                            crate::stock::skill_consumables(&probe, state_block_lo.as_ref())
+                        {
                             if is_step_deplete_item_with_unlocks(
                                 catalog,
-                                Some(profile),
-                                &block_loadout,
+                                Some(eff_profile.as_ref()),
+                                state_block_lo.as_ref(),
                                 &id,
                                 preview_locked,
                             ) && offers.provides(&id)
@@ -968,11 +1014,15 @@ fn simulate_single_block(
                         state.sync_balances();
                         continue;
                     }
+                    let state_lost = state.lost_equipment.clone();
+                    let state_block_lo = strip_lost_equipment(&block_loadout, &state_lost);
+                    let state_inf_lo = strip_lost_equipment(&inf_loadout, &state_lost);
                     offers.buy_for_actions(catalog, state, |profile, limit| {
                         if token.is_cancelled() {
                             return Err(SimError::Cancelled);
                         }
                         let mut probe_rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xB01D_5A1E);
+                        let stripped_prof = strip_lost_equipment_from_profile(profile, &state_lost);
                         let (done, need) = if let Some(actions) = limit {
                             let stop = match ct {
                                 CombatTarget::Dungeon(_) => {
@@ -980,7 +1030,7 @@ fn simulate_single_block(
                                 }
                                 _ => CombatStopCondition::Kills(actions),
                             };
-                            let mut probe_prof = profile.clone();
+                            let mut probe_prof = stripped_prof.as_ref().clone();
                             if matches!(ct, CombatTarget::SlayerMaster(_)) {
                                 for kit in probe_prof.slayer_preferences.enemy_loadouts.values_mut()
                                 {
@@ -990,7 +1040,7 @@ fn simulate_single_block(
                             let res = crate::combat::simulate_combat_trial_with_config(
                                 catalog,
                                 &probe_prof,
-                                &inf_loadout,
+                                state_inf_lo.as_ref(),
                                 ct,
                                 stop,
                                 cache,
@@ -1004,7 +1054,7 @@ fn simulate_single_block(
                             let mut need = if !res.food_consumed_by_item.is_empty() {
                                 res.food_consumed_by_item.clone()
                             } else if res.food_consumed > 0
-                                && let Some(f) = &inf_loadout.food
+                                && let Some(f) = &state_inf_lo.food
                             {
                                 ScheduleStock::from([(f.item_id.clone(), res.food_consumed)])
                             } else {
@@ -1013,7 +1063,8 @@ fn simulate_single_block(
                             if !res.ammo_consumed_by_item.is_empty() {
                                 crate::stock::add(&mut need, &res.ammo_consumed_by_item);
                             } else if res.ammo_consumed > 0
-                                && let Some(ammo) = resolved_ammo_item_id(catalog, &inf_loadout)
+                                && let Some(ammo) =
+                                    resolved_ammo_item_id(catalog, state_inf_lo.as_ref())
                             {
                                 *need.entry(ammo).or_default() += res.ammo_consumed;
                             }
@@ -1033,7 +1084,7 @@ fn simulate_single_block(
                                     *e = (*e).max(peak);
                                 }
                             } else if res.food_required > 0
-                                && let Some(f) = inf_loadout.food.as_ref().filter(|f| f.enabled)
+                                && let Some(f) = state_inf_lo.food.as_ref().filter(|f| f.enabled)
                             {
                                 let e = need.entry(f.item_id.clone()).or_default();
                                 *e = (*e).max(res.food_required);
@@ -1050,8 +1101,8 @@ fn simulate_single_block(
                         } else {
                             let draw = fight::Draw::run(
                                 catalog,
-                                profile,
-                                &inf_loadout,
+                                stripped_prof.as_ref(),
+                                state_inf_lo.as_ref(),
                                 ct,
                                 effective_cap,
                                 cache,
@@ -1082,10 +1133,10 @@ fn simulate_single_block(
                                 continue;
                             }
                             let finite = if id == PRAYER_POINTS_CURRENCY {
-                                block_loadout.prayer_depletion_mode == DepletionMode::Deplete
+                                state_block_lo.prayer_depletion_mode == DepletionMode::Deplete
                                     || fight::enemy_kits(
                                         catalog,
-                                        profile,
+                                        stripped_prof.as_ref(),
                                         &step.target,
                                         preview_locked,
                                     )
@@ -1093,13 +1144,13 @@ fn simulate_single_block(
                             } else {
                                 is_step_deplete_item_with_unlocks(
                                     catalog,
-                                    Some(profile),
-                                    &block_loadout,
+                                    Some(stripped_prof.as_ref()),
+                                    state_block_lo.as_ref(),
                                     &id,
                                     preview_locked,
                                 ) || fight::enemy_kits(
                                     catalog,
-                                    profile,
+                                    stripped_prof.as_ref(),
                                     &step.target,
                                     preview_locked,
                                 )
@@ -1108,7 +1159,7 @@ fn simulate_single_block(
                                     normalize_self_sustain_to_deplete(&mut kn);
                                     is_step_deplete_item_with_unlocks(
                                         catalog,
-                                        Some(profile),
+                                        Some(stripped_prof.as_ref()),
                                         &kn,
                                         &id,
                                         preview_locked,
@@ -1187,22 +1238,34 @@ fn simulate_single_block(
                 ..SkillSimConfig::default()
             };
 
-            let groups: Vec<_> = ledgers
+            let eff_profiles: Vec<_> = ledgers
                 .states
                 .iter()
                 .map(|state| {
+                    strip_lost_equipment_from_profile(&state.profile, &state.lost_equipment)
+                })
+                .collect();
+            let groups: Vec<_> = ledgers
+                .states
+                .iter()
+                .zip(&eff_profiles)
+                .map(|(state, eff_profile)| {
+                    let eff_block_lo =
+                        strip_lost_equipment(&block_loadout, &state.lost_equipment).into_owned();
+                    let eff_inf_lo =
+                        strip_lost_equipment(&inf_loadout, &state.lost_equipment).into_owned();
                     (
                         SkillTrials::new(
                             catalog,
-                            &state.profile,
-                            block_loadout.clone(),
+                            eff_profile.as_ref(),
+                            eff_block_lo,
                             st,
                             cfg_bounded.clone(),
                         ),
                         SkillTrials::new(
                             catalog,
-                            &state.profile,
-                            inf_loadout.clone(),
+                            eff_profile.as_ref(),
+                            eff_inf_lo,
                             st,
                             cfg_unbounded.clone(),
                         ),
@@ -1391,18 +1454,35 @@ fn simulate_single_block(
                     let inv = &state.inventory;
                     let prayer_points = state.available_currency(PRAYER_POINTS_CURRENCY);
                     let block_profile_owned;
-                    let block_profile = if matches!(ct, CombatTarget::SlayerMaster(_)) {
+                    let block_profile = if matches!(ct, CombatTarget::SlayerMaster(_))
+                        || !state.lost_equipment.is_empty()
+                    {
                         let mut p = state.profile.clone();
-                        normalize_profile_self_sustain_to_deplete(&mut p);
+                        if matches!(ct, CombatTarget::SlayerMaster(_)) {
+                            normalize_profile_self_sustain_to_deplete(&mut p);
+                        }
+                        if !state.lost_equipment.is_empty() {
+                            for lo in p
+                                .skill_loadouts
+                                .values_mut()
+                                .chain(p.slayer_preferences.enemy_loadouts.values_mut())
+                            {
+                                lo.equipment
+                                    .retain(|_, item_id| !state.lost_equipment.contains(item_id));
+                            }
+                        }
                         block_profile_owned = p;
                         &block_profile_owned
                     } else {
                         &state.profile
                     };
+                    let trial_loadout = strip_lost_equipment(&block_loadout, &state.lost_equipment);
+                    let trial_inf_loadout =
+                        strip_lost_equipment(&inf_loadout, &state.lost_equipment);
                     let draw = fight::Draw::run(
                         catalog,
                         block_profile,
-                        &block_loadout,
+                        trial_loadout.as_ref(),
                         ct,
                         effective_cap,
                         cache,
@@ -1418,7 +1498,7 @@ fn simulate_single_block(
                         catalog,
                         Some(&ledgers.states[0].profile),
                         &step.target,
-                        &block_loadout,
+                        trial_loadout.as_ref(),
                         inv,
                         prayer_points,
                         &draw.paid,
@@ -1426,7 +1506,7 @@ fn simulate_single_block(
                         res.prayer_points_consumed,
                         res.food_exhausted,
                     );
-                    let short_heal = block_loadout.food.as_ref().is_some_and(|f| {
+                    let short_heal = trial_loadout.food.as_ref().is_some_and(|f| {
                         f.enabled
                             && f.depletion_mode == DepletionMode::Deplete
                             && res.food_required > inv.get(&f.item_id).copied().unwrap_or(0)
@@ -1436,12 +1516,12 @@ fn simulate_single_block(
                             && is_step_deplete_item_with_unlocks(
                                 catalog,
                                 Some(&ledgers.states[0].profile),
-                                &block_loadout,
+                                trial_loadout.as_ref(),
                                 id,
                                 preview_locked,
                             )
                     }) || (res.required_prayer_points > prayer_points
-                        && block_loadout.prayer_depletion_mode == DepletionMode::Deplete);
+                        && trial_loadout.prayer_depletion_mode == DepletionMode::Deplete);
                     // Per-enemy kits can run dry independently of the default kit.
                     let ran_full = !matches!(ct, CombatTarget::SlayerMaster(_))
                         && !short_stock
@@ -1462,7 +1542,7 @@ fn simulate_single_block(
                         let res_u_draw = fight::Draw::run(
                             catalog,
                             block_profile,
-                            &inf_loadout,
+                            trial_inf_loadout.as_ref(),
                             ct,
                             effective_cap,
                             cache,
@@ -1552,6 +1632,21 @@ fn simulate_single_block(
                         change.charge(id, q);
                     } else {
                         change.use_item(id, q);
+                    }
+                }
+                for (id, &q) in &res.items_lost_on_death {
+                    if q > 0 {
+                        let is_qty_equip = catalog
+                            .items
+                            .get(id)
+                            .and_then(|it| it.capabilities.equipment.as_ref())
+                            .is_some_and(|eq| eq.can_equip_quantity);
+                        if is_qty_equip {
+                            change.use_item(id, q);
+                        } else {
+                            change.lose_equipment(id, q);
+                        }
+                        blk_gp -= q as f64 * item_opportunity_value_gp(catalog, id);
                     }
                 }
                 for (id, &q) in &draw.paid {

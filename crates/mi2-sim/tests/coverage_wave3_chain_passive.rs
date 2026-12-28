@@ -1389,6 +1389,7 @@ fn passive_ranching_breeding_first_pet_xp_variants_and_depletion() {
                 enclosure_id: "enc1".into(),
                 maintenance: 100.0,
                 custom_ticks: Some(10),
+                breed_ticks: None,
                 animals: vec![happy_sheep(200.0), happy_sheep(200.0)],
             },
         )]),
@@ -1565,6 +1566,7 @@ fn passive_ranching_breeding_first_pet_xp_variants_and_depletion() {
                 enclosure_id: "enc1".into(),
                 maintenance: 0.0,
                 custom_ticks: None,
+                breed_ticks: None,
                 animals: vec![],
             },
         )]),
@@ -4664,6 +4666,7 @@ fn chain_passive_batch_multi_demand_combat_fallbacks_and_max_stock_surplus() {
                 enclosure_id: "enc1".into(),
                 maintenance: 0.5, // triggers repair consuming unchilded plank!
                 custom_ticks: None,
+                breed_ticks: None,
                 animals: vec![],
             },
         )]),

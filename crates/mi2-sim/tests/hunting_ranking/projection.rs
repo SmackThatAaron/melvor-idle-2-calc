@@ -654,14 +654,14 @@ fn a_followup_currency_batch_does_not_refill_the_configured_potion() {
     req.profile
         .preferred_sources
         .insert(gp.into(), "enemy:test:Beetle".into());
-    req.mode = CalcMode::TargetQuantity(1_000);
+    req.mode = CalcMode::TargetQuantity(1_200);
     req.stage1_trials = 16;
     req.stage2_trials = 16;
     let report = SimRunner::new(Arc::new(catalog), profile)
         .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
         .unwrap();
     assert_eq!(report.goal_completed_trials, Some(16));
-    // The first batch requests 100 kills. Lower rolls require more kills.
+    // Mean 10 GP/kill -> 1,200 GP requires > 100 kills even with exact TargetCurrencyQty stopping.
     assert!(report.root.actions_completed > 100.);
     let potion = report
         .root

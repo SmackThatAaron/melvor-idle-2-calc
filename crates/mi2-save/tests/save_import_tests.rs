@@ -1844,7 +1844,16 @@ fn synthetic_ranching_snapshot_preserves_individuals_and_timer_units() {
         write_dotnet_string(&mut passive, "Land");
         let mut land = vec![1, 1];
         write_dotnet_string(&mut land, "Hive");
-        let mut enclosure = vec![0; if version >= 21 { 21 } else { 13 }];
+        let mut enclosure = Vec::new();
+        if version >= 21 {
+            enclosure.push(1);
+            enclosure.extend(2i32.to_le_bytes());
+            enclosure.extend(216_000i32.to_le_bytes());
+            enclosure.extend((queue + 54_000).to_le_bytes());
+            enclosure.extend(0i32.to_le_bytes());
+        } else {
+            timer(&mut enclosure, 2, 54_000);
+        }
         enclosure.extend(0.87f64.to_le_bytes());
         enclosure.extend(2i32.to_le_bytes());
         for index in [0u8, 1] {
@@ -1913,6 +1922,7 @@ fn synthetic_ranching_snapshot_preserves_individuals_and_timer_units() {
         assert_eq!(land.enclosure_id, "Hive");
         assert_eq!(land.maintenance, 0.87);
         assert_eq!(land.custom_ticks, (version >= 14).then_some(17));
+        assert_eq!(land.breed_ticks, Some(54_000));
         assert_eq!(land.animals.len(), 2);
         for (animal, treat) in land.animals.iter().zip(["Berry", "Apple"]) {
             assert_eq!(animal.animal_id, "Bee");
@@ -1940,6 +1950,71 @@ fn synthetic_ranching_snapshot_preserves_individuals_and_timer_units() {
         }
         let json = serde_json::to_string(&ranch).unwrap();
         assert_eq!(ranch, serde_json::from_str(&json).unwrap());
+    }
+
+    // v34 P2 #9: Paused (`state == 1`) `BreedTimer` and `CustomTickTimer` must decode as `None`
+    // because DLL `ActiveRanchingEnclosure.OnSaveLoaded() -> Init()` restarts non-running timers
+    // at a full hour / minute rather than resuming their paused remainder.
+    for version in [13i32, 14, 21] {
+        let mut raw = build_synthetic_header(version, "PausedBreed", 1, 0);
+        let mut passive = Vec::new();
+        for _ in 0..4 {
+            timer(&mut passive, 0, 0);
+        }
+        passive.extend([0; 9]);
+        let queue = 900i64;
+        if version >= 21 {
+            passive.extend(queue.to_le_bytes());
+        }
+        passive.extend(1i32.to_le_bytes());
+        write_dotnet_string(&mut passive, "Land");
+        let mut land = vec![1, 1];
+        write_dotnet_string(&mut land, "Hive");
+        let mut enclosure = Vec::new();
+        if version >= 21 {
+            enclosure.push(1); // autoRestart
+            enclosure.extend(1i32.to_le_bytes()); // Paused (state == 1)
+            enclosure.extend(216_000i32.to_le_bytes()); // waitTicks
+            enclosure.extend((queue + 54_000).to_le_bytes()); // scheduledTick
+            enclosure.extend(54_000i32.to_le_bytes()); // pausedTicks
+        } else {
+            timer(&mut enclosure, 1, 54_000); // Paused (state == 1)
+        }
+        enclosure.extend(1.0f64.to_le_bytes()); // maintenance
+        enclosure.extend(0i32.to_le_bytes()); // animals
+        enclosure.extend(0i32.to_le_bytes()); // auto_buy
+        if version >= 21 {
+            enclosure.push(1);
+            enclosure.extend(1i32.to_le_bytes()); // Paused
+            enclosure.extend(3600i32.to_le_bytes());
+            enclosure.extend((queue + 17).to_le_bytes());
+            enclosure.extend(17i32.to_le_bytes());
+        } else if version >= 14 {
+            timer(&mut enclosure, 1, 17); // Paused
+        }
+        if version >= 20 {
+            enclosure.extend(0i32.to_le_bytes()); // upgrades
+        }
+        write_region(&mut land, &enclosure);
+        write_region(&mut passive, &land);
+        passive.extend([0; 8]);
+        let mut entity = 1i32.to_le_bytes().to_vec();
+        write_dotnet_string(&mut entity, "Passive");
+        write_region(&mut entity, &passive);
+        raw.extend(1i32.to_le_bytes());
+        write_dotnet_string(&mut raw, "MelvorBase:Ranching");
+        write_region(&mut raw, &entity);
+
+        let result = import_save_bytes(&brotli_compress(&raw), &GameCatalog::default()).unwrap();
+        let land_snap = &result.profile.ranching.snapshot.as_ref().unwrap().lands["Land"];
+        assert_eq!(
+            land_snap.breed_ticks, None,
+            "v34 P2 #9 (v{version}): paused BreedTimer must decode as None (restarted to 1h on load)"
+        );
+        assert_eq!(
+            land_snap.custom_ticks, None,
+            "v34 P2 #9 (v{version}): paused CustomTickTimer must decode as None (restarted to 1m on load)"
+        );
     }
 }
 

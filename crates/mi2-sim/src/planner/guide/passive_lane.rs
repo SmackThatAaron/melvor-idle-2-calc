@@ -2556,6 +2556,7 @@ mod tests {
                         enclosure_id: "test:Hive".into(),
                         maintenance: 1.0,
                         custom_ticks: None,
+                        breed_ticks: None,
                         animals: vec![RanchingAnimalSnapshot {
                             animal_id: "test:Bee".into(),
                             hunger,

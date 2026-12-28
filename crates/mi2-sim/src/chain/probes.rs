@@ -208,7 +208,7 @@ pub(crate) struct ProbeBook {
     // without speculating on their sale, even for an explicit sell setting.
     // This never changes the request or the ledger's actual sale policy.
     pub(crate) reserved_outputs: BTreeSet<String>,
-    pub(super) cancel_token: Option<crate::runner::SimJobToken>,
+    pub(crate) cancel_token: Option<crate::runner::SimJobToken>,
     shared: Arc<SharedCaches>,
 }
 
@@ -1066,6 +1066,14 @@ impl Scope<'_> {
 
     pub(super) fn token(&self) -> Option<&crate::runner::SimJobToken> {
         self.book.cancel_token.as_ref()
+    }
+
+    pub(super) fn excluded_skills(&self) -> &BTreeSet<String> {
+        &self.book.excluded_skills
+    }
+
+    pub(super) fn avoided_sources(&self) -> &BTreeSet<String> {
+        &self.book.avoided_sources
     }
 
     fn prices(&self) -> &Prices {

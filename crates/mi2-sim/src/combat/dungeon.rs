@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
+
 use mi2_data::{Dungeon, DungeonWave, GameCatalog};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use crate::combat::CombatSimConfig;
+use crate::combat::slayer::MatchingTask;
 use crate::combat::tick::{
     CombatSessionState, EncounterSample, FightStaticSnapshot, run_enemy_encounter,
 };
+use crate::combat::{CombatSimConfig, CombatTrialOutcome};
 use crate::skills::next_double;
 
 /// Rolls one enemy ID from a weighted [`DungeonWave`].
@@ -47,6 +50,39 @@ pub fn run_dungeon_clear(
     max_kills_remaining: Option<u64>,
     rng: &mut Xoshiro256PlusPlus,
 ) -> (EncounterSample, Option<FightStaticSnapshot>) {
+    let mut dummy_out = CombatTrialOutcome::default();
+    let empty_consumed = BTreeMap::new();
+    run_dungeon_clear_with_tasks(
+        catalog,
+        session,
+        dungeon,
+        cfg,
+        max_ticks_budget,
+        max_kills_remaining,
+        None,
+        &mut [],
+        &mut dummy_out,
+        &empty_consumed,
+        None,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_dungeon_clear_with_tasks(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    dungeon: &Dungeon,
+    cfg: &CombatSimConfig,
+    max_ticks_budget: Option<u64>,
+    max_kills_remaining: Option<u64>,
+    target_currency: Option<(&str, u64)>,
+    assignments: &mut [MatchingTask<'_>],
+    out: &mut CombatTrialOutcome,
+    consumed_by_item: &BTreeMap<String, u64>,
+    prior_loot: Option<&BTreeMap<String, u64>>,
+    rng: &mut Xoshiro256PlusPlus,
+) -> (EncounterSample, Option<FightStaticSnapshot>) {
     let mut agg = EncounterSample {
         survived: true,
         ..EncounterSample::default()
@@ -82,7 +118,12 @@ pub fn run_dungeon_clear(
                 continue;
             };
 
-            // Dungeon enemies NEVER drop individual loot (`Dungeon.EnemiesDropLoot == false`).
+            let matching_idx = assignments.iter().position(|t| t.matches_enemy(enemy_id));
+            let wave_cfg = matching_idx.map_or(cfg, |i| assignments[i].config());
+
+            // Dungeon enemies NEVER drop individual loot (`Dungeon.EnemiesDropLoot == false`),
+            // but per DLL `ActiveSlayerMaster.EnemyKilledHandler` they DO progress active Slayer
+            // tasks and receive `FightingSlayerTaskCondition` modifiers.
             let (wave_sample, snap) = run_enemy_encounter(
                 catalog,
                 session,
@@ -90,7 +131,7 @@ pub fn run_dungeon_clear(
                 Some(&dungeon.id),
                 true,
                 false,
-                cfg,
+                wave_cfg,
                 remaining_ticks,
                 rng,
             );
@@ -98,6 +139,20 @@ pub fn run_dungeon_clear(
             merge_wave_sample(&mut agg, &wave_sample);
             if wave_sample.kills > 0 {
                 *agg.dungeon_enemy_kills.entry(enemy_id.into()).or_default() += wave_sample.kills;
+                if let Some(i) = matching_idx {
+                    let empty = BTreeMap::new();
+                    assignments[i].credit(
+                        catalog,
+                        session,
+                        enemy,
+                        &dungeon.id,
+                        &snap,
+                        out,
+                        consumed_by_item,
+                        prior_loot.unwrap_or(&empty),
+                        rng,
+                    );
+                }
             }
             last_snap = Some(snap);
 
@@ -116,6 +171,20 @@ pub fn run_dungeon_clear(
                 return (agg, last_snap);
             }
             kills_done += wave_sample.kills;
+            if let Some((cid, target_qty)) = target_currency {
+                let earned = if crate::chain::is_gp_currency(cid) {
+                    out.currency_looted
+                        .iter()
+                        .filter(|(k, _)| crate::chain::is_gp_currency(k))
+                        .map(|(_, &v)| v)
+                        .sum::<u64>()
+                } else {
+                    out.currency_looted.get(cid).copied().unwrap_or(0)
+                };
+                if earned >= target_qty {
+                    return (agg, last_snap);
+                }
+            }
         }
     }
 
@@ -174,6 +243,9 @@ fn merge_wave_sample(dst: &mut EncounterSample, src: &EncounterSample) {
     }
     for (k, &v) in &src.currency_looted {
         *dst.currency_looted.entry(k.clone()).or_insert(0) += v;
+    }
+    for (k, &v) in &src.items_lost_on_death {
+        *dst.items_lost_on_death.entry(k.clone()).or_insert(0) += v;
     }
     for (k, &v) in &src.xp_gained {
         *dst.xp_gained.entry(k.clone()).or_insert(0.0) += v;

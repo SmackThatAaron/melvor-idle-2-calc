@@ -185,14 +185,6 @@ impl Contexts {
         }
     }
 
-    pub(super) fn pop_and_merge(&mut self) {
-        if let Some(checks) = self.stack.pop()
-            && let Some(parent) = self.stack.last_mut()
-        {
-            parent.merge(&checks);
-        }
-    }
-
     fn lookup_hit(
         stack: &mut [Checks],
         candidates: Option<&Vec<Entry>>,

@@ -34,6 +34,7 @@ use crate::stats::{
 use crate::thieving_advisor::{ThievingSafetyAdvisory, evaluate_thieving_advisory};
 
 mod bridge;
+mod finite_consumables;
 mod gear;
 mod hunts;
 mod matchup;
@@ -538,13 +539,12 @@ pub(crate) fn stable_analytical_probe(
         && stable_bonuses(profile, loadout, sa, res)
 }
 
-fn stable_bonuses(
+fn bonus_event_expired(
     profile: &PlayerProfile,
-    loadout: &SkillLoadout,
     sa: &SkillActionTarget,
     res: &SkillTrialOutcome,
 ) -> bool {
-    let expired = profile
+    profile
         .active_astrology_bonus_event
         .as_ref()
         .is_some_and(|a| {
@@ -555,7 +555,15 @@ fn stable_bonuses(
             .get(sa.skill_id())
             .is_some_and(|a| {
                 a.is_activated && a.charges_left > 0 && res.final_active_rare_bonus_event.is_none()
-            });
+            })
+}
+
+fn stable_consumables_and_mode(
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    sa: &SkillActionTarget,
+    res: &SkillTrialOutcome,
+) -> bool {
     let depleted = loadout
         .bait
         .iter()
@@ -604,7 +612,16 @@ fn stable_bonuses(
             ..
         }
     );
-    !(expired || depleted || alternate)
+    !(depleted || alternate)
+}
+
+fn stable_bonuses(
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    sa: &SkillActionTarget,
+    res: &SkillTrialOutcome,
+) -> bool {
+    !bonus_event_expired(profile, sa, res) && stable_consumables_and_mode(profile, loadout, sa, res)
 }
 
 /// Expected loot conditional on simulated opportunities in a frozen snapshot.
@@ -679,7 +696,25 @@ fn analytical_rates(
     } else {
         stable_analytical_probe(profile, loadout, sa, res)
     };
-    if bare_tb_consumable_depleted || !stable {
+    let mut post_expiry_profile_owned: Option<PlayerProfile> = None;
+    let only_bonus_expired_astrology = matches!(sa, SkillActionTarget::Astrology { .. })
+        && !bare_tb_consumable_depleted
+        && !stable
+        && bonus_event_expired(profile, sa, res)
+        && stable_consumables_and_mode(profile, loadout, sa, res);
+    if only_bonus_expired_astrology {
+        let mut p = profile.clone();
+        p.active_astrology_bonus_event = res.final_active_astrology_bonus_event.clone();
+        if let Some(ev) = res.final_active_rare_bonus_event.clone() {
+            p.active_rare_bonus_events
+                .insert(sa.skill_id().to_string(), ev);
+        } else {
+            p.active_rare_bonus_events.remove(sa.skill_id());
+        }
+        post_expiry_profile_owned = Some(p);
+    }
+    let profile = post_expiry_profile_owned.as_ref().unwrap_or(profile);
+    if bare_tb_consumable_depleted || (!stable && !only_bonus_expired_astrology) {
         if let Some(p) = payouts {
             p.catches_per_hour = res.fishing_catches as f64 / h * time_scale;
             p.sacrificed_per_hour = res
@@ -2210,12 +2245,7 @@ pub(crate) fn evaluate_condition_goal_progress(
             } else {
                 format!("{} ({target:.0} {name})", short_id(stat))
             };
-            (
-                cur.min(target),
-                target,
-                req_met || cur + 1e-9 >= target,
-                title,
-            )
+            (cur.min(target), target, req_met || cur >= target, title)
         }
         "MelvorBase:HuntingUniqueRareSpeciesFound"
         | "MelvorBase:HuntingUniqueCollectablesFound" => {
@@ -2553,6 +2583,7 @@ pub(crate) fn locked_skill(
     (!status.is_unlocked()).then_some(status)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn precompute_skill_activity_rates(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -2560,6 +2591,7 @@ fn precompute_skill_activity_rates(
     min_thieving_success_chance: f64,
     excluded_skills: &BTreeSet<String>,
     cache: Option<&MicroBracketCache>,
+    ranching: Option<&crate::passive::RanchContinuation>,
     token: &SimJobToken,
 ) -> Result<Vec<ActivityRate>, SimError> {
     let lookup = catalog.acquisition_index.lookup();
@@ -3190,53 +3222,72 @@ fn precompute_skill_activity_rates(
                         ..SkillSimConfig::default()
                     };
                     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-                    let res =
+                    let mut res =
                         simulate_skill_trial(catalog, profile, &loadout, sa, &sim_cfg, &mut rng);
                     if res.stop_reason == crate::skills::StopReason::Cancelled
                         || token.is_cancelled()
                     {
                         return Err(SimError::Cancelled);
                     }
+                    let analytical_safe_for = |lo: &SkillLoadout, enforce_threshold: bool| match sa
+                    {
+                        SkillActionTarget::Thieving { recipe_id } => {
+                            catalog.thieving_recipes.get(recipe_id).is_none_or(|r| {
+                                let resupplied_adv = evaluate_thieving_advisory(
+                                    catalog,
+                                    profile,
+                                    lo,
+                                    r,
+                                    min_thieving_success_chance,
+                                );
+                                !resupplied_adv.lethal_oneshot_warning
+                                    && (!enforce_threshold || resupplied_adv.meets_threshold)
+                            })
+                        }
+                        SkillActionTarget::Agility { course_id, path_id } => {
+                            agility_course_is_oneshot_safe(catalog, profile, lo, course_id, path_id)
+                        }
+                        _ => true,
+                    };
+                    let finite_cons_proj = if !hunting {
+                        finite_consumables::build_projection(
+                            catalog,
+                            profile,
+                            &loadout,
+                            sa,
+                            skill_id,
+                            &spec.target_id,
+                            &res,
+                            &sim_cfg,
+                            seed,
+                            hazardous,
+                            &required_access,
+                            analytical_safe_for,
+                        )
+                    } else {
+                        None
+                    };
+                    let (replaced_charged, finite_cons_proj) = match finite_cons_proj {
+                        Some((rep, proj)) => (rep, Some(proj)),
+                        None => (None, None),
+                    };
+                    let mut rate_loadout_owned = None;
+                    let mut rate_profile_owned = None;
+                    if let Some((charged_res, charged_lo, charged_profile)) = replaced_charged {
+                        res = charged_res;
+                        rate_loadout_owned = Some(charged_lo);
+                        rate_profile_owned = Some(charged_profile);
+                    }
                     let h = res.elapsed_hours.max(1e-6);
 
-                    let mut inputs =
-                        supplies::Inputs::from_trial(&res, Some(&loadout), hunting, hazardous, h);
-                    if hazardous && let Some(food) = loadout.food.as_ref().filter(|s| s.enabled) {
-                        let id = &food.item_id;
-                        *inputs.per_hour.entry(id.clone()).or_default() +=
-                            res.food_consumed as f64 / h;
-                        inputs.minimum.insert(id.clone(), 1);
-                        inputs.reserve.insert(
-                            id.clone(),
-                            res.food_required.saturating_sub(res.food_consumed) as f64,
-                        );
-                    }
-                    for req in &required_access {
-                        let spent = res
-                            .consumables_consumed
-                            .get(&req.item_id)
-                            .copied()
-                            .unwrap_or(0);
-                        let peak = res
-                            .preserved_consumable_peaks
-                            .get(&req.item_id)
-                            .copied()
-                            .unwrap_or(0);
-                        let startup = u64::from(req.min_quantity.max(1));
-                        if spent > 0 || peak > 0 {
-                            *inputs.per_hour.entry(req.item_id.clone()).or_default() +=
-                                spent as f64 / h;
-                            let min_entry = inputs.minimum.entry(req.item_id.clone()).or_default();
-                            *min_entry = (*min_entry).max(startup);
-                            let reserve = peak.saturating_sub(spent).max(startup.saturating_sub(1));
-                            let res_entry = inputs.reserve.entry(req.item_id.clone()).or_default();
-                            *res_entry = (*res_entry).max(reserve as f64);
-                        } else if res.sub_actions_performed > 0 || res.actions_completed > 0 {
-                            inputs.per_hour.entry(req.item_id.clone()).or_default();
-                            let min_entry = inputs.minimum.entry(req.item_id.clone()).or_default();
-                            *min_entry = (*min_entry).max(startup);
-                        }
-                    }
+                    let inputs = finite_consumables::build_trial_inputs(
+                        &res,
+                        &loadout,
+                        hunting,
+                        hazardous,
+                        &required_access,
+                        h,
+                    );
                     let mut payouts = payout::Payouts::default();
                     let (
                         items_per_hr,
@@ -3245,13 +3296,14 @@ fn precompute_skill_activity_rates(
                         woodcutting_damage_per_hr,
                     ) = analytical_rates(
                         catalog,
-                        profile,
-                        &loadout,
+                        rate_profile_owned.as_ref().unwrap_or(profile),
+                        rate_loadout_owned.as_ref().unwrap_or(&loadout),
                         sa,
                         &res,
                         (h, 1.0),
                         Some(&mut payouts),
                     );
+                    payouts.finite_consumables = finite_cons_proj;
                     if matches!(sa, SkillActionTarget::Cooking { .. }) {
                         payouts.cooked_per_hour.get_or_insert(
                             res.actions_completed.saturating_sub(res.failures) as f64 / h,
@@ -3394,6 +3446,19 @@ fn precompute_skill_activity_rates(
                         ..PassiveDemand::farming("", 0)
                     };
                     let mut plan = crate::passive::training_slots(catalog, profile, demand);
+                    if let (Some(cont), PassiveTarget::Ranching { animal_id, .. }) = (ranching, pt)
+                    {
+                        plan.ranching = cont.clone();
+                        if let Some(alloc) = plan.allocations.first_mut() {
+                            alloc.assigned_slots.retain(|slot| {
+                                let PassiveSlotRef::RanchingEnclosure { land_id, .. } = &slot.slot
+                                else {
+                                    return false;
+                                };
+                                plan.ranching.can_stock(profile, land_id, animal_id)
+                            });
+                        }
+                    }
                     if let Some(allocation) = plan.allocations.first() {
                         let hours = passive_rate_horizon(
                             catalog,
@@ -3410,9 +3475,22 @@ fn precompute_skill_activity_rates(
                         return Err(SimError::Cancelled);
                     }
                     let h = res.passive_wall_hours.max(1e-6);
+                    let own_ranch_products: Option<BTreeSet<&str>> = match pt {
+                        PassiveTarget::Ranching { animal_id, .. } => catalog
+                            .ranching_animals
+                            .get(animal_id)
+                            .map(|a| a.products.iter().map(|p| p.item_id.as_str()).collect()),
+                        _ => None,
+                    };
                     let mut items_per_hr: BTreeMap<String, f64> = BTreeMap::new();
                     let mut value_per_hr = 0.0;
                     for (iid, &q) in res.products.iter().chain(res.byproducts.iter()) {
+                        if own_ranch_products
+                            .as_ref()
+                            .is_some_and(|own| !own.contains(iid.as_str()))
+                        {
+                            continue;
+                        }
                         let rate = q as f64 / h;
                         *items_per_hr.entry(iid.clone()).or_insert(0.0) += rate;
                         let sell = catalog
@@ -3612,12 +3690,13 @@ fn project_passive(
         pool.set_bank_quantity(id, bank_qty);
     }
     for (animal, minutes) in &outcome.ranching_animal_minutes_alive {
-        *profile
+        let entry = profile
             .ranching_animal_statistics
             .entry("MelvorBase:RanchingAnimalTimeSpentAliveStatistic".into())
             .or_default()
             .entry(animal.clone())
-            .or_default() += *minutes as f64 / 60.;
+            .or_default();
+        *entry = crate::passive::add_ranching_animal_minutes_hours(*entry, *minutes);
     }
     register_pen_updates(catalog, profile, outcome);
     profile
@@ -4037,7 +4116,12 @@ pub(crate) fn replay_passive_batch(
         "MelvorBase:Level" => PassiveGoal::Experience(needed),
         "MelvorBase:FarmingHarvestRecipe" => PassiveGoal::Harvests(count),
         "MelvorBase:RanchingAnimalStatistic" => {
-            PassiveGoal::AnimalMinutes(((needed * 60. - 1e-8).ceil() as u64).max(1))
+            let animal = goal_str(goal?, "Animal")?;
+            let stat = goal_str(goal?, "Statistic")?;
+            let cur = profile.ranching_animal_statistic(stat, animal);
+            let target_val = goal_f64(goal?, "Value").unwrap_or(cur + needed);
+            let mins = crate::passive::ranching_animal_minutes_needed(cur, target_val).max(1);
+            PassiveGoal::AnimalMinutes(mins)
         }
         "MelvorBase:RanchingPetAnimal"
             if catalog
@@ -4371,6 +4455,7 @@ fn active_goal_rate(
         "MelvorBase:RanchingPetAnimal" => *a.ranching_stats_per_hr.get(goal_type(goal))?,
         _ => return None,
     };
+    let rate = finite_consumables::rate(catalog, a, goal, rate, remaining, 0.0);
     (rate.is_finite() && rate > 1e-6).then_some(rate)
 }
 
@@ -4434,8 +4519,20 @@ fn match_task_to_best_activity<'a>(
                 if best.is_some_and(|(_, rate)| raw < rate * 0.995) {
                     break;
                 }
-                let Some(bill) = prices.quote(&cand.inputs, active) else {
-                    continue;
+                let bill = match finite_consumables::blended(cand, active) {
+                    finite_consumables::Query::Unreachable => continue,
+                    finite_consumables::Query::Value(bl) => {
+                        let Some(b) = prices.quote(&bl.inputs, active) else {
+                            continue;
+                        };
+                        b
+                    }
+                    finite_consumables::Query::NoProjection => {
+                        let Some(b) = prices.quote(&cand.inputs, active) else {
+                            continue;
+                        };
+                        b
+                    }
                 };
                 let rate = if remaining_progress > 0.0 {
                     remaining_progress / (active + bill.hours)
@@ -4704,7 +4801,22 @@ fn match_task_to_best_activity<'a>(
                                 .get(iid)
                                 .map(|&r| {
                                     let base = a.payouts.item_rate(iid, remaining_progress, r);
-                                    overgrowth::rate(catalog, a, cond, base, remaining_progress, 0.)
+                                    let base = overgrowth::rate(
+                                        catalog,
+                                        a,
+                                        cond,
+                                        base,
+                                        remaining_progress,
+                                        0.,
+                                    );
+                                    finite_consumables::rate(
+                                        catalog,
+                                        a,
+                                        cond,
+                                        base,
+                                        remaining_progress,
+                                        0.,
+                                    )
                                 })
                                 .filter(|&r| r > 1e-6)
                                 .map(|r| (a, r))
@@ -4787,10 +4899,23 @@ fn match_task_to_best_activity<'a>(
                                 .as_ref()
                                 .is_none_or(|adv| adv.meets_threshold)
                     })
-                    .map(|a| (a, remaining_progress * a.xp_per_hr / rem_xp))
+                    .filter_map(|a| {
+                        let hours = match finite_consumables::hours_for_xp(a, rem_xp) {
+                            finite_consumables::Query::Unreachable => return None,
+                            finite_consumables::Query::Value(h) => h,
+                            finite_consumables::Query::NoProjection => rem_xp / a.xp_per_hr,
+                        };
+                        (hours > 1e-12 && hours.is_finite())
+                            .then_some((a, remaining_progress / hours))
+                    })
                     .collect();
                 if let Some((best, prog_per_hr)) = pick_fastest(scored) {
-                    let detail = format!("{} ({:.0} XP/hr)", best.display_name, best.xp_per_hr);
+                    let eff_xp_hr = if remaining_progress > 0.0 {
+                        rem_xp * prog_per_hr / remaining_progress
+                    } else {
+                        best.xp_per_hr
+                    };
+                    let detail = format!("{} ({:.0} XP/hr)", best.display_name, eff_xp_hr);
                     return (
                         prog_per_hr,
                         Some(best),
@@ -4810,7 +4935,23 @@ fn match_task_to_best_activity<'a>(
                         .filter(|a| {
                             a.target_id == cid && a.actions_per_hr > 1e-6 && a.is_safe_combat
                         })
-                        .map(|a| (a, a.actions_per_hr))
+                        .filter_map(|a| {
+                            let laps_hr = match finite_consumables::hours_for_actions(
+                                a,
+                                remaining_progress,
+                            ) {
+                                finite_consumables::Query::Unreachable => return None,
+                                finite_consumables::Query::Value(h) => {
+                                    if h > 1e-12 && h.is_finite() {
+                                        remaining_progress / h
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                finite_consumables::Query::NoProjection => a.actions_per_hr,
+                            };
+                            Some((a, laps_hr))
+                        })
                         .collect();
                     if let Some((best, laps_hr)) = pick_fastest(scored) {
                         let detail = format!("{} ({:.1} laps/hr)", best.display_name, laps_hr);
@@ -4867,11 +5008,29 @@ fn match_task_to_best_activity<'a>(
                     let scored: Vec<(&ActivityRate, f64)> = rates
                         .iter()
                         .filter_map(|a| {
-                            a.astrology_events_per_hr
-                                .get(ev)
-                                .copied()
-                                .filter(|&r| r > 1e-6)
-                                .map(|r| (a, r))
+                            let ev_hr = match finite_consumables::hours_for_astrology_event(
+                                a,
+                                ev,
+                                remaining_progress,
+                            ) {
+                                finite_consumables::Query::Unreachable => return None,
+                                finite_consumables::Query::Value(h) => {
+                                    if h > 1e-12 && h.is_finite() {
+                                        remaining_progress / h
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                finite_consumables::Query::NoProjection => {
+                                    let base =
+                                        a.astrology_events_per_hr.get(ev).copied().unwrap_or(0.0);
+                                    if base <= 1e-6 {
+                                        return None;
+                                    }
+                                    base
+                                }
+                            };
+                            Some((a, ev_hr))
                         })
                         .collect();
                     if let Some((best, ev_hr)) = pick_fastest(scored) {
@@ -4976,6 +5135,7 @@ fn credit_incidental_task_progress(
     group_steps: Option<&[(usize, f64)]>,
     stage_rows: Option<&[MasteryRushTaskRow]>,
     record_agility_course_stat: bool,
+    prior_spent: Option<&BTreeMap<String, f64>>,
 ) -> bool {
     let mut replanned = false;
     // Update cumulative activity statistics on `working_profile` unconditionally once per active
@@ -4986,12 +5146,24 @@ fn credit_incidental_task_progress(
             ChainTarget::SkillAction(SkillActionTarget::Agility { course_id, .. })
                 if record_agility_course_stat =>
             {
+                let laps = match finite_consumables::actions_in_hours_with_spent(
+                    catalog,
+                    activity,
+                    active_hours,
+                    prior_spent,
+                ) {
+                    finite_consumables::Query::Value(n) => n,
+                    finite_consumables::Query::Unreachable => 0.0,
+                    finite_consumables::Query::NoProjection => {
+                        active_hours * activity.actions_per_hr
+                    }
+                };
                 *working_profile
                     .agility_course_statistics
                     .entry("MelvorBase:AgilityCourseCompleted".to_string())
                     .or_default()
                     .entry(course_id.clone())
-                    .or_default() += active_hours * activity.actions_per_hr;
+                    .or_default() += laps;
             }
             ChainTarget::Combat(CombatTarget::SlayerMaster(master_id)) => {
                 *working_profile
@@ -5005,14 +5177,36 @@ fn credit_incidental_task_progress(
         }
     }
     if active_hours > 0.0 {
-        for (ev, &ev_hr) in &activity.astrology_events_per_hr {
-            if ev_hr > 1e-6 {
-                *working_profile
-                    .astrology_event_statistics
-                    .entry("MelvorBase:AstrologyTimesEventObserved".to_string())
-                    .or_default()
-                    .entry(ev.clone())
-                    .or_default() += active_hours * ev_hr;
+        match finite_consumables::astrology_events_in_hours_with_spent(
+            catalog,
+            activity,
+            active_hours,
+            prior_spent,
+        ) {
+            finite_consumables::Query::Value(events) => {
+                for (ev, count) in events {
+                    if count > 0.0 {
+                        *working_profile
+                            .astrology_event_statistics
+                            .entry("MelvorBase:AstrologyTimesEventObserved".to_string())
+                            .or_default()
+                            .entry(ev)
+                            .or_default() += count;
+                    }
+                }
+            }
+            finite_consumables::Query::Unreachable => {}
+            finite_consumables::Query::NoProjection => {
+                for (ev, &ev_hr) in &activity.astrology_events_per_hr {
+                    if ev_hr > 1e-6 {
+                        *working_profile
+                            .astrology_event_statistics
+                            .entry("MelvorBase:AstrologyTimesEventObserved".to_string())
+                            .or_default()
+                            .entry(ev.clone())
+                            .or_default() += active_hours * ev_hr;
+                    }
+                }
             }
         }
     }
@@ -5032,7 +5226,16 @@ fn credit_incidental_task_progress(
         };
         let previous = *progress;
         let rate = task.goal.as_ref().or(cond).map_or(rate, |goal| {
-            overgrowth::rate(catalog, activity, goal, rate, 0., active_hours)
+            let r = overgrowth::rate(catalog, activity, goal, rate, 0., active_hours);
+            finite_consumables::rate_with_spent(
+                catalog,
+                activity,
+                goal,
+                r,
+                0.,
+                active_hours,
+                prior_spent,
+            )
         });
         let gain = match task.goal.as_ref() {
             Some(goal)
@@ -5520,6 +5723,48 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
         return Err(SimError::Cancelled);
     }
 
+    let report_key = projections::ReportKey::new(
+        req,
+        handoff_cost,
+        probes,
+        initial_ranch,
+        initial_hours,
+        quote_limit,
+        &probes.guild.excluded,
+    );
+    probes.guild.get_or_compute_report(report_key, token, || {
+        plan_mastery_with_handoff_cost_and_progress_uncached(
+            catalog,
+            req,
+            cache,
+            token,
+            handoff_cost,
+            probes,
+            initial_ranch,
+            initial_hours,
+            quote_limit,
+            on_progress,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_mastery_with_handoff_cost_and_progress_uncached(
+    catalog: &GameCatalog,
+    req: &MasteryRushRequest,
+    cache: Option<&MicroBracketCache>,
+    token: &SimJobToken,
+    handoff_cost: f64,
+    probes: &ProbeBook,
+    initial_ranch: &crate::passive::RanchContinuation,
+    initial_hours: f64,
+    quote_limit: Option<f64>,
+    on_progress: &(dyn Fn(usize, usize, &str) + Sync),
+) -> Result<MasteryRushReport, SimError> {
+    if token.is_cancelled() {
+        return Err(SimError::Cancelled);
+    }
+
     let skill_id = req.skill_id.as_str();
     let skill_name = catalog.skills.get(skill_id).map_or_else(
         || short_id(skill_id).to_string(),
@@ -5614,32 +5859,49 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
         earned_points,
     );
     on_progress(0, tasks.len(), "Computing activity rates…");
-    let measure = |profile: &PlayerProfile| -> Result<_, SimError> {
-        let mut rates = probes.guild.rates(
-            catalog,
-            profile,
-            skill_id,
-            min_thieving_success,
-            &probes.excluded_skills,
-            cache,
-            token,
-        )?;
+    let measure_with = |profile: &PlayerProfile,
+                        ranch: &crate::passive::RanchContinuation|
+     -> Result<_, SimError> {
+        let mut rates = if skill_id == "MelvorBase:Ranching" && !ranch.is_empty() {
+            std::sync::Arc::new(precompute_skill_activity_rates(
+                catalog,
+                profile,
+                skill_id,
+                min_thieving_success,
+                &probes.excluded_skills,
+                cache,
+                Some(ranch),
+                token,
+            )?)
+        } else {
+            probes.guild.rates(
+                catalog,
+                profile,
+                skill_id,
+                min_thieving_success,
+                &probes.excluded_skills,
+                cache,
+                token,
+            )?
+        };
         if !probes.excluded_skills.is_empty() {
             std::sync::Arc::make_mut(&mut rates)
                 .retain(|r| projections::permitted(catalog, profile, &probes.excluded_skills, r));
         }
         Ok(rates)
     };
-    let measure_stage = |profile: &PlayerProfile| -> Result<_, SimError> {
-        let rates = measure(profile)?;
+    let measure_stage = |profile: &PlayerProfile,
+                         ranch: &crate::passive::RanchContinuation|
+     -> Result<_, SimError> {
+        let rates = measure_with(profile, ranch)?;
         let brews = if skill_id == "MelvorBase:Herblore" && !rates.is_empty() {
-            training::brews::Stage::new(catalog, profile, measure)?
+            training::brews::Stage::new(catalog, profile, |p| measure_with(p, ranch))?
         } else {
             Default::default()
         };
         Ok((rates, brews))
     };
-    let (rates, mut brews) = measure_stage(&working_profile)?;
+    let (rates, mut brews) = measure_stage(&working_profile, &ranching)?;
 
     // Helper: resolve root task ID of any `LinkedTask` chain (with cycle guard)
     let resolve_chain_root = |start_id: &str| -> String {
@@ -5930,9 +6192,23 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
                         .goal
                         .as_ref()
                         .and_then(|goal| hunts.measure(catalog, act, goal, remaining, token));
-                    let mut quote = match &batch {
-                        Some(b) => prices.quote(&b.inputs, b.hours),
-                        None => prices.quote(&act.inputs, active_hours),
+                    let (blended, unsafe_finite) = if batch.is_none() {
+                        match finite_consumables::blended(act, active_hours) {
+                            finite_consumables::Query::Value(bl) => (Some(bl), false),
+                            finite_consumables::Query::Unreachable => (None, true),
+                            finite_consumables::Query::NoProjection => (None, false),
+                        }
+                    } else {
+                        (None, false)
+                    };
+                    let mut quote = if unsafe_finite {
+                        None
+                    } else {
+                        match (&batch, &blended) {
+                            (Some(b), _) => prices.quote(&b.inputs, b.hours),
+                            (None, Some(bl)) => prices.quote(&bl.inputs, active_hours),
+                            (None, None) => prices.quote(&act.inputs, active_hours),
+                        }
                     };
                     if quote.is_none()
                         && batch.is_some()
@@ -5959,11 +6235,19 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
                             act.display_name,
                             remaining / b.hours.max(1e-9)
                         );
+                    } else if let Some(bl) = &blended {
+                        xp_rate = bl.xp_per_hr;
                     }
                     if let Some(mut bill) = quote {
                         let journal = batch
                             .as_ref()
-                            .map_or(act.journal_xp_per_hr * active_hours, |b| b.journal);
+                            .map(|b| b.journal)
+                            .or_else(|| {
+                                blended
+                                    .as_ref()
+                                    .map(|bl| bl.journal_xp_per_hr * active_hours)
+                            })
+                            .unwrap_or(act.journal_xp_per_hr * active_hours);
                         if journal > 0. {
                             bill.journal = Some((act.target_id.clone(), journal));
                         }
@@ -6394,7 +6678,7 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
                 );
             }
             if refresh_rates {
-                (working_rates, brews) = measure_stage(&working_profile)?;
+                (working_rates, brews) = measure_stage(&working_profile, &ranching)?;
                 refresh_rates = false;
             }
             // A preceding solution is a search hint only. If the new state
@@ -6514,7 +6798,7 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
                         remaining_group_hours,
                         handoff_cost,
                         |recipes, future, progress, completed, need, hours, budget| {
-                            let (rates, stage_brews) = measure_stage(future)?;
+                            let (rates, stage_brews) = measure_stage(future, &ranching)?;
                             if !bridge::can_try(catalog, future, recipes, &rates) {
                                 return Ok(None);
                             }
@@ -6665,6 +6949,7 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
                         } else if !work.legs.is_empty() {
                             // Preserve incidental task progress for multi-leg `training::quote`
                             // tasks (Astrology node-unlock, Agility technique, Hunting discovery).
+                            let mut leg_spent: BTreeMap<String, f64> = BTreeMap::new();
                             for leg in &work.legs {
                                 if leg.hours <= 0.0 {
                                     continue;
@@ -6682,6 +6967,15 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
                                         activity,
                                         leg.hours,
                                     );
+                                    let spent_before_leg = leg_spent.clone();
+                                    refresh_rates |= finite_consumables::advance_with_spent(
+                                        catalog,
+                                        &mut working_profile,
+                                        skill_id,
+                                        activity,
+                                        leg.hours,
+                                        &mut leg_spent,
+                                    );
                                     let changed = credit_incidental_task_progress(
                                         catalog,
                                         &tasks,
@@ -6694,6 +6988,7 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
                                         Some(&group_steps),
                                         Some(stage_rows),
                                         false,
+                                        Some(&spent_before_leg),
                                     );
                                     replanned |= changed;
                                 }
@@ -6721,6 +7016,7 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
                             Some(&group_steps),
                             Some(stage_rows),
                             true,
+                            None,
                         );
                         replanned |= changed;
                         refresh_rates |=
@@ -6736,6 +7032,12 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
                             activity,
                             active_inc,
                             incremental_bill.actions,
+                        );
+                        refresh_rates |= finite_consumables::advance(
+                            &mut working_profile,
+                            skill_id,
+                            activity,
+                            active_inc,
                         );
                     }
 
@@ -6907,6 +7209,12 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
                                 supply_bill.active_hours,
                                 supply_bill.actions,
                             );
+                            finite_consumables::advance(
+                                &mut working_profile,
+                                skill_id,
+                                xp_act,
+                                supply_bill.active_hours,
+                            );
                             credit_incidental_task_progress(
                                 catalog,
                                 &tasks,
@@ -6919,6 +7227,7 @@ pub(crate) fn plan_mastery_with_handoff_cost_and_progress(
                                 None,
                                 None,
                                 true,
+                                None,
                             );
                         }
                         let mut detail =

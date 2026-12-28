@@ -672,6 +672,8 @@ pub struct RanchingLandSnapshot {
     pub maintenance: f64,
     /// Engine ticks until the next one-minute animal update.
     pub custom_ticks: Option<u32>,
+    /// Engine ticks until the next hourly `BreedTimer` check.
+    pub breed_ticks: Option<u32>,
     pub animals: Vec<RanchingAnimalSnapshot>,
 }
 
@@ -1288,14 +1290,21 @@ impl PlayerProfile {
     /// potion / `extra_consumables` slots honor `quantity_override` explicitly (with saturating
     /// `u64 -> u32` conversion). Falls back to `equipped_toolbelt_items` only when no per-skill
     /// toolbelt loadouts exist.
-    pub fn toolbelt_equipped_quantity(&self, skill_id: &str, item_id: &str) -> u32 {
-        let has_skill_toolbelts = self.skill_loadouts.values().any(|l| {
+    /// Returns whether any per-skill loadout configures a toolbelt item, potion, or
+    /// toolbelt-classified extra consumable (which disables flat `equipped_toolbelt_items`
+    /// fallback in [`Self::toolbelt_equipped_quantity`]).
+    pub fn has_any_skill_toolbelts(&self) -> bool {
+        self.skill_loadouts.values().any(|l| {
             !l.toolbelt.is_empty()
                 || l.potion.is_some()
                 || l.extra_consumables
                     .keys()
                     .any(|slot_id| is_toolbelt_extra_consumable_slot(l, slot_id))
-        });
+        })
+    }
+
+    pub fn toolbelt_equipped_quantity(&self, skill_id: &str, item_id: &str) -> u32 {
+        let has_skill_toolbelts = self.has_any_skill_toolbelts();
 
         if !has_skill_toolbelts && !self.skill_loadouts.contains_key(skill_id) {
             return self

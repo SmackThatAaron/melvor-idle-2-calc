@@ -721,13 +721,15 @@ fn last_payment_on_terminal_kill_does_not_add_extra_unit() {
     assert_eq!(cal.ammo_consumed, 1);
     assert_eq!(cal.consumables_consumed["test:AttackPotion"], 1);
     assert_eq!(cal.prayer_points_consumed, 6);
-    // Exact terminal-payment peaks: NO spurious +1/+cost after the final kill.
+    // Exact terminal-payment peaks: per DLL `ActivePrayerSlot.ActivatedConsumesOnBufferStartedHandler`,
+    // `Wallet.RemoveQuantity(6)` checks `remaining >= 6` synchronously BEFORE `buffered = true`,
+    // so keeping the 6-point prayer active during its terminal hit requires 6 + 6 = 12 points.
     assert_eq!(cal.required_items["test:Arrow"], 1);
     assert_eq!(cal.required_items["test:AttackPotion"], 1);
-    assert_eq!(cal.required_prayer_points, 6);
+    assert_eq!(cal.required_prayer_points, 12);
 
     // Replaying with the exact required stock completes identically with no shortfall.
-    let exact = base_profile(6, &[("test:Arrow", 1), ("test:AttackPotion", 1)]);
+    let exact = base_profile(12, &[("test:Arrow", 1), ("test:AttackPotion", 1)]);
     let replay = simulate_combat_trial(
         &catalog,
         &exact,
@@ -926,8 +928,9 @@ fn subsequent_event_retention_and_missing_slots_cannot_silently_get_cheaper() {
     }
 
     // 2. Offensive (9 - 3 = 6) + Defensive (8 - 3 = 5 while OffPrayer active):
-    //    PointsChangedHandler needs 6 + 5 = 11 so defensive prayer stays active during attack 1.
-    //    Missing/short stocks (0, 5, 6, 10) all report required > stock, and exact 11 replays cleanly.
+    //    Per DLL `ActivePrayerSlot.ActivatedConsumesOnBufferStartedHandler`, keeping OffPrayer
+    //    active through attack 1 requires `remaining >= 6` after paying 6 (6 + 6 = 12).
+    //    Missing/short stocks (0, 5, 6, 10, 11) all report required > stock, and exact 12 replays cleanly.
     let mut dual_prayer = SkillLoadout {
         attack_stance: Some("MelvorBase:Stab".into()),
         prayer_depletion_mode: DepletionMode::Deplete,
@@ -942,7 +945,15 @@ fn subsequent_event_retention_and_missing_slots_cannot_silently_get_cheaper() {
     dual_prayer
         .prayers
         .insert(SLOT_2.into(), "test:DefPrayer".into());
-    for (pts, expected_req) in [(100, 11), (11, 11), (10, 11), (6, 11), (5, 8), (0, 6)] {
+    for (pts, expected_req) in [
+        (100, 12),
+        (12, 12),
+        (11, 12),
+        (10, 12),
+        (6, 12),
+        (5, 8),
+        (0, 6),
+    ] {
         let prof = base_profile(pts, &[]);
         let r = simulate_combat_trial(
             &catalog,
@@ -957,7 +968,7 @@ fn subsequent_event_retention_and_missing_slots_cannot_silently_get_cheaper() {
             r.required_prayer_points, expected_req,
             "starting prayer points = {pts}"
         );
-        if pts < 11 {
+        if pts < 12 {
             assert!(r.required_prayer_points > pts as u64);
         }
     }
@@ -1451,7 +1462,9 @@ fn multicombat_dungeon_cache_and_slayer_shared_budget_peaks() {
     assert_eq!(dung_direct.prayer_points_consumed, 36);
     assert_eq!(dung_direct.required_items["test:Arrow"], 6);
     assert_eq!(dung_direct.required_items["test:KillPotion"], 4);
-    assert_eq!(dung_direct.required_prayer_points, 36);
+    // Per DLL `ActivePrayerSlot.ActivatedConsumesOnBufferStartedHandler`, retaining the 6-point
+    // offensive prayer on the final attack requires `consumed + 6 = 42` prayer points.
+    assert_eq!(dung_direct.required_prayer_points, 42);
 
     // Cached Dungeon clears must preserve identical required peaks.
     let cache = MicroBracketCache::with_sample_count(8);
@@ -1590,7 +1603,9 @@ fn multicombat_dungeon_cache_and_slayer_shared_budget_peaks() {
     assert_eq!(sl.stop_reason, CombatStopReason::TasksReached);
     assert!(sl.per_enemy.contains_key("test:OneHit") && sl.per_enemy.contains_key("test:TwoHit"));
     assert!(sl.required_items["test:FireRune"] >= sl.runes_consumed["test:FireRune"]);
-    assert_eq!(sl.required_prayer_points, sl.prayer_points_consumed);
+    // Per DLL `ActivePrayerSlot.ActivatedConsumesOnBufferStartedHandler`, retaining the 6-point
+    // offensive prayer during its final attack requires `consumed + 6` points.
+    assert_eq!(sl.required_prayer_points, sl.prayer_points_consumed + 6);
     // SlayerKillPotion boosts Slayer XP evaluated after EnemyKilled, so it needs consumed + 1
     assert_eq!(
         sl.required_items["test:SlayerKillPotion"],

@@ -749,121 +749,219 @@ pub(super) fn choose(
         return Ok(None);
     }
 
-    let mut best: Option<(Path, f64)> = None;
-    let eval_trial = |pilot: &Path, best: &Option<(Path, f64)>| -> Result<Option<(f64, f64)>> {
-        let cost = pilot.current_setup_hours() - path.current_setup_hours();
-        // A candidate must beat the best net saving already seen.
-        // Give the staged solver that full remaining time, including
-        // any paid producer training, and stop when it cannot win.
-        let limit = r.total_rush_hours - cost - best.as_ref().map_or(0.05, |(_, net)| *net);
-        if limit <= 0. {
-            return Ok(None);
+    let canon_bits = |v: f64| {
+        if v == 0.0 {
+            0.0f64.to_bits()
+        } else {
+            v.to_bits()
         }
-        let next = crate::mastery::plan_mastery_with_handoff_cost_and_progress(
-            ctx.catalog(),
-            &MasteryRushRequest {
-                profile: pilot.ledger.profile.clone(),
-                skill_id: r.skill_id.clone(),
-                target_rank_id: r.target_rank.as_ref().map(|v| v.id.clone()),
-                use_bank_stock: true,
-                include_locked: true,
-                min_thieving_success_chance: None,
-            },
-            Some(ctx.runner.cache()),
-            ctx.token,
-            0.,
-            &ctx.plans.probes,
-            &pilot.ledger.ranching,
-            pilot.ready(),
-            Some(limit),
-            &|_, _, _| {},
-        )?;
-        if !next.can_reach_target
-            || next.target_rank.as_ref().map(|x| &x.id) != r.target_rank.as_ref().map(|x| &x.id)
-        {
-            return Ok(None);
-        }
-        let saved = r.total_rush_hours - next.total_rush_hours;
-        let net = saved - cost;
-        if net <= 0.05
-            || !net.is_finite()
-            || best.as_ref().is_some_and(|(_, n)| net <= *n)
-            || !guide::access::budget_screen(ctx, path, pilot, path.rank_budget.hours)?
-        {
-            return Ok(None);
-        }
-        Ok(Some((saved, net)))
+    };
+    let cache_key = if path.bulk_prep.is_none()
+        && path.buffers.is_empty()
+        && let Some(ledger_state) = path.ledger.support_cache_state()
+    {
+        let ranching_animals = if r.skill_id == "MelvorBase:Ranching" {
+            r.recommended_steps
+                .iter()
+                .filter_map(|row| match &row.best_activity_target {
+                    Some(ChainTarget::Passive(crate::passive::PassiveTarget::Ranching {
+                        animal_id,
+                        ..
+                    })) => Some(animal_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        Some(ledger::SupportChoiceKey {
+            ledger: ledger_state,
+            ready_bits: canon_bits(path.ready()),
+            rank_budget_count: path.rank_budget.count,
+            rank_budget_hours_bits: canon_bits(path.rank_budget.hours),
+            upgrade_count: path.upgrade_count(),
+            current_setup_hours_bits: canon_bits(path.current_setup_hours()),
+            upgrades: path.upgrades.clone(),
+            reserved_upgrades: path.reserved_upgrades.clone(),
+            acquiring: path.acquiring.clone(),
+            optional_depth: path.optional_depth,
+            optional_start_bits: path.optional_start.map(canon_bits),
+            rank_setup_window: path.rank_setup_window.map(|(n, h)| (n, canon_bits(h))),
+            plot_ids: plot_ids.clone(),
+            skill_id: r.skill_id.clone(),
+            target_rank_id: r.target_rank.as_ref().map(|x| x.id.clone()),
+            total_rush_hours_bits: canon_bits(r.total_rush_hours),
+            rush_points_gained: r.rush_points_gained,
+            blocked_inputs: r.blocked_inputs.clone(),
+            ranching_animals,
+            excluded_skills: ctx.req.excluded_skills.clone(),
+            avoided_sources: ctx.plans.probes.avoided_sources.clone(),
+            reserved_outputs: ctx.plans.probes.reserved_outputs.clone(),
+            excluded_fights: ctx.plans.probes.guild.excluded.clone(),
+            deep: ctx.req.deep,
+            next_step: ctx.plans.next_step,
+            screen_supplies: ctx.plans.screen_supplies,
+            observe_mastery: ctx.plans.observe_mastery,
+        })
+    } else {
+        None
     };
 
-    // An additional plot competes for the same budget as tools and
-    // supplier training. Evaluate it with the same real mastery replan
-    // so single-harvest crops and overlapped bundles never distort `best`.
-    for plot_id in &plot_ids {
-        ctx.check()?;
-        let op = Op::ExtraPlot {
-            id: plot_id.clone(),
-            setup_limit: path.rank_budget.hours,
-            saved_hours: 0.,
-        };
-        let mut pilot = match search::run_ops(ctx, path, &[op], SEED) {
-            Ok(trial) => trial,
-            Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-            Err(_) => continue,
-        };
-        if let Some((saved, net)) = eval_trial(&pilot, &best)? {
-            if let Some(Op::ExtraPlot { saved_hours, .. }) = pilot.ops.last_mut() {
-                *saved_hours = saved;
+    let compute_best = || -> Result<Option<(Path, Op)>> {
+        let mut best: Option<(Path, f64)> = None;
+        let eval_trial = |pilot: &Path, best: &Option<(Path, f64)>| -> Result<Option<(f64, f64)>> {
+            let cost = pilot.current_setup_hours() - path.current_setup_hours();
+            // A candidate must beat the best net saving already seen.
+            // Give the staged solver that full remaining time, including
+            // any paid producer training, and stop when it cannot win.
+            let limit = r.total_rush_hours - cost - best.as_ref().map_or(0.05, |(_, net)| *net);
+            if limit <= 0. {
+                return Ok(None);
             }
-            best = Some((pilot, net));
-        }
-    }
+            let next = crate::mastery::plan_mastery_with_handoff_cost_and_progress(
+                ctx.catalog(),
+                &MasteryRushRequest {
+                    profile: pilot.ledger.profile.clone(),
+                    skill_id: r.skill_id.clone(),
+                    target_rank_id: r.target_rank.as_ref().map(|v| v.id.clone()),
+                    use_bank_stock: true,
+                    include_locked: true,
+                    min_thieving_success_chance: None,
+                },
+                Some(ctx.runner.cache()),
+                ctx.token,
+                0.,
+                &ctx.plans.probes,
+                &pilot.ledger.ranching,
+                pilot.ready(),
+                Some(limit),
+                &|_, _, _| {},
+            )?;
+            if !next.can_reach_target
+                || next.target_rank.as_ref().map(|x| &x.id) != r.target_rank.as_ref().map(|x| &x.id)
+            {
+                return Ok(None);
+            }
+            let saved = r.total_rush_hours - next.total_rush_hours;
+            let net = saved - cost;
+            if net <= 0.05
+                || !net.is_finite()
+                || best.as_ref().is_some_and(|(_, n)| net <= *n)
+                || !guide::access::budget_screen(ctx, path, pilot, path.rank_budget.hours)?
+            {
+                return Ok(None);
+            }
+            Ok(Some((saved, net)))
+        };
 
-    for candidate in candidates(ctx, path, r)? {
-        ctx.check()?;
-        if path.upgrades.contains(&candidate.id) {
-            continue;
-        }
-        let check_items = candidate
-            .id
-            .strip_prefix("weapon:")
-            .map(str::to_owned)
-            .into_iter()
-            .collect();
-        let mut prep = Detour {
-            summary: guide::UnlockMilestone {
-                id: candidate.id,
-                kind: candidate.kind.into(),
-                label: candidate.label,
-                affected_skills: vec![r.skill_id.clone()],
-                budget_exempt: false,
-                setup_hours: 0.,
+        // An additional plot competes for the same budget as tools and
+        // supplier training. Evaluate it with the same real mastery replan
+        // so single-harvest crops and overlapped bundles never distort `best`.
+        for plot_id in &plot_ids {
+            ctx.check()?;
+            let op = Op::ExtraPlot {
+                id: plot_id.clone(),
+                setup_limit: path.rank_budget.hours,
                 saved_hours: 0.,
-                net_hours: 0.,
-                prereq_levels: BTreeMap::new(),
-                check_items,
-            },
-            actions: candidate.actions,
-        };
-        let op = Op::RankSetup(Box::new(prep.clone()));
-        let mut pilot = match search::run_ops(ctx, path, &[op], SEED) {
-            Ok(trial) => trial,
-            Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-            Err(_) => continue,
-        };
-        if let Some((saved, net)) = eval_trial(&pilot, &best)? {
-            prep.summary.saved_hours = saved;
-            if let Some(last) = pilot.ops.last_mut() {
-                *last = Op::RankSetup(Box::new(prep));
+            };
+            let mut pilot = match search::run_ops(ctx, path, &[op], SEED) {
+                Ok(trial) => trial,
+                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                Err(_) => continue,
+            };
+            if let Some((saved, net)) = eval_trial(&pilot, &best)? {
+                if let Some(Op::ExtraPlot { saved_hours, .. }) = pilot.ops.last_mut() {
+                    *saved_hours = saved;
+                }
+                best = Some((pilot, net));
             }
-            best = Some((pilot, net));
         }
-    }
-    if best.is_none() {
+
+        for candidate in candidates(ctx, path, r)? {
+            ctx.check()?;
+            if path.upgrades.contains(&candidate.id) {
+                continue;
+            }
+            let check_items = candidate
+                .id
+                .strip_prefix("weapon:")
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
+            let mut prep = Detour {
+                summary: guide::UnlockMilestone {
+                    id: candidate.id,
+                    kind: candidate.kind.into(),
+                    label: candidate.label,
+                    affected_skills: vec![r.skill_id.clone()],
+                    budget_exempt: false,
+                    setup_hours: 0.,
+                    saved_hours: 0.,
+                    net_hours: 0.,
+                    prereq_levels: BTreeMap::new(),
+                    check_items,
+                },
+                actions: candidate.actions,
+            };
+            let op = Op::RankSetup(Box::new(prep.clone()));
+            let mut pilot = match search::run_ops(ctx, path, &[op], SEED) {
+                Ok(trial) => trial,
+                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                Err(_) => continue,
+            };
+            if let Some((saved, net)) = eval_trial(&pilot, &best)? {
+                prep.summary.saved_hours = saved;
+                if let Some(last) = pilot.ops.last_mut() {
+                    *last = Op::RankSetup(Box::new(prep));
+                }
+                best = Some((pilot, net));
+            }
+        }
+        Ok(best.and_then(|(pilot, _)| {
+            let winning_op = pilot.ops.last()?.clone();
+            Some((pilot, winning_op))
+        }))
+    };
+
+    let chosen = if let Some(ck) = cache_key {
+        let mut computed_pilot: Option<Path> = None;
+        let winning_op = ctx
+            .plans
+            .probes
+            .guild
+            .planner_cache
+            .get_or_compute_support_choice(ck, ctx.token, || {
+                let res = compute_best()?;
+                match res {
+                    Some((pilot, op)) => {
+                        computed_pilot = Some(pilot);
+                        Ok(Some(op))
+                    }
+                    None => Ok(None),
+                }
+            })?;
+        match (computed_pilot, winning_op) {
+            (Some(pilot), Some(_)) => Some(pilot),
+            (None, Some(op)) => {
+                // Cache hit: replay only the single winning op on the caller's path so
+                // prior `ops` and `ledger.steps` stay exact without re-evaluating candidates.
+                match search::run_ops(ctx, path, &[op], SEED) {
+                    Ok(pilot) => Some(pilot),
+                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        }
+    } else {
+        compute_best()?.map(|(pilot, _)| pilot)
+    };
+    if chosen.is_none() {
         let band = checked.bands.entry(key).or_default();
         band.blocked_inputs.extend(r.blocked_inputs.iter().cloned());
         band.plots.extend(plot_keys);
     }
-    Ok(best.map(|(path, _)| path))
+    Ok(chosen)
 }
 
 #[cfg(test)]

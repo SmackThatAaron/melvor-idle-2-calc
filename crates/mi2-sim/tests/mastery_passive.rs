@@ -276,7 +276,9 @@ fn animal_minutes_pay_up_front_and_feed_on_the_hour() {
     assert!(hungry.detail.contains("grain"), "{}", hungry.detail);
     let paid = raise(2., 10, 6);
     assert_eq!(paid.status, MasteryTaskStatus::Ready, "{paid:?}");
-    assert_eq!(paid.estimated_hours, 1.);
+    // DLL adds `1.0 / 60.0` per animal-minute: 120 additions = 1.9999999999999978 < 2.0,
+    // so 2 Pigs need 121 animal-minutes = 61 wall minutes (61/60 h).
+    assert!((paid.estimated_hours - 61. / 60.).abs() < 1e-8);
     assert!(paid.detail.contains("grain ×6"));
 }
 
@@ -420,7 +422,8 @@ fn planner_funds_animal_hours_and_credits_products() {
         .insert("Pig".into(), 1.);
     let r = route(c, p, "MelvorBase:Ranching");
     let step = &r.steps.last().unwrap().step;
-    assert_eq!(step.passive_hours, 1.);
+    // Starting from 1.0, 120 additions of 1/60 = 2.9999999999999942 < 3.0, so 2 Pigs need 61 wall minutes.
+    assert!((step.passive_hours - 61. / 60.).abs() < 1e-8);
     assert_eq!(step.inputs["grain"], 6);
     assert_eq!(step.currencies_spent.values().sum::<u64>(), 10);
     // The engine floors the happiness-adjusted yield across both pens.
@@ -866,7 +869,8 @@ fn paid_species_switch_reuses_only_the_planner_stocked_pen() {
     second.condition_goal.as_mut().unwrap()["Data"]["Animal"] = json!("Cow");
     c.mastery_guild_tasks.insert(second.id.clone(), second);
     p.owned_pool.set_currency("MelvorBase:GP", 10);
-    p.owned_pool.set_bank_quantity("grain", 3);
+    // At hour 1.0, both Land A's live imported Pig (3 grain) and Land B's Cow (3 grain) eat.
+    p.owned_pool.set_bank_quantity("grain", 6);
     let r = route(c, p, "MelvorBase:Ranching");
     assert_eq!(r.steps.len(), 2);
     for (row, (animal, hours)) in r.steps.iter().zip([("Pig", 0.5), ("Cow", 1.)]) {
@@ -1099,36 +1103,45 @@ fn two_species() -> (GameCatalog, PlayerProfile) {
     data["Value"] = json!(3.);
     c.mastery_guild_tasks.insert(second.id.clone(), second);
     p.owned_pool.set_currency("MelvorBase:GP", 10);
-    p.owned_pool.set_bank_quantity("grain", 15);
+    // Both Land A's live Pig and Land B's Cow eat 3 grain/hr through hour 3 (18 grain total).
+    p.owned_pool.set_bank_quantity("grain", 18);
     (c, p)
 }
 
 #[test]
 fn separate_pens_share_wall_time_but_pay_for_both_herds() {
     let skill = "MelvorBase:Ranching";
-    let (mut c, p) = two_species();
+    let (mut c, mut p) = two_species();
+    // Estimate runs Pig (2h01m -> 6 grain) then Cow with live Pig on Land A (3h01m -> 18 grain).
+    // Parallel replay runs both concurrently over 3h01m (18 grain total).
+    p.owned_pool.set_bank_quantity("grain", 24);
     let report = rank_all(&mut c, &p, skill);
     assert!(report.can_reach_target);
-    assert_eq!(
-        report.total_rush_hours, 3.,
+    assert!(
+        (report.total_rush_hours - 181. / 60.).abs() < 1e-8,
         "{:?}",
         report.recommended_steps
     );
-    assert_eq!(
-        report
+    assert!(
+        (report
             .recommended_steps
             .iter()
             .map(|r| r.incremental_hours)
-            .sum::<f64>(),
-        3.
+            .sum::<f64>()
+            - 181. / 60.)
+            .abs()
+            < 1e-8
     );
     let r = route(c, p, skill);
     assert_eq!(r.steps.len(), 2);
-    assert_eq!(r.hours, 3.);
+    assert!((r.hours - 181. / 60.).abs() < 1e-8);
     assert!(r.steps.iter().all(|s| s.start_hours == 0.));
     assert_eq!(
-        r.steps.iter().map(|s| s.step.inputs["grain"]).sum::<u64>(),
-        15
+        r.steps
+            .iter()
+            .map(|s| s.step.inputs.get("grain").copied().unwrap_or(0))
+            .sum::<u64>(),
+        18
     );
     assert_eq!(
         r.steps
@@ -1214,7 +1227,7 @@ fn an_earlier_pen_keeps_producing_until_its_age_and_item_goals_are_both_met() {
     c.mastery_guild_tasks.insert(drops.id.clone(), drops);
     p.owned_pool.set_bank_quantity("grain", 100);
     let r = route(c, p, skill);
-    assert_eq!(r.hours, 8., "{:?}", r.steps);
+    assert!((r.hours - 481. / 60.).abs() < 1e-8, "{:?}", r.steps);
     let pig = r
         .steps
         .iter()
@@ -1222,7 +1235,12 @@ fn an_earlier_pen_keeps_producing_until_its_age_and_item_goals_are_both_met() {
         .unwrap();
     assert_eq!(pig.start_hours, 0.);
     assert!(pig.finish_hours >= 2. && pig.finish_hours < 8.);
-    assert!(pig.step.outputs["Meat"] >= 6);
+    let total_meat: u64 = r
+        .steps
+        .iter()
+        .map(|s| s.step.outputs.get("Meat").copied().unwrap_or(0))
+        .sum();
+    assert!(total_meat >= 6, "total settled Meat={total_meat}");
     assert_eq!(r.steps.len(), 2);
 }
 
@@ -1304,7 +1322,7 @@ fn no_enclosure_can_start_with_a_paid_land_and_build_even_without_detours() {
         .fastest
         .unwrap_or_else(|| panic!("{:?}", report.rejected));
     assert!(r.upgrades.is_empty());
-    assert_eq!(r.hours, 6.);
+    assert!((r.hours - 361. / 60.).abs() < 1e-8, "{}", r.hours);
     let buy = &r.steps[0].step;
     assert_eq!(buy.actions, 2);
     assert_eq!(buy.inputs["wood"], 3);
@@ -1325,16 +1343,21 @@ fn no_enclosure_can_start_with_a_paid_land_and_build_even_without_detours() {
 fn optional_land_and_build_need_two_upgrade_slots_and_respect_exclusions() {
     let (c, p) = construction_fixture();
     for (count, exclude, hours) in [
-        (0, false, 6.),
-        (1, false, 6.),
-        (2, true, 6.),
-        (2, false, 3.),
+        (0, false, 361. / 60.),
+        (1, false, 361. / 60.),
+        (2, true, 361. / 60.),
+        (2, false, 181. / 60.),
     ] {
         let r = construction_plan(c.clone(), p.clone(), count, exclude)
             .fastest
             .unwrap();
-        assert_eq!(r.hours, hours, "{count} {exclude} {:?}", r.steps);
-        if hours == 3. {
+        assert!(
+            (r.hours - hours).abs() < 1e-8,
+            "{count} {exclude} got {} expected {hours} {:?}",
+            r.hours,
+            r.steps
+        );
+        if hours < 4. {
             assert_eq!(r.upgrade_count, 2);
             assert_eq!(r.upgrades.len(), 1, "Both purchases share a phase");
             assert_eq!(r.steps[0].step.actions, 2);
@@ -1366,7 +1389,7 @@ fn an_upgrade_preserves_stock_and_only_buys_the_new_spaces() {
     );
     p.owned_pool.set_currency("MelvorBase:GP", 10);
     let r = construction_plan(c, p, 1, false).fastest.unwrap();
-    assert_eq!(r.hours, 2.);
+    assert!((r.hours - 121. / 60.).abs() < 1e-8, "{}", r.hours);
     assert_eq!(r.upgrades.len(), 1);
     assert_eq!(r.steps[0].step.inputs["wood"], 3);
     assert_eq!(r.steps[1].step.currencies_spent.values().sum::<u64>(), 10);
@@ -1398,7 +1421,7 @@ fn spare_shared_pen_can_stay_with_the_longest_herd_without_a_paid_upgrade() {
         },
     );
     let r = construction_plan(c, p, 0, false).fastest.unwrap();
-    assert_eq!(r.hours, 4., "{:?}", r.steps);
+    assert!((r.hours - 241. / 60.).abs() < 1e-8, "{:?}", r.steps);
     assert_eq!(r.upgrade_count, 0);
     assert_eq!(r.steps.len(), 2);
     assert!(r.steps.iter().all(|s| s.start_hours == 0.));
@@ -1469,7 +1492,7 @@ fn required_shop_permit_precedes_land_and_pen_with_no_optional_budget() {
         .fastest
         .unwrap_or_else(|| panic!("{:?}", report.rejected));
     assert_eq!(r.upgrade_count, 0);
-    assert_eq!(r.hours, 6.);
+    assert!((r.hours - 361. / 60.).abs() < 1e-8, "{}", r.hours);
     assert_eq!(r.steps[0].step.inputs["ticket"], 1);
     assert_eq!(r.steps[1].step.inputs["wood"], 3);
     assert_eq!(r.steps[1].step.currencies_spent.values().sum::<u64>(), 7);

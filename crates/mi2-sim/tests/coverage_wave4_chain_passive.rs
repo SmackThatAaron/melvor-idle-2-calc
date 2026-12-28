@@ -358,6 +358,7 @@ fn ranching_snapshot_enclosure_mismatch_falls_back_to_fresh_spawn() {
                 enclosure_id: "pen_other".into(),
                 maintenance: 0.1,
                 custom_ticks: None,
+                breed_ticks: None,
                 animals: vec![RanchingAnimalSnapshot {
                     animal_id: "sheep".into(),
                     variant_id: None,
@@ -1061,6 +1062,7 @@ fn passive_ranching_food_preservation_and_consumable_depletion_rebuilds() {
                 enclosure_id: "pen_pet".into(),
                 maintenance: 1.0,
                 custom_ticks: None,
+                breed_ticks: None,
                 animals: vec![RanchingAnimalSnapshot {
                     animal_id: "pet_sheep".into(),
                     variant_id: None,

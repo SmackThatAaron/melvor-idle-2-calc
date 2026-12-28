@@ -41,6 +41,33 @@ fn event_base_chance(catalog: &GameCatalog, event_id: &str) -> Option<f64> {
     }
 }
 
+/// Returns the exact integer tick interval for studying `constellation_id` under `(profile, loadout)`.
+pub(crate) fn study_interval_ticks(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    constellation_id: &str,
+) -> Option<u64> {
+    let constellation = catalog.astrology_constellations.get(constellation_id)?;
+    let target = SkillActionTarget::Astrology {
+        constellation_id: constellation.id.clone(),
+    };
+    let cfg = SkillSimConfig {
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        ..Default::default()
+    };
+    let rt = SimRuntime::new(catalog, profile, loadout, &target, &cfg);
+    let mut ctx = rt.base_modifier_context().with_recipe(&constellation.id);
+    ctx.astrology_constellation_id = Some(constellation.id.clone());
+    let stats = rt.aggregate(&ctx);
+    let flat_int = stats.component_value("MelvorBase:AstrologyAction", "FlatInterval");
+    let pct_int = stats.component_value("MelvorBase:AstrologyAction", "PercentInterval");
+    let interval_ms = combine_group_a(constellation.base_interval, flat_int, pct_int)
+        .floor()
+        .max(TICK_INTERVAL_MS);
+    Some(ms_to_ticks(interval_ms))
+}
+
 fn build_astrology_cache(
     rt: &SimRuntime<'_>,
     constellation: &mi2_data::AstrologyConstellation,
@@ -311,6 +338,15 @@ pub(crate) fn simulate_astrology(
         return rt.finish(final_stats);
     }
 
+    // Per DLL `TickTimer.Tick()` + `AstrologyActionComponent`:
+    // `ActionTimer` has `AutoRestart = true` and only updates `WaitTime` in `StartStudying`
+    // and at the end of `ActionTimerFiredHandler` (AFTER `TickTimer.Start()` already armed the
+    // next countdown from the previous `WaitTime`), while `RareEvents.Tick()` runs AFTER
+    // `Action.Tick()`. Separate `timer_wait_ticks` (`_waitTicks`) from
+    // `scheduled_interval_ticks` (`_ticksLeft`) to match every boundary to the single tick.
+    let mut timer_wait_ticks = cache.interval_ticks;
+    let mut scheduled_interval_ticks = timer_wait_ticks;
+
     loop {
         if knowledge_target.is_some_and(|target| current_knowledge >= target) {
             rt.stop_reason = Some(StopReason::ActionsReached);
@@ -332,8 +368,17 @@ pub(crate) fn simulate_astrology(
             rt.clear_stats_dirty();
         }
 
-        if !rt.advance_ticks(cache.interval_ticks) {
+        if !rt.advance_ticks_for_action(scheduled_interval_ticks) {
             break;
+        }
+        // `TickTimer.Tick()` auto-restarts `_ticksLeft = _waitTicks` BEFORE `Fired` runs.
+        scheduled_interval_ticks = timer_wait_ticks;
+        // If a timer-based rare bonus event expired strictly BEFORE the completion tick,
+        // its modifiers were already removed before `ActionTimerFiredHandler` reads XP/knowledge/
+        // events/interval (while `_waitTicks` was not yet updated until the end of the handler).
+        if rt.is_stats_dirty() {
+            cache = std::sync::Arc::new(build_astrology_cache(&rt, constellation, &all_event_ids));
+            rt.clear_stats_dirty();
         }
         rt.sub_actions_performed += 1;
         rt.actions_completed += 1;
@@ -426,6 +471,24 @@ pub(crate) fn simulate_astrology(
             );
         }
         access.record_after(&mut rt);
+
+        // End of `ActionTimerFiredHandler`: update `ActionTimer.WaitTime` from current stats
+        // (after any trigger/level-up changes) BEFORE `RareEvents.Tick()` runs on this tick.
+        if rt.is_stats_dirty() {
+            if !access.is_empty()
+                && req_groups
+                    .iter()
+                    .any(|group| !rt.entry_unlocked_slice(group))
+            {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                rt.flush_deferred_rare_tick();
+                break;
+            }
+            cache = std::sync::Arc::new(build_astrology_cache(&rt, constellation, &all_event_ids));
+            rt.clear_stats_dirty();
+        }
+        timer_wait_ticks = cache.interval_ticks;
+        rt.flush_deferred_rare_tick();
     }
 
     if rt.is_stats_dirty() {

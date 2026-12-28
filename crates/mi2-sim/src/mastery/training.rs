@@ -149,6 +149,7 @@ impl Work {
 }
 
 fn finish(
+    catalog: &GameCatalog,
     legs: Vec<(Leg, &ActivityRate)>,
     prices: &mut supplies::Estimator<'_>,
 ) -> Result<Quote, String> {
@@ -158,10 +159,25 @@ fn finish(
     let mut actions = 0.;
     let mut work = Work::default();
     let mut names = Vec::new();
+    let mut spent: BTreeMap<String, f64> = BTreeMap::new();
     for (leg, a) in legs {
         names.push(leg.label.clone());
         if leg.hours > 0. {
-            for (id, rate) in &a.inputs.per_hour {
+            let (leg_inputs, leg_xp_per_hr) =
+                match finite_consumables::blended_with_spent(catalog, a, leg.hours, &mut spent) {
+                    finite_consumables::Query::Unreachable => {
+                        return Err(
+                            "Training becomes unsafe after finite consumables expire".into()
+                        );
+                    }
+                    finite_consumables::Query::Value(bl) => {
+                        (std::borrow::Cow::Owned(bl.inputs), bl.xp_per_hr)
+                    }
+                    finite_consumables::Query::NoProjection => {
+                        (std::borrow::Cow::Borrowed(&a.inputs), a.xp_per_hr)
+                    }
+                };
+            for (id, rate) in &leg_inputs.per_hour {
                 let spent = rate * leg.hours;
                 *inputs.per_hour.entry(id.clone()).or_default() += spent;
                 // A spare snare kept after tracking can be consumed on the
@@ -172,15 +188,15 @@ fn finish(
                     *spare = (*spare - spent).max(0.);
                 }
             }
-            for (id, &n) in &a.inputs.minimum {
+            for (id, &n) in &leg_inputs.minimum {
                 let min = inputs.minimum.entry(id.clone()).or_default();
                 *min = (*min).max(n);
             }
-            for (id, &n) in &a.inputs.reserve {
+            for (id, &n) in &leg_inputs.reserve {
                 let reserve = inputs.reserve.entry(id.clone()).or_default();
                 *reserve = (*reserve).max(n);
             }
-            xp += leg.hours * a.xp_per_hr;
+            xp += leg.hours * leg_xp_per_hr;
             hours += leg.hours;
             actions += leg.laps as f64;
         }
@@ -443,16 +459,28 @@ fn nodes(
                 threshold as f64
             };
             let missing = (required - knowledge).max(0.);
-            let gain = rate.astrology_knowledge_per_hr / rate.actions_per_hr;
-            if missing > 0. && gain <= 0. {
-                break;
-            }
-            let laps = if missing > 0. {
-                (missing / gain - 1e-10).ceil().max(1.) as u64
+            let (laps, hours, knowledge_gained) = if missing > 0. {
+                let empty_spent = BTreeMap::new();
+                match finite_consumables::astrology_leg_with_spent(
+                    catalog,
+                    rate,
+                    missing,
+                    &empty_spent,
+                ) {
+                    finite_consumables::Query::Unreachable => break,
+                    finite_consumables::Query::Value((l, h, k, _)) => (l, h, k),
+                    finite_consumables::Query::NoProjection => {
+                        let gain = rate.astrology_knowledge_per_hr / rate.actions_per_hr;
+                        if gain <= 0. {
+                            break;
+                        }
+                        let laps = (missing / gain - 1e-10).ceil().max(1.) as u64;
+                        (laps, laps as f64 / rate.actions_per_hr, laps as f64 * gain)
+                    }
+                }
             } else {
-                0
+                (0, 0.0, 0.0)
             };
-            let hours = laps as f64 / rate.actions_per_hr;
             let names = minors
                 .iter()
                 .take(count)
@@ -478,7 +506,7 @@ fn nodes(
                     hours,
                     laps,
                     gains: BTreeMap::new(),
-                    knowledge: laps as f64 * gain,
+                    knowledge: knowledge_gained,
                     minor: minors[..count].to_vec(),
                     major: if major {
                         majors[..take].to_vec()
@@ -493,6 +521,251 @@ fn nodes(
             groups.push(group);
         }
     }
+    let any_finite = groups
+        .iter()
+        .flatten()
+        .any(|(_, rate)| rate.payouts.finite_consumables.is_some());
+    if any_finite && groups.len() > 1 && need > 1 {
+        // Multi-constellation Astrology tasks share finite `Deplete` consumables and bonus events
+        // across legs: prune prefixes whose remaining constellation capacity cannot reach `need`,
+        // bucket states by `unlocked` count so feasible high-progress routes are never evicted,
+        // and finish any post-depletion suffix immediately via exact tail-rate knapsack DP.
+        #[derive(Clone)]
+        struct AstroState {
+            unlocked: usize,
+            used_groups: Vec<bool>,
+            legs: Vec<(usize, usize, u64, f64, f64)>,
+            hours: f64,
+            spent: BTreeMap<String, f64>,
+        }
+        let missing_for = |tpl_leg: &Leg| -> f64 {
+            match tpl_leg.stop {
+                StopCondition::AstrologyKnowledge(req_k) => {
+                    let cur_k = match &tpl_leg.target {
+                        SkillActionTarget::Astrology { constellation_id } => profile
+                            .astrology_constellations
+                            .get(constellation_id)
+                            .map_or(0.0, |s| s.knowledge),
+                        _ => 0.0,
+                    };
+                    (req_k - cur_k).max(0.0)
+                }
+                _ => 0.0,
+            }
+        };
+        let mut total_finite_initial: BTreeMap<String, f64> = BTreeMap::new();
+        for group in &groups {
+            for (_, rate) in group {
+                if let Some(fc) = rate.payouts.finite_consumables.as_deref() {
+                    for (id, &init) in &fc.initial_stock {
+                        let e = total_finite_initial.entry(id.clone()).or_insert(0.0);
+                        *e = (*e).max(init);
+                    }
+                }
+            }
+        }
+        let has_remaining_finite = |spent: &BTreeMap<String, f64>| -> bool {
+            total_finite_initial
+                .iter()
+                .any(|(id, &init)| (init - spent.get(id).copied().unwrap_or(0.0)) > 1e-5)
+        };
+        let depleted_spent: BTreeMap<String, f64> = total_finite_initial
+            .iter()
+            .map(|(id, &init)| (id.clone(), init + 1.0))
+            .collect();
+        let tail_legs: Vec<Vec<Option<(u64, f64, f64)>>> = groups
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|(tpl_leg, rate)| {
+                        let missing = missing_for(tpl_leg);
+                        if missing <= 0.0 {
+                            Some((0, 0.0, 0.0))
+                        } else {
+                            match finite_consumables::astrology_leg_with_spent(
+                                catalog,
+                                rate,
+                                missing,
+                                &depleted_spent,
+                            ) {
+                                finite_consumables::Query::Unreachable => None,
+                                finite_consumables::Query::Value((l, h, k, _)) => Some((l, h, k)),
+                                finite_consumables::Query::NoProjection => {
+                                    Some((tpl_leg.laps, tpl_leg.hours, tpl_leg.knowledge))
+                                }
+                            }
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let complete_with_tail_dp = |st: &AstroState| -> Option<AstroState> {
+            let rem_need = need.saturating_sub(st.unlocked);
+            if rem_need == 0 {
+                return Some(st.clone());
+            }
+            let unused: Vec<usize> = (0..groups.len()).filter(|&g| !st.used_groups[g]).collect();
+            let mut dp = vec![f64::INFINITY; rem_need + 1];
+            dp[0] = 0.0;
+            let mut back: Vec<(usize, Vec<usize>)> = Vec::with_capacity(unused.len());
+            for g_idx in unused {
+                let mut picks = vec![0usize; rem_need + 1];
+                let tgroup = &tail_legs[g_idx];
+                for i in (1..=rem_need).rev() {
+                    for (j, opt) in tgroup.iter().take(i).enumerate() {
+                        let Some((_, h, _)) = *opt else {
+                            continue;
+                        };
+                        let cost = dp[i - j - 1] + h;
+                        if cost < dp[i] {
+                            dp[i] = cost;
+                            picks[i] = j + 1;
+                        }
+                    }
+                }
+                back.push((g_idx, picks));
+            }
+            if !dp[rem_need].is_finite() {
+                return None;
+            }
+            let mut n = rem_need;
+            let mut tail_chosen = Vec::new();
+            for (g_idx, picks) in back.into_iter().rev() {
+                let take = picks[n];
+                if take > 0 {
+                    let j = take - 1;
+                    let (laps, hours, knowledge) = tail_legs[g_idx][j]?;
+                    tail_chosen.push((g_idx, j, laps, hours, knowledge));
+                    n -= take;
+                }
+            }
+            tail_chosen.reverse();
+            let mut done = st.clone();
+            for (g_idx, j, laps, hours, knowledge) in tail_chosen {
+                done.used_groups[g_idx] = true;
+                done.unlocked += j + 1;
+                done.hours += hours;
+                done.legs.push((g_idx, j, laps, hours, knowledge));
+            }
+            Some(done)
+        };
+
+        let mut frontier = vec![AstroState {
+            unlocked: 0,
+            used_groups: vec![false; groups.len()],
+            legs: Vec::new(),
+            hours: 0.0,
+            spent: BTreeMap::new(),
+        }];
+        let mut done_paths = Vec::new();
+        for _ in 0..groups.len() {
+            let mut by_unlocked: BTreeMap<usize, Vec<AstroState>> = BTreeMap::new();
+            for st in &frontier {
+                let rem = need - st.unlocked;
+                let rem_unused_cap: usize = groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !st.used_groups[*i])
+                    .map(|(_, g)| g.len())
+                    .sum();
+                if rem_unused_cap < rem {
+                    continue;
+                }
+                for (g_idx, group) in groups.iter().enumerate() {
+                    if st.used_groups[g_idx] {
+                        continue;
+                    }
+                    let other_unused_cap = rem_unused_cap - group.len();
+                    let min_take = rem.saturating_sub(other_unused_cap).max(1);
+                    let max_take = group.len().min(rem);
+                    if min_take > max_take {
+                        continue;
+                    }
+                    for take in min_take..=max_take {
+                        let j = take - 1;
+                        let (tpl_leg, rate) = &group[j];
+                        let missing = missing_for(tpl_leg);
+                        let (laps, hours, knowledge, step_spent) = if missing > 0.0 {
+                            match finite_consumables::astrology_leg_with_spent(
+                                catalog, rate, missing, &st.spent,
+                            ) {
+                                finite_consumables::Query::Unreachable => continue,
+                                finite_consumables::Query::Value(v) => v,
+                                finite_consumables::Query::NoProjection => (
+                                    tpl_leg.laps,
+                                    tpl_leg.hours,
+                                    tpl_leg.knowledge,
+                                    BTreeMap::new(),
+                                ),
+                            }
+                        } else {
+                            (0, 0.0, 0.0, BTreeMap::new())
+                        };
+                        let mut after = st.clone();
+                        after.used_groups[g_idx] = true;
+                        after.unlocked += take;
+                        after.hours += hours;
+                        after.legs.push((g_idx, j, laps, hours, knowledge));
+                        for (id, qty) in step_spent {
+                            *after.spent.entry(id).or_default() += qty;
+                        }
+                        if after.unlocked >= need {
+                            done_paths.push(after);
+                        } else if !has_remaining_finite(&after.spent) {
+                            if let Some(done) = complete_with_tail_dp(&after) {
+                                done_paths.push(done);
+                            }
+                        } else {
+                            by_unlocked.entry(after.unlocked).or_default().push(after);
+                        }
+                    }
+                }
+            }
+            let per_bucket = if by_unlocked.len() > 64 { 2 } else { 4 };
+            let mut next = Vec::new();
+            for (_, mut bucket) in by_unlocked {
+                bucket.sort_by(|a, b| a.hours.total_cmp(&b.hours));
+                bucket.truncate(per_bucket);
+                next.extend(bucket);
+            }
+            frontier = next;
+            if frontier.is_empty() {
+                break;
+            }
+        }
+        done_paths.sort_by(|a, b| a.hours.total_cmp(&b.hours));
+        let mut winning: Option<Quote> = None;
+        for path in done_paths {
+            if winning
+                .as_ref()
+                .is_some_and(|q| q.bill.hours + q.bill.active_hours <= path.hours)
+            {
+                break;
+            }
+            let legs = path
+                .legs
+                .into_iter()
+                .map(|(g_idx, j, laps, hours, knowledge)| {
+                    let (tpl_leg, rate) = &groups[g_idx][j];
+                    let mut leg = tpl_leg.clone();
+                    leg.laps = laps;
+                    leg.hours = hours;
+                    leg.knowledge = knowledge;
+                    (leg, *rate)
+                })
+                .collect();
+            if let Ok(q) = finish(catalog, legs, prices)
+                && winning.as_ref().is_none_or(|best| {
+                    q.bill.hours + q.bill.active_hours < best.bill.hours + best.bill.active_hours
+                })
+            {
+                winning = Some(q);
+            }
+        }
+        return winning.ok_or_else(locked);
+    }
+
     let mut dp = vec![f64::INFINITY; need + 1];
     dp[0] = 0.;
     let mut back = Vec::new();
@@ -522,7 +795,7 @@ fn nodes(
         }
     }
     legs.reverse();
-    finish(legs, prices)
+    finish(catalog, legs, prices)
 }
 
 // Up to five live techniques. Each edge ends when a technique crosses its
@@ -608,40 +881,84 @@ fn techniques(
     if best.iter().filter(|&&v| v > 0.).count() < need {
         return Err(locked());
     }
+    type AgilityStep = (usize, usize, u64, f64, BTreeMap<String, f64>);
     #[derive(Clone)]
     struct State {
         left: Vec<f64>,
-        steps: Vec<(usize, usize, u64)>,
+        steps: Vec<AgilityStep>,
         hours: f64,
         score: f64,
+        /// Cumulative finite `Deplete` consumable charges burned by prior legs along this path.
+        spent: BTreeMap<String, f64>,
     }
     let mut paths = vec![State {
         left,
         steps: Vec::new(),
         hours: 0.,
         score: 0.,
+        spent: BTreeMap::new(),
     }];
     let mut completed = Vec::new();
     for _ in 0..need {
         let mut next = Vec::new();
         for state in &paths {
             for (idx, (rate, _, gains)) in choices.iter().enumerate() {
-                let Some((laps, tech)) = state
-                    .left
-                    .iter()
-                    .zip(gains)
-                    .enumerate()
-                    .filter(|(_, (deficit, gain))| **deficit > 0. && **gain > 0.)
-                    .map(|(i, (deficit, gain))| (((deficit / gain - 1e-9).ceil() as u64).max(1), i))
-                    .min()
-                else {
+                type ChosenLeg = (
+                    f64,
+                    u64,
+                    usize,
+                    BTreeMap<String, f64>,
+                    BTreeMap<String, f64>,
+                );
+                let mut chosen: Option<ChosenLeg> = None;
+                for (i, (deficit, gain)) in state.left.iter().zip(gains).enumerate() {
+                    if *deficit <= 0. || *gain <= 0. {
+                        continue;
+                    }
+                    let (laps, step_h, step_gains, step_spent) =
+                        match finite_consumables::agility_leg_for_tech_with_spent(
+                            catalog,
+                            rate,
+                            eligible[i],
+                            *deficit,
+                            &state.spent,
+                        ) {
+                            finite_consumables::Query::Unreachable => continue,
+                            finite_consumables::Query::Value(v) => v,
+                            finite_consumables::Query::NoProjection => {
+                                let laps = ((deficit / gain - 1e-9).ceil() as u64).max(1);
+                                let step_h = laps as f64 / rate.actions_per_hr;
+                                let step_gains = rate
+                                    .agility_technique_xp_per_hr
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v * step_h))
+                                    .collect();
+                                (laps, step_h, step_gains, BTreeMap::new())
+                            }
+                        };
+                    if chosen.as_ref().is_none_or(|(best_h, best_l, _, _, _)| {
+                        step_h
+                            .total_cmp(best_h)
+                            .then_with(|| laps.cmp(best_l))
+                            .is_lt()
+                    }) {
+                        chosen = Some((step_h, laps, i, step_gains, step_spent));
+                    }
+                }
+                let Some((step_h, laps, tech, step_gains, step_spent)) = chosen else {
                     continue;
                 };
                 let mut after = state.clone();
-                after.steps.push((idx, tech, laps));
-                after.hours += laps as f64 / rate.actions_per_hr;
-                for (deficit, gain) in after.left.iter_mut().zip(gains) {
-                    *deficit = (*deficit - laps as f64 * gain).max(0.);
+                after
+                    .steps
+                    .push((idx, tech, laps, step_h, step_gains.clone()));
+                after.hours += step_h;
+                for (id, qty) in step_spent {
+                    *after.spent.entry(id).or_default() += qty;
+                }
+                for (i, deficit) in after.left.iter_mut().enumerate() {
+                    let g = step_gains.get(eligible[i]).copied().unwrap_or(0.0);
+                    *deficit = (*deficit - g).max(0.);
                     if *deficit < 1e-7 {
                         *deficit = 0.;
                     }
@@ -689,9 +1006,8 @@ fn techniques(
         let legs = path
             .steps
             .into_iter()
-            .map(|(idx, i, laps)| {
+            .map(|(idx, i, laps, hours, gains)| {
                 let (rate, target, _) = &choices[idx];
-                let hours = laps as f64 / rate.actions_per_hr;
                 let tech = eligible[i];
                 let name = catalog
                     .agility_techniques
@@ -711,11 +1027,7 @@ fn techniques(
                     ),
                     laps,
                     hours,
-                    gains: rate
-                        .agility_technique_xp_per_hr
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v * hours))
-                        .collect(),
+                    gains,
                     knowledge: 0.,
                     minor: Vec::new(),
                     major: Vec::new(),
@@ -723,7 +1035,7 @@ fn techniques(
                 (leg, *rate)
             })
             .collect();
-        if let Ok(q) = finish(legs, prices)
+        if let Ok(q) = finish(catalog, legs, prices)
             && winning.as_ref().is_none_or(|old| {
                 q.bill.active_hours + q.bill.hours < old.bill.active_hours + old.bill.hours
             })
@@ -936,6 +1248,7 @@ fn hunting(
         };
         selected.push((leg, measured));
         let quote = finish(
+            catalog,
             selected
                 .iter()
                 .map(|(leg, rate)| (leg.clone(), rate))

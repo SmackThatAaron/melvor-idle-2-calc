@@ -621,6 +621,10 @@ impl Context<'_> {
         req.use_bank_for_submaterials = true;
         req.fund_gp = true;
         req.mode = mode.clone();
+        if p.rank_setup_window.is_some() && p.rank_budget.hours.is_finite() {
+            req.max_duration_hours_override =
+                Some((p.rank_budget.hours.max(0.0) * 2.0 + 4.0).min(10_000.0));
+        }
         // Sampling receives its own seed. Topology is shared across paired replays.
         req.progression_mode = Some(ProgressionMode::Dynamic);
         if let CalcMode::TargetLevel { skill_id, .. } = mode {

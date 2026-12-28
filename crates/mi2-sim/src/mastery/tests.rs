@@ -107,6 +107,7 @@ fn incidental_progress_uses_only_catches_before_bait_runs_out() {
             None,
             None,
             false,
+            None,
         );
         assert_eq!(progress["Baited"], (25., 100., false), "{goal}");
         let mut progress = HashMap::from([("Baited", (0., 25., false))]);
@@ -124,6 +125,7 @@ fn incidental_progress_uses_only_catches_before_bait_runs_out() {
             None,
             None,
             false,
+            None,
         );
         assert_eq!(progress["Baited"], (25., 25., false), "{goal}");
     }

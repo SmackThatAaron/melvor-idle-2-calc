@@ -4152,15 +4152,10 @@ fn aggregate_selected<'a>(
         let flat_diff =
             collector.current_component_sum("MelvorBase:Agility", "FlatObstacleDifficulty");
         let effective_difficulty = (obstacle.difficulty + flat_diff).max(0.0);
+        // Per DLL `AgilityTechniquesComponent.OnDataLoaded` + `ActiveAgilityObstacle.UpdateTechniqueDifficultyModifiers`:
+        // every technique exists from level 1 and grants its difficulty-met bonuses whenever
+        // `effective_level >= effective_difficulty`, without gating on training unlock requirements.
         for tech in catalog.agility_techniques.values() {
-            if !is_slot_unlocked(
-                &tech.unlock_requirements,
-                profile,
-                catalog,
-                ctx.ignore_unlock_requirements,
-            ) {
-                continue;
-            }
             let effective_level = profile
                 .agility_technique_level(&tech.id)
                 .clamp(1, tech.level_cap.max(1));

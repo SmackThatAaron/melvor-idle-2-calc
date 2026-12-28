@@ -182,8 +182,7 @@ pub(super) fn plan_until(
             duration_hours + 1.0
         },
         time_weather: Some(profile.time_weather.clone()),
-        fighting_slayer_task: req.fighting_slayer_task
-            && !matches!(req.target, CombatTarget::Dungeon(_)),
+        fighting_slayer_task: req.fighting_slayer_task,
         slayer_master_id: match &req.target {
             CombatTarget::SlayerMaster(id) => Some(id.clone()),
             _ => None,

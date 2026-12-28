@@ -148,6 +148,7 @@ pub struct DecodedRanchingLand {
     pub animals: Vec<DecodedRanchingAnimal>,
     pub maintenance: f64,
     pub custom_ticks: Option<u32>,
+    pub breed_ticks: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -513,6 +514,23 @@ impl<'a> BinCursor<'a> {
         };
         // TimerQueue.Tick increments before dispatching even overdue timers.
         Ok(matches!(state, 1 | 2).then(|| left.clamp(1, i32::MAX as i64) as u32))
+    }
+
+    // Per DLL `ActiveRanchingEnclosure.OnSaveLoaded() -> Init()`: non-running (`!IsRunning`,
+    // including `Paused` state 1) `BreedTimer` and `AnimalCustomTickTimer` are restarted at a
+    // full interval, so only `Running` (`state == 2`) timers preserve their saved phase.
+    fn running_queued_ticks(&mut self, queue: i64, ctx: &str) -> Result<Option<u32>, SaveError> {
+        let _restart = self.read_bool(ctx)?;
+        let state = self.read_i32(ctx)?;
+        let _wait = self.read_i32(ctx)?;
+        let left = if self.version < save_version::ALPHA_0_10_0 {
+            i64::from(self.read_i32(ctx)?)
+        } else {
+            let scheduled = self.read_i64(ctx)?;
+            let _paused = self.read_i32(ctx)?;
+            scheduled.saturating_sub(queue)
+        };
+        Ok((state == 2).then(|| left.clamp(1, i32::MAX as i64) as u32))
     }
 
     /// Skips a serialized `QueuedTimer` (13 bytes `< Alpha0_10_0`, 21 bytes `>= Alpha0_10_0`).
@@ -1528,7 +1546,8 @@ fn decode_ranching_passive(
             let enclosure_id = l_cursor.read_string("ActiveRanchingLand.EnclosureId")?;
             decoded_land.enclosure_id = Some(enclosure_id);
             let mut e_cursor = l_cursor.read_region("ActiveRanchingEnclosure")?;
-            e_cursor.skip_queued_timer("ActiveRanchingEnclosure.BreedTimer")?;
+            decoded_land.breed_ticks =
+                e_cursor.running_queued_ticks(queue, "ActiveRanchingEnclosure.BreedTimer")?;
             decoded_land.maintenance = sanitize_non_negative_f64(
                 e_cursor.read_f64("ActiveRanchingEnclosure.Maintenance")?,
             );
@@ -1547,8 +1566,8 @@ fn decode_ranching_passive(
                     .insert(e_cursor.read_string("ActiveRanchingEnclosure.AutoBuyAnimal")?);
             }
             if e_cursor.version >= save_version::ALPHA_0_8_2 {
-                decoded_land.custom_ticks =
-                    e_cursor.queued_ticks(queue, "ActiveRanchingEnclosure.CustomTickTimer")?;
+                decoded_land.custom_ticks = e_cursor
+                    .running_queued_ticks(queue, "ActiveRanchingEnclosure.CustomTickTimer")?;
             }
             if e_cursor.version >= save_version::ALPHA_0_9_5 {
                 let upgrade_count = e_cursor.read_count("ActiveRanchingEnclosure.UpgradeCount")?;

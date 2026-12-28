@@ -353,6 +353,7 @@ fn step3_passive_fixes_expired_animal_permanent_flower_tail_minutes_and_mill() {
                 enclosure_id: "enc:1".into(),
                 maintenance: 1.0,
                 custom_ticks: Some(120),
+                breed_ticks: None,
                 animals: vec![RanchingAnimalSnapshot {
                     animal_id: pig.into(),
                     variant_id: None,

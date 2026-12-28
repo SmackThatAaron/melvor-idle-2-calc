@@ -157,7 +157,7 @@ pub(super) fn quote(
         legs.push((leg, rate));
         // Requote the entire prefix so two discoveries cannot both spend
         // the same banked traps. Try another setup if this one is unfunded.
-        let Ok(mut q) = finish(legs.clone(), prices) else {
+        let Ok(mut q) = finish(catalog, legs.clone(), prices) else {
             legs.pop();
             continue;
         };

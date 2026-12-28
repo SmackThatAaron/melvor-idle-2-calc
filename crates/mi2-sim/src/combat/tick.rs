@@ -1942,8 +1942,12 @@ pub fn build_fight_snapshot(
     let mut seen_equip: BTreeSet<String> = BTreeSet::new();
     let mut weapon_item_id: Option<String> = None;
 
+    let mut rejected_equip_slots: Vec<String> = Vec::new();
+    let had_ammo_slot = loadout.equipment.contains_key("MelvorBase:Ammo");
+
     for (slot_id, item_id) in &loadout.equipment {
         if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
+            rejected_equip_slots.push(slot_id.clone());
             continue;
         }
         if let Some(slot_def) = catalog.equipment_slots.get(slot_id)
@@ -1956,6 +1960,19 @@ pub fn build_fight_snapshot(
             )
             .is_unlocked()
         {
+            rejected_equip_slots.push(slot_id.clone());
+            continue;
+        }
+        if !cfg.ignore_unlock_requirements
+            && let Some(eq_cap) = catalog
+                .items
+                .get(item_id)
+                .and_then(|it| it.capabilities.equipment.as_ref())
+            && !eq_cap.requirements.is_empty()
+            && !evaluate_requirements(&eq_cap.requirements, pre_synced_profile.as_ref(), catalog)
+                .is_unlocked()
+        {
+            rejected_equip_slots.push(slot_id.clone());
             continue;
         }
         if !active_equip_slots.contains(slot_id) {
@@ -1971,12 +1988,12 @@ pub fn build_fight_snapshot(
             }
         }
     }
+    for slot_id in &rejected_equip_slots {
+        loadout.equipment.remove(slot_id);
+    }
 
     // Fall back to `loadout.ammo` (when enabled) if `"MelvorBase:Ammo"` equipment slot is unset
-    if !loadout.equipment.contains_key("MelvorBase:Ammo")
-        && let Some(ammo_cfg) = &loadout.ammo
-        && ammo_cfg.enabled
-    {
+    if let Some(ammo_cfg) = loadout.ammo.as_ref().filter(|a| a.enabled) {
         let ammo_slot_unlocked =
             catalog
                 .equipment_slots
@@ -1991,11 +2008,29 @@ pub fn build_fight_snapshot(
                         )
                         .is_unlocked()
                 });
-        if ammo_slot_unlocked && seen_equip.insert(ammo_cfg.item_id.clone()) {
-            active_equip_items.push(ammo_cfg.item_id.clone());
-            if !active_equip_slots.iter().any(|s| s == "MelvorBase:Ammo") {
-                active_equip_slots.push("MelvorBase:Ammo".to_string());
+        let ammo_item_unlocked = catalog
+            .items
+            .get(&ammo_cfg.item_id)
+            .and_then(|it| it.capabilities.equipment.as_ref())
+            .is_none_or(|eq_cap| {
+                cfg.ignore_unlock_requirements
+                    || eq_cap.requirements.is_empty()
+                    || evaluate_requirements(
+                        &eq_cap.requirements,
+                        pre_synced_profile.as_ref(),
+                        catalog,
+                    )
+                    .is_unlocked()
+            });
+        if ammo_slot_unlocked && ammo_item_unlocked {
+            if !had_ammo_slot && seen_equip.insert(ammo_cfg.item_id.clone()) {
+                active_equip_items.push(ammo_cfg.item_id.clone());
+                if !active_equip_slots.iter().any(|s| s == "MelvorBase:Ammo") {
+                    active_equip_slots.push("MelvorBase:Ammo".to_string());
+                }
             }
+        } else {
+            loadout.ammo = None;
         }
     }
 
@@ -2254,7 +2289,7 @@ pub fn build_fight_snapshot(
     player_ctx.enemy_id = Some(enemy.id.clone());
     player_ctx.enemy_style = Some(enemy_style.clone());
     player_ctx.enemy_element = Some(enemy_element.clone());
-    let fighting_slayer_task = !is_dungeon && cfg.fighting_slayer_task;
+    let fighting_slayer_task = cfg.fighting_slayer_task;
     let slayer_master_id = fighting_slayer_task
         .then(|| cfg.slayer_master_id.clone())
         .flatten();
@@ -3045,6 +3080,61 @@ fn sum_item_qtys(costs: &[ItemQty]) -> Vec<(String, u64)> {
     totals.into_iter().collect()
 }
 
+pub(super) fn sanitize_eligible_loadout(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    ignore_unlock_requirements: bool,
+) -> SkillLoadout {
+    if ignore_unlock_requirements {
+        return loadout.clone();
+    }
+    let mut out = loadout.clone();
+    out.equipment.retain(|slot_id, item_id| {
+        if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
+            return false;
+        }
+        if let Some(slot_def) = catalog.equipment_slots.get(slot_id)
+            && !slot_def.unlock_requirements.is_empty()
+            && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog).is_unlocked()
+        {
+            return false;
+        }
+        if let Some(eq_cap) = catalog
+            .items
+            .get(item_id)
+            .and_then(|it| it.capabilities.equipment.as_ref())
+            && !eq_cap.requirements.is_empty()
+            && !evaluate_requirements(&eq_cap.requirements, profile, catalog).is_unlocked()
+        {
+            return false;
+        }
+        true
+    });
+    if let Some(ammo_cfg) = out.ammo.as_ref().filter(|a| a.enabled) {
+        let slot_ok = catalog
+            .equipment_slots
+            .get("MelvorBase:Ammo")
+            .is_none_or(|slot_def| {
+                slot_def.unlock_requirements.is_empty()
+                    || evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
+                        .is_unlocked()
+            });
+        let item_ok = catalog
+            .items
+            .get(&ammo_cfg.item_id)
+            .and_then(|it| it.capabilities.equipment.as_ref())
+            .is_none_or(|eq_cap| {
+                eq_cap.requirements.is_empty()
+                    || evaluate_requirements(&eq_cap.requirements, profile, catalog).is_unlocked()
+            });
+        if !slot_ok || !item_ok {
+            out.ammo = None;
+        }
+    }
+    out
+}
+
 fn configured_weapon_elements(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -3063,6 +3153,16 @@ fn configured_weapon_elements(
             && !cfg.ignore_unlock_requirements
             && !slot_def.unlock_requirements.is_empty()
             && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog).is_unlocked()
+        {
+            continue;
+        }
+        if !cfg.ignore_unlock_requirements
+            && let Some(eq_cap) = catalog
+                .items
+                .get(item_id)
+                .and_then(|it| it.capabilities.equipment.as_ref())
+            && !eq_cap.requirements.is_empty()
+            && !evaluate_requirements(&eq_cap.requirements, profile, catalog).is_unlocked()
         {
             continue;
         }
@@ -3090,7 +3190,16 @@ fn configured_weapon_elements(
                         || evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
                             .is_unlocked()
                 });
-        if ammo_slot_unlocked && seen_equip.insert(ammo_cfg.item_id.clone()) {
+        let ammo_item_unlocked = catalog
+            .items
+            .get(&ammo_cfg.item_id)
+            .and_then(|it| it.capabilities.equipment.as_ref())
+            .is_none_or(|eq_cap| {
+                cfg.ignore_unlock_requirements
+                    || eq_cap.requirements.is_empty()
+                    || evaluate_requirements(&eq_cap.requirements, profile, catalog).is_unlocked()
+            });
+        if ammo_slot_unlocked && ammo_item_unlocked && seen_equip.insert(ammo_cfg.item_id.clone()) {
             equip_items.push(ammo_cfg.item_id.clone());
         }
     }
@@ -3178,6 +3287,7 @@ fn build_configured_supplies(
             .equipment
             .get("MelvorBase:Ammo")
             .or_else(|| base_loadout.ammo.as_ref().map(|a| &a.item_id))
+            .filter(|ammo_id| base_equip_items.iter().any(|id| id == *ammo_id))
             .filter(|ammo_id| ammo_has_passive_non_attack_bonuses(catalog, ammo_id))
             .map(|ammo_id| {
                 let bonuses = catalog
@@ -4719,6 +4829,8 @@ pub struct EncounterSample {
     pub required_items: BTreeMap<String, u64>,
     pub items_looted: BTreeMap<String, u64>,
     pub currency_looted: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub items_lost_on_death: BTreeMap<String, u64>,
     pub xp_gained: BTreeMap<String, f64>,
     pub player_attacks_performed: u64,
     pub player_hits_landed: u64,
@@ -4834,6 +4946,8 @@ pub(super) struct CachedBracketHandle {
 
 /// Persistent player combat inventory, health, XP, and consumable state carried across fights
 /// in a single trial (single enemy, Dungeon waves, or Slayer Master task loop).
+pub(crate) type SnapshotCacheKey = (String, String, Option<String>, bool, bool, Option<String>);
+
 pub struct CombatSessionState {
     live_stats_cache: LiveStatsCache,
     pub(super) guild: Option<Box<super::guild::Tracker>>,
@@ -4863,7 +4977,7 @@ pub struct CombatSessionState {
     pub active_astrology_bonus_event: Option<ActiveAstrologyBonusEvent>,
     pub active_rare_bonus_event: Option<ActiveRareBonusEvent>,
     pub rare_event_timer_ticks: u64,
-    pub snapshot_cache: BTreeMap<(String, String, Option<String>, bool), FightStaticSnapshot>,
+    pub snapshot_cache: BTreeMap<SnapshotCacheKey, FightStaticSnapshot>,
     /// Split env vs effective-loadout hashes so mask/consumable changes avoid rehashing `hash_env`.
     pub(super) cached_env_hash: std::cell::Cell<Option<(u64, u64)>>,
     pub(super) cached_loadout_hash: std::cell::Cell<Option<u64>>,
@@ -5346,12 +5460,19 @@ impl CombatSessionState {
         is_dungeon: bool,
         cfg: &CombatSimConfig,
     ) -> FightStaticSnapshot {
+        let eff_slayer = cfg.fighting_slayer_task;
+        let eff_master = eff_slayer
+            .then_some(cfg.slayer_master_id.as_deref())
+            .flatten();
         // Repeated encounters with one enemy need no owned lookup strings.
-        if let Some(((id, stance, area, dungeon), snap)) = self.snapshot_cache.first_key_value()
+        if let Some(((id, stance, area, dungeon, sl_task, sl_master), snap)) =
+            self.snapshot_cache.first_key_value()
             && id == &enemy.id
             && stance == enemy_stance_id
             && area.as_deref() == area_id
             && *dungeon == is_dungeon
+            && *sl_task == eff_slayer
+            && sl_master.as_deref() == eff_master
         {
             return snap.clone();
         }
@@ -5360,6 +5481,8 @@ impl CombatSessionState {
             enemy_stance_id.to_string(),
             area_id.map(String::from),
             is_dungeon,
+            eff_slayer,
+            eff_master.map(String::from),
         );
         if let Some(snap) = self.snapshot_cache.get(&key) {
             return snap.clone();
@@ -6104,6 +6227,9 @@ fn run_enemy_encounter_inner(
     }
 
     sample.starting_hp = Some(session.auto_eat.current_hp);
+    // Per DLL `CombatActionComponent.StartSpawning -> EnemyComponent.Spawn`: `SpawnTick` is
+    // recorded before the spawn countdown begins, so `ActiveKillEnemyTimeGoal` includes spawn time.
+    let spawned_at = ticks_spent;
 
     // Spawn wait loop: runs `advance_rare_event_timer` + `CombatEffects.Tick()` (with Armour
     // subtraction and full Auto-Eat side-effects) on EVERY spawn tick including the final tick
@@ -6289,6 +6415,7 @@ fn run_enemy_encounter_inner(
                 }
             }
             if player_is_dying {
+                apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
                 session.player_effects.clear_all();
                 session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
                 sample.elapsed_ticks = ticks_spent;
@@ -6307,7 +6434,6 @@ fn run_enemy_encounter_inner(
         }
     }
 
-    let spawned_at = ticks_spent;
     // Flush any snapshot or effect changes from spawn phase right before `StartFighting()`!
     if snapshot_dirty || session.player_effects.generation != last_effects_gen {
         if snapshot_dirty {
@@ -6836,6 +6962,7 @@ fn run_enemy_encounter_inner(
                 0,
             );
             unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
+            apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
             session.player_effects.clear_all();
             session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
             sample.elapsed_ticks = ticks_spent;
@@ -7389,6 +7516,12 @@ fn step_character_turn(
                 turn_finished = true;
             } else {
                 hit_timer.start_with_interval(cur_atk.hits[*current_hit_index].interval_ms);
+                // Per DLL `CharacterComponent.Tick`: `TurnTimer.Tick()` (IL 0006) starts the
+                // attack and arms `hit_timer`, then `CurrentTurn.Tick()` (IL 001E) immediately
+                // ticks `hit_timer` once on the opening turn tick (`T+17` for a 300ms follow-up).
+                if turn_timer_fired && hit_timer.ticks_left > 1 {
+                    let _ = hit_timer.tick();
+                }
             }
         }
     }
@@ -7484,15 +7617,31 @@ fn consume_prayers_for_turn_start(
                     session.prayer_points_remaining as i64,
                 );
                 points_dropped = true;
+                // Per DLL `ActivePrayerSlot.ActivatedConsumesOnBufferStartedHandler`:
+                // `Wallet.RemoveQuantity` (IL 0080) fires `CostTrackerMaxAffordableChangedHandler`
+                // synchronously BEFORE `buffered = true` (IL 008F), immediately deactivating this
+                // prayer if remaining points can no longer cover its cost.
+                if session.prayer_points_remaining < pr.modified_cost {
+                    pr.active = false;
+                    deactivate_prayer_in_session(session, &pr.prayer_id);
+                    *snapshot_dirty = true;
+                    deactivated_any = true;
+                }
             }
             sample.prayer_points_consumed += pr.modified_cost;
+            // Mirror the synchronous post-debit `CostTrackerMaxAffordableChangedHandler` check
+            // before `buffered = true`: retaining this prayer through its buffered turn requires
+            // `pr.modified_cost` remaining immediately after paying `pr.modified_cost`.
+            sample.require_prayer(pr.modified_cost);
         }
         // CostsConsumed fires on preservation too. Guild progress may
         // use the base price even when the wallet paid a modified price.
         if let Some(guild) = &mut session.guild {
             guild.prayer(pr.base_cost.max(0) as u64, pr.modified_cost);
         }
-        pr.buffered = true;
+        if pr.active {
+            pr.buffered = true;
+        }
     }
 
     // Mirror DLL `PrayerComponent.PointsChangedHandler` and missing-prayer tracking:
@@ -10496,6 +10645,7 @@ pub(crate) fn merge_sample_into_outcome_with_budget(
         s.food_required,
         s.food_consumed,
         None,
+        &[],
         consumed_by_item,
     );
 }
@@ -10509,6 +10659,7 @@ pub(crate) fn merge_sample_into_outcome_borrowed(
     eff_food_required: u64,
     eff_food_consumed: u64,
     food_deduct: Option<(&str, u64, u64)>, // (food_id, avail_deduct, used_deduct)
+    rune_deducts: &[(String, u64, u64)],   // (rune_id, avail_deduct, used_deduct)
     consumed_by_item: &mut BTreeMap<String, u64>,
 ) {
     out.elapsed_ticks += s.elapsed_ticks;
@@ -10546,11 +10697,20 @@ pub(crate) fn merge_sample_into_outcome_borrowed(
     );
     out.prayer_points_consumed += s.prayer_points_consumed;
     for (k, &peak) in &s.required_items {
-        let peak_eff = match food_deduct {
-            Some((fid, avail, _)) if k == fid => peak.saturating_sub(avail),
-            _ => peak,
-        };
-        if peak_eff == 0 && matches!(food_deduct, Some((fid, _, _)) if k == fid) {
+        let mut deduct_avail = 0u64;
+        let mut had_deduct = false;
+        if let Some((fid, avail, _)) = food_deduct
+            && k == fid
+        {
+            deduct_avail = deduct_avail.saturating_add(avail);
+            had_deduct = true;
+        }
+        if let Some((_, avail, _)) = rune_deducts.iter().find(|(rid, _, _)| rid == k) {
+            deduct_avail = deduct_avail.saturating_add(*avail);
+            had_deduct = true;
+        }
+        let peak_eff = peak.saturating_sub(deduct_avail);
+        if peak_eff == 0 && had_deduct {
             continue;
         }
         let prior = consumed_by_item.get(k).copied().unwrap_or(0);
@@ -10562,10 +10722,16 @@ pub(crate) fn merge_sample_into_outcome_borrowed(
         }
     }
     for (k, &qty) in &s.items_consumed {
-        let qty_eff = match food_deduct {
-            Some((fid, _, used)) if k == fid => qty.saturating_sub(used),
-            _ => qty,
-        };
+        let mut deduct_used = 0u64;
+        if let Some((fid, _, used)) = food_deduct
+            && k == fid
+        {
+            deduct_used = deduct_used.saturating_add(used);
+        }
+        if let Some((_, _, used)) = rune_deducts.iter().find(|(rid, _, _)| rid == k) {
+            deduct_used = deduct_used.saturating_add(*used);
+        }
+        let qty_eff = qty.saturating_sub(deduct_used);
         if qty_eff == 0 {
             continue;
         }
@@ -10576,11 +10742,25 @@ pub(crate) fn merge_sample_into_outcome_borrowed(
         }
     }
     for (k, &v) in &s.runes_consumed {
-        if let Some(entry) = out.runes_consumed.get_mut(k.as_str()) {
-            *entry += v;
-        } else {
-            out.runes_consumed.insert(k.clone(), v);
+        let deduct_used = rune_deducts
+            .iter()
+            .find(|(rid, _, _)| rid == k)
+            .map_or(0, |(_, _, u)| *u);
+        let eff = v.saturating_sub(deduct_used);
+        if eff == 0 {
+            continue;
         }
+        if let Some(entry) = out.runes_consumed.get_mut(k.as_str()) {
+            *entry += eff;
+        } else {
+            out.runes_consumed.insert(k.clone(), eff);
+        }
+    }
+    for (k, &v) in &s.items_lost_on_death {
+        if v == 0 {
+            continue;
+        }
+        *out.items_lost_on_death.entry(k.clone()).or_default() += v;
     }
     out.ammo_consumed += s.ammo_consumed;
     for (k, &v) in &s.consumables_consumed {
@@ -10730,6 +10910,25 @@ pub fn check_stop_condition(
                 None
             }
         }
+        CombatStopCondition::TargetCurrencyQty {
+            currency_id,
+            quantity,
+        } => {
+            let earned = if crate::chain::is_gp_currency(currency_id) {
+                out.currency_looted
+                    .iter()
+                    .filter(|(k, _)| crate::chain::is_gp_currency(k))
+                    .map(|(_, &v)| v)
+                    .sum::<u64>()
+            } else {
+                out.currency_looted.get(currency_id).copied().unwrap_or(0)
+            };
+            if earned >= *quantity {
+                Some(CombatStopReason::TargetCoinsReached)
+            } else {
+                None
+            }
+        }
         CombatStopCondition::TargetLevel {
             skill_id,
             target_level,
@@ -10740,6 +10939,102 @@ pub fn check_stop_condition(
                 None
             }
         }
+    }
+}
+
+/// Per DLL `CombatActionComponent.PlayerDiedHandler`: when `NoDeathPenalty` is false,
+/// select one configured equipment slot uniformly at random and remove the equipped item
+/// if eligible (quantity equipment loses `max(floor(qty * 0.1), 1)`, ordinary equipment
+/// loses its entire equipped quantity of 1).
+fn apply_unprotected_death_penalty(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    snap: &FightStaticSnapshot,
+    sample: &mut EncounterSample,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    if snap.no_death_penalty {
+        return;
+    }
+    let mut slots: Vec<String> = catalog
+        .equipment_slots
+        .keys()
+        .filter(|s| !DISABLED_SLOT_IDS.contains(&s.as_str()))
+        .cloned()
+        .collect();
+    if slots.is_empty() {
+        slots.extend(
+            snap.active_equip_slots
+                .iter()
+                .filter(|s| !DISABLED_SLOT_IDS.contains(&s.as_str()))
+                .cloned(),
+        );
+    }
+    if slots.is_empty() {
+        return;
+    }
+    let idx = ((next_double(rng) * (slots.len() as f64)) as usize).min(slots.len() - 1);
+    let chosen_slot = &slots[idx];
+    // Per DLL `PlayerDiedHandler`: only an actually active equipped slot (unlocked and
+    // meeting item requirements in the current fight snapshot) can lose its equipped item.
+    if !snap.active_equip_slots.iter().any(|s| s == chosen_slot) {
+        return;
+    }
+    let item_id = if chosen_slot == "MelvorBase:Ammo" {
+        snap.player_ammo_item_id
+            .clone()
+            .or_else(|| session.base_loadout.equipment.get(chosen_slot).cloned())
+            .or_else(|| {
+                session
+                    .base_loadout
+                    .ammo
+                    .as_ref()
+                    .filter(|a| a.enabled)
+                    .map(|a| a.item_id.clone())
+            })
+    } else {
+        session.base_loadout.equipment.get(chosen_slot).cloned()
+    };
+    let Some(item_id) = item_id else {
+        return;
+    };
+    let eq_cap = catalog
+        .items
+        .get(&item_id)
+        .and_then(|it| it.capabilities.equipment.as_ref());
+    // Skip if `chosen_slot` is only a secondary `occupies_slots` entry of an item equipped elsewhere.
+    if let Some(eq) = eq_cap
+        && eq.occupies_slots.contains(chosen_slot)
+        && catalog
+            .equipment_slots
+            .get(chosen_slot)
+            .is_some_and(|sd| sd.fits_type != eq.equipment_type)
+    {
+        return;
+    }
+    let is_quantity_equip = eq_cap.is_some_and(|eq| eq.can_equip_quantity);
+    if is_quantity_equip {
+        let qty = session.stock_of(&item_id);
+        if qty == 0 {
+            return;
+        }
+        let lost = ((qty as f64 * 0.1).floor() as u64).max(1).min(qty);
+        session.consume_stock(&item_id, lost, DepletionMode::Deplete);
+        *sample.items_lost_on_death.entry(item_id).or_default() += lost;
+    } else {
+        *sample
+            .items_lost_on_death
+            .entry(item_id.clone())
+            .or_default() += 1;
+        session.base_loadout.equipment.remove(chosen_slot);
+        if let Some(eq) = eq_cap {
+            for occ in &eq.occupies_slots {
+                if session.base_loadout.equipment.get(occ) == Some(&item_id) {
+                    session.base_loadout.equipment.remove(occ);
+                }
+            }
+        }
+        session.invalidate_loadout_snapshots();
     }
 }
 

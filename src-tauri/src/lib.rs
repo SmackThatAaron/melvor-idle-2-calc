@@ -102,6 +102,8 @@ pub fn run() {
             commands::load_sim_cache_bucket,
             commands::save_sim_cache_bucket,
             commands::delete_sim_cache_bucket,
+            commands::clear_native_sim_cache,
+            commands::clear_native_sim_cache_for_profile,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Melvor Idle 2 Calculator");

@@ -318,13 +318,281 @@ fn hash_chain_request_bucket(req: &ChainRequest) -> u64 {
     h.finish()
 }
 
-pub(super) struct CalibKey {
-    pub(super) profile: PlayerProfile,
-    pub(super) target: crate::skills::SkillActionTarget,
-    pub(super) setup: SkillLoadout,
-    pub(super) stop: crate::skills::StopCondition,
-    pub(super) deep: bool,
-    pub(super) guard_hours_bits: Option<u64>,
+fn canon_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(in crate::planner) struct LedgerSupportState {
+    pub(in crate::planner) profile: PlayerProfile,
+    pub(in crate::planner) ranching: crate::passive::RanchContinuation,
+    pub(in crate::planner) elapsed_hours_bits: u64,
+    pub(in crate::planner) next_interaction_hours_bits: u64,
+    pub(in crate::planner) manual_switches: u64,
+    pub(in crate::planner) check_ins: u64,
+    pub(in crate::planner) schedule: AfkSchedule,
+    pub(in crate::planner) check_in_indices: BTreeMap<u64, u64>,
+    pub(in crate::planner) last_setup: Option<(String, String, u64)>,
+    pub(in crate::planner) last_switch_time_bits: Option<u64>,
+}
+
+impl Ledger {
+    pub(in crate::planner) fn support_cache_state(&self) -> Option<LedgerSupportState> {
+        if !matches!(self.harvest, HarvestCapture::Off) {
+            return None;
+        }
+        Some(LedgerSupportState {
+            profile: self.profile.clone(),
+            ranching: self.ranching.clone(),
+            elapsed_hours_bits: canon_bits(self.elapsed_hours),
+            next_interaction_hours_bits: canon_bits(self.next_interaction_hours),
+            manual_switches: self.manual_switches,
+            check_ins: self.check_ins,
+            schedule: self.schedule.clone(),
+            check_in_indices: self.check_in_indices.0.clone(),
+            last_setup: self
+                .last_setup
+                .as_ref()
+                .map(|(a, b, t)| (a.clone(), b.clone(), canon_bits(*t))),
+            last_switch_time_bits: self.last_switch_time.map(canon_bits),
+        })
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(in crate::planner) struct SupportChoiceKey {
+    pub(in crate::planner) ledger: LedgerSupportState,
+    pub(in crate::planner) ready_bits: u64,
+    pub(in crate::planner) rank_budget_count: usize,
+    pub(in crate::planner) rank_budget_hours_bits: u64,
+    pub(in crate::planner) upgrade_count: usize,
+    pub(in crate::planner) current_setup_hours_bits: u64,
+    pub(in crate::planner) upgrades: BTreeSet<String>,
+    pub(in crate::planner) reserved_upgrades: BTreeSet<String>,
+    pub(in crate::planner) acquiring: BTreeSet<String>,
+    pub(in crate::planner) optional_depth: usize,
+    pub(in crate::planner) optional_start_bits: Option<u64>,
+    pub(in crate::planner) rank_setup_window: Option<(usize, u64)>,
+    pub(in crate::planner) plot_ids: Vec<String>,
+    pub(in crate::planner) skill_id: String,
+    pub(in crate::planner) target_rank_id: Option<String>,
+    pub(in crate::planner) total_rush_hours_bits: u64,
+    pub(in crate::planner) rush_points_gained: i64,
+    pub(in crate::planner) blocked_inputs: BTreeSet<Vec<String>>,
+    pub(in crate::planner) ranching_animals: BTreeSet<String>,
+    pub(in crate::planner) excluded_skills: BTreeSet<String>,
+    pub(in crate::planner) avoided_sources: BTreeSet<String>,
+    pub(in crate::planner) reserved_outputs: BTreeSet<String>,
+    pub(in crate::planner) excluded_fights: Vec<crate::mastery::projections::Fight>,
+    pub(in crate::planner) deep: bool,
+    pub(in crate::planner) next_step: bool,
+    pub(in crate::planner) screen_supplies: bool,
+    pub(in crate::planner) observe_mastery: bool,
+}
+
+impl SupportChoiceKey {
+    pub(in crate::planner) fn hash_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        crate::chain::probes::hash_profile_bucket(&self.ledger.profile, &mut h);
+        self.ledger.ranching.reserved.hash(&mut h);
+        self.ledger.elapsed_hours_bits.hash(&mut h);
+        self.ledger.next_interaction_hours_bits.hash(&mut h);
+        self.ledger.manual_switches.hash(&mut h);
+        self.ledger.check_ins.hash(&mut h);
+        self.ready_bits.hash(&mut h);
+        self.rank_budget_count.hash(&mut h);
+        self.rank_budget_hours_bits.hash(&mut h);
+        self.upgrade_count.hash(&mut h);
+        self.current_setup_hours_bits.hash(&mut h);
+        self.upgrades.hash(&mut h);
+        self.plot_ids.hash(&mut h);
+        self.skill_id.hash(&mut h);
+        self.target_rank_id.hash(&mut h);
+        self.total_rush_hours_bits.hash(&mut h);
+        self.rush_points_gained.hash(&mut h);
+        self.blocked_inputs.hash(&mut h);
+        self.ranching_animals.hash(&mut h);
+        self.excluded_skills.hash(&mut h);
+        self.avoided_sources.hash(&mut h);
+        self.reserved_outputs.hash(&mut h);
+        self.excluded_fights.len().hash(&mut h);
+        self.deep.hash(&mut h);
+        self.next_step.hash(&mut h);
+        self.screen_supplies.hash(&mut h);
+        self.observe_mastery.hash(&mut h);
+        h.finish()
+    }
+}
+
+struct BoundedCacheEntry<K, V> {
+    hash: u64,
+    key: K,
+    value: V,
+}
+
+/// Request-scoped bounded LRU cache. Never waits on in-progress keys inside
+/// Rayon workers, eliminating cross-worker work-stealing deadlock cycles while
+/// deduplicating repeated evaluations and dropping evictions outside the mutex.
+struct BoundedCache<K, V> {
+    limit: usize,
+    entries: Mutex<std::collections::VecDeque<BoundedCacheEntry<K, V>>>,
+}
+
+impl<K: Clone + PartialEq, V: Clone> BoundedCache<K, V> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            entries: Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    fn get_or_compute<E>(
+        &self,
+        hash: u64,
+        key: K,
+        token: &SimJobToken,
+        cancelled_err: impl Fn() -> E,
+        compute: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E> {
+        if token.is_cancelled() {
+            return Err(cancelled_err());
+        }
+        if let Ok(mut guard) = self.entries.lock()
+            && let Some(pos) = guard.iter().position(|e| e.hash == hash && e.key == key)
+        {
+            let val = guard[pos].value.clone();
+            if pos + 1 < guard.len()
+                && let Some(entry) = guard.remove(pos)
+            {
+                guard.push_back(entry);
+            }
+            return Ok(val);
+        }
+        let val = compute()?;
+        if !token.is_cancelled() {
+            let _evicted = if let Ok(mut guard) = self.entries.lock() {
+                if let Some(pos) = guard.iter().position(|e| e.hash == hash && e.key == key) {
+                    if pos + 1 < guard.len()
+                        && let Some(entry) = guard.remove(pos)
+                    {
+                        guard.push_back(entry);
+                    }
+                    None
+                } else {
+                    let evicted = if guard.len() >= self.limit {
+                        guard.pop_front()
+                    } else {
+                        None
+                    };
+                    guard.push_back(BoundedCacheEntry {
+                        hash,
+                        key,
+                        value: val.clone(),
+                    });
+                    evicted
+                }
+            } else {
+                None
+            };
+        }
+        Ok(val)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct PlanCacheKey {
+    req: ChainRequest,
+    excluded_skills: BTreeSet<String>,
+    avoided_sources: BTreeSet<String>,
+    reserved_outputs: BTreeSet<String>,
+    excluded_fights: Vec<crate::mastery::projections::Fight>,
+    next_step: bool,
+    screen_supplies: bool,
+    observe_mastery: bool,
+}
+
+impl PlanCacheKey {
+    fn hash_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        hash_chain_request_bucket(&self.req).hash(&mut h);
+        self.excluded_skills.hash(&mut h);
+        self.avoided_sources.hash(&mut h);
+        self.reserved_outputs.hash(&mut h);
+        self.excluded_fights.len().hash(&mut h);
+        self.next_step.hash(&mut h);
+        self.screen_supplies.hash(&mut h);
+        self.observe_mastery.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// Request-scoped bounded caches shared across pilot & holdout trials via `Projections`.
+pub(crate) struct SharedPlannerCaches {
+    calibrations: BoundedCache<CalibKey, CalibValue>,
+    support_choices: BoundedCache<SupportChoiceKey, Option<super::Op>>,
+    plans: BoundedCache<PlanCacheKey, Result<Arc<ResolvedDagPlan>, String>>,
+}
+
+impl Default for SharedPlannerCaches {
+    fn default() -> Self {
+        Self {
+            calibrations: BoundedCache::new(256),
+            support_choices: BoundedCache::new(64),
+            plans: BoundedCache::new(512),
+        }
+    }
+}
+
+impl SharedPlannerCaches {
+    pub(in crate::planner) fn get_or_compute_calibration<E>(
+        &self,
+        hash: u64,
+        key: CalibKey,
+        token: &SimJobToken,
+        cancelled_err: impl Fn() -> E,
+        compute: impl FnOnce() -> Result<CalibValue, E>,
+    ) -> Result<CalibValue, E> {
+        self.calibrations
+            .get_or_compute(hash, key, token, cancelled_err, compute)
+    }
+
+    pub(in crate::planner) fn get_or_compute_support_choice(
+        &self,
+        key: SupportChoiceKey,
+        token: &SimJobToken,
+        compute: impl FnOnce() -> Result<Option<super::Op>, SimError>,
+    ) -> Result<Option<super::Op>, SimError> {
+        let hash = key.hash_key();
+        self.support_choices
+            .get_or_compute(hash, key, token, || SimError::Cancelled, compute)
+    }
+
+    fn get_or_compute_plan(
+        &self,
+        key: PlanCacheKey,
+        token: &SimJobToken,
+        compute: impl FnOnce() -> Result<Result<Arc<ResolvedDagPlan>, String>, SimError>,
+    ) -> Result<Result<Arc<ResolvedDagPlan>, String>, SimError> {
+        let hash = key.hash_key();
+        self.plans
+            .get_or_compute(hash, key, token, || SimError::Cancelled, compute)
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::planner) struct CalibKey {
+    pub(in crate::planner) profile: PlayerProfile,
+    pub(in crate::planner) target: crate::skills::SkillActionTarget,
+    pub(in crate::planner) setup: SkillLoadout,
+    pub(in crate::planner) stop: crate::skills::StopCondition,
+    pub(in crate::planner) deep: bool,
+    pub(in crate::planner) guard_hours_bits: Option<u64>,
 }
 
 impl PartialEq for CalibKey {
@@ -363,10 +631,9 @@ pub(super) struct Plans {
     optional: OnceLock<Box<Plans>>,
     pub(super) failed_fights: Mutex<Vec<crate::mastery::projections::Fight>>,
     entries: std::sync::RwLock<PlanStore>,
-    calibrations: Mutex<rustc_hash::FxHashMap<u64, Vec<(CalibKey, CalibValue)>>>,
-    next_step: bool,
+    pub(in crate::planner) next_step: bool,
     pub(super) screen_supplies: bool,
-    observe_mastery: bool,
+    pub(in crate::planner) observe_mastery: bool,
 }
 impl Plans {
     pub(super) fn for_job_with_probes(goal: &super::Goal, probes: ProbeBook) -> Self {
@@ -420,33 +687,6 @@ impl Plans {
         });
         debug_assert_eq!(&plans.probes.excluded_skills, excluded);
         plans
-    }
-
-    pub(super) fn get_calibration(&self, hash: u64, key: &CalibKey) -> Option<CalibValue> {
-        self.calibrations.lock().ok().and_then(|guard| {
-            guard.get(&hash).and_then(|bucket| {
-                bucket
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| v.clone())
-            })
-        })
-    }
-
-    pub(super) fn put_calibration(&self, hash: u64, key: CalibKey, value: CalibValue) {
-        let mut map = match self.calibrations.lock() {
-            Ok(g) => g,
-            Err(e) => {
-                let mut g = e.into_inner();
-                g.clear();
-                self.calibrations.clear_poison();
-                g
-            }
-        };
-        let bucket = map.entry(hash).or_default();
-        if !bucket.iter().any(|(k, _)| k == &key) {
-            bucket.push((key, value));
-        }
     }
 
     pub(super) fn take_hazards(&self) -> BTreeSet<String> {
@@ -620,12 +860,7 @@ impl Plans {
         if cancelled() {
             return Err(SimError::Cancelled);
         }
-        // Drop the index lock before doing any work on the graph.
-        let cell = self.entry(req);
-        if let Some(cached) = cell.get() {
-            return cached.clone().map_err(SimError::InvalidTarget);
-        }
-        let computed = (|| {
+        let compute_plan = || -> Result<Arc<ResolvedDagPlan>, String> {
             let mut plan = self.resolve_supplies(catalog, req, cache)?;
             plan.observe_mastery = self.observe_mastery;
             // A combat drop as an ingredient has no independently checked
@@ -648,7 +883,38 @@ impl Plans {
                 ));
             }
             Ok(Arc::new(plan))
-        })();
+        };
+        if let Some(token) = self.probes.cancel_token.as_ref() {
+            let key = PlanCacheKey {
+                req: req.clone(),
+                excluded_skills: self.probes.excluded_skills.clone(),
+                avoided_sources: self.probes.avoided_sources.clone(),
+                reserved_outputs: self.probes.reserved_outputs.clone(),
+                excluded_fights: self.probes.guild.excluded.clone(),
+                next_step: self.next_step,
+                screen_supplies: self.screen_supplies,
+                observe_mastery: self.observe_mastery,
+            };
+            let res = self
+                .probes
+                .guild
+                .planner_cache
+                .get_or_compute_plan(key, token, || {
+                    let out = compute_plan();
+                    if token.is_cancelled() {
+                        Err(SimError::Cancelled)
+                    } else {
+                        Ok(out)
+                    }
+                })?;
+            return res.map_err(SimError::InvalidTarget);
+        }
+        // Fallback for unit tests using `Plans::default()` without a job token.
+        let cell = self.entry(req);
+        if let Some(cached) = cell.get() {
+            return cached.clone().map_err(SimError::InvalidTarget);
+        }
+        let computed = compute_plan();
         if cancelled() {
             return Err(SimError::Cancelled);
         }
@@ -904,13 +1170,14 @@ impl Ledger {
     ) {
         crate::mastery::register_pen_updates(catalog, &mut self.profile, &res);
         for (animal, minutes) in res.ranching_animal_minutes_alive {
-            *self
+            let entry = self
                 .profile
                 .ranching_animal_statistics
                 .entry("MelvorBase:RanchingAnimalTimeSpentAliveStatistic".into())
                 .or_default()
                 .entry(animal)
-                .or_default() += minutes as f64 / 60.;
+                .or_default();
+            *entry = crate::passive::add_ranching_animal_minutes_hours(*entry, minutes);
         }
         self.profile
             .farming
@@ -2226,9 +2493,20 @@ fn chain_steps(
                 }
             }
             let mut intra_block_currencies = BTreeSet::new();
-            if outcome.replay_slayer_fees > 0 {
-                // Only the Slayer simulator checks affordability between kills.
-                // Keep any independent charges for this wallet payable up front.
+            if !outcome.replay_slayer_fees_by_currency.is_empty() {
+                for (curr_id, &fee) in &outcome.replay_slayer_fees_by_currency {
+                    if fee == 0 {
+                        continue;
+                    }
+                    // Only the Slayer simulator checks affordability between kills.
+                    // Keep any independent charges for this wallet payable up front.
+                    if !step.currencies_spent.contains_key(curr_id) {
+                        intra_block_currencies.insert(curr_id.clone());
+                    }
+                    add_quantity(&mut step.currencies_spent, curr_id, fee);
+                }
+            } else if outcome.replay_slayer_fees > 0 {
+                // Fallback for legacy/synthetic samples without explicit fee currency.
                 if !step.currencies_spent.contains_key(&node.item_id) {
                     intra_block_currencies.insert(node.item_id.clone());
                 }
@@ -4054,5 +4332,76 @@ mod tests {
             plans.entry(&req).get().is_none(),
             "cancelled Plans::get must not poison the shared OnceLock cell"
         );
+    }
+
+    #[test]
+    fn bounded_cache_nested_rayon_cross_worker_contention_never_deadlocks() {
+        use std::sync::{Arc, Barrier};
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("build 2-thread rayon pool");
+        let cache = Arc::new(BoundedCache::<u32, u32>::new(16));
+        let barrier = Arc::new(Barrier::new(2));
+        let token = SimJobToken::new();
+
+        let (res_a, res_b) = pool.install(|| {
+            rayon::join(
+                || {
+                    cache
+                        .get_or_compute(
+                            1,
+                            1,
+                            &token,
+                            || (),
+                            || {
+                                barrier.wait();
+                                let (_, b) = rayon::join(
+                                    || 10,
+                                    || {
+                                        cache
+                                            .get_or_compute(2, 2, &token, || (), || Ok(200))
+                                            .unwrap()
+                                    },
+                                );
+                                Ok(100 + b)
+                            },
+                        )
+                        .unwrap()
+                },
+                || {
+                    cache
+                        .get_or_compute(
+                            2,
+                            2,
+                            &token,
+                            || (),
+                            || {
+                                barrier.wait();
+                                let (_, a) = rayon::join(
+                                    || 20,
+                                    || {
+                                        cache
+                                            .get_or_compute(1, 1, &token, || (), || Ok(100))
+                                            .unwrap()
+                                    },
+                                );
+                                Ok(200 + a)
+                            },
+                        )
+                        .unwrap()
+                },
+            )
+        });
+        assert!(res_a >= 100 && res_b >= 200);
+        // Subsequent lookups return cached values without recomputing.
+        let cached_a = cache
+            .get_or_compute(1, 1, &token, || (), || Ok(9999))
+            .unwrap();
+        let cached_b = cache
+            .get_or_compute(2, 2, &token, || (), || Ok(9999))
+            .unwrap();
+        assert_ne!(cached_a, 9999);
+        assert_ne!(cached_b, 9999);
     }
 }

@@ -63,13 +63,17 @@ impl Draw {
                     *kit = make_infinite_consumables_loadout(catalog, kit);
                 }
             }
+            let mut slayer_cfg = cfg.clone();
+            // Per DLL `ActiveSlayerMaster.ProgressTask`: unattended AFK blocks respect
+            // `AutoSlayerEnabled` instead of silently navigating to a newly rolled task.
+            slayer_cfg.enforce_auto_slayer = !profile.afk_schedule.is_continuous();
             let sl = run_slayer_with_debits(
                 catalog,
                 &prepared,
                 id,
                 SlayerStopCondition::DurationHours(hours),
                 cache,
-                cfg,
+                &slayer_cfg,
                 rng,
                 (!unlimited).then_some(&mut draw.debits),
                 None,

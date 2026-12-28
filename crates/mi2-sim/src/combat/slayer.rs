@@ -64,7 +64,12 @@ fn compute_slayer_kill_reward_stats(
     attack_stance: &str,
     cfg: &CombatSimConfig,
 ) -> SlayerKillRewardStats {
-    let eff_loadout = mask.effective_loadout(base_loadout);
+    let eff_loadout = super::tick::sanitize_eligible_loadout(
+        catalog,
+        profile,
+        &mask.effective_loadout(base_loadout),
+        cfg.ignore_unlock_requirements,
+    );
     let mut ctx = ModifierContext::for_skill("MelvorBase:Slayer");
     ctx.slayer_master_id = Some(master.id.clone());
     ctx.currency_id = Some(master.reward_currency.clone());
@@ -130,6 +135,13 @@ fn compute_slayer_master_stats(
     master: &SlayerMaster,
     cfg: &CombatSimConfig,
 ) -> SlayerMasterRuntimeStats {
+    let eff_loadout = super::tick::sanitize_eligible_loadout(
+        catalog,
+        profile,
+        eff_loadout,
+        cfg.ignore_unlock_requirements,
+    );
+    let eff_loadout = &eff_loadout;
     let mut base_ctx = ModifierContext::for_skill("MelvorBase:Slayer");
     base_ctx.slayer_master_id = Some(master.id.clone());
     base_ctx.fighting_slayer_task = true;
@@ -394,6 +406,57 @@ impl<'a> MatchingTask<'a> {
             })
     }
 
+    pub(super) fn find_all(
+        catalog: &'a GameCatalog,
+        profile: &PlayerProfile,
+        cfg: &CombatSimConfig,
+    ) -> Vec<Self> {
+        if cfg.fresh_slayer_tasks {
+            return Vec::new();
+        }
+        profile
+            .slayer_preferences
+            .masters
+            .iter()
+            .filter_map(|(id, m)| {
+                if !m.resume_current_task {
+                    return None;
+                }
+                let master = catalog.slayer_masters.get(id)?;
+                if !cfg.ignore_unlock_requirements
+                    && !evaluate_requirements(
+                        &catalog.effective_slayer_master_requirements(master),
+                        profile,
+                        catalog,
+                    )
+                    .is_unlocked()
+                {
+                    return None;
+                }
+                let (enemy, _) = saved_assignment(catalog, profile, master)?;
+                let mut config = cfg.clone();
+                config.fighting_slayer_task = true;
+                config.slayer_master_id = Some(id.clone());
+                Some(Self {
+                    master,
+                    task: super::SlayerTaskUpdate {
+                        master_id: id.clone(),
+                        pending_assignment: false,
+                        enemy_id: Some(enemy),
+                        length: m.current_task_length,
+                        progress: m.current_task_progress,
+                        extended: profile.is_slayer_current_task_extended(id),
+                    },
+                    config,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn matches_enemy(&self, enemy_id: &str) -> bool {
+        self.task.enemy_id.as_deref() == Some(enemy_id)
+    }
+
     pub(super) fn config(&self) -> &CombatSimConfig {
         &self.config
     }
@@ -455,6 +518,9 @@ impl<'a> MatchingTask<'a> {
         self.task.progress = self.task.progress.saturating_add(step as u32);
         if self.task.progress >= self.task.length {
             record.tasks_completed += 1;
+            *out.slayer_master_tasks_completed
+                .entry(self.master.id.clone())
+                .or_default() += 1;
             self.task = next_assignment(catalog, session, self.master, &self.config, rng);
         }
         out.slayer_task_update = Some(self.task.clone());
@@ -550,6 +616,7 @@ pub(crate) fn run_slayer_with_debits(
         out.stop_reason = CombatStopReason::InvalidTarget;
         return out;
     };
+    out.reward_currency = master.reward_currency.clone();
 
     // Enforce SlayerMaster unlock requirements unless explicitly ignored
     if !cfg.ignore_unlock_requirements
@@ -752,13 +819,21 @@ pub(crate) fn run_slayer_with_debits(
     let mut kill_stats_cache: rustc_hash::FxHashMap<KillKey, KillEntry> =
         rustc_hash::FxHashMap::default();
 
+    let mut carried_task: Option<(String, String, u64)> = None;
+
     // Main Slayer Task Loop
     'tasks: loop {
         if cfg.cancelled() {
             out.stop_reason = CombatStopReason::Cancelled;
             break;
         }
-        if let Some(reason) = check_slayer_stop(&stop, &out, &session, max_ticks_cap) {
+        if let Some(reason) = check_slayer_stop(
+            &stop,
+            &out,
+            &session,
+            &master.reward_currency,
+            max_ticks_cap,
+        ) {
             out.stop_reason = reason;
             break;
         }
@@ -830,46 +905,64 @@ pub(crate) fn run_slayer_with_debits(
         // Resume existing work as-is. A new offer is eligible for the same
         // paid reroll as if the preceding block had not stopped.
         let mut reroll_guard = 0u32;
-        let (assigned_enemy_id, assigned_area_id, continuing) = loop {
-            let offered = saved.is_some();
-            let (eid, aid) = if let Some(current) = saved.take() {
-                current
-            } else {
-                if available_pool.is_empty() {
-                    out.stop_reason = CombatStopReason::NoAvailableEnemies;
-                    break 'tasks;
-                }
-                available_pool[rng.next_u64() as usize % available_pool.len()].clone()
-            };
-            let stats = out
-                .per_enemy
-                .entry(eid.clone())
-                .or_insert_with(|| SlayerEnemyBreakdown {
-                    enemy_id: eid.clone(),
-                    area_id: aid.clone(),
-                    ..SlayerEnemyBreakdown::default()
-                });
-            if !offered || master_cfg.pending_assignment {
+        let (assigned_enemy_id, assigned_area_id, continuing, carried_len) =
+            if let Some((eid, aid, len)) = carried_task.take() {
+                let stats =
+                    out.per_enemy
+                        .entry(eid.clone())
+                        .or_insert_with(|| SlayerEnemyBreakdown {
+                            enemy_id: eid.clone(),
+                            area_id: aid.clone(),
+                            ..SlayerEnemyBreakdown::default()
+                        });
                 out.tasks_assigned += 1;
                 stats.tasks_assigned += 1;
-                if skip_set.contains(&eid)
-                    && has_non_skipped
-                    && slayer_coins_balance >= sl_stats.reroll_cost
-                    && reroll_guard < 1000
-                {
-                    slayer_coins_balance -= sl_stats.reroll_cost;
-                    out.tasks_skipped += 1;
-                    out.slayer_coins_spent_rerolls += sl_stats.reroll_cost as u64;
-                    stats.tasks_skipped += 1;
-                    reroll_guard += 1;
-                    continue;
-                }
-            }
-            break (eid, aid, offered);
-        };
+                (eid, aid, false, Some(len))
+            } else {
+                let (eid, aid, offered) = loop {
+                    let offered = saved.is_some();
+                    let (eid, aid) = if let Some(current) = saved.take() {
+                        current
+                    } else {
+                        if available_pool.is_empty() {
+                            out.stop_reason = CombatStopReason::NoAvailableEnemies;
+                            break 'tasks;
+                        }
+                        available_pool[rng.next_u64() as usize % available_pool.len()].clone()
+                    };
+                    let stats =
+                        out.per_enemy
+                            .entry(eid.clone())
+                            .or_insert_with(|| SlayerEnemyBreakdown {
+                                enemy_id: eid.clone(),
+                                area_id: aid.clone(),
+                                ..SlayerEnemyBreakdown::default()
+                            });
+                    if !offered || master_cfg.pending_assignment {
+                        out.tasks_assigned += 1;
+                        stats.tasks_assigned += 1;
+                        if skip_set.contains(&eid)
+                            && has_non_skipped
+                            && slayer_coins_balance >= sl_stats.reroll_cost
+                            && reroll_guard < 1000
+                        {
+                            slayer_coins_balance -= sl_stats.reroll_cost;
+                            out.tasks_skipped += 1;
+                            out.slayer_coins_spent_rerolls += sl_stats.reroll_cost as u64;
+                            stats.tasks_skipped += 1;
+                            reroll_guard += 1;
+                            continue;
+                        }
+                    }
+                    break (eid, aid, offered);
+                };
+                (eid, aid, offered, None)
+            };
 
         // 2. Roll TaskLength in [MinTaskLength, MaxTaskLength] + optional extension
-        let mut task_length = if continuing {
+        let mut task_length = if let Some(len) = carried_len {
+            len
+        } else if continuing {
             u64::from(master_cfg.current_task_length)
         } else {
             next_inclusive_i64(rng, sl_stats.min_task_length, sl_stats.max_task_length).max(1)
@@ -877,7 +970,8 @@ pub(crate) fn run_slayer_with_debits(
         };
         let mut extended = continuing && profile.is_slayer_current_task_extended(master_id);
 
-        if !extended
+        if carried_len.is_none()
+            && !extended
             && master_cfg.extended_enemies.contains(&assigned_enemy_id)
             && slayer_coins_balance >= sl_stats.extension_cost
         {
@@ -1005,7 +1099,13 @@ pub(crate) fn run_slayer_with_debits(
                 aborted_trial = true;
                 break;
             }
-            if let Some(reason) = check_slayer_stop(&stop, &out, &session, max_ticks_cap) {
+            if let Some(reason) = check_slayer_stop(
+                &stop,
+                &out,
+                &session,
+                &master.reward_currency,
+                max_ticks_cap,
+            ) {
                 out.stop_reason = reason;
                 aborted_trial = true;
                 break;
@@ -1077,6 +1177,12 @@ pub(crate) fn run_slayer_with_debits(
                     &mut out.items_looted,
                     &mut out.food_from_loot,
                 );
+                let rune_deducts = super::food::settle_rune_costs_borrowed(
+                    catalog,
+                    drawn,
+                    &mut out.items_looted,
+                    &mut out.runes_from_loot,
+                );
                 let food_deduct = (avail > 0)
                     .then(|| {
                         session
@@ -1124,8 +1230,13 @@ pub(crate) fn run_slayer_with_debits(
                 }
                 if session.base_loadout.rune_depletion_mode == DepletionMode::Deplete {
                     for (k, &v) in &drawn.runes_consumed {
-                        if v > 0 {
-                            *out.finite_item_debits.entry(k.clone()).or_default() += v;
+                        let reused = rune_deducts
+                            .iter()
+                            .find(|(rid, _, _)| rid == k)
+                            .map_or(0, |(_, _, u)| *u);
+                        let eff = v.saturating_sub(reused);
+                        if eff > 0 {
+                            *out.finite_item_debits.entry(k.clone()).or_default() += eff;
                         }
                     }
                 }
@@ -1186,11 +1297,20 @@ pub(crate) fn run_slayer_with_debits(
                     }
                 }
                 for (k, &peak) in &drawn.required_items {
-                    let peak_eff = match food_deduct {
-                        Some((fid, avail, _)) if k == fid => peak.saturating_sub(avail),
-                        _ => peak,
-                    };
-                    if peak_eff == 0 && matches!(food_deduct, Some((fid, _, _)) if k == fid) {
+                    let mut deduct_avail = 0u64;
+                    let mut had_deduct = false;
+                    if let Some((fid, avail, _)) = food_deduct
+                        && k == fid
+                    {
+                        deduct_avail = deduct_avail.saturating_add(avail);
+                        had_deduct = true;
+                    }
+                    if let Some((_, avail, _)) = rune_deducts.iter().find(|(rid, _, _)| rid == k) {
+                        deduct_avail = deduct_avail.saturating_add(*avail);
+                        had_deduct = true;
+                    }
+                    let peak_eff = peak.saturating_sub(deduct_avail);
+                    if peak_eff == 0 && had_deduct {
                         continue;
                     }
                     let prior = consumed_by_item.get(k).copied().unwrap_or(0);
@@ -1198,10 +1318,16 @@ pub(crate) fn run_slayer_with_debits(
                     *entry = (*entry).max(prior.saturating_add(peak_eff));
                 }
                 for (k, &qty) in &drawn.items_consumed {
-                    let qty_eff = match food_deduct {
-                        Some((fid, _, used)) if k == fid => qty.saturating_sub(used),
-                        _ => qty,
-                    };
+                    let mut deduct_used = 0u64;
+                    if let Some((fid, _, used)) = food_deduct
+                        && k == fid
+                    {
+                        deduct_used = deduct_used.saturating_add(used);
+                    }
+                    if let Some((_, _, used)) = rune_deducts.iter().find(|(rid, _, _)| rid == k) {
+                        deduct_used = deduct_used.saturating_add(*used);
+                    }
+                    let qty_eff = qty.saturating_sub(deduct_used);
                     if qty_eff == 0 {
                         continue;
                     }
@@ -1222,7 +1348,19 @@ pub(crate) fn run_slayer_with_debits(
                     *out.ammo_consumed_by_item.entry(ammo_id).or_insert(0) += drawn.ammo_consumed;
                 }
                 for (k, &v) in &drawn.runes_consumed {
-                    *out.runes_consumed.entry(k.clone()).or_insert(0) += v;
+                    let reused = rune_deducts
+                        .iter()
+                        .find(|(rid, _, _)| rid == k)
+                        .map_or(0, |(_, _, u)| *u);
+                    let eff = v.saturating_sub(reused);
+                    if eff > 0 {
+                        *out.runes_consumed.entry(k.clone()).or_insert(0) += eff;
+                    }
+                }
+                for (k, &v) in &drawn.items_lost_on_death {
+                    if v > 0 {
+                        *out.items_lost_on_death.entry(k.clone()).or_default() += v;
+                    }
                 }
                 for (k, &v) in &drawn.consumables_consumed {
                     *out.consumables_consumed.entry(k.clone()).or_insert(0) += v;
@@ -1365,122 +1503,14 @@ pub(crate) fn run_slayer_with_debits(
                 &mut out.items_looted,
                 &mut out.food_from_loot,
             );
+            super::food::settle_rune_costs(
+                catalog,
+                &mut sample,
+                &mut out.items_looted,
+                &mut out.runes_from_loot,
+            );
             out.food_exhausted |= emptied || sample.food_exhaustion_death;
 
-            // Track exact external `Deplete`-mode debits under the active encounter kit
-            // so mixed `Deplete`/`Infinite` Slayer loadouts never corrupt stock ledgers.
-            if sample.food_consumed > 0
-                && let Some(food) = session
-                    .base_loadout
-                    .food
-                    .as_ref()
-                    .filter(|f| f.enabled && f.depletion_mode == DepletionMode::Deplete)
-            {
-                *out.finite_item_debits
-                    .entry(food.item_id.clone())
-                    .or_default() += sample.food_consumed;
-            }
-            if sample.ammo_consumed > 0
-                && let Some(ammo_id) = check_snap
-                    .player_ammo_item_id
-                    .as_deref()
-                    .map(str::to_owned)
-                    .or_else(|| super::resolved_loadout_ammo_id(catalog, &session.base_loadout))
-                && super::resolved_loadout_ammo_depletes(catalog, &session.base_loadout, &ammo_id)
-            {
-                *out.finite_item_debits.entry(ammo_id).or_default() += sample.ammo_consumed;
-            }
-            if session.base_loadout.rune_depletion_mode == DepletionMode::Deplete {
-                for (k, &v) in &sample.runes_consumed {
-                    if v > 0 {
-                        *out.finite_item_debits.entry(k.clone()).or_default() += v;
-                    }
-                }
-            }
-            for (k, &v) in &sample.consumables_consumed {
-                if v == 0 {
-                    continue;
-                }
-                let mode = session
-                    .base_loadout
-                    .potion
-                    .as_ref()
-                    .filter(|p| p.enabled && p.item_id == *k)
-                    .map(|p| p.depletion_mode)
-                    .or_else(|| {
-                        session
-                            .base_loadout
-                            .extra_consumables
-                            .values()
-                            .find(|c| c.enabled && c.item_id == *k)
-                            .map(|c| c.depletion_mode)
-                    })
-                    .unwrap_or(DepletionMode::Deplete);
-                if mode == DepletionMode::Deplete {
-                    *out.finite_item_debits.entry(k.clone()).or_default() += v;
-                }
-            }
-            if session.base_loadout.prayer_depletion_mode == DepletionMode::Deplete {
-                out.finite_prayer_points_consumed = out
-                    .finite_prayer_points_consumed
-                    .saturating_add(sample.prayer_points_consumed);
-            }
-
-            out.encounters_attempted += 1;
-            out.player_attacks_performed += sample.player_attacks_performed;
-            out.elapsed_ticks += sample.elapsed_ticks;
-            out.lethal_oneshot_warning |= sample.lethal_oneshot_warning;
-            out.inherent_lethal_oneshot_warning |= sample.inherent_lethal_oneshot_warning;
-            out.auto_eat_triggers += sample.auto_eat_triggers;
-            out.food_eaten += sample.food_eaten;
-            out.food_consumed += sample.food_consumed;
-            if (sample.food_required > 0 || sample.food_consumed > 0)
-                && let Some(food_id) = session
-                    .base_loadout
-                    .food
-                    .as_ref()
-                    .filter(|f| f.enabled)
-                    .map(|f| f.item_id.as_str())
-            {
-                let prior = out.food_consumed_by_item.get(food_id).copied().unwrap_or(0);
-                let peak = out
-                    .food_required_by_item
-                    .entry(food_id.to_string())
-                    .or_default();
-                *peak = (*peak).max(prior.saturating_add(sample.food_required));
-                if sample.food_consumed > 0 {
-                    out.food_consumed_by_item
-                        .insert(food_id.to_string(), prior + sample.food_consumed);
-                }
-            }
-            for (k, &peak) in &sample.required_items {
-                let prior = consumed_by_item.get(k).copied().unwrap_or(0);
-                let entry = out.required_items.entry(k.clone()).or_default();
-                *entry = (*entry).max(prior.saturating_add(peak));
-            }
-            for (k, &qty) in &sample.items_consumed {
-                *consumed_by_item.entry(k.clone()).or_insert(0) += qty;
-            }
-            out.required_prayer_points = out.required_prayer_points.max(
-                out.prayer_points_consumed
-                    .saturating_add(sample.required_prayer_points),
-            );
-            out.prayer_points_consumed += sample.prayer_points_consumed;
-            out.ammo_consumed += sample.ammo_consumed;
-            if sample.ammo_consumed > 0
-                && let Some(ammo_id) = check_snap
-                    .player_ammo_item_id
-                    .clone()
-                    .or_else(|| super::resolved_loadout_ammo_id(catalog, &session.base_loadout))
-            {
-                *out.ammo_consumed_by_item.entry(ammo_id).or_insert(0) += sample.ammo_consumed;
-            }
-            for (k, &v) in &sample.runes_consumed {
-                *out.runes_consumed.entry(k.clone()).or_insert(0) += v;
-            }
-            for (k, &v) in &sample.consumables_consumed {
-                *out.consumables_consumed.entry(k.clone()).or_insert(0) += v;
-            }
             let prior_food_loot = check_snap
                 .configured_supplies
                 .food
@@ -1494,18 +1524,15 @@ pub(crate) fn run_slayer_with_debits(
                         .map(|n| BTreeMap::from([(f.item_id.clone(), n)]))
                 })
                 .unwrap_or_default();
-            for (k, &v) in &sample.items_looted {
-                *out.items_looted.entry(k.clone()).or_insert(0) += v;
-            }
-            for (k, &v) in &sample.currency_looted {
-                *out.currency_looted.entry(k.clone()).or_insert(0) += v;
-            }
-            for (k, &v) in &sample.xp_gained {
-                *out.xp_gained.entry(k.clone()).or_insert(0.0) += v;
-            }
-            if let Some(b) = out.per_enemy.get_mut(&assigned_enemy_id) {
-                b.elapsed_hours += (sample.elapsed_ticks as f64) / (TICKS_PER_SECOND * 3600.0);
-            }
+            record_slayer_encounter_accounting(
+                catalog,
+                &session,
+                check_snap.player_ammo_item_id.as_deref(),
+                &sample,
+                &assigned_enemy_id,
+                &mut out,
+                &mut consumed_by_item,
+            );
 
             if !sample.survived {
                 super::food::deposit_loot(catalog, &mut session, &sample);
@@ -1626,6 +1653,121 @@ pub(crate) fn run_slayer_with_debits(
             out.tasks_completed += 1;
             if let Some(b) = out.per_enemy.get_mut(&assigned_enemy_id) {
                 b.tasks_completed += 1;
+            }
+            // Per DLL `ActiveSlayerMaster.ProgressTask`: `SetNewTask` runs on completion, then
+            // `AutoSlayerEnabled` gates automatic navigation. When unattended (`enforce_auto_slayer`)
+            // and `auto_slayer` is off, stay fighting the current enemy until check-in unless the
+            // newly assigned task happens to roll the same enemy again.
+            if cfg.enforce_auto_slayer && !master_cfg.auto_slayer && !aborted_trial {
+                session.flush_profile_stocks();
+                let next_task = next_assignment(catalog, &session, master, &task_cfg, rng);
+                let same_enemy = next_task.enemy_id.as_deref() == Some(assigned_enemy_id.as_str());
+                if !cfg.fresh_slayer_tasks {
+                    // Persist the sampled next assignment immediately (including pending status)
+                    // so stopping at the exact completion boundary never discards and rerolls it.
+                    out.slayer_task_update = Some(next_task.clone());
+                }
+                if same_enemy {
+                    // Carry the exact rolled assignment (enemy + length) forward so the outer
+                    // loop never discards and rerolls it.
+                    carried_task = Some((
+                        assigned_enemy_id.clone(),
+                        assigned_area_id.clone(),
+                        u64::from(next_task.length.max(1)),
+                    ));
+                } else {
+                    out.slayer_task_update = Some(next_task);
+                    let mut off_task_cfg = task_cfg.clone();
+                    off_task_cfg.fighting_slayer_task = false;
+                    off_task_cfg.slayer_master_id = None;
+                    loop {
+                        if cfg.cancelled() {
+                            out.stop_reason = CombatStopReason::Cancelled;
+                            aborted_trial = true;
+                            break;
+                        }
+                        if let Some(reason) = check_slayer_stop(
+                            &stop,
+                            &out,
+                            &session,
+                            &master.reward_currency,
+                            max_ticks_cap,
+                        ) {
+                            out.stop_reason = reason;
+                            aborted_trial = true;
+                            break;
+                        }
+                        let remaining_ticks = Some(
+                            duration_target_ticks
+                                .map_or(max_ticks_cap, |t| t.min(max_ticks_cap))
+                                .saturating_sub(out.elapsed_ticks),
+                        );
+                        let (mut sample, snap) = run_enemy_encounter(
+                            catalog,
+                            &mut session,
+                            enemy,
+                            Some(&assigned_area_id),
+                            false,
+                            true,
+                            &off_task_cfg,
+                            remaining_ticks,
+                            rng,
+                        );
+                        let emptied = super::food::settle_costs(
+                            &mut session,
+                            &mut sample,
+                            &mut out.items_looted,
+                            &mut out.food_from_loot,
+                        );
+                        super::food::settle_rune_costs(
+                            catalog,
+                            &mut sample,
+                            &mut out.items_looted,
+                            &mut out.runes_from_loot,
+                        );
+                        out.food_exhausted |= emptied || sample.food_exhaustion_death;
+                        record_slayer_encounter_accounting(
+                            catalog,
+                            &session,
+                            snap.player_ammo_item_id.as_deref(),
+                            &sample,
+                            &assigned_enemy_id,
+                            &mut out,
+                            &mut consumed_by_item,
+                        );
+                        super::food::deposit_loot(catalog, &mut session, &sample);
+                        if sample.kills > 0 {
+                            out.total_kills += sample.kills;
+                            if let Some(b) = out.per_enemy.get_mut(&assigned_enemy_id) {
+                                b.kills += sample.kills;
+                            }
+                        }
+                        if !sample.survived {
+                            out.deaths += 1;
+                            if sample.food_exhaustion_death {
+                                out.food_exhaustion_deaths += 1;
+                            }
+                            if sample.lethal_oneshot_death {
+                                out.lethal_oneshot_warning = true;
+                                out.inherent_lethal_oneshot_warning = true;
+                                out.lethal_oneshot_deaths += 1;
+                            }
+                            if let Some(b) = out.per_enemy.get_mut(&assigned_enemy_id) {
+                                b.deaths += 1;
+                            }
+                            if cfg.stop_on_death {
+                                out.stop_reason = CombatStopReason::PlayerDied;
+                                aborted_trial = true;
+                                break;
+                            }
+                        }
+                        if sample.stalled_cannot_attack {
+                            out.stop_reason = CombatStopReason::CannotAttackDepleted;
+                            aborted_trial = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -1759,10 +1901,150 @@ fn switch_session_loadout(
     session.invalidate_snapshots();
 }
 
+fn record_slayer_encounter_accounting(
+    catalog: &GameCatalog,
+    session: &CombatSessionState,
+    snap_ammo_id: Option<&str>,
+    sample: &EncounterSample,
+    enemy_id: &str,
+    out: &mut SlayerTaskOutcome,
+    consumed_by_item: &mut BTreeMap<String, u64>,
+) {
+    // Track exact external `Deplete`-mode debits under the active encounter kit
+    // so mixed `Deplete`/`Infinite` Slayer loadouts never corrupt stock ledgers.
+    if sample.food_consumed > 0
+        && let Some(food) = session
+            .base_loadout
+            .food
+            .as_ref()
+            .filter(|f| f.enabled && f.depletion_mode == DepletionMode::Deplete)
+    {
+        *out.finite_item_debits
+            .entry(food.item_id.clone())
+            .or_default() += sample.food_consumed;
+    }
+    if sample.ammo_consumed > 0
+        && let Some(ammo_id) = snap_ammo_id
+            .map(str::to_owned)
+            .or_else(|| super::resolved_loadout_ammo_id(catalog, &session.base_loadout))
+        && super::resolved_loadout_ammo_depletes(catalog, &session.base_loadout, &ammo_id)
+    {
+        *out.finite_item_debits.entry(ammo_id).or_default() += sample.ammo_consumed;
+    }
+    if session.base_loadout.rune_depletion_mode == DepletionMode::Deplete {
+        for (k, &v) in &sample.runes_consumed {
+            if v > 0 {
+                *out.finite_item_debits.entry(k.clone()).or_default() += v;
+            }
+        }
+    }
+    for (k, &v) in &sample.consumables_consumed {
+        if v == 0 {
+            continue;
+        }
+        let mode = session
+            .base_loadout
+            .potion
+            .as_ref()
+            .filter(|p| p.enabled && p.item_id == *k)
+            .map(|p| p.depletion_mode)
+            .or_else(|| {
+                session
+                    .base_loadout
+                    .extra_consumables
+                    .values()
+                    .find(|c| c.enabled && c.item_id == *k)
+                    .map(|c| c.depletion_mode)
+            })
+            .unwrap_or(DepletionMode::Deplete);
+        if mode == DepletionMode::Deplete {
+            *out.finite_item_debits.entry(k.clone()).or_default() += v;
+        }
+    }
+    if session.base_loadout.prayer_depletion_mode == DepletionMode::Deplete {
+        out.finite_prayer_points_consumed = out
+            .finite_prayer_points_consumed
+            .saturating_add(sample.prayer_points_consumed);
+    }
+
+    out.encounters_attempted += 1;
+    out.player_attacks_performed += sample.player_attacks_performed;
+    out.elapsed_ticks += sample.elapsed_ticks;
+    out.lethal_oneshot_warning |= sample.lethal_oneshot_warning;
+    out.inherent_lethal_oneshot_warning |= sample.inherent_lethal_oneshot_warning;
+    out.auto_eat_triggers += sample.auto_eat_triggers;
+    out.food_eaten += sample.food_eaten;
+    out.food_consumed += sample.food_consumed;
+    if (sample.food_required > 0 || sample.food_consumed > 0)
+        && let Some(food_id) = session
+            .base_loadout
+            .food
+            .as_ref()
+            .filter(|f| f.enabled)
+            .map(|f| f.item_id.as_str())
+    {
+        let prior = out.food_consumed_by_item.get(food_id).copied().unwrap_or(0);
+        let peak = out
+            .food_required_by_item
+            .entry(food_id.to_string())
+            .or_default();
+        *peak = (*peak).max(prior.saturating_add(sample.food_required));
+        if sample.food_consumed > 0 {
+            out.food_consumed_by_item
+                .insert(food_id.to_string(), prior + sample.food_consumed);
+        }
+    }
+    for (k, &peak) in &sample.required_items {
+        let prior = consumed_by_item.get(k).copied().unwrap_or(0);
+        let entry = out.required_items.entry(k.clone()).or_default();
+        *entry = (*entry).max(prior.saturating_add(peak));
+    }
+    for (k, &qty) in &sample.items_consumed {
+        *consumed_by_item.entry(k.clone()).or_insert(0) += qty;
+    }
+    out.required_prayer_points = out.required_prayer_points.max(
+        out.prayer_points_consumed
+            .saturating_add(sample.required_prayer_points),
+    );
+    out.prayer_points_consumed += sample.prayer_points_consumed;
+    out.ammo_consumed += sample.ammo_consumed;
+    if sample.ammo_consumed > 0
+        && let Some(ammo_id) = snap_ammo_id
+            .map(str::to_owned)
+            .or_else(|| super::resolved_loadout_ammo_id(catalog, &session.base_loadout))
+    {
+        *out.ammo_consumed_by_item.entry(ammo_id).or_insert(0) += sample.ammo_consumed;
+    }
+    for (k, &v) in &sample.runes_consumed {
+        *out.runes_consumed.entry(k.clone()).or_insert(0) += v;
+    }
+    for (k, &v) in &sample.consumables_consumed {
+        *out.consumables_consumed.entry(k.clone()).or_insert(0) += v;
+    }
+    for (k, &v) in &sample.items_looted {
+        *out.items_looted.entry(k.clone()).or_insert(0) += v;
+    }
+    for (k, &v) in &sample.currency_looted {
+        *out.currency_looted.entry(k.clone()).or_insert(0) += v;
+    }
+    for (k, &v) in &sample.items_lost_on_death {
+        if v > 0 {
+            *out.items_lost_on_death.entry(k.clone()).or_default() += v;
+        }
+    }
+    for (k, &v) in &sample.xp_gained {
+        *out.xp_gained.entry(k.clone()).or_insert(0.0) += v;
+    }
+    if let Some(b) = out.per_enemy.get_mut(enemy_id) {
+        b.elapsed_hours += (sample.elapsed_ticks as f64) / (TICKS_PER_SECOND * 3600.0);
+    }
+}
+
 fn check_slayer_stop(
     stop: &SlayerStopCondition,
     out: &SlayerTaskOutcome,
     session: &CombatSessionState,
+    reward_currency: &str,
     max_ticks_cap: u64,
 ) -> Option<CombatStopReason> {
     if session.guild_done() {
@@ -1800,6 +2082,37 @@ fn check_slayer_stop(
         SlayerStopCondition::TargetItemQty { item_id, quantity } => {
             if out.items_looted.get(item_id).copied().unwrap_or(0) >= *quantity {
                 Some(CombatStopReason::TargetItemReached)
+            } else {
+                None
+            }
+        }
+        SlayerStopCondition::TargetCurrencyQty {
+            currency_id,
+            quantity,
+        } => {
+            let earned = if crate::chain::is_gp_currency(currency_id) {
+                out.currency_looted
+                    .iter()
+                    .filter(|(k, _)| crate::chain::is_gp_currency(k))
+                    .map(|(_, &v)| v)
+                    .sum::<u64>()
+            } else {
+                out.currency_looted.get(currency_id).copied().unwrap_or(0)
+            };
+            let matches_reward = currency_id == reward_currency
+                || (crate::chain::is_gp_currency(currency_id)
+                    && crate::chain::is_gp_currency(reward_currency));
+            if matches_reward {
+                let net_slayer = i128::from(out.slayer_coins_gross)
+                    - i128::from(out.slayer_coins_spent_rerolls)
+                    - i128::from(out.slayer_coins_spent_extensions);
+                if i128::from(earned) + net_slayer >= i128::from(*quantity) {
+                    return Some(CombatStopReason::TargetCoinsReached);
+                }
+                return None;
+            }
+            if earned >= *quantity {
+                Some(CombatStopReason::TargetCoinsReached)
             } else {
                 None
             }

@@ -66,28 +66,42 @@ impl ItemRoll {
         let n = goal.ceil() as usize;
         let probabilities = &self.probabilities;
         let positive = probabilities[1..].iter().sum::<f64>();
-        if n == 1 {
+        if n == 1 || positive <= 0.0 {
             return goal * self.events * positive;
         }
-        // A linear recurrence is cheaper for small goals. Use the existing
-        // matrix solver for large goals with narrow payout distributions.
-        if n.saturating_mul(probabilities.len()) > 2_000_000 {
-            return if probabilities.len() <= 32 {
-                goal * self.events / expected_actions(n as u64, probabilities)
-            } else {
-                self.rate()
-            };
+        // Any payout `>= n` finishes the goal in a single draw (absorbing bin).
+        // Only strict sub-goal payouts `1..n` participate in DP transitions.
+        let sub_end = n.min(probabilities.len());
+        let nonzero: Vec<(usize, f64)> = probabilities[1..sub_end]
+            .iter()
+            .enumerate()
+            .filter(|&(_, &p)| p > 0.0)
+            .map(|(i, &p)| (i + 1, p))
+            .collect();
+        if nonzero.is_empty() {
+            // Every positive payout reaches `goal` in one successful draw.
+            return goal * self.events * positive;
+        }
+        // Use the O(k^3 log n) matrix solver for large goals with narrow payout
+        // distributions instead of allocating and scanning giant DP tables.
+        let work = n.saturating_mul(nonzero.len());
+        if work > 32_768 && probabilities.len() <= 32 {
+            return goal * self.events / expected_actions(n as u64, probabilities);
+        }
+        if work > 2_000_000 {
+            return self.rate();
         }
         let mut draws = vec![0.; n + 1];
+        let inv_pos = 1.0 / positive;
         for need in 1..=n {
-            let more = probabilities
-                .iter()
-                .enumerate()
-                .take(need)
-                .skip(1)
-                .map(|(quantity, p)| p * draws[need - quantity])
-                .sum::<f64>();
-            draws[need] = (1. + more) / positive;
+            let mut more = 0.0;
+            for &(quantity, p) in &nonzero {
+                if quantity >= need {
+                    break;
+                }
+                more += p * draws[need - quantity];
+            }
+            draws[need] = (1.0 + more) * inv_pos;
         }
         goal * self.events / draws[n]
     }
@@ -102,6 +116,7 @@ pub(super) struct Payouts {
     pub(super) catches_per_hour: f64,
     pub(super) sacrificed_per_hour: Vec<(String, f64)>,
     pub(super) overgrowth: Option<Box<super::overgrowth::Projection>>,
+    pub(super) finite_consumables: Option<Box<super::finite_consumables::Projection>>,
 }
 
 impl Payouts {
@@ -517,6 +532,19 @@ mod tests {
         assert!(
             rolls.output_rate(1., 0.) <= *actions_per_hour + 1e-9,
             "output_rate exceeded 1 unit/action"
+        );
+    }
+
+    #[test]
+    fn absorbing_bin_above_goal_returns_exact_single_event_rate() {
+        let mut rolls = Payouts::default();
+        // Uniform payout 1001..=2000 at 1 event/hr for a 600-unit goal always finishes in
+        // exactly 1 full event (1.0h -> effective completion rate 600.0/hr, NOT steady-state 1500.5/hr).
+        rolls.add_roll("big_pack", 1., 1., [1001, 2000], [0., 0.], |x| x as usize);
+        let rate = rolls.item_rate("big_pack", 600., 1500.5);
+        assert!(
+            (rate - 600.0).abs() < 1e-9,
+            "Expected exact 1-event rate 600.0/hr for uniform 1001..=2000 with goal 600, got {rate}"
         );
     }
 }

@@ -4,6 +4,7 @@ use crate::passive::{
     PassiveDemand, PassiveGoal, PassiveSlotRef, PassiveTrialOutcome, training_slots,
 };
 use crate::skills::standard_xp_for_level;
+use rand_xoshiro::rand_core::SeedableRng as _;
 
 const ALIVE: &str = "MelvorBase:RanchingAnimalTimeSpentAliveStatistic";
 
@@ -49,7 +50,12 @@ fn remaining(
                 g["Data"]["Statistic"] == ALIVE && g["Data"]["Animal"] == target.target_id()
             }) =>
         {
-            row.target_progress - profile.ranching_animal_statistic(ALIVE, target.target_id())
+            let cur = profile.ranching_animal_statistic(ALIVE, target.target_id());
+            if cur >= row.target_progress {
+                0.
+            } else {
+                (row.target_progress - cur).max(1.0 / 60.0)
+            }
         }
         Some("MelvorBase:RanchingSameAnimalCount") => {
             if achieved(catalog, profile, skill, &row.task_id, row.target_progress) {
@@ -173,6 +179,9 @@ type Work<'a> = (usize, &'a MasteryRushTaskRow);
 struct Harvest<'a> {
     row: &'a MasteryRushTaskRow,
     result: PassiveTrialOutcome,
+    slots_override: Option<BTreeSet<String>>,
+    wall_hours_override: Option<f64>,
+    settle_component: bool,
 }
 
 impl Context<'_> {
@@ -234,7 +243,7 @@ impl Context<'_> {
             } else {
                 candidate.ready()
             };
-            let mut batches = Vec::with_capacity(jobs.len());
+            let mut quoted = Vec::with_capacity(jobs.len());
             let mut needs = Stock::new();
             // Parallel pens share one bank. Reserve each finite treat as
             // it is spent, even when the next pen has the same preference.
@@ -269,7 +278,16 @@ impl Context<'_> {
                             continue;
                         }
                         if g["Type"] == "MelvorBase:RanchingAnimalStatistic" {
-                            minutes = minutes.max(((left * 60. - 1e-8).ceil() as u64).max(1));
+                            let stat = g["Data"]["Statistic"].as_str().unwrap_or(ALIVE);
+                            let animal = g["Data"]["Animal"]
+                                .as_str()
+                                .unwrap_or(plan.allocations[0].demand.target.target_id());
+                            let cur = profile.ranching_animal_statistic(stat, animal);
+                            let mins = crate::passive::ranching_animal_minutes_needed(
+                                cur,
+                                other.target_progress,
+                            );
+                            minutes = minutes.max(mins.max(1));
                         } else if g["Type"] == "MelvorBase:ItemStatistic"
                             && let Some(id) = g["Data"]["Item"].as_str()
                         {
@@ -332,19 +350,392 @@ impl Context<'_> {
                         }
                     }
                 }
+                quoted.push((row, plan, res, needed));
+            }
+            let mut batches = Vec::with_capacity(quoted.len());
+            if skill == "MelvorBase:Ranching" && quoted.len() > 1 {
+                // Parallel Ranching pens share one component-wide Product/Food/Maint/Treat loop
+                // and background unassigned enclosures. Simulate all disjoint allocations together
+                // in a single unified trial so products, inputs, XP, and background pens are
+                // settled exactly once, and extend any job's horizon if the unified stochastic
+                // stream fell short of its goal compared to its independent quote.
+                let mut used_lands = BTreeSet::new();
+                let mut per_job_slots = Vec::with_capacity(quoted.len());
+                let mut per_job_walls = Vec::with_capacity(quoted.len());
+                let mut combined_plan = quoted[0].1.clone();
+                combined_plan.allocations.clear();
+                combined_plan.displaced_ranching_lands.clear();
+                combined_plan.ranching = candidate.ledger.ranching.clone();
+                for (row, plan, res, _) in &quoted {
+                    let Some(mut alloc) = plan.allocations.first().cloned() else {
+                        return Err(invalid(format!(
+                            "{} has no enclosure allocation",
+                            row.title
+                        )));
+                    };
+                    let slots: BTreeSet<String> = alloc
+                        .assigned_slots
+                        .iter()
+                        .filter_map(|s| match &s.slot {
+                            PassiveSlotRef::RanchingEnclosure { land_id, .. } => {
+                                Some(format!("ranch_land:{land_id}"))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if slots.is_empty() || slots.iter().any(|l| !used_lands.insert(l.clone())) {
+                        return Err(invalid(format!("{} requires separate enclosures", t.label)));
+                    }
+                    alloc.demand.target_quantity = 0;
+                    alloc.demand.duration_hours_cap = Some(res.passive_wall_hours.max(1e-9));
+                    combined_plan.allocations.push(alloc);
+                    combined_plan
+                        .displaced_ranching_lands
+                        .extend(plan.displaced_ranching_lands.iter().cloned());
+                    per_job_slots.push(slots);
+                    per_job_walls.push(res.passive_wall_hours.max(1e-9));
+                }
+                let unified_shortfall = |row: &MasteryRushTaskRow,
+                                         needed: f64,
+                                         res: &PassiveTrialOutcome|
+                 -> Option<(f64, f64)> {
+                    let g = goal(catalog, row);
+                    let kind = g.and_then(|v| v["Type"].as_str());
+                    let achieved = match kind {
+                        _ if row.category_id == "LevelBridge"
+                            || kind == Some("MelvorBase:Level") =>
+                        {
+                            res.xp_by_skill.get(skill).copied().unwrap_or(0.0)
+                        }
+                        Some("MelvorBase:ItemStatistic") => {
+                            let item = g?["Data"]["Item"].as_str()?;
+                            (res.products.get(item).copied().unwrap_or(0)
+                                + res.byproducts.get(item).copied().unwrap_or(0))
+                                as f64
+                        }
+                        Some("MelvorBase:RanchingAnimalStatistic") => {
+                            let animal = g?["Data"]["Animal"].as_str()?;
+                            let stat = g?["Data"]["Statistic"].as_str()?;
+                            let cur = profile.ranching_animal_statistic(stat, animal);
+                            let added_mins = res
+                                .ranching_animal_minutes_alive
+                                .get(animal)
+                                .copied()
+                                .unwrap_or(0);
+                            let after =
+                                crate::passive::add_ranching_animal_minutes_hours(cur, added_mins);
+                            let deficit = if after >= row.target_progress {
+                                0.0
+                            } else {
+                                (row.target_progress - after).max(1.0 / 60.0)
+                            };
+                            return Some(((after - cur).max(0.0), deficit));
+                        }
+                        Some("MelvorBase:RanchingSameAnimalCount") => {
+                            let animal = g?["Data"]["Animal"].as_str()?;
+                            res.ranching_pen_peaks.get(animal).copied().unwrap_or(0) as f64
+                        }
+                        Some("MelvorBase:RanchingPetAnimal") => res.ranching_pets as f64,
+                        Some("MelvorBase:ActionGainItemValue") => {
+                            let data = &g?["Data"];
+                            res.item_value(
+                                catalog,
+                                data["Item"].as_str(),
+                                data["Currency"].as_str(),
+                            ) as f64
+                        }
+                        _ => return None,
+                    };
+                    Some((achieved, (needed - achieved).max(0.0)))
+                };
+                // Find the exact earliest completion time of each parallel job on the unified
+                // stochastic stream (`seed`): first ensure a joint upper bound `hi` satisfies every
+                // job, then iteratively binary-search the earliest prefix time `T*` where the next
+                // unsolved job(s) finish, locking their caps chronologically. This avoids both
+                // under-running (when an independent seed doubled) and over-running (when the
+                // unified seed doubled earlier than an independent seed).
+                let mut hi = per_job_walls.iter().copied().fold(0.0_f64, f64::max);
+                let mut feasible_at_hi = false;
+                for _attempt in 0..16 {
+                    for alloc in &mut combined_plan.allocations {
+                        alloc.demand.duration_hours_cap = Some(hi);
+                    }
+                    let res = crate::passive::simulate_passive_goal_at(
+                        catalog,
+                        profile,
+                        &combined_plan,
+                        &mut rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed),
+                        self.token,
+                        None,
+                        start,
+                    )
+                    .ok_or_else(|| {
+                        invalid(format!("{} has no feasible parallel harvest", t.label))
+                    })?;
+                    self.check()?;
+                    let mut next_hi = hi;
+                    for (row, _, _, needed) in &quoted {
+                        if let Some((achieved, deficit)) = unified_shortfall(row, *needed, &res)
+                            && deficit > 1e-9
+                        {
+                            let step = if achieved > 1e-9 {
+                                (hi * (deficit / achieved)).max(1.0 / 60.0)
+                            } else {
+                                1.0
+                            };
+                            let min_step = if goal(catalog, row).is_some_and(|g| {
+                                g["Type"] == "MelvorBase:ItemStatistic"
+                                    || g["Type"] == "MelvorBase:ActionGainItemValue"
+                            }) {
+                                1.0
+                            } else {
+                                1.0 / 60.0
+                            };
+                            next_hi = next_hi.max(hi + step.max(min_step));
+                        }
+                    }
+                    if next_hi <= hi + 1e-9 {
+                        feasible_at_hi = true;
+                        break;
+                    }
+                    hi = next_hi;
+                }
+                if !feasible_at_hi {
+                    return Err(invalid(format!(
+                        "{} fell short under unified parallel replay",
+                        t.label
+                    )));
+                }
+                let mut solved_caps: Vec<Option<f64>> = quoted
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (row, _, res, needed))| {
+                        unified_shortfall(row, *needed, res)
+                            .is_none()
+                            .then_some(per_job_walls[idx])
+                    })
+                    .collect();
+                const TICKS_PER_HOUR: f64 = 216_000.0;
+                let to_hours = |ticks: u64| -> f64 { (ticks as f64 / TICKS_PER_HOUR).max(1e-9) };
+                let mut prev_tick: u64 = 0;
+                let mut eval_at =
+                    |probe_t: f64, solved: &[Option<f64>]| -> Result<Option<PassiveTrialOutcome>> {
+                        for (idx, alloc) in combined_plan.allocations.iter_mut().enumerate() {
+                            alloc.demand.duration_hours_cap =
+                                Some(solved[idx].unwrap_or(probe_t).max(1e-9));
+                        }
+                        let res = crate::passive::simulate_passive_goal_at(
+                            catalog,
+                            profile,
+                            &combined_plan,
+                            &mut rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed),
+                            self.token,
+                            None,
+                            start,
+                        );
+                        self.check()?;
+                        Ok(res)
+                    };
+                while solved_caps.iter().any(Option::is_none) {
+                    let any_unsolved_done = |res: &PassiveTrialOutcome, solved: &[Option<f64>]| {
+                        quoted.iter().enumerate().any(|(idx, (row, _, _, needed))| {
+                            solved[idx].is_none()
+                                && unified_shortfall(row, *needed, res)
+                                    .is_some_and(|(_, deficit)| deficit <= 1e-9)
+                        })
+                    };
+                    // Locking an earlier job's cap can alter subsequent pen behavior (e.g.
+                    // stopping manual restocking on a finished pen), so re-verify `hi` under the
+                    // current `solved_caps` and extend if needed.
+                    let mut hi_ok = false;
+                    for _attempt in 0..16 {
+                        let hi_t =
+                            to_hours((hi.clamp(0.0, 1e9) * TICKS_PER_HOUR).ceil().max(1.0) as u64);
+                        if let Some(res) = eval_at(hi_t, &solved_caps)? {
+                            if any_unsolved_done(&res, &solved_caps) {
+                                hi_ok = true;
+                                break;
+                            }
+                            let mut next_hi = hi;
+                            for (idx, (row, _, _, needed)) in quoted.iter().enumerate() {
+                                if solved_caps[idx].is_some() {
+                                    continue;
+                                }
+                                if let Some((achieved, deficit)) =
+                                    unified_shortfall(row, *needed, &res)
+                                    && deficit > 1e-9
+                                {
+                                    let step = if achieved > 1e-9 {
+                                        (hi * (deficit / achieved)).max(1.0 / 60.0)
+                                    } else {
+                                        1.0
+                                    };
+                                    let min_step = if goal(catalog, row).is_some_and(|g| {
+                                        g["Type"] == "MelvorBase:ItemStatistic"
+                                            || g["Type"] == "MelvorBase:ActionGainItemValue"
+                                    }) {
+                                        1.0
+                                    } else {
+                                        1.0 / 60.0
+                                    };
+                                    next_hi = next_hi.max(hi + step.max(min_step));
+                                }
+                            }
+                            if next_hi <= hi + 1e-9 {
+                                break;
+                            }
+                            hi = next_hi;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !hi_ok {
+                        return Err(invalid(format!(
+                            "{} fell short under unified parallel replay",
+                            t.label
+                        )));
+                    }
+                    // Search on exact integer game ticks (216,000 ticks/hr = 60 ticks/s) and
+                    // retain the earliest qualifying tick without upward minute snapping, so a
+                    // goal finishing at 59m59s never pulls in an unearned 60m00s product/XP tick.
+                    let hi_tick =
+                        ((hi.clamp(0.0, 1e9) * TICKS_PER_HOUR).ceil() as u64).max(prev_tick.max(1));
+                    let chosen_tick = if let Some(res) = eval_at(to_hours(prev_tick), &solved_caps)?
+                        && any_unsolved_done(&res, &solved_caps)
+                    {
+                        prev_tick
+                    } else {
+                        let mut lo_tick = prev_tick;
+                        let mut bound_hi_tick = hi_tick;
+                        while lo_tick + 1 < bound_hi_tick {
+                            let mid_tick = lo_tick + (bound_hi_tick - lo_tick) / 2;
+                            if let Some(res) = eval_at(to_hours(mid_tick), &solved_caps)?
+                                && any_unsolved_done(&res, &solved_caps)
+                            {
+                                bound_hi_tick = mid_tick;
+                            } else {
+                                lo_tick = mid_tick;
+                            }
+                        }
+                        bound_hi_tick
+                    };
+                    let chosen_t = to_hours(chosen_tick);
+                    let res = eval_at(chosen_t, &solved_caps)?.ok_or_else(|| {
+                        invalid(format!("{} has no feasible parallel harvest", t.label))
+                    })?;
+                    let mut newly_solved = false;
+                    for (idx, (row, _, _, needed)) in quoted.iter().enumerate() {
+                        if solved_caps[idx].is_none()
+                            && unified_shortfall(row, *needed, &res)
+                                .is_some_and(|(_, deficit)| deficit <= 1e-9)
+                        {
+                            solved_caps[idx] = Some(chosen_t);
+                            per_job_walls[idx] = chosen_t;
+                            newly_solved = true;
+                        }
+                    }
+                    if !newly_solved {
+                        return Err(invalid(format!(
+                            "{} fell short under unified parallel replay",
+                            t.label
+                        )));
+                    }
+                    prev_tick = chosen_tick;
+                }
+                for (idx, alloc) in combined_plan.allocations.iter_mut().enumerate() {
+                    alloc.demand.duration_hours_cap =
+                        Some(solved_caps[idx].unwrap_or(hi).max(1e-9));
+                }
+                let combined_res = crate::passive::simulate_passive_goal_at(
+                    catalog,
+                    profile,
+                    &combined_plan,
+                    &mut rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed),
+                    self.token,
+                    None,
+                    start,
+                )
+                .ok_or_else(|| invalid(format!("{} has no feasible parallel harvest", t.label)))?;
+                self.check()?;
                 for costs in [
-                    &res.ingredients_consumed,
-                    &res.automation_items_consumed,
-                    &res.compost_consumed,
-                    &res.consumables_consumed,
-                    &res.currencies_consumed,
+                    &combined_res.ingredients_consumed,
+                    &combined_res.automation_items_consumed,
+                    &combined_res.compost_consumed,
+                    &combined_res.consumables_consumed,
+                    &combined_res.currencies_consumed,
                 ] {
                     for (id, &n) in costs {
                         let count = needs.entry(id.clone()).or_default();
                         *count = count.saturating_add(n);
                     }
                 }
-                batches.push(Harvest { row, result: res });
+                // Attach the unified component-wide settlement to the longest-finishing job so
+                // inputs, outputs, XP, animal minutes, and successor state apply once at the
+                // component's final boundary while every job retains its own slot reservation.
+                let demand_walls = combined_res.demand_wall_hours.clone();
+                let settle_idx = quoted
+                    .iter()
+                    .enumerate()
+                    .max_by(|(ia, (ra, _, _, _)), (ib, (rb, _, _, _))| {
+                        let wa = demand_walls
+                            .get(&ra.task_id)
+                            .copied()
+                            .unwrap_or(per_job_walls[*ia]);
+                        let wb = demand_walls
+                            .get(&rb.task_id)
+                            .copied()
+                            .unwrap_or(per_job_walls[*ib]);
+                        wa.total_cmp(&wb).then_with(|| ia.cmp(ib))
+                    })
+                    .map_or(0, |(idx, _)| idx);
+                let mut unified = Some(combined_res);
+                for (i, ((row, _, _, _), (slots, wall))) in quoted
+                    .into_iter()
+                    .zip(per_job_slots.into_iter().zip(per_job_walls))
+                    .enumerate()
+                {
+                    let actual_wall = demand_walls.get(&row.task_id).copied().unwrap_or(wall);
+                    if i == settle_idx {
+                        let res = unified.take().unwrap();
+                        batches.push(Harvest {
+                            row,
+                            result: res,
+                            slots_override: Some(slots),
+                            wall_hours_override: Some(actual_wall),
+                            settle_component: true,
+                        });
+                    } else {
+                        batches.push(Harvest {
+                            row,
+                            result: PassiveTrialOutcome::default(),
+                            slots_override: Some(slots),
+                            wall_hours_override: Some(actual_wall),
+                            settle_component: false,
+                        });
+                    }
+                }
+            } else {
+                for (row, _, res, _) in quoted {
+                    for costs in [
+                        &res.ingredients_consumed,
+                        &res.automation_items_consumed,
+                        &res.compost_consumed,
+                        &res.consumables_consumed,
+                        &res.currencies_consumed,
+                    ] {
+                        for (id, &n) in costs {
+                            let count = needs.entry(id.clone()).or_default();
+                            *count = count.saturating_add(n);
+                        }
+                    }
+                    batches.push(Harvest {
+                        row,
+                        result: res,
+                        slots_override: None,
+                        wall_hours_override: None,
+                        settle_component: true,
+                    });
+                }
             }
             if needs.iter().all(|(id, &n)| self.balance(profile, id) >= n) {
                 if let Some(path) = prepared {
@@ -380,12 +771,57 @@ impl Context<'_> {
         let mut rewards = Vec::new();
         let mut labels = Vec::new();
         let grouped = t.rows.iter().any(|r| r.supply_bill.parallel_pen);
-        for Harvest { row, mut result } in batches {
+        let unified_ranch = batches.len() > 1 && batches.iter().any(|h| !h.settle_component);
+        let settled_ingredients: BTreeMap<String, u64> = if unified_ranch {
+            batches
+                .iter()
+                .find(|h| h.settle_component)
+                .map(|h| h.result.ingredients_consumed.clone())
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        let unified_increments: BTreeMap<String, u64> = if unified_ranch {
+            let mut merged = BTreeMap::new();
+            if let Some(settled) = batches.iter().find(|h| h.settle_component) {
+                for h in &batches {
+                    if let Some(ChainTarget::Passive(target)) = &h.row.best_activity_target {
+                        for (tid, n) in passive_goal_increments(
+                            catalog,
+                            &t.skill,
+                            target.target_id(),
+                            &settled.result,
+                        ) {
+                            let cur = merged.entry(tid).or_insert(0);
+                            *cur = (*cur).max(n);
+                        }
+                    }
+                }
+            }
+            merged
+        } else {
+            BTreeMap::new()
+        };
+        for Harvest {
+            row,
+            mut result,
+            slots_override,
+            wall_hours_override,
+            settle_component,
+        } in batches
+        {
             let Some(ChainTarget::Passive(target)) = &row.best_activity_target else {
                 return Err(invalid("Missing passive guild activity"));
             };
-            let increments =
-                passive_goal_increments(catalog, &t.skill, target.target_id(), &result);
+            let increments = if unified_ranch {
+                if settle_component {
+                    unified_increments.clone()
+                } else {
+                    BTreeMap::new()
+                }
+            } else {
+                passive_goal_increments(catalog, &t.skill, target.target_id(), &result)
+            };
             let pet_goal =
                 goal(catalog, row).is_some_and(|g| g["Type"] == "MelvorBase:RanchingPetAnimal");
             if pet_goal {
@@ -410,25 +846,33 @@ impl Context<'_> {
                     _ => t.label.clone(),
                 }
             };
+            let check_ing = if unified_ranch {
+                &settled_ingredients
+            } else {
+                &result.ingredients_consumed
+            };
             let label = if let Some(animal) = catalog.ranching_animals.get(target.target_id())
                 && row.supply_bill.supplied_treats.is_some()
                 && !animal
                     .treats
                     .iter()
-                    .any(|t| result.ingredients_consumed.contains_key(&t.item_id))
+                    .any(|t| check_ing.contains_key(&t.item_id))
             {
                 label.replace("(with treats)", "(no treats)")
             } else {
                 label
             };
             labels.push(label.clone());
+            let wall_hours = wall_hours_override.unwrap_or(result.passive_wall_hours);
             let mut step = TimedStep {
                 activity_id: target.target_id().into(),
                 skill_id: t.skill.clone(),
                 setup_key: treat_key(row),
                 label,
-                passive_hours: result.passive_wall_hours,
-                actions: if pet_goal {
+                passive_hours: wall_hours,
+                actions: if !settle_component {
+                    0
+                } else if pet_goal {
                     result.ranching_pets
                 } else {
                     result.harvests_completed.values().sum()
@@ -452,13 +896,17 @@ impl Context<'_> {
                     *step.inputs.entry(id.clone()).or_default() += n;
                 }
             }
-            let slots = result
-                .successor_ranching
-                .occupied()
-                .map(|id| format!("ranch_land:{id}"))
-                .collect();
+            let slots = slots_override.unwrap_or_else(|| {
+                result
+                    .successor_ranching
+                    .occupied()
+                    .map(|id| format!("ranch_land:{id}"))
+                    .collect()
+            });
             steps.push((step, slots));
-            rewards.push((result, increments));
+            if settle_component {
+                rewards.push((result, increments));
+            }
         }
         let start = p.ledger.steps.len();
         if !p.ledger.apply_passives(catalog, steps, continuing)? {

@@ -1844,15 +1844,18 @@ fn aud_skill_03_agility_difficulty_met_checks_unlock_and_clamps_level_cap() {
     let mut ctx = ModifierContext::for_skill("MelvorBase:Agility");
     ctx.agility_obstacle_id = Some("test:obs".into());
     let stats = aggregate_stats(&c, &p, &SkillLoadout::default(), &ctx);
+    // Per DLL `AgilityTechniquesComponent.OnDataLoaded` + `ActiveAgilityObstacle.UpdateTechniqueDifficultyModifiers`,
+    // every technique exists from level 1 and grants `DifficultyMetBonuses` whenever its
+    // `level_cap`-clamped level meets obstacle difficulty (regardless of training `unlock_requirements`).
     assert_eq!(
         stats.component_value("MelvorBase:Agility", "FlatObstacleDifficulty"),
-        0.0,
-        "locked AgilityTechnique must not grant DifficultyMetBonuses"
+        100.0,
+        "DLL parity: AgilityTechnique meeting difficulty grants DifficultyMetBonuses without gating on training unlock_requirements"
     );
     assert_eq!(
         stats.component_value("MelvorBase:AgilityAction", "FlatInterval"),
         -25.0,
-        "only unlocked, level_cap-clamped AgilityTechnique meeting difficulty may apply"
+        "level_cap-clamped AgilityTechnique below difficulty must not apply"
     );
 }
 

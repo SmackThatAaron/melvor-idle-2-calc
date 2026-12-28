@@ -367,6 +367,7 @@ pub(crate) fn simulate_artisan(
     ];
     let mut health = cache.steps;
     let mut need_reset = false;
+    let mut check_access_before_next_step = false;
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
@@ -382,6 +383,7 @@ pub(crate) fn simulate_artisan(
                 rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
                 break;
             }
+            check_access_before_next_step = false;
             let old_steps = cache.steps;
             cache = std::sync::Arc::new(build_artisan_cache(&rt, recipe));
             rt.clear_stats_dirty();
@@ -399,6 +401,12 @@ pub(crate) fn simulate_artisan(
             );
             if !need_reset && cache.steps != old_steps {
                 health = health.min(cache.steps).max(1);
+            }
+        } else if check_access_before_next_step {
+            check_access_before_next_step = false;
+            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break;
             }
         }
         if need_reset {
@@ -473,17 +481,52 @@ pub(crate) fn simulate_artisan(
             rt.actions_completed += 1;
             rt.successful_actions += 1;
 
+            // Per DLL `ArtisanActionComponent.ActionTimerFiredHandler`: `StepPerformed` fires and
+            // synchronously unequips depleted toolbelt consumables BEFORE preservation, doubling,
+            // primary product, and XP stats are read, while retaining the step's original cost
+            // transaction.
+            let step_cost_cache = if rt.is_stats_dirty() {
+                cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+                if !buffered_products.is_empty() {
+                    flush_buffered_products(
+                        &mut buffered_products,
+                        &cache.products,
+                        &mut rt.items_produced,
+                    );
+                }
+                let prev = std::sync::Arc::clone(&cache);
+                cache = std::sync::Arc::new(build_artisan_cache(&rt, recipe));
+                rt.clear_stats_dirty();
+                check_access_before_next_step = true;
+                stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
+                fast_products = !rt.has_triggers()
+                    && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+                    && stop_mask.is_some();
+                buffered_products.resize(
+                    if fast_products {
+                        cache.products.len()
+                    } else {
+                        0
+                    },
+                    0,
+                );
+                Some(prev)
+            } else {
+                None
+            };
+            let cost_src = step_cost_cache.as_deref().unwrap_or(cache.as_ref());
+
             if roll_chance(rng, cache.preservation_chance) {
                 rt.preservation_procs += 1;
-                if fast_costs {
+                if fast_costs && step_cost_cache.is_none() {
                     cost_buf.record_preserved();
                 } else {
-                    rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
+                    rt.record_preserved_costs(&cost_src.item_costs, &cost_src.currency_costs);
                 }
-            } else if fast_costs {
+            } else if fast_costs && step_cost_cache.is_none() {
                 cost_buf.record_paid();
             } else {
-                rt.pay_costs(&cache.item_costs, &cache.currency_costs);
+                rt.pay_costs(&cost_src.item_costs, &cost_src.currency_costs);
             }
 
             // RecipeCreated grants nominal steps once, including any skipped steps.

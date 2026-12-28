@@ -84,6 +84,104 @@ pub(super) fn settle_costs_borrowed(
     (emptied, sample.food_required, sample.food_consumed, 0, 0)
 }
 
+pub(super) fn settle_rune_costs(
+    catalog: &GameCatalog,
+    sample: &mut EncounterSample,
+    prior: &mut Items,
+    reused: &mut Items,
+) {
+    // Offset `required_items` for every reusable rune present in `prior` before
+    // debiting consumed quantities so preserved casts (0 consumed, >0 required)
+    // do not overstate peak starting stock.
+    let required_runes: Vec<(String, u64)> = sample
+        .required_items
+        .keys()
+        .filter(|id| is_reusable_rune(catalog, id))
+        .filter_map(|id| {
+            prior
+                .get(id.as_str())
+                .copied()
+                .filter(|&avail| avail > 0)
+                .map(|avail| (id.clone(), avail))
+        })
+        .collect();
+    for (id, available) in required_runes {
+        spend(&mut sample.required_items, &id, available);
+    }
+
+    let mut depleted_keys = Vec::new();
+    for (id, consumed) in &mut sample.runes_consumed {
+        if *consumed == 0 {
+            continue;
+        }
+        if let Some(&available) = prior.get(id.as_str()) {
+            let used = (*consumed).min(available);
+            if used > 0 {
+                *reused.entry(id.clone()).or_default() += used;
+                spend(prior, id, used);
+                spend(&mut sample.items_consumed, id, used);
+                *consumed -= used;
+                if *consumed == 0 {
+                    depleted_keys.push(id.clone());
+                }
+            }
+        }
+    }
+    for id in depleted_keys {
+        sample.runes_consumed.remove(&id);
+    }
+}
+
+/// Zero-clone variant returning `(rune_id, avail_deduct, used_deduct)` entries for looted runes
+/// reused during a cached encounter.
+pub(super) fn settle_rune_costs_borrowed(
+    catalog: &GameCatalog,
+    sample: &EncounterSample,
+    prior: &mut Items,
+    reused: &mut Items,
+) -> Vec<(String, u64, u64)> {
+    let mut deducts = Vec::new();
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for id in sample.runes_consumed.keys().chain(
+        sample
+            .required_items
+            .keys()
+            .filter(|id| is_reusable_rune(catalog, id)),
+    ) {
+        if !seen.insert(id.as_str()) {
+            continue;
+        }
+        let consumed = sample.runes_consumed.get(id).copied().unwrap_or(0);
+        if let Some(&available) = prior.get(id.as_str()).filter(|&&a| a > 0) {
+            let used = consumed.min(available);
+            if used > 0 {
+                *reused.entry(id.clone()).or_default() += used;
+                spend(prior, id, used);
+            }
+            deducts.push((id.clone(), available, used));
+        }
+    }
+    deducts
+}
+
+fn is_reusable_rune(catalog: &GameCatalog, item_id: &str) -> bool {
+    if catalog
+        .items
+        .get(item_id)
+        .is_some_and(|i| i.bank_tags.iter().any(|t| t.bank_tag.contains("Rune")))
+    {
+        return true;
+    }
+    catalog
+        .magic_spells
+        .values()
+        .any(|s| s.rune_costs.iter().any(|iq| iq.item_id == item_id))
+        || catalog
+            .imbuements
+            .values()
+            .any(|imb| imb.rune_costs.iter().any(|iq| iq.item_id == item_id))
+}
+
 pub(super) fn deposit_loot(
     catalog: &GameCatalog,
     session: &mut CombatSessionState,
@@ -99,7 +197,7 @@ pub(super) fn deposit_loot_items(
 ) {
     // Each direct or resampled encounter deposits its own rolled loot.
     // Dungeon rewards enter once, after the last wave. Slayer may later
-    // switch to a different food that has already dropped.
+    // switch to a different food or spell loadout that uses items already dropped.
     for (id, &qty) in items_looted {
         if qty == 0 {
             continue;
@@ -109,27 +207,34 @@ pub(super) fn deposit_loot_items(
         if !session.initialized_override_items.contains(id) {
             session.initialized_override_items.insert(id.clone());
         }
-        if !catalog
+        let is_food = catalog
             .items
             .get(id)
-            .is_some_and(|i| i.capabilities.food.is_some())
-        {
+            .is_some_and(|i| i.capabilities.food.is_some());
+        if is_food {
+            let current = session
+                .base_loadout
+                .food
+                .as_ref()
+                .filter(|f| f.enabled && f.item_id == *id);
+            let active = current.is_some_and(|f| f.depletion_mode == DepletionMode::Deplete);
+            let total = session.stock_of(id).saturating_add(qty);
+            session.sync_pool_stock(id, total);
+            if active {
+                session.auto_eat.food_remaining = total;
+                if !session.mask.food_active {
+                    session.mask.food_active = true;
+                    session.invalidate_loadout_snapshots();
+                }
+            }
             continue;
         }
-        let current = session
-            .base_loadout
-            .food
-            .as_ref()
-            .filter(|f| f.enabled && f.item_id == *id);
-        let active = current.is_some_and(|f| f.depletion_mode == DepletionMode::Deplete);
-        let total = session.stock_of(id).saturating_add(qty);
-        session.sync_pool_stock(id, total);
-        if active {
-            session.auto_eat.food_remaining = total;
-            if !session.mask.food_active {
-                session.mask.food_active = true;
-                session.invalidate_loadout_snapshots();
-            }
+        // Per DLL `CombatLootComponent.ProvideDrops` -> `Inventory.AddQuantity` +
+        // `MagicSpellsComponent.TryConsumeAttackRuneCosts`: looted runes immediately fund
+        // subsequent casts in the same combat session.
+        if is_reusable_rune(catalog, id) {
+            let total = session.stock_of(id).saturating_add(qty);
+            session.sync_pool_stock(id, total);
         }
     }
 }
@@ -139,9 +244,11 @@ pub(super) fn settle(
     session: &mut CombatSessionState,
     sample: &mut EncounterSample,
     prior: &mut Items,
-    reused: &mut Items,
+    reused_food: &mut Items,
+    reused_runes: &mut Items,
 ) -> bool {
-    let emptied = settle_costs(session, sample, prior, reused);
+    let emptied = settle_costs(session, sample, prior, reused_food);
+    settle_rune_costs(catalog, sample, prior, reused_runes);
     deposit_loot(catalog, session, sample);
     emptied
 }
@@ -162,6 +269,10 @@ impl CombatTrialOutcome {
         );
         for (id, qty) in &self.food_from_loot {
             *self.food_consumed_by_item.entry(id.clone()).or_default() += qty;
+        }
+        for (id, &qty) in &self.runes_from_loot {
+            *self.items_looted.entry(id.clone()).or_default() += qty;
+            *self.runes_consumed.entry(id.clone()).or_default() += qty;
         }
     }
 
@@ -222,6 +333,11 @@ impl CombatTrialOutcome {
             self.food_consumed = self.food_consumed.saturating_sub(qty);
             self.reused_food_consumed = self.reused_food_consumed.saturating_add(qty);
         }
+        for (id, qty) in std::mem::take(&mut self.runes_from_loot) {
+            spend(&mut self.items_looted, &id, qty);
+            spend(&mut self.runes_consumed, &id, qty);
+            *self.reused_runes_consumed.entry(id).or_default() += qty;
+        }
         self
     }
 }
@@ -235,6 +351,10 @@ impl SlayerTaskOutcome {
         );
         for (id, qty) in &self.food_from_loot {
             *self.food_consumed_by_item.entry(id.clone()).or_default() += qty;
+        }
+        for (id, &qty) in &self.runes_from_loot {
+            *self.items_looted.entry(id.clone()).or_default() += qty;
+            *self.runes_consumed.entry(id.clone()).or_default() += qty;
         }
     }
 
@@ -272,6 +392,11 @@ impl SlayerTaskOutcome {
             spend(&mut self.food_consumed_by_item, &id, qty);
             self.food_consumed = self.food_consumed.saturating_sub(qty);
             self.reused_food_consumed = self.reused_food_consumed.saturating_add(qty);
+        }
+        for (id, qty) in std::mem::take(&mut self.runes_from_loot) {
+            spend(&mut self.items_looted, &id, qty);
+            spend(&mut self.runes_consumed, &id, qty);
+            *self.reused_runes_consumed.entry(id).or_default() += qty;
         }
         self
     }
@@ -522,5 +647,59 @@ mod tests {
         let charges = outcome.charges(&catalog, &loadout);
         assert_eq!(charges.get("food:Fallback").copied(), Some(7));
         assert_eq!(charges.get("ammo:FallbackArrow").copied(), Some(11));
+    }
+
+    #[test]
+    fn preserved_rune_cast_after_loot_offsets_peak_required_items() {
+        let mut catalog = GameCatalog::default();
+        catalog.items.insert(
+            "MelvorBase:AirRune".into(),
+            Item {
+                id: "MelvorBase:AirRune".into(),
+                display_name: "Air Rune".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities::default(),
+                bank_tags: vec![mi2_data::ItemBankTag {
+                    bank_tag: "MelvorBase:Rune".into(),
+                    is_product: false,
+                    is_ingredient: false,
+                }],
+                ignore_completion: false,
+            },
+        );
+        // Encounter 1 spent 2 AirRunes (prior consumed = 2) and looted 2 AirRunes (prior = 2).
+        // Encounter 2 preserved the cast (runes_consumed empty, required_items = 2).
+        let mut prior = BTreeMap::from([("MelvorBase:AirRune".to_string(), 2u64)]);
+        let mut reused = BTreeMap::new();
+        let mut sample = EncounterSample::default();
+        sample.required_items.insert("MelvorBase:AirRune".into(), 2);
+        settle_rune_costs(&catalog, &mut sample, &mut prior, &mut reused);
+        assert_eq!(
+            sample
+                .required_items
+                .get("MelvorBase:AirRune")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "Preserved cast after looting 2 AirRunes must offset required_items to 0 (peak stays 2, not 4)"
+        );
+        assert_eq!(prior.get("MelvorBase:AirRune").copied(), Some(2));
+        assert!(reused.is_empty());
+
+        // Borrowed path must likewise emit an avail_deduct = 2, used_deduct = 0 entry.
+        let mut prior_b = BTreeMap::from([("MelvorBase:AirRune".to_string(), 2u64)]);
+        let mut reused_b = BTreeMap::new();
+        let mut sample_b = EncounterSample::default();
+        sample_b
+            .required_items
+            .insert("MelvorBase:AirRune".into(), 2);
+        let deducts = settle_rune_costs_borrowed(&catalog, &sample_b, &mut prior_b, &mut reused_b);
+        assert_eq!(deducts, vec![("MelvorBase:AirRune".to_string(), 2, 0)]);
     }
 }

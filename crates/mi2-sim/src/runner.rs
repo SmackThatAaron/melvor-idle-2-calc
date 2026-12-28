@@ -1436,6 +1436,25 @@ impl SimRunner {
             ))
         };
 
+        // Reserve scan invalidation guard immediately before checkout/enumeration so a
+        // concurrent `clear_profile` / `clear_all_persisted` invalidates this scan reliably.
+        let use_schedule = options.schedule_aware || objective == ObjectiveMetric::BestAfkSchedule;
+        let eval_schedule = if profile.afk_schedule.is_continuous() {
+            AfkSchedule::SingleWindow {
+                hours: 24.0,
+                offline_cap_hours: profile.offline_cap_hours,
+            }
+        } else {
+            profile.afk_schedule.clone()
+        };
+        let ranking_scan = self.cache.rankings.scan(
+            &self.catalog,
+            profile,
+            &scan_profile,
+            use_schedule,
+            &eval_schedule,
+        );
+
         // Route exclusions and guild projections belong to this job.
         let probes = self
             .cache
@@ -1470,7 +1489,6 @@ impl SimRunner {
         let estimated_deep_combat = combat_candidates.len().min(20);
         let progress_total =
             non_combat_candidates.len() + combat_candidates.len() + estimated_deep_combat;
-        let ranking_scan = self.cache.rankings.scan(&self.catalog, profile);
         let no_bank_loadouts_unchanged = if options.use_bank_stock {
             let s = crate::chain::sanitize_profile_for_no_bank(&self.catalog, profile);
             s.skill_loadouts == profile.skill_loadouts
@@ -1484,15 +1502,6 @@ impl SimRunner {
 
         let mut all_rows: Vec<SkillRankingRow> =
             Vec::with_capacity(non_combat_candidates.len() + combat_candidates.len());
-        let use_schedule = options.schedule_aware || objective == ObjectiveMetric::BestAfkSchedule;
-        let eval_schedule = if profile.afk_schedule.is_continuous() {
-            AfkSchedule::SingleWindow {
-                hours: 24.0,
-                offline_cap_hours: profile.offline_cap_hours,
-            }
-        } else {
-            profile.afk_schedule.clone()
-        };
 
         // Precompute Best Owned gear/consumables per non-combat skill ONCE per scan
         let owned_skill_loadouts: BTreeMap<String, (SkillLoadout, usize)> =
@@ -1526,28 +1535,32 @@ impl SimRunner {
                 let batch_res: Result<Vec<SkillRankingRow>, SimError> = chunk
                     .par_iter()
                     .map(|cand| {
-                        let key = ranking_cache::Key::new(
+                        let row = scan.evaluate(
+                            &self.catalog,
+                            &scan_profile,
                             cand,
                             objective,
                             use_schedule,
+                            &eval_schedule,
                             options,
                             owned_skill_loadouts.get(&cand.skill_id),
-                        );
-                        let row = scan.evaluate(key, token, || {
-                            self.evaluate_ranking_candidate(
-                                &probes,
-                                &scan_profile,
-                                cand,
-                                objective,
-                                use_schedule,
-                                &eval_schedule,
-                                options,
-                                &owned_skill_loadouts,
-                                no_bank_loadouts_unchanged,
-                                Some(scan),
-                                token,
-                            )
-                        })?;
+                            token,
+                            || {
+                                self.evaluate_ranking_candidate(
+                                    &probes,
+                                    &scan_profile,
+                                    cand,
+                                    objective,
+                                    use_schedule,
+                                    &eval_schedule,
+                                    options,
+                                    &owned_skill_loadouts,
+                                    no_bank_loadouts_unchanged,
+                                    Some(scan),
+                                    token,
+                                )
+                            },
+                        )?;
                         let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                         on_progress(done, progress_total, &row.display_name);
                         Ok(row)
@@ -1616,6 +1629,8 @@ impl SimRunner {
                 }])
             };
             let combat_presets: &[OwnedCombatPreset] = &combat_presets_arc;
+            let shared_screen_dep =
+                ranking_scan.build_combat_screen_dep(&self.catalog, &scan_profile, combat_presets);
             let kept_items: BTreeSet<String> = scan_profile.keep_items.iter().cloned().collect();
 
             let mut screened_combat: Vec<SkillRankingRow> = combat_candidates
@@ -1626,6 +1641,7 @@ impl SimRunner {
                     }
                     let row = if let Some(mut cached) = ranking_scan.get_combat_screen(
                         cand,
+                        &shared_screen_dep,
                         options.optimize_owned_gear,
                         options.use_bank_stock,
                         options.preview_locked,
@@ -1646,6 +1662,7 @@ impl SimRunner {
                         )?;
                         ranking_scan.put_combat_screen(
                             cand,
+                            Arc::clone(&shared_screen_dep),
                             options.optimize_owned_gear,
                             options.use_bank_stock,
                             options.preview_locked,
@@ -1698,28 +1715,32 @@ impl SimRunner {
                         return Err(SimError::Cancelled);
                     }
                     let cand = &combat_candidates[idx];
-                    let key = ranking_cache::Key::new(
+                    let row = scan.evaluate(
+                        &self.catalog,
+                        &scan_profile,
                         cand,
                         objective,
                         use_schedule,
+                        &eval_schedule,
                         deep_combat_options,
                         None,
-                    );
-                    let row = scan.evaluate(key, token, || {
-                        self.evaluate_ranking_candidate(
-                            &probes,
-                            &scan_profile,
-                            cand,
-                            objective,
-                            use_schedule,
-                            &eval_schedule,
-                            deep_combat_options,
-                            &owned_skill_loadouts,
-                            false,
-                            Some(scan),
-                            token,
-                        )
-                    })?;
+                        token,
+                        || {
+                            self.evaluate_ranking_candidate(
+                                &probes,
+                                &scan_profile,
+                                cand,
+                                objective,
+                                use_schedule,
+                                &eval_schedule,
+                                deep_combat_options,
+                                &owned_skill_loadouts,
+                                false,
+                                Some(scan),
+                                token,
+                            )
+                        },
+                    )?;
                     let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                     on_progress(done, progress_total, &format!("Deep: {}", row.display_name));
                     Ok((idx, row))
@@ -4657,7 +4678,7 @@ impl SimRunner {
                         &AutoEquipTarget::Combat(ct.clone()),
                         goal,
                         use_bank_stock,
-                        Some(&self.cache),
+                        None,
                         Some(token),
                     ) {
                         Ok(r) => Some(r),
@@ -6478,7 +6499,7 @@ impl SimRunner {
                     slayer_profile.as_ref(),
                     mid,
                     SlayerStopCondition::DurationHours(1.0),
-                    Some(&self.cache),
+                    None,
                     &cfg,
                     &mut rng,
                 );
@@ -6553,7 +6574,7 @@ impl SimRunner {
                     loadout,
                     ct,
                     stop_cond,
-                    Some(&self.cache),
+                    None,
                     &cfg,
                     &mut rng,
                 );
@@ -7138,7 +7159,7 @@ fn analyze_chain_sustainability(
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RankingCandidate {
     pub(crate) target: ChainTarget,
     pub(crate) skill_id: String,

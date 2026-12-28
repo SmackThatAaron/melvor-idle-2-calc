@@ -495,11 +495,11 @@ fn test_skill_8_ranching_first_pet_xp_uses_experience_stats_modify_base_xp() {
         .get("MelvorBase:Ranching")
         .copied()
         .unwrap_or(0.0);
-    // 3.0 birth XP (ModifyBaseXP(0.0)) + 18.0 first-pet XP (ModifyBaseXP(10.0)) = 21.0
-    // (pre-fix raw 10.0 gave 13.0).
+    // Per DLL `ActiveRanchingAnimal.Pet()`: first pet calls `AddRawXp(10.0)` bypassing all
+    // Ranching XP modifiers -> 3.0 birth XP (ModifyBaseXP(0.0)) + 10.0 raw pet XP = 13.0.
     assert!(
-        (xp_cont - 21.0).abs() < 1e-6,
-        "Continuous first-pet XP must use ModifyBaseXP(10.0) (3.0 birth + 18.0 pet = 21.0), got {xp_cont}"
+        (xp_cont - 13.0).abs() < 1e-6,
+        "Continuous first-pet XP must use DLL AddRawXp(10.0) (3.0 birth + 10.0 pet = 13.0), got {xp_cont}"
     );
 
     // 2. Delayed check-in (Continuous with manual_checkin_lag_hours = 1.0) also awards 18.0
@@ -527,8 +527,8 @@ fn test_skill_8_ranching_first_pet_xp_uses_experience_stats_modify_base_xp() {
         .copied()
         .unwrap_or(0.0);
     assert!(
-        (xp_lag - 21.0).abs() < 1e-6,
-        "Delayed check-in first-pet XP must use ModifyBaseXP(10.0) (3.0 birth + 18.0 pet = 21.0), got {xp_lag}"
+        (xp_lag - 13.0).abs() < 1e-6,
+        "Delayed check-in first-pet XP must use DLL AddRawXp(10.0) (3.0 birth + 10.0 pet = 13.0), got {xp_lag}"
     );
 }
 

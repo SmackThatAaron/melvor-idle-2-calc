@@ -4436,8 +4436,22 @@ fn run_campaign_trial(
         token,
     )?;
 
-    // Re-apply any unlocks unlocked during completion.
-    {
+    // Only execute trailing optional instant conversions and setup unlocks if at least one
+    // requested level or mastery goal still remains unfinished; never spend player resources
+    // on optional upgrades after all requested goals are already satisfied.
+    let all_levels_satisfied = campaign
+        .matrix
+        .target_levels
+        .iter()
+        .all(|(sid, &tgt)| ledger.profile.skill_level(sid) >= tgt);
+    let all_masteries_satisfied = mastery_targets.iter().all(|(sid, rank_id)| {
+        ledger
+            .profile
+            .mastery_guild_ranks
+            .get(sid)
+            .is_some_and(|ranks| ranks.contains(rank_id))
+    });
+    if !(all_levels_satisfied && all_masteries_satisfied) {
         let inst_start = ledger.steps.len();
         let inst_h = ledger.elapsed_hours;
         execute_ready_instants(
@@ -4456,16 +4470,16 @@ fn run_campaign_trial(
             inst_h,
             "Instant Conversions & Purchases",
         );
+        apply_ready_unlocks(
+            &mut training_cost,
+            &mut ledger,
+            &mut newly_produced,
+            &mut remaining_surplus_allowance,
+            &mut macro_phases,
+            &mut applied_unlock_indices,
+            &mut rng,
+        );
     }
-    apply_ready_unlocks(
-        &mut training_cost,
-        &mut ledger,
-        &mut newly_produced,
-        &mut remaining_surplus_allowance,
-        &mut macro_phases,
-        &mut applied_unlock_indices,
-        &mut rng,
-    );
     if !campaign.matrix.allow_sell_surplus || applied_unlock_indices.len() == campaign.unlocks.len()
     {
         passive_lane.retire_sales();

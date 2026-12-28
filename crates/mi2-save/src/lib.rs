@@ -1050,6 +1050,7 @@ fn map_decoded_save_to_profile(
                 enclosure_id: enclosure_id.clone(),
                 maintenance: land.maintenance,
                 custom_ticks: land.custom_ticks,
+                breed_ticks: land.breed_ticks,
                 ..Default::default()
             };
             for animal in &land.animals {

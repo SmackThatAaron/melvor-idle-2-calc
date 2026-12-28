@@ -6,6 +6,8 @@ const disk = vi.hoisted(() => ({
   loadSimCacheBucket: vi.fn(async (_bucket: string): Promise<string | null> => null),
   saveSimCacheBucket: vi.fn(async (_bucket: string, _json: string) => {}),
   deleteSimCacheBucket: vi.fn(async (_bucket: string) => {}),
+  clearNativeSimCache: vi.fn(async () => {}),
+  clearNativeSimCacheForProfile: vi.fn(async (_profileId: string) => {}),
 }));
 vi.mock("../ipc", () => disk);
 
@@ -323,4 +325,8 @@ it("serializes a clear behind an in-flight save so late writes cannot restore ol
   finish();
   await vi.waitFor(() => expect(disk.deleteSimCacheBucket)
     .toHaveBeenCalledWith(expect.stringMatching(/_rankings$/)));
+  await vi.waitFor(() => expect(disk.clearNativeSimCache).toHaveBeenCalledTimes(1));
+  cache.invalidateSimCacheForProfile("clear-race");
+  await vi.waitFor(() =>
+    expect(disk.clearNativeSimCacheForProfile).toHaveBeenCalledWith("clear-race"));
 });

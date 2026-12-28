@@ -437,20 +437,23 @@ fn ranching_24h_lifespan_collision_does_not_double_charge_treats() {
             .with_use_treats(true)
     };
 
-    // Unsplit 48h with 24h lifespan & auto-buy: 2 generations * 2 pigs = 4 purchases & 4 apples.
+    // Unsplit 48h with 24h lifespan & auto-buy: per DLL `RanchingPassiveComponent.OnTick`,
+    // `TreatTimerFiredHandler` refreshes Gen 1 at t=24h BEFORE `LandTimerQueue.Tick()` kills
+    // them and `AutoRebuyAnimal` spawns Gen 2 with `Init()` treats -> 2 + 2 + 2 = 6 apples.
     let unsplit = run_at(&catalog, &profile, dur(48.0), Default::default(), 0.0);
     assert_eq!(unsplit.direct_gp_cost, 20);
-    assert_eq!(unsplit.ingredients_consumed["apple"], 4);
+    assert_eq!(unsplit.ingredients_consumed["apple"], 6);
 
-    // Split 24h + 24h: batch 1 kills Gen 1 at t=24h without buying Gen 2 or refreshing treats;
-    // batch 2 spawns Gen 2 with Init() treats (2 apples) without firing a stale treat tick at t=24h.
+    // Split 24h + 24h: batch 1 runs Gen 1 init (2 apples) and defers the exact t=24h treat
+    // refresh + death/auto-buy to batch 2; batch 2 runs the deferred Gen 1 treat refresh (2 apples)
+    // followed by Gen 2 Init() treats (2 apples) -> 2 + 4 = 6 matching unsplit.
     let b1 = run_at(&catalog, &profile, dur(24.0), Default::default(), 0.0);
     assert_eq!(b1.direct_gp_cost, 10);
     assert_eq!(b1.ingredients_consumed["apple"], 2);
 
     let b2 = run_at(&catalog, &profile, dur(24.0), b1.successor_ranching, 24.0);
     assert_eq!(b2.direct_gp_cost, 10);
-    assert_eq!(b2.ingredients_consumed["apple"], 2);
+    assert_eq!(b2.ingredients_consumed["apple"], 4);
     assert_eq!(
         b1.products["Meat"] + b2.products["Meat"],
         unsplit.products["Meat"]

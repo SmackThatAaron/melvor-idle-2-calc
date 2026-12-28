@@ -894,18 +894,128 @@ struct PreparedSupply {
     pricing: Arc<crate::chain::SharedOrderPrices>,
 }
 
+#[derive(Clone)]
+struct ShortfallInfo {
+    usable: bool,
+    has_bury: bool,
+    min_gate: Option<(String, u64)>,
+}
+
+type CachedPlanOpt = Option<Arc<crate::chain::ResolvedDagPlan>>;
+
 #[derive(Default)]
 pub(super) struct Orders {
     prepared: RwLock<FxHashMap<String, Option<Arc<PreparedSupply>>>>,
+    shortfall_info: RwLock<FxHashMap<(String, bool), ShortfallInfo>>,
     orders: RwLock<FxHashMap<Order, Price>>,
     samples: RwLock<FxHashMap<Pilot, Option<Bill>>>,
     routes: RwLock<FxHashMap<String, SharedRoute>>,
+    /// Exact competing-route templates keyed by `(item_id, qty)` (unreserved, default pricing).
+    competing_routes: RwLock<FxHashMap<(String, u64), CachedPlanOpt>>,
+    /// Shared `SharedOrderPrices` for identical reservation-adjusted profiles.
+    reserved_pricing: RwLock<FxHashMap<Stock, Arc<crate::chain::SharedOrderPrices>>>,
+    /// Exact resolved routes for identical `(item_id, qty, reserved)` tuples.
+    reserved_routes: RwLock<FxHashMap<(String, u64, Stock), CachedPlanOpt>>,
     template_req: OnceLock<Arc<ChainRequest>>,
     hunting_trials: RwLock<FxHashMap<u64, HuntingTrialBucket>>,
     shared_pricing: Arc<crate::chain::SharedOrderPrices>,
 }
 
+const MAX_COMPETING_ROUTES: usize = 512;
+const MAX_RESERVED_PRICINGS: usize = 64;
+const MAX_RESERVED_ROUTES: usize = 256;
+
 impl Orders {
+    fn get_competing_route(
+        &self,
+        id: &str,
+        qty: u64,
+    ) -> Option<Option<Arc<crate::chain::ResolvedDagPlan>>> {
+        self.competing_routes
+            .read()
+            .ok()
+            .and_then(|g| g.get(&(id.to_owned(), qty)).cloned())
+    }
+
+    fn put_competing_route(
+        &self,
+        id: &str,
+        qty: u64,
+        plan: Option<Arc<crate::chain::ResolvedDagPlan>>,
+    ) {
+        let mut map = match self.competing_routes.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.clear();
+                self.competing_routes.clear_poison();
+                g
+            }
+        };
+        if map.len() >= MAX_COMPETING_ROUTES {
+            return;
+        }
+        map.insert((id.to_owned(), qty), plan);
+    }
+
+    fn shared_reserved_pricing(&self, reserved: &Stock) -> Arc<crate::chain::SharedOrderPrices> {
+        if let Ok(guard) = self.reserved_pricing.read()
+            && let Some(p) = guard.get(reserved)
+        {
+            return Arc::clone(p);
+        }
+        let mut map = match self.reserved_pricing.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.clear();
+                self.reserved_pricing.clear_poison();
+                g
+            }
+        };
+        if let Some(p) = map.get(reserved) {
+            return Arc::clone(p);
+        }
+        let shared = Arc::new(crate::chain::SharedOrderPrices::default());
+        if map.len() < MAX_RESERVED_PRICINGS {
+            map.insert(reserved.clone(), Arc::clone(&shared));
+        }
+        shared
+    }
+
+    fn get_reserved_route(
+        &self,
+        id: &str,
+        qty: u64,
+        reserved: &Stock,
+    ) -> Option<Option<Arc<crate::chain::ResolvedDagPlan>>> {
+        self.reserved_routes
+            .read()
+            .ok()
+            .and_then(|g| g.get(&(id.to_owned(), qty, reserved.clone())).cloned())
+    }
+
+    fn put_reserved_route(
+        &self,
+        id: &str,
+        qty: u64,
+        reserved: &Stock,
+        plan: Option<Arc<crate::chain::ResolvedDagPlan>>,
+    ) {
+        let mut map = match self.reserved_routes.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.clear();
+                self.reserved_routes.clear_poison();
+                g
+            }
+        };
+        if map.len() >= MAX_RESERVED_ROUTES {
+            return;
+        }
+        map.insert((id.to_owned(), qty, reserved.clone()), plan);
+    }
     fn get_order(&self, key: Order) -> Price {
         if let Ok(guard) = self.orders.read()
             && let Some(cell) = guard.get(&key)
@@ -1093,40 +1203,72 @@ impl<'a> Estimator<'a> {
                 if available > 0 {
                     text.push_str(&format!(" more ({available} available, {qty} total)"));
                 }
-                let index = &self.catalog.acquisition_index;
-                let sources = if currency.is_some() || is_gp_currency(id) {
-                    index.sources_for_currency(resolved_currency.unwrap_or(id), self.profile, true)
+                let is_curr = currency.is_some() || is_gp_currency(id);
+                let lookup_id = if is_curr {
+                    resolved_currency.unwrap_or(id)
                 } else {
-                    index.sources_for_item(id, self.profile, true)
+                    id.as_str()
                 };
-                let usable = sources
-                    .iter()
-                    .any(|s| !matches!(s.kind, SourceKind::UseBankStock) && s.status.is_unlocked());
-                if id == "MelvorBase:PrayerPoints"
-                    && sources
-                        .iter()
-                        .any(|s| matches!(s.kind, SourceKind::BuryItem { .. }))
+                let info = if let Ok(guard) = self.orders.shortfall_info.read()
+                    && let Some(hit) = guard.get(&(lookup_id.to_owned(), is_curr))
                 {
+                    hit.clone()
+                } else {
+                    let index = &self.catalog.acquisition_index;
+                    let sources = if is_curr {
+                        index.sources_for_currency(lookup_id, self.profile, true)
+                    } else {
+                        index.sources_for_item(lookup_id, self.profile, true)
+                    };
+                    let usable = sources.iter().any(|s| {
+                        !matches!(s.kind, SourceKind::UseBankStock) && s.status.is_unlocked()
+                    });
+                    let has_bury = id == "MelvorBase:PrayerPoints"
+                        && sources
+                            .iter()
+                            .any(|s| matches!(s.kind, SourceKind::BuryItem { .. }));
+                    let min_gate = (!usable)
+                        .then(|| {
+                            sources
+                                .iter()
+                                .filter(|s| !matches!(s.kind, SourceKind::UseBankStock))
+                                .flat_map(|s| s.status.unmet())
+                                .min_by_key(|r| {
+                                    r.required
+                                        .zip(r.current)
+                                        .map_or(1, |(a, b)| (a - b).max(1.) as u64)
+                                })
+                                .map(|gate| {
+                                    let g = gate
+                                        .required
+                                        .zip(gate.current)
+                                        .map_or(1, |(r, c)| (r - c).max(1.) as u64);
+                                    (gate.description.clone(), g)
+                                })
+                        })
+                        .flatten();
+                    let computed = ShortfallInfo {
+                        usable,
+                        has_bury,
+                        min_gate,
+                    };
+                    if let Ok(mut guard) = self.orders.shortfall_info.write() {
+                        guard
+                            .entry((lookup_id.to_owned(), is_curr))
+                            .or_insert_with(|| computed.clone());
+                    }
+                    computed
+                };
+                if info.has_bury {
                     text.push_str(" — check which items you can bury or try a lower-cost prayer");
                 }
                 // A locked recipe is only a possible gate. Don't present it
                 // as mandatory when an unlocked provider also exists.
-                if !usable
-                    && let Some(gate) = sources
-                        .iter()
-                        .filter(|s| !matches!(s.kind, SourceKind::UseBankStock))
-                        .flat_map(|s| s.status.unmet())
-                        .min_by_key(|r| {
-                            r.required
-                                .zip(r.current)
-                                .map_or(1, |(a, b)| (a - b).max(1.) as u64)
-                        })
+                if !info.usable
+                    && let Some((desc, gate_gap)) = &info.min_gate
                 {
-                    gap += gate
-                        .required
-                        .zip(gate.current)
-                        .map_or(1, |(r, c)| (r - c).max(1.) as u64);
-                    text.push_str(&format!(" — one source needs {}", gate.description));
+                    gap += *gate_gap;
+                    text.push_str(&format!(" — one source needs {desc}"));
                 }
                 checks.push(text);
                 inputs.push(id.clone());
@@ -1447,21 +1589,25 @@ impl<'a> Estimator<'a> {
         {
             return hit.clone();
         }
-        let mut prepared = profile.clone();
-        crate::planner::guide::matrix::prepare_supply_kit(
-            self.catalog,
-            &mut prepared,
-            self.probes
-                .map(|p| &p.excluded_skills)
-                .unwrap_or(&Default::default()),
-            id,
-        );
-        let kit = (prepared != *profile).then(|| {
-            Arc::new(PreparedSupply {
-                profile: prepared,
-                pricing: Arc::default(),
+        let kit = if crate::planner::guide::matrix::needs_supply_kit(self.catalog, profile, id) {
+            let mut prepared = profile.clone();
+            crate::planner::guide::matrix::prepare_supply_kit(
+                self.catalog,
+                &mut prepared,
+                self.probes
+                    .map(|p| &p.excluded_skills)
+                    .unwrap_or(&Default::default()),
+                id,
+            );
+            (prepared != *profile).then(|| {
+                Arc::new(PreparedSupply {
+                    profile: prepared,
+                    pricing: Arc::default(),
+                })
             })
-        });
+        } else {
+            None
+        };
         match self.orders.prepared.write() {
             Ok(mut kits) => kits.entry(id.to_owned()).or_insert(kit).clone(),
             Err(_) => kit,
@@ -1491,9 +1637,7 @@ impl<'a> Estimator<'a> {
             });
             (**tmpl).clone()
         });
-        let out = if crate::planner::guide::matrix::needs_supply_kit(self.catalog, &req.profile, id)
-            && let Some(kit) = self.prepared_supply(&req.profile, id)
-        {
+        let out = if let Some(kit) = self.prepared_supply(&req.profile, id) {
             let mut supply = req.clone();
             supply.profile.clone_from(&kit.profile);
             let mut prices = crate::chain::OrderPrices::with_shared(Arc::clone(&kit.pricing));
@@ -1513,6 +1657,7 @@ impl<'a> Estimator<'a> {
         reserved: &Stock,
         prepared_prices: Option<&mut crate::chain::OrderPrices>,
     ) -> Option<Bill> {
+        let is_prepared = prepared_prices.is_some();
         let prices = prepared_prices.unwrap_or(&mut self.pilots.pricing);
         let is_gp = is_gp_currency(id);
         let resolved_id = crate::chain::resolve_catalog_currency_id(self.catalog, id);
@@ -1532,7 +1677,7 @@ impl<'a> Estimator<'a> {
         // A currency can have dozens of funding methods whose relative
         // prices never depend on order size. The optimizer records every
         // quantity-dependent comparison, including those of losing sources.
-        // Reserved balances change the profile, so always resolve them anew.
+        // Reserved balances change the profile, so share pricing & routes per exact reservation.
         let mut reusable = false;
         let mut plan = if reserved.is_empty() {
             let local_or_shared = self
@@ -1547,7 +1692,19 @@ impl<'a> Estimator<'a> {
                 }
                 Some(Route::Competing) => {
                     self.pilots.routes.insert(id.to_owned(), Route::Competing);
-                    Box::new(route(self.catalog, req, self.probes, Some(prices))?)
+                    if !is_prepared && let Some(cached) = self.orders.get_competing_route(id, qty) {
+                        Box::new((*cached?).clone())
+                    } else {
+                        let resolved = route(self.catalog, req, self.probes, Some(prices));
+                        if !is_prepared && !self.token.is_cancelled() {
+                            self.orders.put_competing_route(
+                                id,
+                                qty,
+                                resolved.as_ref().map(|p| Arc::new(p.clone())),
+                            );
+                        }
+                        Box::new(resolved?)
+                    }
                 }
                 None => {
                     let first = route(self.catalog, req, self.probes, Some(prices))?;
@@ -1579,10 +1736,18 @@ impl<'a> Estimator<'a> {
                     } else {
                         self.pilots.routes.insert(id.to_owned(), Route::Competing);
                         self.orders.set_route_competing(id);
+                        if !is_prepared && !self.token.is_cancelled() {
+                            self.orders
+                                .put_competing_route(id, qty, Some(Arc::new(first.clone())));
+                        }
                     }
                     Box::new(first)
                 }
             }
+        } else if !is_prepared
+            && let Some(cached) = self.orders.get_reserved_route(id, qty, reserved)
+        {
+            Box::new((*cached?).clone())
         } else {
             let mut adjusted = req.clone();
             Bill {
@@ -1590,7 +1755,21 @@ impl<'a> Estimator<'a> {
                 ..Default::default()
             }
             .commit(self.catalog, &mut adjusted.profile, &Bill::default());
-            Box::new(route(self.catalog, &adjusted, self.probes, None)?)
+            let mut res_prices = (!is_prepared).then(|| {
+                crate::chain::OrderPrices::with_shared(
+                    self.orders.shared_reserved_pricing(reserved),
+                )
+            });
+            let resolved = route(self.catalog, &adjusted, self.probes, res_prices.as_mut());
+            if !is_prepared && !self.token.is_cancelled() {
+                self.orders.put_reserved_route(
+                    id,
+                    qty,
+                    reserved,
+                    resolved.as_ref().map(|p| Arc::new(p.clone())),
+                );
+            }
+            Box::new(resolved?)
         };
         let first = self.evaluate_plan_bill(req, &mut plan, id, qty, reserved, reusable);
         let mut bad_source = match first {

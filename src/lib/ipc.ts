@@ -344,6 +344,14 @@ export function deleteSimCacheBucket(bucket: string): Promise<void> {
   return invoke<void>("delete_sim_cache_bucket", { bucket });
 }
 
+export function clearNativeSimCache(): Promise<void> {
+  return invoke<void>("clear_native_sim_cache");
+}
+
+export function clearNativeSimCacheForProfile(profileId: string): Promise<void> {
+  return invoke<void>("clear_native_sim_cache_for_profile", { profile_id: profileId });
+}
+
 export function planRoute(
   req: import("./planner").PlannerRequest,
   background = false,

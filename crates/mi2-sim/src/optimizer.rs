@@ -252,6 +252,100 @@ fn strip_disabled_slots(loadout: &mut SkillLoadout) {
     }
 }
 
+/// Remove any baseline/override equipment, ammo, or toolbelt entries whose slot unlock
+/// requirements or item equip requirements (`EquipmentComponent.TryEquipItem`) are unmet.
+fn sanitize_illegal_loadout_items(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    lookup: &mi2_data::requirements::RequirementLookup,
+    loadout: &mut SkillLoadout,
+) -> bool {
+    let mut removed = false;
+    let illegal_eq: Vec<String> = loadout
+        .equipment
+        .iter()
+        .filter_map(|(slot_id, item_id)| {
+            let slot_ok = catalog.equipment_slots.get(slot_id).is_none_or(|sd| {
+                evaluate_requirements_with_lookup(&sd.unlock_requirements, profile, lookup)
+                    .is_unlocked()
+            });
+            let item_ok = catalog
+                .items
+                .get(item_id)
+                .and_then(|it| it.capabilities.equipment.as_ref())
+                .is_none_or(|eq| {
+                    evaluate_requirements_with_lookup(&eq.requirements, profile, lookup)
+                        .is_unlocked()
+                });
+            (!slot_ok || !item_ok).then(|| slot_id.clone())
+        })
+        .collect();
+    for slot_id in illegal_eq {
+        if let Some(item_id) = loadout.equipment.remove(&slot_id) {
+            removed = true;
+            if loadout
+                .extra_consumables
+                .get(&slot_id)
+                .is_some_and(|c| c.item_id == item_id)
+            {
+                loadout.extra_consumables.remove(&slot_id);
+            }
+            if slot_id == "MelvorBase:Ammo"
+                && loadout.ammo.as_ref().is_some_and(|a| a.item_id == item_id)
+            {
+                loadout.ammo = None;
+            }
+        }
+    }
+    if let Some(ammo) = &loadout.ammo {
+        let ammo_ok = catalog
+            .items
+            .get(&ammo.item_id)
+            .and_then(|it| it.capabilities.equipment.as_ref())
+            .is_none_or(|eq| {
+                evaluate_requirements_with_lookup(&eq.requirements, profile, lookup).is_unlocked()
+            });
+        if !ammo_ok {
+            loadout.ammo = None;
+            loadout.equipment.remove("MelvorBase:Ammo");
+            loadout.extra_consumables.remove("MelvorBase:Ammo");
+            removed = true;
+        }
+    }
+    let illegal_tb: Vec<String> = loadout
+        .toolbelt
+        .iter()
+        .filter_map(|(slot_id, item_id)| {
+            let slot_ok = catalog.toolbelt_slots.get(slot_id).is_none_or(|sd| {
+                evaluate_requirements_with_lookup(&sd.unlock_requirements, profile, lookup)
+                    .is_unlocked()
+            });
+            let item_ok = catalog
+                .items
+                .get(item_id)
+                .and_then(|it| it.capabilities.toolbelt.as_ref())
+                .is_none_or(|tb| {
+                    evaluate_requirements_with_lookup(&tb.requirements, profile, lookup)
+                        .is_unlocked()
+                });
+            (!slot_ok || !item_ok).then(|| slot_id.clone())
+        })
+        .collect();
+    for slot_id in illegal_tb {
+        if let Some(item_id) = loadout.toolbelt.remove(&slot_id) {
+            removed = true;
+            if loadout
+                .extra_consumables
+                .get(&slot_id)
+                .is_some_and(|c| c.item_id == item_id)
+            {
+                loadout.extra_consumables.remove(&slot_id);
+            }
+        }
+    }
+    removed
+}
+
 fn is_potion_toolbelt_entry(catalog: &GameCatalog, slot_id: &str, item_id: &str) -> bool {
     if slot_id.contains("Potion") {
         return true;
@@ -2332,13 +2426,20 @@ pub fn auto_equip_best_owned_with_token(
         .then(|| token.map(ProbeBook::for_job).unwrap_or_default());
     let probes_ref = chain_probes.as_ref();
 
-    let (skill_id, mut base_loadout, chain_ctx) =
+    let (skill_id, raw_base_loadout, chain_ctx) =
         target_skill_and_base_loadout(catalog, profile, target, cache, probes_ref, token)?;
+    let mut base_loadout = raw_base_loadout;
     strip_disabled_slots(&mut base_loadout);
     // Prevent double-potion stacking in baseline if both `loadout.potion` and a potion toolbelt slot are populated.
     if base_loadout.potion.is_some() {
         strip_toolbelt_potion_slots(catalog, &mut base_loadout);
     }
+    // Keep original normalized baseline for reporting diffs, while sanitizing any illegal
+    // equipped items (e.g. a stale weapon whose level requirement is no longer met) before
+    // locking slots, seeding candidates, or falling back to baseline.
+    let diff_base_loadout = base_loadout.clone();
+    let baseline_had_illegal_items =
+        sanitize_illegal_loadout_items(catalog, profile, lookup, &mut base_loadout);
 
     let search_trials = if matches!(target, AutoEquipTarget::Combat(_)) {
         4
@@ -3442,6 +3543,8 @@ pub fn auto_equip_best_owned_with_token(
     check_cancel()?;
 
     // Final high-confidence verification pass on recommended loadout; never regress baseline on noise!
+    // Validate final recommendation and fallback against equipment/toolbelt requirements.
+    sanitize_illegal_loadout_items(catalog, profile, lookup, &mut best_loadout);
     let mut recommended = if best_loadout == base_loadout {
         baseline.clone()
     } else {
@@ -3463,17 +3566,19 @@ pub fn auto_equip_best_owned_with_token(
         best_loadout = base_loadout.clone();
         recommended = baseline.clone();
     }
+    let _ = baseline_had_illegal_items;
 
-    // Build slot diffs
+    // Build slot diffs against the user's original (pre-sanitization) baseline so stripped
+    // illegal items appear transparently in `slot_diffs`.
     let mut slot_diffs = Vec::new();
     let mut consumables_modified = false;
-    let all_eq_slots: BTreeSet<&String> = base_loadout
+    let all_eq_slots: BTreeSet<&String> = diff_base_loadout
         .equipment
         .keys()
         .chain(best_loadout.equipment.keys())
         .collect();
     for s in all_eq_slots {
-        let prev = base_loadout.equipment.get(s).cloned();
+        let prev = diff_base_loadout.equipment.get(s).cloned();
         let next = best_loadout.equipment.get(s).cloned();
         if prev != next {
             if s == "MelvorBase:Ammo"
@@ -3496,13 +3601,13 @@ pub fn auto_equip_best_owned_with_token(
             });
         }
     }
-    let all_tb_slots: BTreeSet<&String> = base_loadout
+    let all_tb_slots: BTreeSet<&String> = diff_base_loadout
         .toolbelt
         .keys()
         .chain(best_loadout.toolbelt.keys())
         .collect();
     for s in all_tb_slots {
-        let prev = base_loadout.toolbelt.get(s).cloned();
+        let prev = diff_base_loadout.toolbelt.get(s).cloned();
         let next = best_loadout.toolbelt.get(s).cloned();
         if prev != next {
             if prev
@@ -3525,25 +3630,25 @@ pub fn auto_equip_best_owned_with_token(
         }
     }
 
-    if base_loadout.food != best_loadout.food {
+    if diff_base_loadout.food != best_loadout.food {
         consumables_modified = true;
         slot_diffs.push(AutoEquipSlotDiff {
             category: "Food".to_string(),
             slot_id: "Food".to_string(),
-            previous_item_id: base_loadout.food.as_ref().map(|f| f.item_id.clone()),
+            previous_item_id: diff_base_loadout.food.as_ref().map(|f| f.item_id.clone()),
             recommended_item_id: best_loadout.food.as_ref().map(|f| f.item_id.clone()),
         });
     }
-    if base_loadout.potion != best_loadout.potion {
+    if diff_base_loadout.potion != best_loadout.potion {
         consumables_modified = true;
         slot_diffs.push(AutoEquipSlotDiff {
             category: "Potion".to_string(),
             slot_id: "Potion".to_string(),
-            previous_item_id: base_loadout.potion.as_ref().map(|p| p.item_id.clone()),
+            previous_item_id: diff_base_loadout.potion.as_ref().map(|p| p.item_id.clone()),
             recommended_item_id: best_loadout.potion.as_ref().map(|p| p.item_id.clone()),
         });
     }
-    if base_loadout.ammo != best_loadout.ammo {
+    if diff_base_loadout.ammo != best_loadout.ammo {
         consumables_modified = true;
         if !slot_diffs
             .iter()
@@ -3552,12 +3657,12 @@ pub fn auto_equip_best_owned_with_token(
             slot_diffs.push(AutoEquipSlotDiff {
                 category: "Ammo".to_string(),
                 slot_id: "Ammo".to_string(),
-                previous_item_id: base_loadout.ammo.as_ref().map(|a| a.item_id.clone()),
+                previous_item_id: diff_base_loadout.ammo.as_ref().map(|a| a.item_id.clone()),
                 recommended_item_id: best_loadout.ammo.as_ref().map(|a| a.item_id.clone()),
             });
         }
     }
-    if base_loadout.extra_consumables != best_loadout.extra_consumables {
+    if diff_base_loadout.extra_consumables != best_loadout.extra_consumables {
         consumables_modified = true;
     }
 
