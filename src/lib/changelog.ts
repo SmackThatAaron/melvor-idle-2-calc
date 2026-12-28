@@ -15,6 +15,16 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.24",
+    date: "2026-12-28",
+    title: "Incremental ranking cache, DLL-exact mechanics parity & simulator speedups",
+    highlights: [
+      "Incremental persisted ranking cache (format v8): re-simulates only activities whose exact skill, loadout, rune, prayer, toolbelt, mastery, or catalog dependencies changed since your last session—preserving 100% cold-vs-warm parity while cutting relaunch recalculation time dramatically.",
+      "Deep live-DLL parity sweep across Combat, Skills, Mastery & Passive simulation: matched exact GamesByMalcs.Melvor2.dll behavior for dungeon Slayer task progression, synchronous prayer affordability retention before turn buffering, Agility obstacle/technique/Aurora timing, Astrology rare bonus & table events, finite-consumable mastery blending, and full Ranching/Farming/Grain Mill tick ordering, timer queues, continuations, and co-housed lifecycles.",
+      "Replaced static non-Ranching supply forecasting with a lazy read-only shadow probe and optimized hot paths (full live-catalog perf suite in ~623 ms), backed by 214 new DLL fidelity regressions and bumped simCache to v51 so older cached entries invalidate cleanly on upgrade.",
+    ],
+  },
+  {
     version: "0.1.23",
     date: "2026-12-27",
     title: "Mastery potion finite-stock & full-stack upgrade fix",
