@@ -15,6 +15,16 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.23",
+    date: "2026-12-27",
+    title: "Mastery potion finite-stock & full-stack upgrade fix",
+    highlights: [
+      "Stopped optional Deplete-mode potions and toolbelt consumables from leaking into batch supply buffers or bulk orders, preventing spurious 1-craft Herblore refills between sequential Mastery tasks while continuing to brew full stacks whenever SelfSustain is configured.",
+      "Extended Route Planner potion-stack sizing to Mastery Guild routes so paid potion upgrades price and brew the full required potion stack across all goal-skill batches—and discard unused-category or 1-craft stub probes instead of recommending a single craft.",
+      "Bumped simCache to v49 so cached v0.1.22 routes invalidate cleanly on upgrade.",
+    ],
+  },
+  {
     version: "0.1.22",
     date: "2026-12-27",
     title: "Mastery Guild & Leveling Guide mechanics parity, route optimization & upgrade search",
