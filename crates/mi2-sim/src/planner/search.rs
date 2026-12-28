@@ -2162,24 +2162,27 @@ fn upgrades_for(ctx: &Context<'_>, p: &Path, targets: &[ChainTarget]) -> Vec<Upg
     }
     result
 }
-// Keep a finite "use what is available" potion path and also price a full
-// batch. The latter is optional, subject to both limits, and must actually
-// be produced. A probe is never applied to a player's stock or progress.
-fn stocked_potion(
+enum PotionPlan {
+    /// The potion did not trigger on any action of the route.
+    Unused,
+    /// Existing stock (or the single craft already brewed) covers the full route.
+    Covered,
+    /// The route needs more charges than the probe stock; contains a full-batch
+    /// upgrade candidate when within the upgrade and setup budgets.
+    NeedsMore(Option<UpgradeCandidate>),
+}
+
+// Measure the full potion requirement for Level and Mastery goals. A probe is
+// never applied to a player's stock or progress, and paid potion upgrades must
+// either cover the full route or price the required batch honestly.
+fn plan_potion_stock(
     ctx: &Context<'_>,
     p: &Path,
     upgrade: &UpgradeCandidate,
+    probe_path: &Path,
     reference: &Path,
-) -> Option<UpgradeCandidate> {
+) -> Option<PotionPlan> {
     use upgrades::{UpgradeSetup, UpgradeSlot};
-    let Goal::Level {
-        skill_id: goal,
-        level,
-        ..
-    } = &ctx.req.goal
-    else {
-        return None;
-    };
     let UpgradeSetup::Gear {
         skill_id,
         item_id,
@@ -2188,54 +2191,154 @@ fn stocked_potion(
     else {
         return None;
     };
-    if skill_id != goal
-        || p.upgrade_count_with([&upgrade.id]) > ctx.req.max_upgrades
+    let wanted = match &ctx.req.goal {
+        Goal::Level {
+            skill_id: goal,
+            level,
+            ..
+        } if skill_id == goal => {
+            let b = reference.ops.iter().rev().find_map(|op| match op {
+                Op::Skill(b) if b.target.skill_id() == skill_id => Some(b),
+                _ => None,
+            })?;
+            let mut setup = b.setup.clone();
+            let slot = setup
+                .potion
+                .as_mut()
+                .filter(|s| s.enabled && s.item_id == *item_id)?;
+            slot.depletion_mode = mi2_data::profile::DepletionMode::SelfSustain;
+            slot.quantity_override = None;
+            let profile = &p.ledger.profile;
+            let cfg = SkillSimConfig {
+                cancel_token: Some(ctx.token.clone()),
+                stop_condition: StopCondition::TargetLevel {
+                    skill_id: Some(skill_id.clone()),
+                    target_level: *level,
+                },
+                skill_level_cap: MAX_LIVE_SKILL_LEVEL,
+                time_weather: Some(profile.time_weather.clone()),
+                ..Default::default()
+            };
+            (0..8u64)
+                .into_par_iter()
+                .filter_map(|i| {
+                    if ctx.token.is_cancelled() {
+                        return None;
+                    }
+                    let out = simulate_skill_trial(
+                        ctx.catalog(),
+                        profile,
+                        &setup,
+                        &b.target,
+                        &cfg,
+                        &mut Xoshiro256PlusPlus::seed_from_u64(SEED + 20_000 + i),
+                    );
+                    Some(out.consumables_consumed.get(item_id).copied().unwrap_or(0))
+                })
+                .max()?
+        }
+        Goal::Mastery { skill_id: goal, .. } if skill_id == goal => {
+            let batches: Vec<&supplies::Batch> = reference
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Skill(b) if b.target.skill_id() == skill_id => Some(b.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            if batches.is_empty() {
+                return Some(PotionPlan::Unused);
+            }
+            let base_profile = &p.ledger.profile;
+            (0..4u64)
+                .into_par_iter()
+                .filter_map(|i| {
+                    let mut sim_profile = base_profile.clone();
+                    let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED + 20_000 + i);
+                    let mut total = 0u64;
+                    for b in &batches {
+                        if ctx.token.is_cancelled() {
+                            return None;
+                        }
+                        if b.done(ctx.catalog(), &sim_profile) {
+                            continue;
+                        }
+                        let mut setup = b.setup.clone();
+                        if let Some(slot) = setup
+                            .potion
+                            .as_mut()
+                            .filter(|s| s.enabled && s.item_id == *item_id)
+                        {
+                            slot.depletion_mode = mi2_data::profile::DepletionMode::SelfSustain;
+                            slot.quantity_override = None;
+                        }
+                        let cfg = SkillSimConfig {
+                            cancel_token: Some(ctx.token.clone()),
+                            stop_condition: b.residual(ctx.catalog(), &sim_profile),
+                            skill_level_cap: MAX_LIVE_SKILL_LEVEL,
+                            max_duration_hours: b.guard_hours.unwrap_or(10_000.),
+                            enforce_ingredient_stock: false,
+                            time_weather: Some(sim_profile.time_weather.clone()),
+                            ..Default::default()
+                        };
+                        let out = simulate_skill_trial(
+                            ctx.catalog(),
+                            &sim_profile,
+                            &setup,
+                            &b.target,
+                            &cfg,
+                            &mut rng,
+                        );
+                        total = total.saturating_add(
+                            out.consumables_consumed.get(item_id).copied().unwrap_or(0),
+                        );
+                        for (sid, &gain) in &out.xp_gained {
+                            if gain > 0. {
+                                let cur_xp = sim_profile.skills.get(sid).map_or(0., |s| s.xp).max(
+                                    crate::skills::standard_xp_for_level(
+                                        sim_profile.skill_level(sid),
+                                    ),
+                                );
+                                let next_xp = cur_xp + gain;
+                                let next_lvl = crate::skills::standard_level_from_xp(
+                                    next_xp,
+                                    MAX_LIVE_SKILL_LEVEL,
+                                );
+                                sim_profile.set_skill_progress(sid.clone(), next_lvl, next_xp);
+                            }
+                        }
+                        supplies::carry_progress(&mut sim_profile, &out);
+                        ledger::credit_tasks(
+                            ctx.catalog(),
+                            &mut sim_profile,
+                            &out.mastery_increments,
+                        );
+                    }
+                    Some(total)
+                })
+                .max()?
+        }
+        _ => return None,
+    };
+    if wanted == 0 {
+        return Some(PotionPlan::Unused);
+    }
+    let after_probe = probe_path
+        .ledger
+        .profile
+        .owned_pool
+        .consumable_quantity(item_id);
+    if wanted <= after_probe {
+        return Some(PotionPlan::Covered);
+    }
+    if p.upgrade_count_with([&upgrade.id]) > ctx.req.max_upgrades
         || p.current_setup_hours() > ctx.req.setup_hours + 1e-9
     {
-        return None;
+        return Some(PotionPlan::NeedsMore(None));
     }
-    let b = reference.ops.iter().rev().find_map(|op| match op {
-        Op::Skill(b) if b.target.skill_id() == skill_id => Some(b),
-        _ => None,
-    })?;
-    let mut setup = b.setup.clone();
-    let slot = setup
-        .potion
-        .as_mut()
-        .filter(|s| s.enabled && s.item_id == *item_id)?;
-    slot.depletion_mode = mi2_data::profile::DepletionMode::SelfSustain;
-    slot.quantity_override = None;
-    let profile = &p.ledger.profile;
-    let cfg = SkillSimConfig {
-        cancel_token: Some(ctx.token.clone()),
-        stop_condition: StopCondition::TargetLevel {
-            skill_id: Some(skill_id.clone()),
-            target_level: *level,
-        },
-        skill_level_cap: MAX_LIVE_SKILL_LEVEL,
-        time_weather: Some(profile.time_weather.clone()),
-        ..Default::default()
-    };
-    let wanted = (0..8u64)
-        .into_par_iter()
-        .filter_map(|i| {
-            if ctx.token.is_cancelled() {
-                return None;
-            }
-            let out = simulate_skill_trial(
-                ctx.catalog(),
-                profile,
-                &setup,
-                &b.target,
-                &cfg,
-                &mut Xoshiro256PlusPlus::seed_from_u64(SEED + 20_000 + i),
-            );
-            out.consumables_consumed.get(item_id).copied()
-        })
-        .max()?;
-    let deficit = wanted.saturating_sub(profile.owned_pool.consumable_quantity(item_id));
+    let deficit = wanted.saturating_sub(p.ledger.profile.owned_pool.consumable_quantity(item_id));
     if deficit <= u64::from(!upgrade.prep.is_empty()) {
-        return None;
+        return Some(PotionPlan::Covered);
     }
     let mut c = upgrade.clone();
     let mode = CalcMode::TargetQuantity(deficit);
@@ -2252,7 +2355,7 @@ fn stocked_potion(
         });
     }
     c.label = format!("{} · prepare {deficit} additional potions", c.label);
-    Some(c)
+    Some(PotionPlan::NeedsMore(Some(c)))
 }
 
 fn candidate_routes(ctx: &Context<'_>, s: &mut Search) -> Result<()> {
@@ -2338,21 +2441,45 @@ fn candidate_routes(ctx: &Context<'_>, s: &mut Search) -> Result<()> {
                     Err(SimError::Cancelled) => return Err(SimError::Cancelled),
                     Err(e) => s.reject(message(e)),
                 }
-                let best = s.candidates[old_len..]
-                    .iter()
-                    .map(Path::cost)
-                    .min_by(f64::total_cmp)
-                    .unwrap_or(f64::INFINITY);
-                next.push((p, best));
-                if let Some(reference) = s.candidates[old_len..]
+                let paid_potion = !c.prep.is_empty()
+                    && matches!(
+                        c.setup,
+                        upgrades::UpgradeSetup::Gear {
+                            slot: upgrades::UpgradeSlot::Potion(_),
+                            ..
+                        }
+                    );
+                let potion_plan = s.candidates[old_len..]
                     .iter()
                     .min_by(|a, b| path_order(a, b))
-                    && let Some(batch) = stocked_potion(ctx, path, &c, reference)
+                    .and_then(|reference| plan_potion_stock(ctx, path, &c, &p, reference));
+                let keep_probe = match &potion_plan {
+                    None | Some(PotionPlan::Covered) => true,
+                    // A paid 1-craft potion probe that is unused or falls short of
+                    // the route must not be recommended as a standalone upgrade.
+                    // Equipping already-owned stock remains free and finite.
+                    Some(PotionPlan::Unused | PotionPlan::NeedsMore(_)) => !paid_potion,
+                };
+                if keep_probe {
+                    let best = s.candidates[old_len..]
+                        .iter()
+                        .map(Path::cost)
+                        .min_by(f64::total_cmp)
+                        .unwrap_or(f64::INFINITY);
+                    next.push((p, best));
+                } else {
+                    s.candidates.truncate(old_len);
+                }
+                if let Some(PotionPlan::NeedsMore(Some(batch))) = potion_plan
                     && let Some(prepared) =
                         s.take(run_ops(ctx, path, &[Op::Equip(Box::new(batch))], SEED))?
                 {
                     let start = s.candidates.len();
-                    s.expand(ctx, &prepared)?;
+                    match s.expand(ctx, &prepared) {
+                        Ok(()) => (),
+                        Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                        Err(e) => s.reject(message(e)),
+                    }
                     let best = s.candidates[start..]
                         .iter()
                         .map(Path::cost)

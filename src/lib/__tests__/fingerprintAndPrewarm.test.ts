@@ -189,7 +189,7 @@ function referenceFingerprint(
     normalizedMasteryRanks[k] = sortedStrings(v);
   }
   const payload = {
-    v: 48,
+    v: 49,
     catalog: catalog?.fingerprint
       ? { namespace: catalog.namespace, ...catalog.fingerprint }
       : catalog

@@ -909,3 +909,462 @@ fn level_training_revisits_a_tool_unlock_without_a_new_action() {
         assert!((step.active_hours * 3600. - step.actions as f64 * seconds).abs() < 1e-8);
     }
 }
+
+fn cooking_mastery_potion_catalog(
+    recipe_category: &str,
+    potion_category: &str,
+    potion_qty_per_craft: u64,
+    cook_interval_ms: f64,
+    potion_interval_delta_ms: f64,
+    difficulty: f64,
+) -> GameCatalog {
+    use mi2_data::{
+        CookingRecipe, ItemQty, MasteryGuildCategory, MasteryGuildRank, MasteryGuildTask, Skill,
+    };
+
+    const COOKING: &str = "MelvorBase:Cooking";
+    const SLOT: &str = "MelvorBase:CookingPotion";
+    const COOK_POT: &str = "MelvorBase:TestCookingPotion";
+
+    let mut catalog = GameCatalog::default();
+    for id in [COOKING, HERBLORE] {
+        catalog.skills.insert(
+            id.into(),
+            Skill {
+                id: id.into(),
+                display_name: id.into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+    }
+    catalog.toolbelt_slots.insert(
+        SLOT.into(),
+        ToolbeltSlot {
+            id: SLOT.into(),
+            display_name: "Cooking Potion".into(),
+            skill_id: Some(COOKING.into()),
+            fits_type: SLOT.into(),
+            unlock_requirements: vec![],
+        },
+    );
+    let make_item = |id: &str, name: &str| Item {
+        id: id.into(),
+        display_name: name.into(),
+        display_name_plural: None,
+        description: None,
+        icon: String::new(),
+        sells_for: CurrencyQty {
+            currency_id: "MelvorBase:GoldPieces".into(),
+            quantity: 1,
+        },
+        capabilities: ItemCapabilities::default(),
+        bank_tags: vec![],
+        ignore_completion: false,
+    };
+    for (id, name) in [
+        ("test:RawChicken", "Raw Chicken"),
+        ("test:Chicken", "Chicken"),
+        ("test:RawBeef", "Raw Beef"),
+        ("test:Beef", "Beef"),
+    ] {
+        catalog.items.insert(id.into(), make_item(id, name));
+    }
+    let mut potion_item = make_item(COOK_POT, "Test Cooking Potion");
+    potion_item.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: SLOT.into(),
+        requirements: vec![],
+        bonuses: Some(ModifierBundle {
+            global: vec![],
+            component: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:CookingAction".into(),
+                    name: "FlatInterval".into(),
+                },
+                value: potion_interval_delta_ms,
+                local_context: Some(json!({
+                    "Component": {"Entity": COOKING, "Component": "Action"},
+                    "Category": potion_category
+                })),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            combat_effect: vec![],
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![mi2_data::TypedData {
+            kind: "MelvorBase:CookRecipe".into(),
+            data: json!({
+                "Component": {"Entity": COOKING, "Component": "Action"},
+                "Category": potion_category
+            }),
+        }],
+    });
+    catalog.items.insert(COOK_POT.into(), potion_item);
+    catalog.herblore_recipes.insert(
+        "test:BrewCookPotion".into(),
+        HerbloreRecipe {
+            id: "test:BrewCookPotion".into(),
+            display_name: "Test Cooking Potion".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            potion_group: None,
+            potency: None,
+            potion_class: None,
+            base_experience: 1.0,
+            base_preparing_interval: 500.0,
+            base_heating_interval: 500.0,
+            base_stirring_interval: 500.0,
+            base_bottling_interval: 500.0,
+            ingredients: CostBundle::default(),
+            products: vec![ChanceItemQty {
+                item_id: COOK_POT.into(),
+                quantity: potion_qty_per_craft as i64,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: vec![level_requirement(HERBLORE, 3)],
+            display_requirements: vec![],
+        },
+    );
+    for (rid, raw, out_id, name) in [
+        (
+            "test:CookChicken",
+            "test:RawChicken",
+            "test:Chicken",
+            "Chicken",
+        ),
+        ("test:CookBeef", "test:RawBeef", "test:Beef", "Beef"),
+    ] {
+        catalog.cooking_recipes.insert(
+            rid.into(),
+            CookingRecipe {
+                id: rid.into(),
+                display_name: name.into(),
+                icon: String::new(),
+                category: Some(recipe_category.into()),
+                subcategory: None,
+                base_experience: 1.0,
+                base_interval: cook_interval_ms,
+                difficulty,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: raw.into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: out_id.into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+    }
+    catalog.mastery_guild_categories.insert(
+        "test:Novice".into(),
+        MasteryGuildCategory {
+            id: "test:Novice".into(),
+            display_name: "Novice".into(),
+            icon: String::new(),
+            base_points: 100,
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    for (tid, rid, label, qty) in [
+        (
+            "test:CookChickenTask",
+            "test:CookChicken",
+            "Cook 25 Chicken",
+            25,
+        ),
+        ("test:CookBeefTask", "test:CookBeef", "Cook 25 Beef", 25),
+    ] {
+        catalog.mastery_guild_tasks.insert(
+            tid.into(),
+            MasteryGuildTask {
+                id: tid.into(),
+                skill_id: Some(COOKING.into()),
+                category: "test:Novice".into(),
+                custom_description: Some(label.into()),
+                goal: Some(json!({
+                    "Type": "MelvorBase:CookRecipe",
+                    "Data": {
+                        "Component": {"Entity": COOKING, "Component": "Action"},
+                        "Recipe": rid,
+                        "MaxProgress": qty,
+                        "UseOutputQuantity": true
+                    }
+                })),
+                condition_goal: None,
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+    }
+    catalog.mastery_guild_ranks.insert(
+        "test:ChefRank".into(),
+        MasteryGuildRank {
+            id: "test:ChefRank".into(),
+            display_name: "Test Chef".into(),
+            skill_id: Some(COOKING.into()),
+            point_percent_required: 1.0,
+        },
+    );
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+    catalog
+}
+
+#[test]
+fn mastery_deplete_potion_never_brews_spurious_refill_across_multiple_tasks() {
+    use mi2_data::profile::ConsumableSlotConfig;
+    use mi2_sim::planner::{Goal, PlannerRequest, plan_route};
+    use mi2_sim::runner::{SimJobToken, SimRunner};
+
+    const COOKING: &str = "MelvorBase:Cooking";
+    const COOK_POT: &str = "MelvorBase:TestCookingPotion";
+    // Difficulty 30 at Cooking 1 gives ~70% success so Chicken uses a stochastic
+    // ~30–40 actions, exhausting an initial 40-potion stock right around the task
+    // boundary and exposing any Deplete-mode buffer leak into Beef.
+    let catalog = cooking_mastery_potion_catalog(
+        "MelvorBase:BasicRecipes",
+        "MelvorBase:BasicRecipes",
+        12,
+        3000.0,
+        -1000.0,
+        30.0,
+    );
+    let runner = SimRunner::new(std::sync::Arc::new(catalog), PlayerProfile::default());
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level(HERBLORE, 3);
+    profile.owned_pool.set_bank_quantity("test:RawChicken", 200);
+    profile.owned_pool.set_bank_quantity("test:RawBeef", 200);
+    profile.owned_pool.set_bank_quantity(COOK_POT, 40);
+    profile.owned_pool.set_consumable_quantity(COOK_POT, 40);
+    profile
+        .skill_loadouts
+        .entry(COOKING.into())
+        .or_default()
+        .potion = Some(ConsumableSlotConfig::new(COOK_POT, DepletionMode::Deplete));
+
+    for deep in [false, true] {
+        let req = PlannerRequest {
+            profile: profile.clone(),
+            goal: Goal::Mastery {
+                skill_id: COOKING.into(),
+                rank_id: Some("test:ChefRank".into()),
+                min_thieving_success_chance: None,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.0,
+            excluded_skills: BTreeSet::new(),
+            deep,
+        };
+        let report = plan_route(&runner, &req, &SimJobToken::new()).unwrap();
+        for route in [report.fastest.as_ref(), report.fewer_switches.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                route.steps.iter().all(|s| s.step.skill_id != HERBLORE),
+                "Deplete potion must never trigger Herblore refills (deep={deep}): {:?}",
+                route
+                    .steps
+                    .iter()
+                    .map(|s| &s.step.label)
+                    .collect::<Vec<_>>()
+            );
+            let used: u64 = route
+                .steps
+                .iter()
+                .filter_map(|s| s.step.inputs.get(COOK_POT).copied())
+                .sum();
+            assert!(
+                used <= 40,
+                "Deplete potion must consume at most initial stock (40), got {used}"
+            );
+        }
+    }
+
+    // Switching the same loadout to SelfSustain must brew enough potions to cover
+    // every Cooking action across both tasks.
+    let mut sustained = profile.clone();
+    sustained
+        .skill_loadouts
+        .get_mut(COOKING)
+        .unwrap()
+        .potion
+        .as_mut()
+        .unwrap()
+        .depletion_mode = DepletionMode::SelfSustain;
+    let req = PlannerRequest {
+        profile: sustained,
+        goal: Goal::Mastery {
+            skill_id: COOKING.into(),
+            rank_id: Some("test:ChefRank".into()),
+            min_thieving_success_chance: None,
+        },
+        max_upgrades: 0,
+        setup_hours: 0.0,
+        excluded_skills: BTreeSet::new(),
+        deep: false,
+    };
+    let report = plan_route(&runner, &req, &SimJobToken::new()).unwrap();
+    let route = report
+        .fastest
+        .unwrap_or_else(|| panic!("rejected: {:?}", report.rejected));
+    let cooking_actions: u64 = route
+        .steps
+        .iter()
+        .filter(|s| s.step.skill_id == COOKING)
+        .map(|s| s.step.actions)
+        .sum();
+    let potions_used: u64 = route
+        .steps
+        .iter()
+        .filter_map(|s| s.step.inputs.get(COOK_POT).copied())
+        .sum();
+    let potions_brewed: u64 = route
+        .steps
+        .iter()
+        .filter(|s| s.step.skill_id == HERBLORE)
+        .filter_map(|s| s.step.outputs.get(COOK_POT).copied())
+        .sum();
+    assert!(
+        potions_brewed > 0,
+        "SelfSustain must brew additional potions"
+    );
+    assert_eq!(
+        potions_used, cooking_actions,
+        "SelfSustain must cover all Cooking actions"
+    );
+}
+
+#[test]
+fn mastery_paid_potion_upgrade_prices_full_stack_and_rejects_one_craft_stub() {
+    use mi2_sim::planner::{Goal, PlannerRequest, plan_route};
+    use mi2_sim::runner::{SimJobToken, SimRunner};
+
+    const COOKING: &str = "MelvorBase:Cooking";
+    const COOK_POT: &str = "MelvorBase:TestCookingPotion";
+    // 50 deterministic Cooking actions (10s each = 500s without potion; 3s each = 150s with potion).
+    // Brewing 3 potions takes 2s -> full 50-potion stack needs 17 crafts = 34s (saves 316s net!).
+    let catalog = cooking_mastery_potion_catalog(
+        "MelvorBase:BasicRecipes",
+        "MelvorBase:BasicRecipes",
+        3,
+        10_000.0,
+        -7_000.0,
+        0.0,
+    );
+    let runner = SimRunner::new(std::sync::Arc::new(catalog), PlayerProfile::default());
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level(HERBLORE, 3);
+    profile.owned_pool.set_bank_quantity("test:RawChicken", 100);
+    profile.owned_pool.set_bank_quantity("test:RawBeef", 100);
+
+    // Generous setup budget: must choose the potion AND brew the full 50-potion stack.
+    let full_req = PlannerRequest {
+        profile: profile.clone(),
+        goal: Goal::Mastery {
+            skill_id: COOKING.into(),
+            rank_id: Some("test:ChefRank".into()),
+            min_thieving_success_chance: None,
+        },
+        max_upgrades: 1,
+        setup_hours: 1.0,
+        excluded_skills: BTreeSet::new(),
+        deep: true,
+    };
+    let full_report = plan_route(&runner, &full_req, &SimJobToken::new()).unwrap();
+    let full = full_report
+        .fastest
+        .unwrap_or_else(|| panic!("full rejected: {:?}", full_report.rejected));
+    let brewed: u64 = full
+        .steps
+        .iter()
+        .filter(|s| s.step.skill_id == HERBLORE)
+        .filter_map(|s| s.step.outputs.get(COOK_POT).copied())
+        .sum();
+    let used: u64 = full
+        .steps
+        .iter()
+        .filter_map(|s| s.step.inputs.get(COOK_POT).copied())
+        .sum();
+    assert!(
+        brewed >= 50 && used == 50,
+        "Expected full 50-potion stack across both tasks, got brewed={brewed}, used={used}, upgrades={:?}",
+        full.upgrades
+    );
+
+    // Tight setup budget (4s): enough for 1 craft (2s, 3 potions) but NOT for the full stack (34s).
+    // Must NOT recommend a 1-craft stub!
+    let tight_req = PlannerRequest {
+        setup_hours: 4.0 / 3600.0,
+        ..full_req
+    };
+    let tight_report = plan_route(&runner, &tight_req, &SimJobToken::new()).unwrap();
+    let tight = tight_report
+        .fastest
+        .unwrap_or_else(|| panic!("tight rejected: {:?}", tight_report.rejected));
+    assert!(
+        tight.steps.iter().all(|s| s.step.skill_id != HERBLORE),
+        "Must not recommend a 1-craft potion stub when full stack exceeds setup budget: {:?}",
+        tight.upgrades
+    );
+    assert!(tight.upgrades.is_empty());
+}
+
+#[test]
+fn mastery_unused_category_potion_upgrade_is_rejected() {
+    use mi2_sim::planner::{Goal, PlannerRequest, plan_route};
+    use mi2_sim::runner::{SimJobToken, SimRunner};
+
+    const COOKING: &str = "MelvorBase:Cooking";
+    // Tasks are IntermediateRecipes, while the potion only boosts/consumes on BasicRecipes.
+    let catalog = cooking_mastery_potion_catalog(
+        "MelvorBase:IntermediateRecipes",
+        "MelvorBase:BasicRecipes",
+        3,
+        10_000.0,
+        -7_000.0,
+        0.0,
+    );
+    let runner = SimRunner::new(std::sync::Arc::new(catalog), PlayerProfile::default());
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level(HERBLORE, 3);
+    profile.owned_pool.set_bank_quantity("test:RawChicken", 100);
+    profile.owned_pool.set_bank_quantity("test:RawBeef", 100);
+
+    let req = PlannerRequest {
+        profile,
+        goal: Goal::Mastery {
+            skill_id: COOKING.into(),
+            rank_id: Some("test:ChefRank".into()),
+            min_thieving_success_chance: None,
+        },
+        max_upgrades: 1,
+        setup_hours: 1.0,
+        excluded_skills: BTreeSet::new(),
+        deep: true,
+    };
+    let report = plan_route(&runner, &req, &SimJobToken::new()).unwrap();
+    let route = report
+        .fastest
+        .unwrap_or_else(|| panic!("rejected: {:?}", report.rejected));
+    assert!(
+        route.steps.iter().all(|s| s.step.skill_id != HERBLORE),
+        "Unused-category potion must never be brewed: {:?}",
+        route.upgrades
+    );
+    assert!(route.upgrades.is_empty());
+}

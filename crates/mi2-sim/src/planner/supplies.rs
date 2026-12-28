@@ -104,9 +104,46 @@ fn optional_slots(
     .flatten()
     .chain(setup.extra_consumables.values())
 }
+fn procured_consumable_ids<'a>(
+    out: &SkillTrialOutcome,
+    setup: &'a SkillLoadout,
+) -> BTreeSet<&'a str> {
+    let mut ids = BTreeSet::new();
+    let hazardous = matches!(
+        out.skill_id.as_str(),
+        "MelvorBase:Agility" | "MelvorBase:Thieving"
+    );
+    if hazardous && let Some(food) = setup.food.as_ref().filter(|f| f.enabled) {
+        ids.insert(food.item_id.as_str());
+    }
+    if out.skill_id == "MelvorBase:Hunting" {
+        if let Some(bait) = setup.bait.as_ref().filter(|b| b.enabled) {
+            ids.insert(bait.item_id.as_str());
+        }
+        if !setup.trapless_enabled
+            && let Some(trap) = setup.trap.as_ref().filter(|t| t.enabled)
+        {
+            ids.insert(trap.item_id.as_str());
+        }
+    }
+    for slot in optional_slots(setup).chain(setup.trap.iter()) {
+        if slot.enabled && slot.depletion_mode == DepletionMode::SelfSustain {
+            ids.insert(slot.item_id.as_str());
+        }
+    }
+    ids
+}
+
 fn demand(out: &SkillTrialOutcome, setup: &SkillLoadout) -> Stock {
     let mut need = skill_costs(out);
-    add(&mut need, &skill_consumables(out, setup));
+    let procured = procured_consumable_ids(out, setup);
+    if !procured.is_empty() {
+        for (id, qty) in skill_consumables(out, setup) {
+            if procured.contains(id.as_str()) {
+                *need.entry(id).or_default() += qty;
+            }
+        }
+    }
     // Equipped food provides its passive stats before the first Auto-Eat.
     // Preserve one serving even on a pilot that never needed to heal.
     if matches!(
@@ -187,7 +224,7 @@ enum MeasureErr {
 impl Batch {
     // Store absolute counters on the route. Recompute the remaining work for
     // each replay, since other tasks, training or prep may advance this goal.
-    fn residual(&self, catalog: &GameCatalog, profile: &PlayerProfile) -> StopCondition {
+    pub(super) fn residual(&self, catalog: &GameCatalog, profile: &PlayerProfile) -> StopCondition {
         if let StopCondition::TargetItemQty { item_id, quantity } = &self.stop {
             let stat = self
                 .item_statistic
@@ -293,8 +330,16 @@ impl Batch {
                 .get(&req.item_id)
                 .copied()
                 .unwrap_or(0);
+            let peak = out
+                .preserved_consumable_peaks
+                .get(&req.item_id)
+                .copied()
+                .unwrap_or(0);
             let startup = u64::from(req.min_quantity.max(1));
-            let min_total = spent.saturating_add(startup.saturating_sub(1)).max(startup);
+            let min_total = spent
+                .saturating_add(startup.saturating_sub(1))
+                .max(peak)
+                .max(startup);
             let entry = need.entry(req.item_id.clone()).or_default();
             *entry = (*entry).max(min_total);
         }
@@ -1510,14 +1555,29 @@ mod tests {
         out.preserved_cost_peaks = Stock::from([("ore".into(), 9), ("gold".into(), 2)]);
         out.consumables_consumed.insert("potion".into(), 2);
         out.preserved_consumable_peaks = Stock::from([("trap".into(), 1), ("potion".into(), 3)]);
+        let sustained = SkillLoadout {
+            potion: Some(Slot::new("potion", DepletionMode::SelfSustain)),
+            trap: Some(Slot::new("trap", DepletionMode::SelfSustain)),
+            ..Default::default()
+        };
         assert_eq!(
-            demand(&out, &SkillLoadout::default()),
+            demand(&out, &sustained),
             Stock::from([
                 ("ore".into(), 9),
                 ("gold".into(), 4),
                 ("trap".into(), 1),
                 ("potion".into(), 3)
             ])
+        );
+        // Optional Deplete consumables expire gracefully and must not be
+        // demanded as new procurement orders.
+        let deplete = SkillLoadout {
+            potion: Some(Slot::new("potion", DepletionMode::Deplete)),
+            ..Default::default()
+        };
+        assert_eq!(
+            demand(&out, &deplete),
+            Stock::from([("ore".into(), 9), ("gold".into(), 4)])
         );
     }
 
@@ -1679,7 +1739,7 @@ mod tests {
         b.calibrate(&ctx, &req.profile).unwrap();
         let buf = b.buffer.as_ref().unwrap();
         assert_eq!((buf.covered, buf.trials), (40, 40));
-        assert_eq!(buf.recommended["potion"], 1);
+        assert!(!buf.recommended.contains_key("potion"));
         let mut path = Path::new(&req);
         ctx.skill(&mut path, &b, SEED).unwrap();
         assert_eq!(path.ledger.steps.len(), 1);
@@ -2026,7 +2086,7 @@ mod tests {
         let buf = b.buffer.as_ref().unwrap();
         assert!(buf.covered * 100 >= 95 * buf.trials);
         assert_eq!(buf.recommended["trap"], buf.recommended["bait"]);
-        assert_eq!(buf.recommended["potion"], 1);
+        assert!(!buf.recommended.contains_key("potion"));
         assert!(buf.recommended["trap"] > buf.mean["trap"]);
         let mut finite = req.profile.clone();
         set_stock(&mut finite, ctx.catalog(), &buf.recommended);
