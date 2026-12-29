@@ -44,7 +44,7 @@ pub fn run() {
         .build_global();
 
     let paths = AppPaths::platform_default().expect("failed to resolve platform app directories");
-    let icons_dir = paths.icons_dir();
+    let icon_protocol = Arc::new(icon_protocol::AsyncIconProtocol::new(paths.icons_dir()));
     let app_state = Arc::new(AppState::new(paths));
     let startup_state = Arc::clone(&app_state);
 
@@ -53,9 +53,12 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
-        .register_uri_scheme_protocol(icon_protocol::ICON_SCHEME, move |_ctx, request| {
-            icon_protocol::handle_tauri_icon_request(&icons_dir, request)
-        })
+        .register_asynchronous_uri_scheme_protocol(
+            icon_protocol::ICON_SCHEME,
+            move |_ctx, request, responder| {
+                icon_protocol.handle(request, responder);
+            },
+        )
         .setup(move |app| {
             let handle = app.handle().clone();
             let state = Arc::clone(&startup_state);

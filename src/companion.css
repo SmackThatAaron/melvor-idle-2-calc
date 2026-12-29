@@ -29,22 +29,18 @@ button:disabled {
 }
 .game-scene {
   position: fixed;
-  inset: -10px;
+  inset: 0;
   background: center 58% / cover;
-  filter: blur(5px) brightness(0.33);
   transform: translateZ(0);
-  will-change: transform;
   contain: strict;
   z-index: -1;
   pointer-events: none;
 }
-.companion-shell:before {
+.game-scene::after {
   content: "";
-  position: fixed;
+  position: absolute;
   inset: 0;
-  background: linear-gradient(0deg, #100f0ded, transparent 50%);
-  pointer-events: none;
-  z-index: -1;
+  background: linear-gradient(0deg, #100f0df5 0%, #100f0dc2 50%, #100f0dd6 100%);
 }
 .companion-shell .workspace-frame > div > header {
   background: linear-gradient(#23221f, #1b1b19);
@@ -1202,9 +1198,6 @@ button:disabled {
   .recipe-scroll h3 {
     grid-column: 1/-1;
   }
-  .game-scene {
-    filter: brightness(0.24);
-  }
 }
 @media (max-width: 650px) {
   .game-brand,
@@ -1577,6 +1570,14 @@ button:disabled {
   scrollbar-width: thin;
   scrollbar-color: #726b5c #191814;
 }
+.mastery-panel {
+  max-height: max(360px, calc(100dvh - var(--mast) - var(--foot) - var(--top-gap) - 72px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #726b5c #191814;
+  contain: layout style paint;
+}
 .training-scroll table {
   width: 100%;
   border-collapse: separate;
@@ -1750,6 +1751,9 @@ button:disabled {
   .training-scroll {
     max-height: max(245px, calc(100dvh - var(--mast) - var(--foot) - var(--top-gap) - 236px));
   }
+  .mastery-panel {
+    max-height: max(300px, calc(100dvh - var(--mast) - var(--foot) - var(--top-gap) - 52px));
+  }
   .train-banner .goal-hero {
     min-height: 106px;
   }
@@ -1784,6 +1788,11 @@ button:disabled {
 @media (max-width: 900px) {
   .training-scroll {
     max-height: none;
+  }
+  .mastery-panel {
+    max-height: none;
+    overflow: visible;
+    contain: none;
   }
   .skill-rail .recipe-scroll {
     max-height: 170px;

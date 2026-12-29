@@ -9,7 +9,7 @@ import {
   Sprout,
   Trophy,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
 import {
@@ -176,6 +176,10 @@ export function SkillMethodsWidget({
   } | null>(null);
   const [rankingsCacheTick, setRankingsCacheTick] = useState(0);
   const [userSortOverride, setUserSortOverride] = useState<MethodTableSort | null>(null);
+  const handleOpenMasteryTarget = useCallback(
+    (target: ChainTarget) => onSelectTarget(target),
+    [onSelectTarget],
+  );
 
   const effectiveSkillId = useMemo(() => {
     if (activeSkillId) return activeSkillId;
@@ -1074,17 +1078,19 @@ export function SkillMethodsWidget({
       </div>
 
       {activeSubTab === "mastery" ? (
-        <MasteryRushPanel
-          catalog={catalog}
-          profile={profile}
-          lockedSkillId={effectiveSkillId}
-          useBankStock={masteryBank}
-          onChangeUseBankStock={setMasteryBank}
-          minThievingSuccess={minThievingSuccess}
-          onChangeMinThievingSuccess={setMinThievingSuccess}
-          compact
-          onOpenTargetInCalculator={(target) => onSelectTarget(target)}
-        />
+        <div className="max-h-[680px] overflow-y-auto overscroll-contain">
+          <MasteryRushPanel
+            catalog={catalog}
+            profile={profile}
+            lockedSkillId={effectiveSkillId}
+            useBankStock={masteryBank}
+            onChangeUseBankStock={setMasteryBank}
+            minThievingSuccess={minThievingSuccess}
+            onChangeMinThievingSuccess={setMinThievingSuccess}
+            compact
+            onOpenTargetInCalculator={handleOpenMasteryTarget}
+          />
+        </div>
       ) : (
       /* Methods Table */
       <div className="mi2-table-wrapper max-h-[540px] overflow-y-auto">

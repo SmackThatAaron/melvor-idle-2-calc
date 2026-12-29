@@ -1,8 +1,10 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { App } from "../../App";
 import { GlobalHeader } from "../../components/GlobalHeader";
+import { SkillMethodsWidget } from "../../features/calculator/SkillMethodsWidget";
 import { TRAINING_PAGE_SIZE, TrainingMethods } from "../../features/calculator/TrainingMethods";
 import { RankingsView } from "../../features/rankings/RankingsView";
 import { getCatalogLookup } from "../catalogLookup";
@@ -67,7 +69,7 @@ function makeCatalog(): CatalogIndexDto {
         display_name: "Oak Log",
         icon_url: null,
         bank_tags: [],
-        sells_for: null,
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 10 },
         is_consumable: false,
         is_food: false,
         equipment_slots: [],
@@ -82,6 +84,8 @@ function makeCatalog(): CatalogIndexDto {
         category: null,
         target: { SkillAction: { Woodcutting: { recipe_id: "MelvorBase:OakTree" } } },
         product_item_ids: ["MelvorBase:OakLog"],
+        ingredient_item_ids: [],
+        ingredients: [],
         requirements: [],
         base_experience: 15,
         base_interval_ms: 3000,
@@ -422,5 +426,113 @@ describe("navigation performance fixes", () => {
 
     rerender(<TrainingMethods {...props} search="Tree" />);
     expect(countDataRows()).toBe(TRAINING_PAGE_SIZE);
+  });
+
+  it("keeps wheel scrolling passive at rest and only binds non-passive wheel while Ctrl/Meta is held", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_profiles") return [];
+      if (cmd === "discover_local_saves") return [];
+      if (cmd === "get_sync_status") {
+        return {
+          synced: false,
+          install: null,
+          catalog_summary: null,
+          last_error: null,
+          unmodeled_schema_warnings: [],
+        };
+      }
+      return null;
+    });
+    mockListen.mockResolvedValue(() => {});
+
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+
+    const { unmount } = render(<App />);
+
+    // No wheel listener should be registered while idle (keeps WebKitGTK scrolling passive).
+    expect(addSpy.mock.calls.filter(([type]) => type === "wheel")).toHaveLength(0);
+
+    // Pressing Control attaches a non-passive wheel listener for Ctrl+wheel zoom.
+    fireEvent.keyDown(window, { key: "Control", ctrlKey: true });
+    const wheelAdds = addSpy.mock.calls.filter(([type]) => type === "wheel");
+    expect(wheelAdds).toHaveLength(1);
+    expect(wheelAdds[0][2]).toEqual({ passive: false });
+
+    const beforeZoom = document.documentElement.dataset.uiZoom ?? "100";
+    // Dispatching wheel directly on window (non-Element target) must zoom cleanly without throwing.
+    fireEvent.wheel(window, { ctrlKey: true, deltaY: -100 });
+    await waitFor(() => {
+      expect(document.documentElement.dataset.uiZoom).not.toBe(beforeZoom);
+    });
+
+    // Releasing Control detaches the non-passive wheel listener.
+    fireEvent.keyUp(window, { key: "Control", ctrlKey: false });
+    expect(removeSpy.mock.calls.filter(([type]) => type === "wheel")).toHaveLength(1);
+
+    // Window blur also detaches the listener if Meta/Control was held while losing focus.
+    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+    expect(addSpy.mock.calls.filter(([type]) => type === "wheel")).toHaveLength(2);
+    fireEvent.blur(window);
+    expect(removeSpy.mock.calls.filter(([type]) => type === "wheel")).toHaveLength(2);
+
+    unmount();
+    addSpy.mockRestore();
+    removeSpy.mockRestore();
+  });
+
+  it("bounds MasteryRushPanel scrolling inside SkillMethodsWidget", async () => {
+    const user = userEvent.setup();
+    const catalog = makeCatalog();
+    const profile = createDefaultProfile("mastery-scroll-p", "Scroll Profile", catalog);
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_mastery_rush") {
+        return {
+          skill_id: "MelvorBase:Woodcutting",
+          skill_name: "Woodcutting",
+          earned_points: 0,
+          total_points: 10,
+          earned_percent: 0,
+          current_rank: null,
+          target_rank: {
+            id: "wc_rank_1",
+            display_name: "Novice Logger",
+            point_percent_required: 0.1,
+            required_points: 1,
+            unlocked: false,
+            reward_summaries: [],
+          },
+          all_ranks: [],
+          points_needed: 1,
+          total_rush_hours: 0.5,
+          rush_points_gained: 1,
+          can_reach_target: true,
+          recommended_steps: [],
+          all_tasks: [],
+          has_saved_task_progress: true,
+        };
+      }
+      return null;
+    });
+
+    render(
+      <SkillMethodsWidget
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        activeSkillId="MelvorBase:Woodcutting"
+        selectedTarget={null}
+        onSelectTarget={() => {}}
+        mode="SteadyState"
+        onChangeMode={() => {}}
+        objective="EffectiveTargetXpPerHr"
+        report={null}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: /Next Mastery Tier/i }));
+    const panel = await screen.findByTestId("mastery-rush-panel");
+    expect(panel).toHaveClass("mastery-rush-compact");
+    expect(panel.parentElement).toHaveClass("overflow-y-auto", "overscroll-contain");
   });
 });

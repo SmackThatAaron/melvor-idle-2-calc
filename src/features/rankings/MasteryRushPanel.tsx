@@ -908,7 +908,10 @@ export function MasteryRushPanel({
 
 
   return (
-    <div className={compact ? "space-y-3 p-3.5" : "space-y-4"} data-testid="mastery-rush-panel">
+    <div
+      className={compact ? "mastery-rush-compact space-y-3 p-3.5" : "space-y-4"}
+      data-testid="mastery-rush-panel"
+    >
       {/* Control Bar */}
       <div className={compact ? "space-y-2.5 rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/60 p-3" : "mi2-card space-y-3 p-4"}>
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1252,8 +1255,8 @@ export function MasteryRushPanel({
           )}
 
           {/* Full Incomplete Tasks Comparison Table */}
-          <section className="mi2-card overflow-hidden" aria-label="All incomplete mastery tasks">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] px-4 py-2.5">
+          <section className="mi2-card" aria-label="All incomplete mastery tasks">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-[5px] border-b border-[var(--mi2-border)] px-4 py-2.5">
               <div className="text-xs font-semibold text-[var(--mi2-text)]">
                 All Incomplete Tasks ({filteredTasks.length})
               </div>
@@ -1324,8 +1327,8 @@ export function MasteryRushPanel({
                         row.best_activity_target && onOpenTargetInCalculator ? "cursor-pointer" : ""
                       } ${
                         row.in_recommended_plan
-                          ? "bg-[var(--mi2-gold-soft)]/35 hover:bg-[var(--mi2-gold-soft)]/55"
-                          : "hover:bg-[var(--mi2-surface-hover)]/45"
+                          ? "bg-[#2e2a20] hover:bg-[#383326]"
+                          : "hover:bg-[#302e28]"
                       }`}
                     >
                       <td className="px-3 py-2">
@@ -1502,8 +1505,8 @@ const RecommendedPath = memo(function RecommendedPath({
     return bundles;
   }, [report.recommended_steps]);
   return (
-    <section className="mi2-card overflow-hidden" aria-label="Recommended mastery path">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] bg-[var(--mi2-gold-soft)]/50 px-4 py-2.5">
+    <section className="mi2-card" aria-label="Recommended mastery path">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-[5px] border-b border-[var(--mi2-border)] bg-[#302b1f] px-4 py-2.5">
         <div className="flex items-center gap-2 text-xs font-bold text-[#f5d388]">
           <Sparkles className="h-4 w-4" aria-hidden="true" />
           <span>
@@ -1518,7 +1521,7 @@ const RecommendedPath = memo(function RecommendedPath({
         </span>
       </div>
 
-      <div className="divide-y divide-[var(--mi2-border)] [&>*]:[content-visibility:auto] [&>*]:[contain-intrinsic-size:auto_140px]">
+      <div className="divide-y divide-[var(--mi2-border)] [&>*]:[contain:layout_style]">
         {spotBundles.map((bundle, bundleIdx) => {
           const prevBundleLastStep =
             bundleIdx > 0
@@ -1546,7 +1549,7 @@ const RecommendedPath = memo(function RecommendedPath({
               <div
                 key={step.task_id}
                 data-testid={`mastery-rush-step-${bundle.startIndex + 1}`}
-                className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--mi2-surface-hover)]/45"
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 hover:bg-[#302e28]"
               >
                 <div className="flex min-w-0 flex-1 items-center gap-3">
                   <span className="mi2-mono flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[11px] font-bold text-[#f5d388]">
@@ -1665,7 +1668,7 @@ const RecommendedPath = memo(function RecommendedPath({
             <div
               key={`bundle-${bundle.startIndex}-${bundle.key}`}
               data-testid={`mastery-rush-bundle-${bundleIdx + 1}`}
-              className="border-l-2 border-l-[var(--mi2-gold)] bg-[var(--mi2-gold-soft)]/15 px-4 py-2.5"
+              className="border-l-2 border-l-[var(--mi2-gold)] bg-[#2a2720] px-4 py-2.5"
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex min-w-0 flex-1 items-center gap-3">

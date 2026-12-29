@@ -2608,7 +2608,7 @@ export function CalculatorView({
       {training && skillId && catalog ? <>
         {showMastery ? <>
           <button className="forge-link back-to-training" onClick={() => setShowMastery(false)}>← {activeSkill?.display_name} training methods</button>
-          <div className="stone">{renderWidget("mastery")}</div>
+          <div className="stone mastery-panel">{renderWidget("mastery")}</div>
         </> : <RankingsView key={skillId} catalog={catalog} profile={profile} previewLocked={showLocked}
           initialSkillFilter={skillId} initialObjective="EffectiveTargetXpPerHr" cancelGeneration={cancelGeneration}
           onOpenAfkSchedule={onOpenAfkSchedule} onSelectTarget={onSelectTarget}

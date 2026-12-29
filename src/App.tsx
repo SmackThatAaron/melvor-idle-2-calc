@@ -1635,9 +1635,46 @@ export function App() {
     void applyUiZoom(uiDisplayPrefs.zoom);
   }, [uiDisplayPrefs.zoom]);
 
-  // Global Ctrl/Cmd + / - / 0 and Ctrl + Mouse Wheel zoom shortcuts
+  // Global Ctrl/Cmd + / - / 0 and Ctrl + Mouse Wheel zoom shortcuts.
+  // Attach the non-passive wheel listener only while Ctrl/Meta is held so normal
+  // scrolling stays 100% passive and compositor-friendly in WebKitGTK/WebView.
   useEffect(() => {
+    let wheelBound = false;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) {
+        unbindWheel();
+        return;
+      }
+      // Don't hijack React Flow DAG canvas Ctrl+wheel zoom (handle WebKit Text-node targets too)
+      const target = e.target;
+      const targetEl =
+        target instanceof Element
+          ? target
+          : target instanceof Node
+            ? target.parentElement
+            : null;
+      if (targetEl?.closest(".react-flow")) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.05 : -0.05;
+      updateUiDisplayPrefs((prev) => ({
+        ...prev,
+        zoom: clampUiZoom(prev.zoom + delta),
+      }));
+    };
+    const bindWheel = () => {
+      if (wheelBound) return;
+      wheelBound = true;
+      window.addEventListener("wheel", onWheel, { passive: false });
+    };
+    const unbindWheel = () => {
+      if (!wheelBound) return;
+      wheelBound = false;
+      window.removeEventListener("wheel", onWheel);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Control" || e.key === "Meta" || e.ctrlKey || e.metaKey) {
+        bindWheel();
+      }
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (e.key === "=" || e.key === "+" || e.code === "NumpadAdd") {
         e.preventDefault();
@@ -1656,23 +1693,24 @@ export function App() {
         updateUiDisplayPrefs((prev) => ({ ...prev, zoom: 1.0 }));
       }
     };
-    const onWheel = (e: WheelEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      // Don't hijack React Flow DAG canvas Ctrl+wheel zoom
-      const target = e.target as HTMLElement | null;
-      if (target?.closest(".react-flow")) return;
-      e.preventDefault();
-      const delta = e.deltaY < 0 ? 0.05 : -0.05;
-      updateUiDisplayPrefs((prev) => ({
-        ...prev,
-        zoom: clampUiZoom(prev.zoom + delta),
-      }));
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!e.ctrlKey && !e.metaKey) {
+        unbindWheel();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) unbindWheel();
     };
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", unbindWheel);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("wheel", onWheel);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", unbindWheel);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      unbindWheel();
     };
   }, [updateUiDisplayPrefs]);
 

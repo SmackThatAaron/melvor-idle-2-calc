@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread;
 
 use tauri::http::{HeaderValue, Method, Request, Response, StatusCode, header};
 
@@ -9,6 +11,10 @@ pub const ICON_SCHEME: &str = "mi2icon";
 pub const ICON_HOST: &str = "localhost";
 const CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const FORBIDDEN_ARTWORK_SUBSTR: &str = "missing_artwork";
+const DEFAULT_ICON_CACHE_MAX_ENTRIES: usize = 512;
+const DEFAULT_ICON_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const ICON_IO_WORKERS: usize = 2;
+const ICON_IO_QUEUE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IconResponse {
@@ -121,33 +127,24 @@ pub fn resolve_icon_response(icons_dir: &Path, request_uri_or_path: &str) -> Ico
     }
 }
 
-/// Tauri v2 custom URI scheme handler for `mi2icon://localhost/<hash>.<ext>` (Linux/macOS)
-/// and `http(s)://mi2icon.localhost/<hash>.<ext>` (Windows WebView2).
-pub fn handle_tauri_icon_request(icons_dir: &Path, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
-    let method = request.method().clone();
-    if method != Method::GET && method != Method::HEAD {
-        return Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .header(header::ALLOW, "GET, HEAD")
-            .body(b"method not allowed".to_vec())
-            .unwrap_or_else(|_| Response::new(Vec::new()));
-    }
-
-    let raw_uri = request.uri().to_string();
-    let icon_resp = resolve_icon_response(icons_dir, &raw_uri);
-    let status =
-        StatusCode::from_u16(icon_resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body_len = icon_resp.body.len();
-    let body = if method == Method::HEAD {
+fn build_http_response_with_len(
+    method: &Method,
+    status: u16,
+    content_type: &'static str,
+    cache_control: Option<&'static str>,
+    body_len: usize,
+    body: Vec<u8>,
+) -> Response<Vec<u8>> {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = if *method == Method::HEAD {
         Vec::new()
     } else {
-        icon_resp.body
+        body
     };
 
     let mut builder = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, icon_resp.content_type)
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, body_len.to_string())
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(
@@ -155,7 +152,7 @@ pub fn handle_tauri_icon_request(icons_dir: &Path, request: Request<Vec<u8>>) ->
             HeaderValue::from_static("nosniff"),
         );
 
-    if let Some(cc) = icon_resp.cache_control {
+    if let Some(cc) = cache_control {
         builder = builder.header(header::CACHE_CONTROL, cc);
     }
 
@@ -164,6 +161,260 @@ pub fn handle_tauri_icon_request(icons_dir: &Path, request: Request<Vec<u8>>) ->
         *fallback.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
         fallback
     })
+}
+
+fn build_http_response(method: &Method, icon_resp: IconResponse) -> Response<Vec<u8>> {
+    let body_len = icon_resp.body.len();
+    build_http_response_with_len(
+        method,
+        icon_resp.status,
+        icon_resp.content_type,
+        icon_resp.cache_control,
+        body_len,
+        icon_resp.body,
+    )
+}
+
+fn method_not_allowed_response() -> Response<Vec<u8>> {
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::ALLOW, "GET, HEAD")
+        .body(b"method not allowed".to_vec())
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+/// Tauri v2 custom URI scheme handler for `mi2icon://localhost/<hash>.<ext>` (Linux/macOS)
+/// and `http(s)://mi2icon.localhost/<hash>.<ext>` (Windows WebView2).
+pub fn handle_tauri_icon_request(icons_dir: &Path, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let method = request.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed_response();
+    }
+
+    let raw_uri = request.uri().to_string();
+    let icon_resp = resolve_icon_response(icons_dir, &raw_uri);
+    build_http_response(&method, icon_resp)
+}
+
+#[derive(Clone)]
+struct CachedIcon {
+    content_type: &'static str,
+    body: Arc<Vec<u8>>,
+}
+
+struct IconCacheState {
+    entries: HashMap<String, CachedIcon>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+/// Bounded, thread-safe in-memory cache for validated immutable icon payloads.
+///
+/// Cache misses still run the full `resolve_icon_response` canonicalization and symlink checks,
+/// and error responses (403/404) are never cached so newly synced icons resolve immediately.
+pub struct IconProtocolCache {
+    icons_dir: PathBuf,
+    max_entries: usize,
+    max_bytes: usize,
+    state: RwLock<IconCacheState>,
+}
+
+impl IconProtocolCache {
+    pub fn new(icons_dir: PathBuf) -> Self {
+        Self::with_limits(
+            icons_dir,
+            DEFAULT_ICON_CACHE_MAX_ENTRIES,
+            DEFAULT_ICON_CACHE_MAX_BYTES,
+        )
+    }
+
+    pub fn with_limits(icons_dir: PathBuf, max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            icons_dir,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+            state: RwLock::new(IconCacheState {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                total_bytes: 0,
+            }),
+        }
+    }
+
+    /// Serves validated cache hits and fast-path invalid-method/URI rejections without disk I/O.
+    /// Returns `None` on a valid filename cache miss so the caller can offload disk I/O.
+    pub fn try_fast_response(&self, request: &Request<Vec<u8>>) -> Option<Response<Vec<u8>>> {
+        let method = request.method();
+        if *method != Method::GET && *method != Method::HEAD {
+            return Some(method_not_allowed_response());
+        }
+
+        let raw_uri = request.uri().to_string();
+        let filename = match extract_and_validate_filename(&raw_uri) {
+            Ok(name) => name,
+            Err(404) => {
+                return Some(build_http_response(
+                    method,
+                    IconResponse::not_found("icon not found"),
+                ));
+            }
+            Err(_) => {
+                return Some(build_http_response(
+                    method,
+                    IconResponse::forbidden("forbidden icon path"),
+                ));
+            }
+        };
+
+        let cached = self
+            .state
+            .read()
+            .ok()
+            .and_then(|guard| guard.entries.get(&filename).cloned());
+        cached.map(|entry| {
+            let body_len = entry.body.len();
+            let body = if *method == Method::HEAD {
+                Vec::new()
+            } else {
+                (*entry.body).clone()
+            };
+            build_http_response_with_len(
+                method,
+                200,
+                entry.content_type,
+                Some(CACHE_CONTROL_IMMUTABLE),
+                body_len,
+                body,
+            )
+        })
+    }
+
+    /// Resolves a request using the in-memory cache first, falling back to validated disk reads
+    /// and caching `200 OK` payloads within the configured entry and byte budgets.
+    pub fn handle_request(&self, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+        if let Some(fast) = self.try_fast_response(&request) {
+            return fast;
+        }
+
+        let method = request.method().clone();
+        let raw_uri = request.uri().to_string();
+        let filename = match extract_and_validate_filename(&raw_uri) {
+            Ok(name) => name,
+            Err(404) => {
+                return build_http_response(&method, IconResponse::not_found("icon not found"));
+            }
+            Err(_) => {
+                return build_http_response(
+                    &method,
+                    IconResponse::forbidden("forbidden icon path"),
+                );
+            }
+        };
+
+        let icon_resp = resolve_icon_response(&self.icons_dir, &raw_uri);
+        if icon_resp.status == 200 && icon_resp.body.len() <= self.max_bytes {
+            let entry_len = icon_resp.body.len();
+            if let Ok(mut guard) = self.state.write()
+                && !guard.entries.contains_key(&filename)
+            {
+                while guard.entries.len() >= self.max_entries
+                    || guard.total_bytes.saturating_add(entry_len) > self.max_bytes
+                {
+                    let Some(oldest) = guard.order.pop_front() else {
+                        break;
+                    };
+                    if let Some(removed) = guard.entries.remove(&oldest) {
+                        guard.total_bytes = guard.total_bytes.saturating_sub(removed.body.len());
+                    }
+                }
+                guard.total_bytes = guard.total_bytes.saturating_add(entry_len);
+                guard.order.push_back(filename.clone());
+                guard.entries.insert(
+                    filename,
+                    CachedIcon {
+                        content_type: icon_resp.content_type,
+                        body: Arc::new(icon_resp.body.clone()),
+                    },
+                );
+            }
+        }
+
+        build_http_response(&method, icon_resp)
+    }
+
+    pub fn cached_count(&self) -> usize {
+        self.state.read().map(|g| g.entries.len()).unwrap_or(0)
+    }
+}
+
+type AsyncIconJob = (Request<Vec<u8>>, tauri::UriSchemeResponder);
+
+/// Serves cached icons immediately and dispatches cold disk reads to a tiny bounded worker pool
+/// so lazy icons scrolling into view never stall the GTK/WebKit main thread on Linux.
+pub struct AsyncIconProtocol {
+    cache: Arc<IconProtocolCache>,
+    sender: Mutex<mpsc::SyncSender<AsyncIconJob>>,
+}
+
+impl AsyncIconProtocol {
+    pub fn new(icons_dir: PathBuf) -> Self {
+        let cache = Arc::new(IconProtocolCache::new(icons_dir));
+        let (sender, receiver) = mpsc::sync_channel::<AsyncIconJob>(ICON_IO_QUEUE_CAPACITY);
+        let shared_rx = Arc::new(Mutex::new(receiver));
+
+        for worker_idx in 0..ICON_IO_WORKERS {
+            let rx = Arc::clone(&shared_rx);
+            let worker_cache = Arc::clone(&cache);
+            let _ = thread::Builder::new()
+                .name(format!("mi2-icon-io-{worker_idx}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let Ok(guard) = rx.lock() else {
+                                break;
+                            };
+                            guard.recv()
+                        };
+                        match job {
+                            Ok((request, responder)) => {
+                                let response = worker_cache.handle_request(request);
+                                responder.respond(response);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+
+        Self {
+            cache,
+            sender: Mutex::new(sender),
+        }
+    }
+
+    pub fn handle(&self, request: Request<Vec<u8>>, responder: tauri::UriSchemeResponder) {
+        if let Some(fast) = self.cache.try_fast_response(&request) {
+            responder.respond(fast);
+            return;
+        }
+        let send_result = match self.sender.lock() {
+            Ok(tx) => tx.try_send((request, responder)),
+            Err(_) => {
+                let response = self.cache.handle_request(request);
+                responder.respond(response);
+                return;
+            }
+        };
+        match send_result {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full((req, resp)))
+            | Err(mpsc::TrySendError::Disconnected((req, resp))) => {
+                let response = self.cache.handle_request(req);
+                resp.respond(response);
+            }
+        }
+    }
 }
 
 fn extract_and_validate_filename(raw_input: &str) -> Result<String, u16> {

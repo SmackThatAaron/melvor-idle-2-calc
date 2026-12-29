@@ -26,7 +26,9 @@ use mi2_sim::runner::CombatLabRequest;
 use mi2_sim::skills::SkillActionTarget;
 use mi2_tauri::catalog_dto::build_catalog_index;
 use mi2_tauri::commands::{AfkScheduleOptimizeRequest, AppPaths, AppState, AutoEquipRequest};
-use mi2_tauri::icon_protocol::{format_icon_url, handle_tauri_icon_request, resolve_icon_response};
+use mi2_tauri::icon_protocol::{
+    IconProtocolCache, format_icon_url, handle_tauri_icon_request, resolve_icon_response,
+};
 use mi2_tauri::jobs::{JobOutcome, RankingRequest, SimChannel, SimEventSink, SimIpcEvent};
 use serde_json::json;
 use tempfile::TempDir;
@@ -2977,4 +2979,118 @@ fn c4_farming_plot_dto_combat_effect_conditions_and_sim_cache_bucket_safety() {
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "secret");
     }
+}
+
+#[test]
+fn test_icon_protocol_cache_serves_hits_preserves_head_len_and_bounds_entries() {
+    let tmp = TempDir::new().unwrap();
+    let icons_dir = tmp.path().join("icons");
+    fs::create_dir_all(&icons_dir).unwrap();
+
+    let cache = IconProtocolCache::with_limits(icons_dir.clone(), 2, 1024);
+
+    let icon1 = "11111111111111111111111111111111.png";
+    let bytes1 = b"\x89PNG\r\n\x1a\nfirst-icon-payload".to_vec();
+    fs::write(icons_dir.join(icon1), &bytes1).unwrap();
+
+    let req_get = |name: &str| {
+        tauri::http::Request::builder()
+            .method("GET")
+            .uri(format_icon_url(name))
+            .body(Vec::new())
+            .unwrap()
+    };
+    let req_head = |name: &str| {
+        tauri::http::Request::builder()
+            .method("HEAD")
+            .uri(format_icon_url(name))
+            .body(Vec::new())
+            .unwrap()
+    };
+
+    // Cold miss returns None on fast path, then populates cache via handle_request.
+    assert!(cache.try_fast_response(&req_get(icon1)).is_none());
+    let resp1 = cache.handle_request(req_get(icon1));
+    assert_eq!(resp1.status(), 200);
+    assert_eq!(resp1.body(), &bytes1);
+    assert_eq!(cache.cached_count(), 1);
+
+    // Removing the file on disk proves subsequent GET & HEAD hit the in-memory cache.
+    fs::remove_file(icons_dir.join(icon1)).unwrap();
+    let fast_get = cache
+        .try_fast_response(&req_get(icon1))
+        .expect("cached icon should hit fast path");
+    assert_eq!(fast_get.status(), 200);
+    assert_eq!(fast_get.body(), &bytes1);
+
+    let fast_head = cache
+        .try_fast_response(&req_head(icon1))
+        .expect("HEAD on cached icon should hit fast path");
+    assert_eq!(fast_head.status(), 200);
+    assert!(fast_head.body().is_empty());
+    assert_eq!(
+        fast_head
+            .headers()
+            .get(tauri::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(bytes1.len().to_string().as_str()),
+        "cached HEAD must report full payload Content-Length"
+    );
+
+    // Missing icon 404 is never cached: creating the file later immediately resolves 200.
+    let icon2 = "22222222222222222222222222222222.webp";
+    assert_eq!(cache.handle_request(req_get(icon2)).status(), 404);
+    assert_eq!(cache.cached_count(), 1);
+    let bytes2 = b"RIFF\x10\x00\x00\x00WEBPicon2".to_vec();
+    fs::write(icons_dir.join(icon2), &bytes2).unwrap();
+    let resp2 = cache.handle_request(req_get(icon2));
+    assert_eq!(resp2.status(), 200);
+    assert_eq!(resp2.body(), &bytes2);
+    assert_eq!(cache.cached_count(), 2);
+
+    // Traversal and disallowed methods fast-reject without polluting the cache.
+    let bad_req = tauri::http::Request::builder()
+        .method("GET")
+        .uri("mi2icon://localhost/../secret.png")
+        .body(Vec::new())
+        .unwrap();
+    assert_eq!(cache.try_fast_response(&bad_req).unwrap().status(), 403);
+    let post_req = tauri::http::Request::builder()
+        .method("POST")
+        .uri(format_icon_url(icon1))
+        .body(Vec::new())
+        .unwrap();
+    assert_eq!(cache.try_fast_response(&post_req).unwrap().status(), 405);
+
+    // Bounded capacity (max_entries = 2) evicts oldest entry when a 3rd icon is cached.
+    let icon3 = "33333333333333333333333333333333.png";
+    let bytes3 = b"\x89PNG\r\n\x1a\nthird-icon".to_vec();
+    fs::write(icons_dir.join(icon3), &bytes3).unwrap();
+    assert_eq!(cache.handle_request(req_get(icon3)).status(), 200);
+    assert_eq!(cache.cached_count(), 2);
+    assert!(
+        cache.try_fast_response(&req_get(icon1)).is_none(),
+        "oldest icon should have been evicted"
+    );
+    assert!(cache.try_fast_response(&req_get(icon3)).is_some());
+
+    // Byte-budget eviction and oversized-payload bypass.
+    let byte_limit = bytes2.len().max(bytes3.len());
+    let byte_cache = IconProtocolCache::with_limits(icons_dir.clone(), 10, byte_limit);
+    assert_eq!(byte_cache.handle_request(req_get(icon2)).status(), 200);
+    assert_eq!(byte_cache.cached_count(), 1);
+    // Evicts icon2 because bytes2 + bytes3 exceeds max_bytes.
+    assert_eq!(byte_cache.handle_request(req_get(icon3)).status(), 200);
+    assert_eq!(byte_cache.cached_count(), 1);
+    assert!(byte_cache.try_fast_response(&req_get(icon2)).is_none());
+    assert!(byte_cache.try_fast_response(&req_get(icon3)).is_some());
+    // Oversized payload (> max_bytes) still serves 200 OK without being cached or evicting.
+    let big_icon = "44444444444444444444444444444444.png";
+    let big_bytes = vec![0x89u8; byte_limit + 16];
+    fs::write(icons_dir.join(big_icon), &big_bytes).unwrap();
+    let big_resp = byte_cache.handle_request(req_get(big_icon));
+    assert_eq!(big_resp.status(), 200);
+    assert_eq!(big_resp.body(), &big_bytes);
+    assert!(byte_cache.try_fast_response(&req_get(big_icon)).is_none());
+    assert!(byte_cache.try_fast_response(&req_get(icon3)).is_some());
 }

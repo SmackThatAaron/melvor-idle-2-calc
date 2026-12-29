@@ -103,6 +103,10 @@
     box-shadow: 0 6px 20px rgb(0 0 0 / 0.22);
   }
 
+  .mastery-rush-compact .mi2-card {
+    box-shadow: none;
+  }
+
   .mi2-popover {
     background-color: #302e29;
     border: 1px solid var(--mi2-border-strong);

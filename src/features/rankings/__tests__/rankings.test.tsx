@@ -1775,6 +1775,13 @@ describe("MasteryRushPanel background prewarm handoff", () => {
     mockInvoke.mockImplementation(async (cmd: string) => cmd === "plan_mastery_rush" ? report : null);
     const { container } = render(<MasteryRushPanel compact catalog={catalog} profile={profile} lockedSkillId={skillId} />);
     const first = await screen.findByTestId("mastery-rush-step-1");
+    expect(screen.getByTestId("mastery-rush-panel")).toHaveClass("mastery-rush-compact");
+    const recSection = screen.getByRole("region", { name: "Recommended mastery path" });
+    const tasksSection = screen.getByRole("region", { name: "All incomplete mastery tasks" });
+    expect(recSection).not.toHaveClass("overflow-hidden");
+    expect(tasksSection).not.toHaveClass("overflow-hidden");
+    expect(first.parentElement?.className).toContain("contain:layout_style");
+    expect(first.parentElement?.className).not.toContain("content-visibility:auto");
     expect(screen.getByTestId("mastery-rush-step-40")).toBeInTheDocument();
     expect(container.querySelectorAll("tbody tr")).toHaveLength(25);
     expect(first.querySelector("li")).toBeNull();

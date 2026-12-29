@@ -15,6 +15,15 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.30",
+    date: "2026-12-29",
+    title: "Smooth Mastery route scrolling and async icon caching on Linux",
+    highlights: [
+      "Eliminated choppy scrolling on XP Calculator Mastery routes (especially on Linux / WebKitGTK): removed the live full-viewport CSS blur filter behind scrolling views, moved the Mastery route into a viewport-bounded opaque scroll pane, removed mid-scroll content-visibility reflow jumps and tall rounded clip masks, and disabled redundant nested card shadows.",
+      "Made wheel scrolling 100% passive at rest by attaching the Ctrl/Cmd+wheel zoom listener only while Ctrl or Meta is held, and moved mi2icon:// asset reads off the GTK/WebKit main thread with a bounded in-memory icon cache.",
+    ],
+  },
+  {
     version: "0.1.29",
     date: "2026-12-29",
     title: "Automatic potion comparisons for mastery routes",
