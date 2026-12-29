@@ -201,6 +201,27 @@ impl ProgressThrottle {
         }
     }
 
+    fn should_emit_throttled(&self, is_final: bool) -> bool {
+        let now_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if is_final {
+            self.last_emit_ms.store(now_ms, Ordering::Relaxed);
+            return true;
+        }
+        loop {
+            let prev = self.last_emit_ms.load(Ordering::Relaxed);
+            if prev != u64::MAX && now_ms.saturating_sub(prev) < self.min_interval_ms {
+                return false;
+            }
+            if self
+                .last_emit_ms
+                .compare_exchange_weak(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
     fn should_emit(&self, done: usize, total: usize) -> bool {
         if done == 0 || (total > 0 && done >= total) {
             let now_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1449,6 +1470,7 @@ pub async fn plan_route(
     let req_id_preview = req_id;
     let app_progress = app.clone();
     let app_preview = app;
+    let bg_throttle = ProgressThrottle::new(100);
     run_blocking(move || {
         let run_inner = |st: &Arc<AppState>| {
             st.jobs().wait_emit_barrier(channel);
@@ -1470,6 +1492,27 @@ pub async fn plan_route(
                                     },
                                 );
                             });
+                    } else if !emit_token.is_cancelled() {
+                        let done = (ev.fraction.clamp(0.0, 0.999) * 1000.0).round() as usize;
+                        if bg_throttle.should_emit_throttled(false) {
+                            let label = if ev.detail.is_empty() {
+                                ev.stage.clone()
+                            } else {
+                                format!("{} — {}", ev.stage, ev.detail)
+                            };
+                            st_progress
+                                .jobs()
+                                .emit_with_barrier(channel, &emit_token, || {
+                                    let _ = app_progress.emit(
+                                        crate::jobs::EVENT_PREWARM_PROGRESS,
+                                        crate::jobs::PrewarmProgressPayload {
+                                            done,
+                                            total: 1000,
+                                            current_name: label,
+                                        },
+                                    );
+                                });
+                        }
                     }
                 },
                 move |preview| {

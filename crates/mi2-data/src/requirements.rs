@@ -271,6 +271,248 @@ impl GameCatalog {
             }
         }
     }
+
+    /// Collect every skill ID referenced by any `"MelvorBase:Level"` modifier scaling
+    /// across all modifier bundles and direct component-modifier templates in the catalog.
+    pub fn collect_level_scaling_skills(&self, out: &mut std::collections::BTreeSet<String>) {
+        fn record_typed_scaling(
+            scaling: Option<&crate::TypedData>,
+            out: &mut std::collections::BTreeSet<String>,
+        ) {
+            let Some(sc) = scaling else {
+                return;
+            };
+            if sc.kind != "MelvorBase:Level" {
+                return;
+            }
+            if let Some(skill_id) = sc
+                .data
+                .get("Experience")
+                .and_then(|e| e.get("Entity"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| sc.data.get("Skill").and_then(serde_json::Value::as_str))
+            {
+                out.insert(skill_id.to_string());
+            }
+        }
+
+        fn record_json_scaling(
+            val: &serde_json::Value,
+            out: &mut std::collections::BTreeSet<String>,
+        ) {
+            match val {
+                serde_json::Value::Object(map) => {
+                    if map.get("Type").and_then(serde_json::Value::as_str)
+                        == Some("MelvorBase:Level")
+                        && let Some(data) = map.get("Data")
+                        && let Some(skill_id) = data
+                            .get("Experience")
+                            .and_then(|e| e.get("Entity"))
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| data.get("Skill").and_then(serde_json::Value::as_str))
+                    {
+                        out.insert(skill_id.to_string());
+                    }
+                    for v in map.values() {
+                        record_json_scaling(v, out);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for v in arr {
+                        record_json_scaling(v, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn record_component_mods(
+            mods: &[crate::ComponentModifier],
+            out: &mut std::collections::BTreeSet<String>,
+        ) {
+            for m in mods {
+                record_typed_scaling(m.scaling.as_ref(), out);
+            }
+        }
+
+        fn record_bundle(
+            bundle: &crate::ModifierBundle,
+            out: &mut std::collections::BTreeSet<String>,
+        ) {
+            for m in &bundle.global {
+                record_typed_scaling(m.scaling.as_ref(), out);
+            }
+            record_component_mods(&bundle.component, out);
+            for raw in &bundle.combat_effect {
+                record_json_scaling(raw, out);
+            }
+        }
+
+        for item in self.items.values() {
+            if let Some(cap) = &item.capabilities.equipment
+                && let Some(b) = &cap.bonuses
+            {
+                record_bundle(b, out);
+            }
+            if let Some(cap) = &item.capabilities.toolbelt
+                && let Some(b) = &cap.bonuses
+            {
+                record_bundle(b, out);
+            }
+            if let Some(cap) = &item.capabilities.food
+                && let Some(b) = &cap.bonuses
+            {
+                record_bundle(b, out);
+            }
+            if let Some(cap) = &item.capabilities.hunting_trap {
+                record_component_mods(&cap.trap_bonuses, out);
+                record_component_mods(&cap.fail_bonuses, out);
+            }
+            if let Some(cap) = &item.capabilities.compost {
+                record_component_mods(&cap.compost_modifier_template, out);
+            }
+            if let Some(cap) = &item.capabilities.fishing_bait
+                && let Some(b) = &cap.bonuses
+            {
+                record_bundle(b, out);
+            }
+        }
+        for set in self.equipment_set_bonuses.values() {
+            for tier in &set.bonuses {
+                record_bundle(&tier.modifiers, out);
+            }
+        }
+        for row in self.firemaking_bonfires.values() {
+            if let Some(b) = &row.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.hunting_animals.values() {
+            record_component_mods(&row.bait_modifier_template, out);
+            record_component_mods(&row.trapless_bonuses, out);
+        }
+        for row in self.hunting_journal_bonuses.values() {
+            record_component_mods(&row.journal_modifier_template, out);
+        }
+        for row in self.agility_techniques.values() {
+            record_component_mods(&row.difficulty_met_bonuses, out);
+        }
+        for row in self.thieving_distractions.values() {
+            record_component_mods(&row.bonuses, out);
+        }
+        for row in self.thieving_heist_bonuses.values() {
+            record_component_mods(&row.bonuses, out);
+        }
+        for row in self.astrology_constellations.values() {
+            if let Some(b) = &row.per_minor_node_bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.astrology_nodes.values() {
+            if let Some(b) = &row.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.astrology_bonuses_events.values() {
+            if let Some(b) = &row.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.farming_categories.values() {
+            record_component_mods(&row.watering_modifier_template, out);
+        }
+        for row in self.farming_recipes.values() {
+            if let Some(b) = &row.bonuses_when_grown {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.ranching_enclosure_upgrades.values() {
+            record_component_mods(&row.bonuses, out);
+        }
+        for row in self.ranching_animal_variants.values() {
+            record_component_mods(&row.self_bonuses, out);
+            if let Some(b) = &row.global_bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.shop_purchases.values() {
+            if let Some(b) = &row.provides.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.pets.values() {
+            if let Some(b) = &row.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.mastery_guild_bonuses.values() {
+            if let Some(b) = &row.rewards.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.attack_stances.values() {
+            if let Some(b) = &row.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.combat_triangle_bonuses.values() {
+            if let Some(b) = &row.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.elemental_bonuses.values() {
+            if let Some(b) = &row.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.combat_areas.values() {
+            if let Some(eff) = &row.effect {
+                record_bundle(&eff.modifiers, out);
+            }
+        }
+        for row in self.combat_area_categories.values() {
+            if let Some(b) = &row.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.combat_passives.values() {
+            record_bundle(&row.modifiers, out);
+        }
+        for row in self.prayers.values() {
+            if let Some(b) = &row.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.imbuements.values() {
+            if let Some(b) = &row.bonuses {
+                record_bundle(b, out);
+            }
+        }
+        for row in self.overgrowth_effects.values() {
+            record_component_mods(&row.bonuses, out);
+        }
+        for registry in [
+            &self.stun_effects,
+            &self.damage_over_time_effects,
+            &self.bleed_effects,
+            &self.end_of_turn_damage_effects,
+            &self.end_of_turn_healing_effects,
+            &self.turn_counting_effects,
+            &self.attack_charging_effects,
+            &self.attack_counting_effects,
+            &self.stacking_effects,
+            &self.random_magnitude_effects,
+        ] {
+            for row in registry.values() {
+                record_component_mods(&row.modifiers, out);
+            }
+        }
+        for row in self.rare_bonuses_events.values() {
+            if let Some(b) = &row.bonuses {
+                record_bundle(b, out);
+            }
+        }
+    }
 }
 
 /// Lightweight read-only lookup metadata extracted from [`GameCatalog`] for requirement

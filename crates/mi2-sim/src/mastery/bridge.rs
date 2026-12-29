@@ -144,7 +144,7 @@ pub(super) fn fastest<'a>(
     xp: f64,
     limit: f64,
 ) -> Option<(&'a ActivityRate, f64, supplies::Bill)> {
-    rates
+    let eligible: Vec<(&'a ActivityRate, f64)> = rates
         .iter()
         .filter(|a| {
             a.xp_per_hr > 1e-6
@@ -163,17 +163,76 @@ pub(super) fn fastest<'a>(
                     finite_consumables::Query::NoProjection => xp / a.xp_per_hr,
                 }
             };
-            if active > limit {
-                return None;
-            }
-            let bill = match finite_consumables::blended(a, active) {
-                finite_consumables::Query::Unreachable => return None,
-                finite_consumables::Query::Value(bl) => prices.quote(&bl.inputs, active)?,
-                finite_consumables::Query::NoProjection => prices.quote(&a.inputs, active)?,
-            };
-            Some((a, active + bill.hours, bill))
+            (active <= limit).then_some((a, active))
         })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+
+    // Tight upper bound on total hours (`active + supply_hours`). Start at `limit`
+    // (anything strictly slower than `limit` is already discarded by callers or beaten
+    // by the incumbent) and tighten using the fastest zero-input or lowest-active
+    // candidate first so slow passive-supply losers abort early without altering
+    // original-order tie-breaking.
+    let mut best_total = limit;
+    if let Some(&(seed_act, seed_active)) = eligible.iter().min_by(|(a, ha), (b, hb)| {
+        a.inputs
+            .per_hour
+            .is_empty()
+            .cmp(&b.inputs.per_hour.is_empty())
+            .reverse()
+            .then_with(|| ha.total_cmp(hb))
+    }) && seed_active <= best_total
+    {
+        let budget = (best_total - seed_active).max(0.0) + 1e-2;
+        let seed_bill = match finite_consumables::blended(seed_act, seed_active) {
+            finite_consumables::Query::Unreachable => None,
+            finite_consumables::Query::Value(bl) => {
+                prices.quote_bounded(&bl.inputs, seed_active, budget)
+            }
+            finite_consumables::Query::NoProjection => {
+                prices.quote_bounded(&seed_act.inputs, seed_active, budget)
+            }
+        };
+        if let Some(bill) = seed_bill {
+            let total = seed_active + bill.hours;
+            if total < best_total {
+                best_total = total;
+            }
+        }
+    }
+
+    let mut best: Option<(&'a ActivityRate, f64, supplies::Bill)> = None;
+    for (a, active) in eligible {
+        if active > best_total {
+            continue;
+        }
+        let budget = (best_total - active).max(0.0) + 1e-2;
+        let Some(bill) = (match finite_consumables::blended(a, active) {
+            finite_consumables::Query::Unreachable => None,
+            finite_consumables::Query::Value(bl) => {
+                prices.quote_bounded(&bl.inputs, active, budget)
+            }
+            finite_consumables::Query::NoProjection => {
+                prices.quote_bounded(&a.inputs, active, budget)
+            }
+        }) else {
+            continue;
+        };
+        let total = active + bill.hours;
+        let beats = match &best {
+            None => true,
+            Some((_, prev, _)) => total.total_cmp(prev).is_lt(),
+        };
+        if beats {
+            if total < best_total {
+                best_total = total;
+            }
+            best = Some((a, total, bill));
+        }
+    }
+    best
 }
 
 /// Only search for methods the proposed order itself would unlock.
@@ -199,7 +258,7 @@ pub(super) fn production_ceiling(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn compare(
+pub(super) fn compare<'a>(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     skill: &str,
@@ -209,11 +268,12 @@ pub(super) fn compare(
     progress: &HashMap<&str, (f64, f64, bool)>,
     done: &HashSet<String>,
     rates: &[ActivityRate],
-    prices: &mut supplies::Estimator<'_>,
+    make_estimator: &(impl Fn() -> supplies::Estimator<'a> + Sync),
     remaining: i64,
     mut best: f64,
     handoff: f64,
-    mut price_tail: impl FnMut(
+    price_tail: &(
+         impl Fn(
         &BTreeSet<String>,
         &PlayerProfile,
         &HashMap<&str, (f64, f64, bool)>,
@@ -221,7 +281,9 @@ pub(super) fn compare(
         i64,
         f64,
         f64,
-    ) -> Result<Option<f64>, SimError>,
+    ) -> Result<Option<f64>, SimError>
+         + Sync
+     ),
 ) -> Result<Option<u32>, SimError> {
     if !best.is_finite() {
         return Ok(None);
@@ -234,21 +296,28 @@ pub(super) fn compare(
         .filter(pending)
         .filter_map(|t| t.goal.as_ref().or(t.condition_goal.as_ref()))
         .collect();
-    let levels = recipe_levels(catalog, profile, skill, &goals, ceiling);
-    let mut choice = None;
-    for (level, recipes) in levels {
+    let levels: Vec<(u32, BTreeSet<String>)> =
+        recipe_levels(catalog, profile, skill, &goals, ceiling)
+            .into_iter()
+            .collect();
+    let eval_level = |level: u32,
+                      recipes: &BTreeSet<String>,
+                      bound: f64|
+     -> Result<Option<(f64, f64)>, SimError> {
         let target_xp = standard_xp_for_level(level);
         let gap = target_xp - xp;
         if gap <= 0. {
-            continue;
+            return Ok(None);
         }
-        let Some((act, hours, bill)) = fastest(rates, prices, gap, (best - handoff).min(200.))
+        let mut prices = make_estimator();
+        let Some((act, hours, bill)) =
+            fastest(rates, &mut prices, gap, (bound - handoff).min(200.))
         else {
-            continue;
+            return Ok(None);
         };
         let cost = hours + handoff;
-        if cost >= best || hours > 200. || !hours.is_finite() {
-            continue;
+        if cost >= bound || hours > 200. || !hours.is_finite() {
+            return Ok(None);
         }
         let active = (hours - bill.hours).max(0.);
         let mut future = profile.clone();
@@ -296,20 +365,44 @@ pub(super) fn compare(
             Some(0.)
         } else {
             price_tail(
-                &recipes,
+                recipes,
                 &future,
                 &prog,
                 &completed,
                 need,
                 hours,
-                best - cost,
+                bound - cost,
             )?
         };
-        if let Some(tail) = tail
-            && cost + tail < best - 1e-9
-        {
-            choice = Some(level);
-            best = cost + tail;
+        Ok(tail.map(|t| (cost, t)))
+    };
+
+    let mut choice = None;
+    // Evaluate unlock levels in parallel batches while folding in exact ascending
+    // order. If an earlier level in a chunk tightens `best`, re-evaluate remaining
+    // levels in that chunk against the tighter `best` for 100% bit-exact parity.
+    for chunk in levels.chunks(8) {
+        let chunk_best = best;
+        let batch_results: Vec<Result<Option<(f64, f64)>, SimError>> = if chunk.len() == 1 {
+            vec![eval_level(chunk[0].0, &chunk[0].1, chunk_best)]
+        } else {
+            chunk
+                .par_iter()
+                .map(|(level, recipes)| eval_level(*level, recipes, chunk_best))
+                .collect()
+        };
+        for ((level, recipes), result) in chunk.iter().zip(batch_results) {
+            let outcome = if best < chunk_best {
+                eval_level(*level, recipes, best)?
+            } else {
+                result?
+            };
+            if let Some((cost, tail)) = outcome
+                && cost + tail < best - 1e-9
+            {
+                choice = Some(*level);
+                best = cost + tail;
+            }
         }
     }
     Ok(choice)

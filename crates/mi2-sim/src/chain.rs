@@ -1044,6 +1044,181 @@ pub(crate) fn unify_owned_pool_stocks(pool: &mut mi2_data::profile::OwnedPool) {
 #[derive(Default)]
 struct PlanSkillCaches(std::sync::OnceLock<(std::sync::Weak<()>, Vec<NodeSkillCache>)>);
 
+const MAX_SHARED_NODE_SKILL_CACHES: usize = 256;
+
+#[derive(PartialEq, Eq)]
+struct SharedNodeSkillKey {
+    target: SkillActionTarget,
+    loadout: SkillLoadout,
+    time_weather: Option<TimeWeatherConfig>,
+    progression_mode: ProgressionMode,
+    effective_enforce_ingredients: bool,
+    ignore_unlock_requirements: bool,
+    skill_level_cap: u32,
+    displaced_plots: BTreeSet<String>,
+    displaced_lands: BTreeSet<String>,
+    loadout_stocks: Vec<u64>,
+}
+
+impl SharedNodeSkillKey {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        profile: &PlayerProfile,
+        loadout: &SkillLoadout,
+        target: &SkillActionTarget,
+        cfg: &SkillSimConfig,
+        effective_enforce_ingredients: bool,
+        displaced: &displacement::Displacement,
+    ) -> (u64, Self) {
+        use std::hash::{Hash, Hasher};
+        let mut loadout_stocks = Vec::new();
+        let mut push_loadout_stocks = |l: &SkillLoadout| {
+            for id in l.equipment.values().chain(l.toolbelt.values()) {
+                loadout_stocks.push(profile.owned_pool.bank_quantity(id));
+                loadout_stocks.push(profile.owned_pool.consumable_quantity(id));
+            }
+            for slot in [&l.food, &l.potion, &l.ammo, &l.trap, &l.bait]
+                .into_iter()
+                .flatten()
+                .chain(l.extra_consumables.values())
+            {
+                loadout_stocks.push(profile.owned_pool.bank_quantity(&slot.item_id));
+                loadout_stocks.push(profile.owned_pool.consumable_quantity(&slot.item_id));
+            }
+            if !l.prayers.is_empty() {
+                loadout_stocks.push(
+                    profile
+                        .owned_pool
+                        .currency("MelvorBase:PrayerPoints")
+                        .max(0) as u64,
+                );
+            }
+        };
+        push_loadout_stocks(loadout);
+        // Include all per-skill loadouts on the profile so Farming `bonuses_when_grown`
+        // (reads `MelvorBase:Farming`), `EquipmentItemEquipped` (reads `MelvorBase:Combat`),
+        // and cross-skill `ToolbeltItemEquipped` requirements never reuse stale stats when
+        // `evaluate_plan_bill` scales or zeroes `owned_pool`.
+        for l in profile.skill_loadouts.values() {
+            push_loadout_stocks(l);
+        }
+        let key = Self {
+            target: target.clone(),
+            loadout: loadout.clone(),
+            time_weather: cfg.time_weather.clone(),
+            progression_mode: cfg.progression_mode,
+            effective_enforce_ingredients,
+            ignore_unlock_requirements: cfg.ignore_unlock_requirements,
+            skill_level_cap: cfg.skill_level_cap,
+            displaced_plots: displaced.plots.clone(),
+            displaced_lands: displaced.lands.clone(),
+            loadout_stocks,
+        };
+        let mut h = rustc_hash::FxHasher::default();
+        key.target.hash(&mut h);
+        probes::hash_loadout_bucket(&key.loadout, &mut h);
+        std::mem::discriminant(&key.progression_mode).hash(&mut h);
+        key.effective_enforce_ingredients.hash(&mut h);
+        key.ignore_unlock_requirements.hash(&mut h);
+        key.skill_level_cap.hash(&mut h);
+        key.displaced_plots.hash(&mut h);
+        key.displaced_lands.hash(&mut h);
+        key.loadout_stocks.hash(&mut h);
+        (h.finish(), key)
+    }
+}
+
+struct SharedNodeSkillEntry {
+    key: SharedNodeSkillKey,
+    initial: std::sync::Arc<crate::skills::SharedInitialCache>,
+    hunting: std::sync::Arc<crate::skills::hunting::SharedStats>,
+}
+
+/// Cross-plan initial skill stats cache scoped to ONE immutable base `PlayerProfile`
+/// (e.g. a single `Orders` or `PreparedSupply`), where only `owned_pool` quantities
+/// and `plan.displaced` vary across trials.
+#[derive(Default)]
+pub(crate) struct SharedNodeSkillCaches {
+    catalog: std::sync::OnceLock<std::sync::Weak<()>>,
+    entries: std::sync::RwLock<(usize, rustc_hash::FxHashMap<u64, Vec<SharedNodeSkillEntry>>)>,
+}
+
+impl std::fmt::Debug for SharedNodeSkillCaches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedNodeSkillCaches")
+    }
+}
+
+impl SharedNodeSkillCaches {
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_insert(
+        &self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        loadout: &SkillLoadout,
+        target: &SkillActionTarget,
+        cfg: &SkillSimConfig,
+        effective_enforce_ingredients: bool,
+        displaced: &displacement::Displacement,
+    ) -> Option<(
+        std::sync::Arc<crate::skills::SharedInitialCache>,
+        std::sync::Arc<crate::skills::hunting::SharedStats>,
+    )> {
+        let my_cat = catalog.identity.downgrade();
+        let cached_cat = self.catalog.get_or_init(|| my_cat.clone());
+        if !std::sync::Weak::ptr_eq(cached_cat, &my_cat) {
+            return None;
+        }
+        let (hash, key) = SharedNodeSkillKey::build(
+            profile,
+            loadout,
+            target,
+            cfg,
+            effective_enforce_ingredients,
+            displaced,
+        );
+        if let Ok(guard) = self.entries.read()
+            && let Some(bucket) = guard.1.get(&hash)
+            && let Some(hit) = bucket.iter().find(|e| e.key == key)
+        {
+            return Some((
+                std::sync::Arc::clone(&hit.initial),
+                std::sync::Arc::clone(&hit.hunting),
+            ));
+        }
+        let mut guard = match self.entries.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.0 = 0;
+                g.1.clear();
+                self.entries.clear_poison();
+                g
+            }
+        };
+        if let Some(bucket) = guard.1.get(&hash)
+            && let Some(hit) = bucket.iter().find(|e| e.key == key)
+        {
+            return Some((
+                std::sync::Arc::clone(&hit.initial),
+                std::sync::Arc::clone(&hit.hunting),
+            ));
+        }
+        if guard.0 >= MAX_SHARED_NODE_SKILL_CACHES {
+            return None;
+        }
+        let initial = std::sync::Arc::new(crate::skills::SharedInitialCache::default());
+        let hunting = std::sync::Arc::new(crate::skills::hunting::SharedStats::default());
+        guard.0 += 1;
+        guard.1.entry(hash).or_default().push(SharedNodeSkillEntry {
+            key,
+            initial: std::sync::Arc::clone(&initial),
+            hunting: std::sync::Arc::clone(&hunting),
+        });
+        Some((initial, hunting))
+    }
+}
+
 impl std::fmt::Debug for PlanSkillCaches {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("PlanSkillCaches")
@@ -1122,6 +1297,28 @@ fn run_cached_skill_trial(
     if !ledger.active_mutated && can_borrow && !cfg.collect_stat_provenance {
         #[cfg(feature = "verify-stat-selection")]
         assert_eq!(ledger.active, plan.active_working_profile);
+        if let Some(shared) = plan.shared_skill_caches.as_deref()
+            && let Some((initial, hunting)) = shared.get_or_insert(
+                catalog,
+                &profile,
+                loadout,
+                target,
+                cfg,
+                effective_enforce,
+                &plan.displaced,
+            )
+        {
+            return crate::skills::dispatch_skill_trial(
+                catalog,
+                &profile,
+                loadout,
+                target,
+                cfg,
+                rng,
+                Some(&hunting),
+                Some(&initial),
+            );
+        }
         let my_cat = catalog.identity.downgrade();
         let (cached_cat, slots) = plan.skill_caches.0.get_or_init(|| {
             (
@@ -1174,6 +1371,8 @@ pub(crate) struct ResolvedDagPlan {
     pub(crate) observe_mastery: bool,
     pub order_probe: Option<OrderProbe>,
     pub cancel_token: Option<crate::runner::SimJobToken>,
+    /// Optional pure read-only wall-clock budget cutoff for passive sub-simulations.
+    pub(crate) passive_wall_clock_budget_hours: Option<f64>,
     /// Any candidate, including a losing one, could change price when the
     /// requested quantity changes. Only used for fixed-profile guild quotes.
     pub quantity_sensitive: bool,
@@ -1200,6 +1399,8 @@ pub(crate) struct ResolvedDagPlan {
     supply_orders: std::sync::OnceLock<Vec<Vec<usize>>>,
     /// Shared immutable initial skill-stat caches keyed by node index across parallel trials.
     skill_caches: PlanSkillCaches,
+    /// Optional cross-plan initial skill-stat cache scoped to one immutable base profile.
+    pub(crate) shared_skill_caches: Option<std::sync::Arc<SharedNodeSkillCaches>>,
 }
 
 impl ResolvedDagPlan {
@@ -1424,10 +1625,14 @@ pub(crate) fn source_can_produce_item(
                 return false;
             }
             let item_ctx = ctx.clone().with_item(item_id);
-            let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &item_ctx);
-            let flat = stats.component_value("MelvorBase:MiningAction", "FlatOnHitItemChance");
-            let percent =
-                stats.component_value("MelvorBase:MiningAction", "PercentOnHitItemChance");
+            let [flat, percent] = crate::stats::component_values(
+                catalog,
+                profile,
+                loadout,
+                &item_ctx,
+                "MelvorBase:MiningAction",
+                ["FlatOnHitItemChance", "PercentOnHitItemChance"],
+            );
             (drop.chance + flat) * (1.0 + percent) > 0.0
         }) {
             return true;
@@ -1437,10 +1642,17 @@ pub(crate) fn source_can_produce_item(
         if !rolls.iter().any(|(_, applies)| *applies) {
             return false;
         }
-        let stats = crate::stats::aggregate_stats_numeric(catalog, profile, loadout, &ctx);
-        return rolls.iter().any(|(stat, applies)| {
-            *applies && stats.component_value("MelvorBase:MiningAction", stat) > 0.0
-        });
+        let [bar, stone, essence] = crate::stats::component_values(
+            catalog,
+            profile,
+            loadout,
+            &ctx,
+            "MelvorBase:MiningAction",
+            ["BarItemChance", "StoneItemChance", "EssenceItemChance"],
+        );
+        return (rolls[0].1 && bar > 0.0)
+            || (rolls[1].1 && stone > 0.0)
+            || (rolls[2].1 && essence > 0.0);
     }
     if let SourceKind::Passive {
         skill_id,
@@ -5706,7 +5918,7 @@ type StandaloneSubKey = (String, Option<HuntKey>, Option<u64>);
 type StandaloneProbeRef = std::sync::Arc<StandaloneProbeResult>;
 type StandaloneMap = rustc_hash::FxHashMap<
     String,
-    rustc_hash::FxHashMap<String, Vec<(StandaloneSubKey, StandaloneProbeRef)>>,
+    rustc_hash::FxHashMap<String, rustc_hash::FxHashMap<StandaloneSubKey, StandaloneProbeRef>>,
 >;
 
 fn hunt_key(kit: &SkillLoadout) -> HuntKey {
@@ -6421,31 +6633,20 @@ impl<'a> DagOptimizer<'a> {
             .filter(|_| self.price_shortfall)
             .and_then(|fd| passive_quote_quantity(self.catalog, &cand.kind, item_id, fd.units));
         let hunt_k = setup.map(hunt_key);
+        let sub_k = (cache_ov_key.to_string(), hunt_k, passive_quantity);
         let find_probe = |map: &StandaloneMap| -> Option<StandaloneProbeRef> {
             map.get(item_id)
                 .and_then(|m| m.get(&cand.source_id))
-                .and_then(|list| {
-                    list.iter()
-                        .find(|((ov_k, hk, pq), _)| {
-                            ov_k.as_str() == cache_ov_key
-                                && *hk == hunt_k
-                                && *pq == passive_quantity
-                        })
-                        .map(|(_, v)| std::sync::Arc::clone(v))
-                })
+                .and_then(|sub| sub.get(&sub_k))
+                .map(std::sync::Arc::clone)
         };
         let insert_probe =
             |map: &mut StandaloneMap, sub_k: StandaloneSubKey, val: StandaloneProbeRef| {
-                let list = map
-                    .entry(item_id.to_string())
+                map.entry(item_id.to_string())
                     .or_default()
                     .entry(cand.source_id.clone())
-                    .or_default();
-                if let Some((_, slot)) = list.iter_mut().find(|(k, _)| k == &sub_k) {
-                    *slot = val;
-                } else {
-                    list.push((sub_k, val));
-                }
+                    .or_default()
+                    .insert(sub_k, val);
             };
         let computed = if let Some(hit) = find_probe(&self.standalone_cache) {
             hit
@@ -6457,7 +6658,7 @@ impl<'a> DagOptimizer<'a> {
         {
             insert_probe(
                 &mut self.standalone_cache,
-                (cache_ov_key.to_string(), hunt_k, passive_quantity),
+                sub_k,
                 std::sync::Arc::clone(&hit),
             );
             hit
@@ -6467,7 +6668,6 @@ impl<'a> DagOptimizer<'a> {
                 .ok()
                 .and_then(|g| g.get(&self.target_skill_id).and_then(find_probe))
         }) {
-            let sub_k = (cache_ov_key.to_string(), hunt_k, passive_quantity);
             if let Some(local) = self.order_prices.as_mut() {
                 insert_probe(
                     local.entry(self.target_skill_id.clone()).or_default(),
@@ -6541,7 +6741,6 @@ impl<'a> DagOptimizer<'a> {
                 passive_quantity,
                 self.probes.as_ref(),
             ));
-            let sub_k = (cache_ov_key.to_string(), hunt_k, passive_quantity);
             if let Some(shared) = self.shared_prices
                 && !self
                     .probes
@@ -7045,6 +7244,16 @@ impl<'a> DagOptimizer<'a> {
                         bank_drawn: true,
                     }
                 });
+                let add_qty = if let (Some(fd), Some(cfd)) = (finite_demand, child_fd)
+                    && price_order
+                {
+                    cfd.units / fd.units
+                } else {
+                    steady_qty
+                };
+                let harvest_bound = time_bound
+                    .filter(|_| add_qty > 1e-12)
+                    .map(|tb| (tb + 1e-6) / add_qty);
                 let depth = ancestor_items.len();
                 ancestor_items.push(dep_id.to_owned());
                 let (value, items, sources, external, sub_sens) = self.evaluate_candidate_unit(
@@ -7055,20 +7264,13 @@ impl<'a> DagOptimizer<'a> {
                     ancestor_sources,
                     depth,
                     child_fd,
-                    None,
+                    harvest_bound,
                 );
                 ancestor_items.pop();
                 hit_external_cycle |= external;
                 sub_qty_sensitive |= sub_sens;
                 extend_unique_strs(&mut used_items, &items);
                 extend_unique_strs(&mut used_sources, &sources);
-                let add_qty = if let (Some(fd), Some(cfd)) = (finite_demand, child_fd)
-                    && price_order
-                {
-                    cfd.units / fd.units
-                } else {
-                    steady_qty
-                };
                 est.add_input(&value, add_qty);
                 if self.is_time_pruned(&est, time_bound) {
                     ancestor_sources.pop();
@@ -8466,8 +8668,80 @@ impl<'a> DagOptimizer<'a> {
         }
 
         let mut best: Option<(MemoUnitResult, f64)> = None;
-        for cand in repeatable {
-            let time_bound = if self.req.objective == ObjectiveMetric::FastestTime {
+        // For FastestTime finite queries, pre-evaluate the already-known steady winner
+        // (if present past index 0) solely to seed a tight `time_bound` before scanning
+        // slower candidates, while still folding `best` in exact original order.
+        type CandidateEval = (UnitEstimate, Vec<String>, Vec<String>, bool, bool);
+        let mut seed_bound: Option<f64> = None;
+        let mut pre_eval: Option<(usize, CandidateEval)> = None;
+        if self.req.objective == ObjectiveMetric::FastestTime
+            && finite_demand.is_some()
+            && repeatable.len() > 2
+            && !self.has_path_overrides
+        {
+            let steady_sid: Option<String> = if self.hunting.depth == 0 {
+                let local_hit = if is_currency {
+                    self.curr_memo.get(item_id)
+                } else {
+                    self.item_memo.get(item_id)
+                };
+                local_hit.map(|m| m.source_id.clone()).or_else(|| {
+                    if !self.hunting.pricing_supplies
+                        && let Some((shared, key)) = self.shared_quotes_key()
+                    {
+                        let sk = (key, self.hunting.priced.iter().cloned().collect());
+                        if is_currency {
+                            shared.steady_currencies.read().ok().and_then(|g| {
+                                g.get(&sk)
+                                    .and_then(|m| m.get(item_id))
+                                    .map(|e| e.source_id.clone())
+                            })
+                        } else {
+                            shared.steady_items.read().ok().and_then(|g| {
+                                g.get(&sk)
+                                    .and_then(|m| m.get(item_id))
+                                    .map(|e| e.source_id.clone())
+                            })
+                        }
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some(sid) = steady_sid
+                && let Some(pos) = repeatable
+                    .iter()
+                    .position(|c| c.source_id == sid)
+                    .filter(|&p| p > 0)
+            {
+                let res = self.evaluate_candidate_unit(
+                    item_id,
+                    repeatable[pos],
+                    path_key,
+                    ancestor_items,
+                    ancestor_sources,
+                    proper_anc_len,
+                    finite_demand,
+                    None,
+                );
+                if res.0.active_hours.is_finite()
+                    && res.0.passive_hours.is_finite()
+                    && res.0.net_gp.is_finite()
+                    && !res.0.uses_bank_fallback
+                    && !res.0.unpriced_hunt
+                {
+                    let sc = self.score_unit(item_id, &res.0, is_root);
+                    if sc > -1e20 {
+                        seed_bound = Some(-sc);
+                    }
+                }
+                pre_eval = Some((pos, res));
+            }
+        }
+        for (cand_idx, cand) in repeatable.into_iter().enumerate() {
+            let best_bound = if self.req.objective == ObjectiveMetric::FastestTime {
                 best.as_ref().and_then(|(entry, score)| {
                     (*score > -1e20
                         && !entry.estimate.uses_bank_fallback
@@ -8477,17 +8751,25 @@ impl<'a> DagOptimizer<'a> {
             } else {
                 None
             };
-            let (est, used_items, used_sources, sub_hit_ext, cand_sens) = self
-                .evaluate_candidate_unit(
-                    item_id,
-                    cand,
-                    path_key,
-                    ancestor_items,
-                    ancestor_sources,
-                    proper_anc_len,
-                    finite_demand,
-                    time_bound,
-                );
+            let time_bound = match (best_bound, seed_bound) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let (est, used_items, used_sources, sub_hit_ext, cand_sens) =
+                if pre_eval.as_ref().is_some_and(|(pos, _)| *pos == cand_idx) {
+                    pre_eval.take().unwrap().1
+                } else {
+                    self.evaluate_candidate_unit(
+                        item_id,
+                        cand,
+                        path_key,
+                        ancestor_items,
+                        ancestor_sources,
+                        proper_anc_len,
+                        finite_demand,
+                        time_bound,
+                    )
+                };
             if sub_hit_ext {
                 hit_external_cycle = true;
             }
@@ -8593,17 +8875,13 @@ impl<'a> DagOptimizer<'a> {
             passive_quote_quantity(self.catalog, &node.source_kind, &node.item_id, n)
         });
         let hunt_k = node.auto_hunt.then(|| hunt_key(&node.loadout));
+        let sub_k = (cache_ov_key, hunt_k, passive_quantity);
         if let Some(hit) = self
             .standalone_cache
             .get(&node.item_id)
             .and_then(|m| m.get(&node.source_id))
-            .and_then(|list| {
-                list.iter()
-                    .find(|((ov_k, hk, pq), _)| {
-                        ov_k.as_str() == cache_ov_key && *hk == hunt_k && *pq == passive_quantity
-                    })
-                    .map(|(_, v)| std::sync::Arc::clone(v))
-            })
+            .and_then(|sub| sub.get(&sub_k))
+            .map(std::sync::Arc::clone)
         {
             return hit;
         }
@@ -8646,18 +8924,12 @@ impl<'a> DagOptimizer<'a> {
             passive_quantity,
             self.probes.as_ref(),
         ));
-        let sub_k = (cache_ov_key, hunt_k, passive_quantity);
-        let list = self
-            .standalone_cache
+        self.standalone_cache
             .entry(node.item_id.clone())
             .or_default()
             .entry(node.source_id.clone())
-            .or_default();
-        if let Some((_, slot)) = list.iter_mut().find(|(k, _)| k == &sub_k) {
-            *slot = std::sync::Arc::clone(&computed);
-        } else {
-            list.push((sub_k, std::sync::Arc::clone(&computed)));
-        }
+            .or_default()
+            .insert(sub_k, std::sync::Arc::clone(&computed));
         computed
     }
 
@@ -9935,6 +10207,7 @@ fn price_order(
         observe_mastery: false,
         order_probe: None,
         cancel_token: probes.and_then(|book| book.cancel_token.clone()),
+        passive_wall_clock_budget_hours: None,
         quantity_sensitive: optimizer.quantity_sensitive,
         nodes,
         root_idx,
@@ -9950,6 +10223,7 @@ fn price_order(
         displaced: displacement::Displacement::default(),
         supply_orders: Default::default(),
         skill_caches: PlanSkillCaches::default(),
+        shared_skill_caches: None,
     };
     plan.hunt_sample = stock::hunt_sample(catalog, req, &plan);
     if req.use_bank_for_submaterials
@@ -10715,6 +10989,7 @@ pub(crate) struct ChainTrialSample {
     pub lethal_oneshot_warning: bool,
     pub root_direct_inputs_value_gp: f64,
     pub(crate) incomplete: bool,
+    pub(crate) aborted_by_budget: bool,
     pub(crate) xp_goal_unmet: bool,
     /// Unpaid input of the next XP probe. Its costs and output are
     /// deliberately absent from the last fully funded batch.
@@ -11225,7 +11500,7 @@ pub(crate) fn simulate_chain_trial_presanitized(
         PassiveStartSchedule::default(),
         false,
     );
-    if sample.passive_wall_hours <= 0. {
+    if sample.aborted_by_budget || sample.passive_wall_hours <= 0. {
         return sample;
     }
     let schedule = req
@@ -11315,6 +11590,9 @@ pub(crate) fn simulate_chain_trial_presanitized(
             },
             false,
         );
+        if sample.aborted_by_budget {
+            return sample;
+        }
     }
     sample.incomplete = true;
     sample.schedule_unresolved = true;
@@ -11807,7 +12085,7 @@ fn run_quantity_once(
     );
 
     // Resolve all accumulated passive demands concurrently in ONE unified slot partition!
-    let passive_makespan = resolve_pending_passive_nodes(
+    let (passive_makespan, passive_aborted_by_budget) = resolve_pending_passive_nodes(
         catalog,
         req,
         plan,
@@ -11858,7 +12136,9 @@ fn run_quantity_once(
     } else {
         completed
     };
-    result.incomplete |= unfunded || (!thieving_by_duration && paid < root_qty as f64);
+    result.aborted_by_budget = passive_aborted_by_budget;
+    result.incomplete |=
+        passive_aborted_by_budget || unfunded || (!thieving_by_duration && paid < root_qty as f64);
     result
 }
 
@@ -14041,8 +14321,9 @@ fn resolve_pending_passive_nodes(
     capture_stats: bool,
     passive_starts: PassiveStartSchedule<'_>,
     eval_mastery_hints: bool,
-) -> f64 {
+) -> (f64, bool) {
     let mut max_batch_makespan = 0.0_f64;
+    let mut aborted_by_budget = false;
     let mut slot_finish_clocks: BTreeMap<String, f64> = BTreeMap::new();
     let mut displaced_plots = plan.displaced.plots.clone();
     let mut displaced_lands = plan.displaced.lands.clone();
@@ -14248,7 +14529,7 @@ fn resolve_pending_passive_nodes(
                     &used_lands,
                 )
             };
-            let res = crate::passive::simulate_passive_order_at(
+            let res = crate::passive::simulate_passive_order_at_with_budget(
                 catalog,
                 &sub_profile,
                 &sub_plan,
@@ -14257,7 +14538,12 @@ fn resolve_pending_passive_nodes(
                 plan.cancel_token.as_ref(),
                 passive_starts.base_hours,
                 (!demand_starts.is_empty()).then_some(&demand_starts),
+                plan.passive_wall_clock_budget_hours,
             );
+            if res.aborted_by_budget {
+                aborted_by_budget = true;
+                break;
+            }
 
             // Track true batch makespan across sequential waves & multi-round shared slots!
             max_batch_makespan = max_batch_makespan.max(res.passive_wall_hours);
@@ -14364,13 +14650,13 @@ fn resolve_pending_passive_nodes(
                 }
             }
         }
-        if !any_applied {
+        if aborted_by_budget || !any_applied {
             break;
         }
     }
 
     let clock_makespan = slot_finish_clocks.values().copied().fold(0.0_f64, f64::max);
-    max_batch_makespan.max(clock_makespan)
+    (max_batch_makespan.max(clock_makespan), aborted_by_budget)
 }
 
 fn update_slot_makespan_clocks(
@@ -15293,6 +15579,7 @@ fn finalize_trial_sample(
         lethal_oneshot_warning,
         root_direct_inputs_value_gp,
         incomplete: died || elapsed_hours.is_none(),
+        aborted_by_budget: false,
         xp_goal_unmet: false,
         xp_stock_stop: None,
     }
@@ -19959,6 +20246,81 @@ mod tests {
             b,
             Some(3),
             "stock::boundary must see sibling convertible ingredient credited into stock_overrides"
+        );
+    }
+
+    #[test]
+    fn shared_node_skill_key_tracks_farming_and_cross_skill_loadout_stocks() {
+        let mut p0 = PlayerProfile::default();
+        let farm_kit = SkillLoadout {
+            potion: Some(mi2_data::profile::ConsumableSlotConfig {
+                item_id: "FarmPot".into(),
+                enabled: true,
+                depletion_mode: mi2_data::profile::DepletionMode::Deplete,
+                quantity_override: None,
+            }),
+            ..Default::default()
+        };
+        p0.skill_loadouts
+            .insert("MelvorBase:Farming".into(), farm_kit);
+        let combat_kit = SkillLoadout {
+            ammo: Some(mi2_data::profile::ConsumableSlotConfig {
+                item_id: "CombatAmmo".into(),
+                enabled: true,
+                depletion_mode: mi2_data::profile::DepletionMode::Deplete,
+                quantity_override: None,
+            }),
+            ..Default::default()
+        };
+        p0.skill_loadouts
+            .insert("MelvorBase:Combat".into(), combat_kit);
+
+        let target = SkillActionTarget::Mining {
+            recipe_id: "Copper".into(),
+        };
+        let node_loadout = SkillLoadout::default();
+        let cfg = SkillSimConfig::default();
+        let displaced = displacement::Displacement::default();
+
+        let (h0, k0) =
+            SharedNodeSkillKey::build(&p0, &node_loadout, &target, &cfg, false, &displaced);
+
+        let mut p_farm = p0.clone();
+        p_farm.owned_pool.set_bank_quantity("FarmPot", 5);
+        p_farm.owned_pool.set_consumable_quantity("FarmPot", 5);
+        let (_, k_farm) =
+            SharedNodeSkillKey::build(&p_farm, &node_loadout, &target, &cfg, false, &displaced);
+        assert!(
+            k0 != k_farm,
+            "Changing Farming potion stock must invalidate SharedNodeSkillKey for bonuses_when_grown"
+        );
+
+        let mut p_combat = p0.clone();
+        p_combat.owned_pool.set_bank_quantity("CombatAmmo", 5);
+        p_combat.owned_pool.set_consumable_quantity("CombatAmmo", 5);
+        let (_, k_combat) =
+            SharedNodeSkillKey::build(&p_combat, &node_loadout, &target, &cfg, false, &displaced);
+        assert!(
+            k0 != k_combat,
+            "Changing Combat consumable stock must invalidate SharedNodeSkillKey for EquipmentItemEquipped gates"
+        );
+
+        let mut p_unrelated = p0.clone();
+        p_unrelated
+            .owned_pool
+            .set_bank_quantity("UnrelatedOre", 999);
+        let (h_unrel, k_unrel) = SharedNodeSkillKey::build(
+            &p_unrelated,
+            &node_loadout,
+            &target,
+            &cfg,
+            false,
+            &displaced,
+        );
+        assert_eq!(h0, h_unrel);
+        assert!(
+            k0 == k_unrel,
+            "Changing unrelated bank stock must reuse SharedNodeSkillKey"
         );
     }
 }

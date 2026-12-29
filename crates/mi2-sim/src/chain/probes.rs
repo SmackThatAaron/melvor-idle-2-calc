@@ -19,7 +19,7 @@ mod reuse;
 pub(crate) use reuse::PricePool;
 
 const PROFILES_LIMIT: usize = 64;
-const PASSIVE_PROFILES_LIMIT: usize = 32;
+const PASSIVE_PROFILES_LIMIT: usize = 64;
 const PASSIVE_ROWS_LIMIT: usize = 512;
 
 #[inline]
@@ -227,11 +227,376 @@ struct GateInputs {
     species: BTreeSet<String>,
     item_counters: BTreeSet<String>,
     equipped: BTreeSet<String>,
-    spell_rune_items: BTreeSet<String>,
+    /// Skills referenced by `RequirementKind::ToolbeltItemEquipped { skill_id, .. }`.
+    toolbelt_gate_skills: BTreeSet<String>,
+    /// True if any catalog requirement reads Combat's equipped items or active combat style.
+    combat_loadout_gate: bool,
+    /// Skills whose level can influence any probe globally (e.g. `MelvorBase:Level`
+    /// modifier scalings, mastery guild bonus requirements, or global bonus events).
+    global_skills: BTreeSet<String>,
+    /// Skills whose level can influence any combat probe (combat stats, spells, prayers, imbuements).
+    combat_skills: BTreeSet<String>,
+    /// Skills whose level can influence passive (Farming / Grain Mill / Ranching) probes.
+    passive_skills: BTreeSet<String>,
+    /// Items whose bank/consumable balance can influence passive probes.
+    passive_items: BTreeSet<String>,
+    /// Precomputed per-item Level requirement skills (including occupied/matching slot reqs).
+    /// Only items with at least one Level requirement are present.
+    item_req_skills: FxHashMap<String, Vec<String>>,
+    equip_slot_req_skills: FxHashMap<String, Vec<String>>,
+    toolbelt_slot_req_skills: FxHashMap<String, Vec<String>>,
+    prayer_slot_req_skills: FxHashMap<String, Vec<String>>,
+    prayer_req_skills: FxHashMap<String, Vec<String>>,
+    spell_req_skills: FxHashMap<String, Vec<String>>,
+    imbuement_req_skills: FxHashMap<String, Vec<String>>,
     unknown_gates: bool,
     journal: bool,
     rares: bool,
     collectables: bool,
+}
+
+fn collect_req_skills(reqs: &[mi2_data::requirements::Requirement], out: &mut BTreeSet<String>) {
+    for req in reqs {
+        if let RequirementKind::Level { skill_id, .. } = &req.kind {
+            out.insert(skill_id.clone());
+        }
+    }
+}
+
+fn collect_item_req_skills(catalog: &GameCatalog, item_id: &str, out: &mut BTreeSet<String>) {
+    let Some(item) = catalog.items.get(item_id) else {
+        return;
+    };
+    if let Some(eq) = &item.capabilities.equipment {
+        collect_req_skills(&eq.requirements, out);
+        for occ in &eq.occupies_slots {
+            if let Some(slot) = catalog.equipment_slots.get(occ) {
+                collect_req_skills(&slot.unlock_requirements, out);
+            }
+        }
+    }
+    if let Some(tb) = &item.capabilities.toolbelt {
+        collect_req_skills(&tb.requirements, out);
+        for (slot_id, slot_def) in &catalog.toolbelt_slots {
+            if slot_id == &tb.fits_in_slot || slot_def.fits_type == tb.fits_in_slot {
+                collect_req_skills(&slot_def.unlock_requirements, out);
+            }
+        }
+    }
+}
+
+fn collect_loadout_req_skills_fast(
+    gates: &GateInputs,
+    loadout: &SkillLoadout,
+    out: &mut BTreeSet<String>,
+) {
+    let add_item = |item_id: &str, out: &mut BTreeSet<String>| {
+        if let Some(skills) = gates.item_req_skills.get(item_id) {
+            out.extend(skills.iter().cloned());
+        }
+    };
+    for (slot_id, item_id) in &loadout.equipment {
+        if let Some(skills) = gates.equip_slot_req_skills.get(slot_id) {
+            out.extend(skills.iter().cloned());
+        }
+        add_item(item_id, out);
+    }
+    for (slot_id, item_id) in &loadout.toolbelt {
+        if let Some(skills) = gates.toolbelt_slot_req_skills.get(slot_id) {
+            out.extend(skills.iter().cloned());
+        }
+        add_item(item_id, out);
+    }
+    for (slot_id, prayer_id) in &loadout.prayers {
+        if let Some(skills) = gates.prayer_slot_req_skills.get(slot_id) {
+            out.extend(skills.iter().cloned());
+        }
+        if let Some(skills) = gates.prayer_req_skills.get(prayer_id) {
+            out.extend(skills.iter().cloned());
+        }
+    }
+    if let Some(slot) = &loadout.food {
+        if let Some(skills) = gates.equip_slot_req_skills.get("MelvorBase:Food") {
+            out.extend(skills.iter().cloned());
+        }
+        add_item(&slot.item_id, out);
+    }
+    if let Some(slot) = &loadout.ammo {
+        if let Some(skills) = gates.equip_slot_req_skills.get("MelvorBase:Ammo") {
+            out.extend(skills.iter().cloned());
+        }
+        add_item(&slot.item_id, out);
+    }
+    for slot in [&loadout.potion, &loadout.trap, &loadout.bait]
+        .into_iter()
+        .flatten()
+    {
+        add_item(&slot.item_id, out);
+    }
+    for (slot_id, slot) in &loadout.extra_consumables {
+        if let Some(skills) = gates.equip_slot_req_skills.get(slot_id) {
+            out.extend(skills.iter().cloned());
+        }
+        if let Some(skills) = gates.toolbelt_slot_req_skills.get(slot_id) {
+            out.extend(skills.iter().cloned());
+        }
+        add_item(&slot.item_id, out);
+    }
+    if let Some(spell_id) = &loadout.magic_spell
+        && let Some(skills) = gates.spell_req_skills.get(spell_id)
+    {
+        out.extend(skills.iter().cloned());
+    }
+    if let Some(imb_id) = &loadout.magic_imbuement
+        && let Some(skills) = gates.imbuement_req_skills.get(imb_id)
+    {
+        out.extend(skills.iter().cloned());
+    }
+}
+
+fn collect_combat_target_req_skills(
+    catalog: &GameCatalog,
+    target: &CombatTarget,
+    out: &mut BTreeSet<String>,
+) {
+    let record_enemy = |enemy_id: &str, out: &mut BTreeSet<String>| {
+        if let Some(enemy) = catalog.enemies.get(enemy_id) {
+            collect_req_skills(&enemy.requirements, out);
+            collect_req_skills(&enemy.display_requirements, out);
+        }
+    };
+    match target {
+        CombatTarget::Enemy(id) => {
+            record_enemy(id, out);
+            for area in catalog.combat_areas.values() {
+                if area.enemies.iter().any(|e| e == id) {
+                    collect_req_skills(&area.unlock_requirements, out);
+                    collect_req_skills(&area.display_requirements, out);
+                }
+            }
+        }
+        CombatTarget::EnemyInArea { enemy_id, area_id } => {
+            record_enemy(enemy_id, out);
+            if let Some(area) = catalog.combat_areas.get(area_id) {
+                collect_req_skills(&area.unlock_requirements, out);
+                collect_req_skills(&area.display_requirements, out);
+            }
+        }
+        CombatTarget::Dungeon(id) => {
+            if let Some(dungeon) = catalog.dungeons.get(id) {
+                collect_req_skills(&dungeon.unlock_requirements, out);
+                collect_req_skills(&dungeon.display_requirements, out);
+                for wave in &dungeon.waves {
+                    for entry in &wave.enemies {
+                        record_enemy(&entry.enemy_id, out);
+                    }
+                }
+            }
+        }
+        CombatTarget::SlayerMaster(_) => {}
+    }
+}
+
+fn collect_skill_target_req_skills(
+    catalog: &GameCatalog,
+    target: &SkillActionTarget,
+    out: &mut BTreeSet<String>,
+) {
+    let skill_id = target.skill_id();
+    out.insert(skill_id.to_string());
+    out.insert("MelvorBase:Hitpoints".to_string());
+    if let Some(skill) = catalog.skills.get(skill_id) {
+        collect_req_skills(&skill.requirements, out);
+    }
+    let collect_cat_sub = |cat: Option<&str>, sub: Option<&str>, out: &mut BTreeSet<String>| {
+        if let Some(cid) = cat {
+            if let Some(c) = catalog.recipe_categories.get(cid) {
+                collect_req_skills(&c.requirements, out);
+                collect_req_skills(&c.display_requirements, out);
+            }
+            if let Some(c) = catalog.woodcutting_recipe_categories.get(cid) {
+                collect_req_skills(&c.requirements, out);
+                collect_req_skills(&c.display_requirements, out);
+            }
+            if let Some(c) = catalog.mining_recipe_categories.get(cid) {
+                collect_req_skills(&c.requirements, out);
+                collect_req_skills(&c.display_requirements, out);
+            }
+        }
+        if let Some(sid) = sub
+            && let Some(s) = catalog.recipe_subcategories.get(sid)
+        {
+            collect_req_skills(&s.requirements, out);
+            collect_req_skills(&s.display_requirements, out);
+        }
+    };
+    match target {
+        SkillActionTarget::Woodcutting { recipe_id } => {
+            if let Some(r) = catalog.woodcutting_recipes.get(recipe_id) {
+                collect_req_skills(&r.requirements, out);
+                collect_req_skills(&r.display_requirements, out);
+                collect_cat_sub(r.category.as_deref(), r.subcategory.as_deref(), out);
+            }
+        }
+        SkillActionTarget::Mining { recipe_id } => {
+            if let Some(r) = catalog.mining_recipes.get(recipe_id) {
+                collect_req_skills(&r.requirements, out);
+                collect_req_skills(&r.display_requirements, out);
+                collect_cat_sub(r.category.as_deref(), r.subcategory.as_deref(), out);
+            }
+        }
+        SkillActionTarget::Fishing { recipe_id, .. } => {
+            if let Some(r) = catalog.fishing_recipes.get(recipe_id) {
+                collect_req_skills(&r.requirements, out);
+                collect_req_skills(&r.display_requirements, out);
+                collect_cat_sub(None, r.subcategory.as_deref(), out);
+                if let Some(loc) = catalog.fishing_locations.get(&r.location) {
+                    collect_req_skills(&loc.requirements, out);
+                    collect_req_skills(&loc.display_requirements, out);
+                    collect_req_skills(&loc.priority_requirements, out);
+                }
+            }
+        }
+        SkillActionTarget::Cooking { recipe_id } => {
+            if let Some(r) = catalog.cooking_recipes.get(recipe_id) {
+                collect_req_skills(&r.requirements, out);
+                collect_req_skills(&r.display_requirements, out);
+                collect_cat_sub(r.category.as_deref(), r.subcategory.as_deref(), out);
+            }
+        }
+        SkillActionTarget::Herblore { recipe_id } => {
+            if let Some(r) = catalog.herblore_recipes.get(recipe_id) {
+                collect_req_skills(&r.requirements, out);
+                collect_req_skills(&r.display_requirements, out);
+                let group = r
+                    .potion_group
+                    .as_deref()
+                    .and_then(|gid| catalog.herblore_potion_groups.get(gid));
+                collect_cat_sub(
+                    r.category
+                        .as_deref()
+                        .or_else(|| group.and_then(|g| g.category.as_deref())),
+                    r.subcategory.as_deref(),
+                    out,
+                );
+                if let Some(g) = group {
+                    collect_req_skills(&g.requirements, out);
+                    collect_req_skills(&g.display_requirements, out);
+                }
+            }
+        }
+        SkillActionTarget::Firemaking { recipe_id } => {
+            if let Some(r) = catalog.firemaking_recipes.get(recipe_id) {
+                collect_req_skills(&r.requirements, out);
+                collect_req_skills(&r.display_requirements, out);
+                collect_cat_sub(r.category.as_deref(), r.subcategory.as_deref(), out);
+            }
+            for b in catalog.firemaking_bonfires.values() {
+                collect_req_skills(&b.requirements, out);
+            }
+            for ev in catalog.firemaking_events.values() {
+                collect_req_skills(&ev.requirements, out);
+            }
+        }
+        SkillActionTarget::Thieving { recipe_id } => {
+            if let Some(r) = catalog.thieving_recipes.get(recipe_id) {
+                collect_req_skills(&r.requirements, out);
+                collect_req_skills(&r.access_requirements, out);
+                collect_req_skills(&r.display_requirements, out);
+                if let Some(loc) = catalog.thieving_locations.get(&r.category) {
+                    collect_req_skills(&loc.requirements, out);
+                    collect_req_skills(&loc.display_requirements, out);
+                }
+                for other in catalog.thieving_recipes.values() {
+                    if other.category == r.category {
+                        collect_req_skills(&other.requirements, out);
+                        collect_req_skills(&other.access_requirements, out);
+                        collect_req_skills(&other.display_requirements, out);
+                    }
+                }
+            }
+            for d in catalog.thieving_distractions.values() {
+                collect_req_skills(&d.requirements, out);
+            }
+            for h in catalog.thieving_heist_bonuses.values() {
+                collect_req_skills(&h.requirements, out);
+            }
+        }
+        SkillActionTarget::Artisan { recipe_id, .. } => {
+            if let Some(r) = catalog.artisan_recipes.get(recipe_id) {
+                collect_req_skills(&r.requirements, out);
+                collect_req_skills(&r.display_requirements, out);
+                collect_cat_sub(r.category.as_deref(), r.subcategory.as_deref(), out);
+            }
+            for m in catalog.sacrificial_anvil_reward_modes.values() {
+                collect_req_skills(&m.unlock_requirements, out);
+            }
+            for m in catalog.astral_offerings_reward_modes.values() {
+                collect_req_skills(&m.unlock_requirements, out);
+            }
+        }
+        SkillActionTarget::Hunting { animal_id } => {
+            if let Some(a) = catalog.hunting_animals.get(animal_id) {
+                collect_req_skills(&a.requirements, out);
+                collect_req_skills(&a.display_requirements, out);
+                collect_req_skills(&a.trapless_requirements, out);
+                if let Some(loc) = catalog.hunting_locations.get(&a.location) {
+                    collect_req_skills(&loc.requirements, out);
+                    collect_req_skills(&loc.display_requirements, out);
+                }
+                for sp in &a.rare_species {
+                    if let Some(s) = catalog.hunting_animal_species.get(&sp.species_id) {
+                        collect_req_skills(&s.requirements, out);
+                    }
+                }
+            }
+        }
+        SkillActionTarget::Agility { course_id, .. } => {
+            if let Some(c) = catalog.agility_courses.get(course_id) {
+                collect_req_skills(&c.requirements, out);
+                collect_req_skills(&c.display_requirements, out);
+                if let Some(loc) = catalog.agility_locations.get(&c.location) {
+                    collect_req_skills(&loc.requirements, out);
+                    collect_req_skills(&loc.display_requirements, out);
+                }
+                for path_id in &c.paths {
+                    if let Some(path) = catalog.agility_course_paths.get(path_id) {
+                        for obs_id in &path.obstacles {
+                            if let Some(obs) = catalog.agility_obstacles.get(obs_id) {
+                                collect_req_skills(&obs.shortcut_requirements, out);
+                            }
+                        }
+                    }
+                }
+            }
+            for tech in catalog.agility_techniques.values() {
+                collect_req_skills(&tech.unlock_requirements, out);
+            }
+        }
+        SkillActionTarget::Astrology { constellation_id } => {
+            if let Some(c) = catalog.astrology_constellations.get(constellation_id) {
+                collect_req_skills(&c.requirements, out);
+                collect_req_skills(&c.secondary_requirements, out);
+                collect_req_skills(&c.display_requirements, out);
+                collect_cat_sub(c.category.as_deref(), None, out);
+            }
+            for ev in catalog.astrology_observation_events.values() {
+                collect_req_skills(&ev.requirements, out);
+            }
+            for ev in catalog.astrology_table_events.values() {
+                collect_req_skills(&ev.requirements, out);
+            }
+            for ev in catalog.astrology_item_events.values() {
+                collect_req_skills(&ev.requirements, out);
+            }
+            for ev in catalog.astrology_bonuses_events.values() {
+                collect_req_skills(&ev.requirements, out);
+            }
+            for node in catalog.astrology_nodes.values() {
+                collect_req_skills(&node.unlock_requirements, out);
+            }
+        }
+    }
 }
 
 impl GateInputs {
@@ -242,10 +607,225 @@ impl GateInputs {
                     w.kind,
                     mi2_data::SchemaWarningKind::UnknownRequirement
                         | mi2_data::SchemaWarningKind::UnknownCondition
+                        | mi2_data::SchemaWarningKind::UnknownScaling
                 )
             }),
             ..Self::default()
         };
+        catalog.collect_level_scaling_skills(&mut gates.global_skills);
+        for bonus in catalog.mastery_guild_bonuses.values() {
+            collect_req_skills(&bonus.requirements, &mut gates.global_skills);
+        }
+        for ev in catalog.rare_bonuses_events.values() {
+            collect_req_skills(&ev.requirements, &mut gates.global_skills);
+        }
+        for ev in catalog.astrology_bonuses_events.values() {
+            collect_req_skills(&ev.requirements, &mut gates.global_skills);
+        }
+        for (id, skill) in &catalog.skills {
+            if skill.is_combat {
+                gates.combat_skills.insert(id.clone());
+            }
+        }
+        for id in [
+            "MelvorBase:Attack",
+            "MelvorBase:Strength",
+            "MelvorBase:Defence",
+            "MelvorBase:Hitpoints",
+            "MelvorBase:Ranged",
+            "MelvorBase:Magic",
+            "MelvorBase:Prayer",
+            "MelvorBase:Slayer",
+        ] {
+            gates.combat_skills.insert(id.to_string());
+        }
+        for spell in catalog.magic_spells.values() {
+            collect_req_skills(&spell.unlock_requirements, &mut gates.combat_skills);
+        }
+        for book in catalog.spell_books.values() {
+            collect_req_skills(&book.requirements, &mut gates.combat_skills);
+        }
+        for imb in catalog.imbuements.values() {
+            collect_req_skills(&imb.unlock_requirements, &mut gates.combat_skills);
+        }
+        for prayer in catalog.prayers.values() {
+            collect_req_skills(&prayer.unlock_requirements, &mut gates.combat_skills);
+        }
+        for slot in catalog.prayer_slots.values() {
+            collect_req_skills(&slot.unlock_requirements, &mut gates.combat_skills);
+        }
+        let mut tmp = BTreeSet::new();
+        for (id, slot) in &catalog.equipment_slots {
+            tmp.clear();
+            collect_req_skills(&slot.unlock_requirements, &mut tmp);
+            if !tmp.is_empty() {
+                gates
+                    .equip_slot_req_skills
+                    .insert(id.clone(), tmp.iter().cloned().collect());
+            }
+        }
+        for (id, slot) in &catalog.toolbelt_slots {
+            tmp.clear();
+            collect_req_skills(&slot.unlock_requirements, &mut tmp);
+            if !tmp.is_empty() {
+                gates
+                    .toolbelt_slot_req_skills
+                    .insert(id.clone(), tmp.iter().cloned().collect());
+            }
+        }
+        for (id, slot) in &catalog.prayer_slots {
+            tmp.clear();
+            collect_req_skills(&slot.unlock_requirements, &mut tmp);
+            if !tmp.is_empty() {
+                gates
+                    .prayer_slot_req_skills
+                    .insert(id.clone(), tmp.iter().cloned().collect());
+            }
+        }
+        for (id, prayer) in &catalog.prayers {
+            tmp.clear();
+            collect_req_skills(&prayer.unlock_requirements, &mut tmp);
+            if !tmp.is_empty() {
+                gates
+                    .prayer_req_skills
+                    .insert(id.clone(), tmp.iter().cloned().collect());
+            }
+        }
+        for (id, spell) in &catalog.magic_spells {
+            tmp.clear();
+            collect_req_skills(&spell.unlock_requirements, &mut tmp);
+            if !tmp.is_empty() {
+                gates
+                    .spell_req_skills
+                    .insert(id.clone(), tmp.iter().cloned().collect());
+            }
+        }
+        for (id, imb) in &catalog.imbuements {
+            tmp.clear();
+            collect_req_skills(&imb.unlock_requirements, &mut tmp);
+            if !tmp.is_empty() {
+                gates
+                    .imbuement_req_skills
+                    .insert(id.clone(), tmp.iter().cloned().collect());
+            }
+        }
+        for id in catalog.items.keys() {
+            tmp.clear();
+            collect_item_req_skills(catalog, id, &mut tmp);
+            if !tmp.is_empty() {
+                gates
+                    .item_req_skills
+                    .insert(id.clone(), tmp.iter().cloned().collect());
+            }
+        }
+        gates
+            .passive_skills
+            .extend(gates.global_skills.iter().cloned());
+        gates
+            .passive_skills
+            .insert("MelvorBase:Farming".to_string());
+        gates
+            .passive_skills
+            .insert("MelvorBase:Ranching".to_string());
+        for sid in ["MelvorBase:Farming", "MelvorBase:Ranching"] {
+            if let Some(sk) = catalog.skills.get(sid) {
+                collect_req_skills(&sk.requirements, &mut gates.passive_skills);
+            }
+        }
+        for c in catalog.farming_categories.values() {
+            collect_req_skills(&c.requirements, &mut gates.passive_skills);
+            collect_req_skills(&c.display_requirements, &mut gates.passive_skills);
+        }
+        for c in catalog.farming_mill_categories.values() {
+            collect_req_skills(&c.requirements, &mut gates.passive_skills);
+            collect_req_skills(&c.display_requirements, &mut gates.passive_skills);
+        }
+        for c in catalog.ranching_categories.values() {
+            collect_req_skills(&c.requirements, &mut gates.passive_skills);
+            collect_req_skills(&c.display_requirements, &mut gates.passive_skills);
+        }
+        for p in catalog.farming_plots.values() {
+            collect_req_skills(&p.requirements, &mut gates.passive_skills);
+            collect_req_skills(&p.display_requirements, &mut gates.passive_skills);
+            for c in &p.costs.items {
+                gates.passive_items.insert(c.item_id.clone());
+            }
+        }
+        for r in catalog.farming_recipes.values() {
+            collect_req_skills(&r.requirements, &mut gates.passive_skills);
+            collect_req_skills(&r.display_requirements, &mut gates.passive_skills);
+            collect_req_skills(&r.automation_requirements, &mut gates.passive_skills);
+            collect_req_skills(
+                &r.free_auto_watering_requirements,
+                &mut gates.passive_skills,
+            );
+            for c in &r.ingredients.items {
+                gates.passive_items.insert(c.item_id.clone());
+            }
+            for c in &r.automation_costs.items {
+                gates.passive_items.insert(c.item_id.clone());
+            }
+            gates.passive_items.insert(r.product.item_id.clone());
+        }
+        for m in catalog.grain_mills.values() {
+            collect_req_skills(&m.requirements, &mut gates.passive_skills);
+            for item_id in &m.storage_items {
+                gates.passive_items.insert(item_id.clone());
+            }
+        }
+        for r in catalog.grain_mill_recipes.values() {
+            collect_req_skills(&r.requirements, &mut gates.passive_skills);
+            collect_req_skills(&r.display_requirements, &mut gates.passive_skills);
+            for c in &r.ingredients.items {
+                gates.passive_items.insert(c.item_id.clone());
+            }
+            gates.passive_items.insert(r.product.item_id.clone());
+        }
+        for l in catalog.ranching_lands.values() {
+            collect_req_skills(&l.requirements, &mut gates.passive_skills);
+            collect_req_skills(&l.display_requirements, &mut gates.passive_skills);
+            for c in &l.costs.items {
+                gates.passive_items.insert(c.item_id.clone());
+            }
+        }
+        for e in catalog.ranching_enclosures.values() {
+            collect_req_skills(&e.requirements, &mut gates.passive_skills);
+            collect_req_skills(&e.display_requirements, &mut gates.passive_skills);
+            for c in &e.costs.items {
+                gates.passive_items.insert(c.item_id.clone());
+            }
+        }
+        for u in catalog.ranching_enclosure_upgrades.values() {
+            collect_req_skills(&u.requirements, &mut gates.passive_skills);
+            collect_req_skills(&u.display_requirements, &mut gates.passive_skills);
+            for c in &u.costs.items {
+                gates.passive_items.insert(c.item_id.clone());
+            }
+        }
+        for a in catalog.ranching_animals.values() {
+            collect_req_skills(&a.requirements, &mut gates.passive_skills);
+            collect_req_skills(&a.display_requirements, &mut gates.passive_skills);
+            for c in &a.purchase_costs.items {
+                gates.passive_items.insert(c.item_id.clone());
+            }
+            for c in &a.eats {
+                gates.passive_items.insert(c.item_id.clone());
+            }
+            for t in &a.treats {
+                gates.passive_items.insert(t.item_id.clone());
+            }
+            for p in &a.products {
+                gates.passive_items.insert(p.item_id.clone());
+            }
+        }
+        for v in catalog.ranching_animal_variants.values() {
+            collect_req_skills(&v.requirements, &mut gates.passive_skills);
+        }
+        for (id, item) in &catalog.items {
+            if item.capabilities.compost.is_some() {
+                gates.passive_items.insert(id.clone());
+            }
+        }
         catalog.visit_requirements(|group| {
             for req in group {
                 match &req.kind {
@@ -267,9 +847,18 @@ impl GateInputs {
                             gates.items.insert(item_id.clone());
                         }
                     }
-                    RequirementKind::EquipmentItemEquipped { item_id, .. }
-                    | RequirementKind::ToolbeltItemEquipped { item_id, .. } => {
+                    RequirementKind::EquipmentItemEquipped { item_id, .. } => {
                         gates.equipped.insert(item_id.clone());
+                        gates.combat_loadout_gate = true;
+                    }
+                    RequirementKind::ToolbeltItemEquipped {
+                        skill_id, item_id, ..
+                    } => {
+                        gates.equipped.insert(item_id.clone());
+                        gates.toolbelt_gate_skills.insert(skill_id.clone());
+                    }
+                    RequirementKind::CharacterUsingCombatStyle { .. } => {
+                        gates.combat_loadout_gate = true;
                     }
                     RequirementKind::Unknown { .. } => gates.unknown_gates = true,
                     _ => (),
@@ -281,14 +870,6 @@ impl GateInputs {
                 gates.item_counters.insert(drop.item_id.clone());
                 gates.items.insert(drop.item_id.clone());
             }
-        }
-        for cost in catalog
-            .magic_spells
-            .values()
-            .flat_map(|s| &s.rune_costs)
-            .chain(catalog.imbuements.values().flat_map(|s| &s.rune_costs))
-        {
-            gates.spell_rune_items.insert(cost.item_id.clone());
         }
         gates
     }
@@ -338,8 +919,12 @@ impl GateInputs {
 struct ActivityInputs {
     stock: [u64; 5],
     extra: Vec<u64>,
+    gear_stock: Vec<u64>,
+    runes: Vec<u64>,
     prayer: i64,
+    has_any_skill_toolbelts: bool,
     journal: Option<(u32, bool)>,
+    skills: Vec<(String, u32)>,
 }
 
 impl ActivityInputs {
@@ -353,11 +938,62 @@ impl ActivityInputs {
             .values()
             .map(|slot| profile.owned_pool.consumable_quantity(&slot.item_id))
             .collect();
+        let gear_stock = kit
+            .equipment
+            .values()
+            .chain(kit.toolbelt.values())
+            .map(|item_id| profile.owned_pool.consumable_quantity(item_id))
+            .collect();
         Self {
             stock,
             extra,
+            gear_stock,
+            runes: Vec::new(),
             prayer: 0,
+            has_any_skill_toolbelts: profile.has_any_skill_toolbelts(),
             journal: None,
+            skills: Vec::new(),
+        }
+    }
+
+    fn record_skills(&mut self, profile: &PlayerProfile, skill_ids: &BTreeSet<String>) {
+        self.skills = skill_ids
+            .iter()
+            .map(|id| (id.clone(), profile.skill_level(id)))
+            .collect();
+    }
+
+    fn record_combat_runes(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        loadout: &SkillLoadout,
+        preview_locked: bool,
+    ) {
+        if loadout.rune_depletion_mode != mi2_data::profile::DepletionMode::Deplete {
+            return;
+        }
+        let spell_id = crate::combat::tick::resolved_loadout_spell_id(
+            catalog,
+            Some(profile),
+            loadout,
+            preview_locked,
+        );
+        if let Some(sid) = spell_id.as_deref()
+            && let Some(spell) = catalog.magic_spells.get(sid)
+        {
+            for rc in &spell.rune_costs {
+                self.runes
+                    .push(profile.owned_pool.consumable_quantity(&rc.item_id));
+            }
+        }
+        if let Some(iid) = loadout.magic_imbuement.as_deref()
+            && let Some(imb) = catalog.imbuements.get(iid)
+        {
+            for rc in &imb.rune_costs {
+                self.runes
+                    .push(profile.owned_pool.consumable_quantity(&rc.item_id));
+            }
         }
     }
 }
@@ -736,13 +1372,51 @@ impl ProbeBook {
 /// unlocks, bonus ranks, discovery/statistic gates, buffs and
 /// every inventory balance a loadout could use, including default spells.
 /// Changes to unrelated crafting materials are frequent between supply orders.
-fn frozen_inputs(_catalog: &GameCatalog, req: &ChainRequest, gates: &GateInputs) -> PlayerProfile {
+fn frozen_inputs(catalog: &GameCatalog, req: &ChainRequest, gates: &GateInputs) -> PlayerProfile {
     let mut profile = req.profile.clone();
     if let Some(tw) = &req.time_weather {
         profile.time_weather = tw.clone();
     }
     for s in profile.skills.values_mut() {
         s.xp = 0.;
+    }
+    if !gates.unknown_gates {
+        let mut keep_global = gates.global_skills.clone();
+        // Active grown/growing farming plots with `bonuses_when_grown` evaluate Farming
+        // context modifiers in `stats.rs`. Retain Farming and its active loadout/plot skill
+        // dependencies whenever such a plot exists.
+        let mut has_farming_bonus_plot = false;
+        for (plot_id, assignment) in &profile.farming.plot_assignments {
+            if let Some(recipe_id) = assignment.recipe_id.as_deref()
+                && let Some(recipe) = catalog.farming_recipes.get(recipe_id)
+                && recipe.bonuses_when_grown.is_some()
+            {
+                has_farming_bonus_plot = true;
+                collect_req_skills(&recipe.requirements, &mut keep_global);
+                collect_req_skills(&recipe.display_requirements, &mut keep_global);
+                if let Some(plot) = catalog.farming_plots.get(plot_id) {
+                    collect_req_skills(&plot.requirements, &mut keep_global);
+                    if let Some(cat) = catalog.farming_categories.get(&plot.category) {
+                        collect_req_skills(&cat.requirements, &mut keep_global);
+                    }
+                }
+                if let Some(cat) = catalog.farming_categories.get(&recipe.category) {
+                    collect_req_skills(&cat.requirements, &mut keep_global);
+                }
+            }
+        }
+        if has_farming_bonus_plot {
+            keep_global.insert("MelvorBase:Farming".to_string());
+            if let Some(fl) = profile.skill_loadouts.get("MelvorBase:Farming") {
+                collect_loadout_req_skills_fast(gates, fl, &mut keep_global);
+            }
+        }
+        // Per-probe skill levels live on each row's `ActivityInputs::skills` so changing an
+        // unrelated skill level (e.g. Runecrafting during MasteryRush unlock sweeps) does not
+        // invalidate Combat or other skill probes. Retain global skills and unrecognized IDs.
+        profile
+            .skills
+            .retain(|id, _| keep_global.contains(id) || !catalog.skills.contains_key(id));
     }
     for s in profile.hunting_journal.values_mut() {
         s.journal_xp = 0.;
@@ -775,80 +1449,147 @@ fn frozen_inputs(_catalog: &GameCatalog, req: &ChainRequest, gates: &GateInputs)
             .remove("MelvorBase:GoldPieces");
         profile.owned_pool.currencies.remove("MelvorBase:GP");
     }
-    let mut used: BTreeSet<&str> = BTreeSet::new();
-    used.extend(profile.equipped_items.keys().map(String::as_str));
-    // The import mirrors active potions and other charged tools in several
-    // places. Their exact balances already live on the active probe row.
-    let local_consumables: BTreeSet<&str> = profile
-        .skill_loadouts
-        .iter()
-        .filter(|(id, _)| id.as_str() != "MelvorBase:Farming" && !gates.unknown_gates)
-        .flat_map(|(_, kit)| kit.potion.iter().chain(kit.extra_consumables.values()))
-        .filter(|slot| !gates.equipped.contains(&slot.item_id))
-        .map(|slot| slot.item_id.as_str())
-        .collect();
-    used.extend(
-        profile
-            .equipped_toolbelt_items
-            .keys()
-            .map(String::as_str)
-            .filter(|id| !local_consumables.contains(id)),
-    );
-    // Only omit a toolbelt mirror on its own kit. Farming consumables
-    // can also change growing bonuses in another skill. Keep those balances,
-    // global predicates and all alternate combat and node kits here.
-    let local = profile
-        .skill_loadouts
-        .iter()
-        .map(|(id, kit)| (kit, id == "MelvorBase:Farming" || gates.unknown_gates));
-    let alternate = profile
-        .slayer_preferences
-        .enemy_loadouts
-        .values()
-        .chain(
+    // Frozen probes never read `owned_items` directly; only equipped/consumable
+    // balances and active kit items matter (the latter live on `ActivityInputs`).
+    if !gates.unknown_gates {
+        profile.owned_pool.owned_items.clear();
+        // Strip unrelated `skill_loadouts` entries that frozen probes never read
+        // (each probe passes its own active `loadout` on the row). Always keep
+        // Farming (growing-plot modifiers in `stats.rs`), any skill referenced by
+        // `ToolbeltItemEquipped`, and Combat when an equipment/style gate exists.
+        profile.skill_loadouts.retain(|id, _| {
+            id == "MelvorBase:Farming"
+                || gates.toolbelt_gate_skills.contains(id)
+                || (gates.combat_loadout_gate && id == "MelvorBase:Combat")
+        });
+        profile.slayer_preferences.enemy_loadouts.clear();
+    }
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for id in &gates.equipped {
+        used.insert(id.clone());
+    }
+    if gates.unknown_gates {
+        used.extend(profile.equipped_items.keys().cloned());
+        used.extend(profile.equipped_toolbelt_items.keys().cloned());
+        let local = profile.skill_loadouts.values();
+        let alternate = profile.slayer_preferences.enemy_loadouts.values().chain(
             req.node_overrides
                 .values()
                 .filter_map(|n| n.loadout.as_ref()),
-        )
-        .map(|kit| (kit, true));
-    for (kit, global) in local.chain(alternate) {
-        used.extend(
-            kit.equipment
-                .values()
-                .chain(kit.toolbelt.values().filter(|id| {
-                    global
-                        || !kit
-                            .potion
-                            .iter()
-                            .chain(kit.extra_consumables.values())
-                            .any(|slot| slot.item_id.as_str() == id.as_str())
-                }))
-                .map(String::as_str),
         );
-        for slot in [&kit.food, &kit.potion]
-            .into_iter()
-            .flatten()
-            .chain(kit.extra_consumables.values())
-        {
-            if global || gates.equipped.contains(&slot.item_id) {
-                used.insert(&slot.item_id);
+        for kit in local.chain(alternate) {
+            used.extend(kit.equipment.values().cloned());
+            used.extend(kit.toolbelt.values().cloned());
+            for slot in [&kit.food, &kit.potion, &kit.ammo, &kit.trap, &kit.bait]
+                .into_iter()
+                .flatten()
+                .chain(kit.extra_consumables.values())
+            {
+                used.insert(slot.item_id.clone());
             }
         }
-        for slot in [&kit.ammo, &kit.trap, &kit.bait].into_iter().flatten() {
-            used.insert(&slot.item_id);
+        for cost in catalog
+            .magic_spells
+            .values()
+            .flat_map(|s| &s.rune_costs)
+            .chain(catalog.imbuements.values().flat_map(|s| &s.rune_costs))
+        {
+            used.insert(cost.item_id.clone());
         }
-    }
-    for item_id in &gates.spell_rune_items {
-        used.insert(item_id.as_str());
+    } else {
+        // Farming consumables/tools can change growing bonuses in another skill.
+        if let Some(kit) = profile.skill_loadouts.get("MelvorBase:Farming") {
+            used.extend(kit.equipment.values().cloned());
+            used.extend(kit.toolbelt.values().cloned());
+            for slot in [&kit.food, &kit.potion, &kit.ammo, &kit.trap, &kit.bait]
+                .into_iter()
+                .flatten()
+                .chain(kit.extra_consumables.values())
+            {
+                used.insert(slot.item_id.clone());
+            }
+        }
     }
     profile
         .owned_pool
         .bank_quantities
-        .retain(|k, _| used.contains(k.as_str()));
+        .retain(|k, _| used.contains(k));
     profile
         .owned_pool
         .consumable_quantities
-        .retain(|k, _| used.contains(k.as_str()));
+        .retain(|k, _| used.contains(k));
+    profile
+}
+
+/// Passive probes read Farming / Grain Mill / Ranching state, timers, slots,
+/// currencies, and passive-relevant items/skills, but never unrelated active
+/// skill levels, unrelated skill loadouts, or unrelated crafting stock.
+fn frozen_passive_inputs(
+    catalog: &GameCatalog,
+    req: &ChainRequest,
+    gates: &GateInputs,
+) -> PlayerProfile {
+    let mut profile = req.profile.clone();
+    if let Some(tw) = &req.time_weather {
+        profile.time_weather = tw.clone();
+    }
+    if gates.unknown_gates {
+        return profile;
+    }
+    for s in profile.skills.values_mut() {
+        s.xp = 0.;
+    }
+    for s in profile.hunting_journal.values_mut() {
+        s.journal_xp = 0.;
+    }
+    for s in profile.agility_techniques.values_mut() {
+        s.xp = 0.;
+    }
+    profile.mastery_guild_task_progress.clear();
+    profile.owned_pool.owned_items.clear();
+    profile.slayer_preferences.enemy_loadouts.clear();
+    profile.woodcutting_overgrowth.clear();
+    gates.retain_inputs(catalog, &mut profile);
+
+    let mut keep_skills = gates.passive_skills.clone();
+    let mut keep_items = gates.passive_items.clone();
+    keep_items.extend(gates.equipped.iter().cloned());
+    for skill_id in ["MelvorBase:Farming", "MelvorBase:Ranching"] {
+        if let Some(kit) = profile.skill_loadouts.get(skill_id) {
+            collect_loadout_req_skills_fast(gates, kit, &mut keep_skills);
+            keep_items.extend(kit.equipment.values().cloned());
+            keep_items.extend(kit.toolbelt.values().cloned());
+            for slot in [&kit.food, &kit.potion, &kit.ammo, &kit.trap, &kit.bait]
+                .into_iter()
+                .flatten()
+                .chain(kit.extra_consumables.values())
+            {
+                keep_items.insert(slot.item_id.clone());
+            }
+        }
+    }
+    for assignment in profile.farming.plot_assignments.values() {
+        if let Some(compost) = &assignment.compost_item_id {
+            keep_items.insert(compost.clone());
+        }
+    }
+    profile
+        .skills
+        .retain(|id, _| keep_skills.contains(id) || !catalog.skills.contains_key(id));
+    profile.skill_loadouts.retain(|id, _| {
+        id == "MelvorBase:Farming"
+            || id == "MelvorBase:Ranching"
+            || gates.toolbelt_gate_skills.contains(id)
+            || (gates.combat_loadout_gate && id == "MelvorBase:Combat")
+    });
+    profile
+        .owned_pool
+        .bank_quantities
+        .retain(|k, _| keep_items.contains(k) || !catalog.items.contains_key(k));
+    profile
+        .owned_pool
+        .consumable_quantities
+        .retain(|k, _| keep_items.contains(k) || !catalog.items.contains_key(k));
     profile
 }
 
@@ -1076,13 +1817,16 @@ impl Scope<'_> {
         &self.book.avoided_sources
     }
 
+    fn gates(&self) -> &GateInputs {
+        self.book
+            .shared
+            .gates
+            .get_or_init(|| GateInputs::from_catalog(self.catalog))
+    }
+
     fn prices(&self) -> &Prices {
         self.prices.get_or_init(|| {
-            let gates = self
-                .book
-                .shared
-                .gates
-                .get_or_init(|| GateInputs::from_catalog(self.catalog));
+            let gates = self.gates();
             let mut key = frozen_inputs(self.catalog, self.req, gates);
             gates.retain_inputs(self.catalog, &mut key);
             BoundedProfileMap::get_or_insert::<PROFILES_LIMIT>(&self.book.shared.profiles, key)
@@ -1100,6 +1844,9 @@ struct PassiveEntry {
     demand: PassiveDemand,
     schedule: AfkSchedule,
     displace: bool,
+    has_any_skill_toolbelts: bool,
+    override_stocks: Vec<u64>,
+    override_skills: Vec<(String, u32)>,
     result: PassiveCell,
 }
 
@@ -1113,7 +1860,14 @@ struct PassiveMap {
 #[derive(Default)]
 struct PassivePrices(RwLock<PassiveMap>);
 
-fn hash_passive_key(demand: &PassiveDemand, schedule: &AfkSchedule, displace: bool) -> u64 {
+fn hash_passive_key(
+    demand: &PassiveDemand,
+    schedule: &AfkSchedule,
+    displace: bool,
+    has_any_skill_toolbelts: bool,
+    override_stocks: &[u64],
+    override_skills: &[(String, u32)],
+) -> u64 {
     let mut h = FxHasher::default();
     hash_passive_target(&demand.target, &mut h);
     demand.demand_id.hash(&mut h);
@@ -1122,6 +1876,9 @@ fn hash_passive_key(demand: &PassiveDemand, schedule: &AfkSchedule, displace: bo
     demand.use_treats.hash(&mut h);
     demand.assume_infinite_inputs.hash(&mut h);
     displace.hash(&mut h);
+    has_any_skill_toolbelts.hash(&mut h);
+    override_stocks.hash(&mut h);
+    override_skills.hash(&mut h);
     std::mem::discriminant(schedule).hash(&mut h);
     h.finish()
 }
@@ -1136,24 +1893,69 @@ pub(super) fn passive(
     let Some(scope) = scope else {
         return Arc::new(run());
     };
+    let gates = scope.gates();
     let prices = scope.passive.get_or_init(|| {
-        let mut key = scope.req.profile.clone();
-        if let Some(tw) = &scope.req.time_weather {
-            key.time_weather = tw.clone();
-        }
+        let key = frozen_passive_inputs(scope.catalog, scope.req, gates);
         BoundedProfileMap::get_or_insert::<PASSIVE_PROFILES_LIMIT>(
             &scope.book.shared.passive_profiles,
             key,
         )
     });
-    let hash = hash_passive_key(demand, schedule, displace);
+    let has_any_skill_toolbelts = scope.req.profile.has_any_skill_toolbelts();
+    let mut override_stocks = Vec::new();
+    let mut override_skills = Vec::new();
+    if !gates.unknown_gates {
+        if let Some(Some(compost_id)) = &demand.compost_override {
+            override_stocks.push(scope.req.profile.owned_pool.consumable_quantity(compost_id));
+        }
+        if let Some(kit) = &demand.loadout_override {
+            for item_id in kit.equipment.values().chain(kit.toolbelt.values()) {
+                override_stocks.push(scope.req.profile.owned_pool.consumable_quantity(item_id));
+            }
+            for slot in [&kit.food, &kit.potion, &kit.ammo, &kit.trap, &kit.bait]
+                .into_iter()
+                .flatten()
+                .chain(kit.extra_consumables.values())
+            {
+                override_stocks.push(
+                    scope
+                        .req
+                        .profile
+                        .owned_pool
+                        .consumable_quantity(&slot.item_id),
+                );
+            }
+            let mut req_skills = BTreeSet::new();
+            collect_loadout_req_skills_fast(gates, kit, &mut req_skills);
+            override_skills = req_skills
+                .into_iter()
+                .map(|id| {
+                    let lvl = scope.req.profile.skill_level(&id);
+                    (id, lvl)
+                })
+                .collect();
+        }
+    }
+    let hash = hash_passive_key(
+        demand,
+        schedule,
+        displace,
+        has_any_skill_toolbelts,
+        &override_stocks,
+        &override_skills,
+    );
     let hit = prices.0.read().ok().and_then(|guard| {
         guard.buckets.get(&hash).and_then(|bucket| {
             bucket
                 .iter()
                 .rev()
                 .find(|row| {
-                    &row.demand == demand && &row.schedule == schedule && row.displace == displace
+                    &row.demand == demand
+                        && &row.schedule == schedule
+                        && row.displace == displace
+                        && row.has_any_skill_toolbelts == has_any_skill_toolbelts
+                        && row.override_stocks == override_stocks
+                        && row.override_skills == override_skills
                 })
                 .map(|row| Arc::clone(&row.result))
         })
@@ -1174,7 +1976,12 @@ pub(super) fn passive(
             };
             if let Some(row) = rows.buckets.get(&hash).and_then(|bucket| {
                 bucket.iter().rev().find(|row| {
-                    &row.demand == demand && &row.schedule == schedule && row.displace == displace
+                    &row.demand == demand
+                        && &row.schedule == schedule
+                        && row.displace == displace
+                        && row.has_any_skill_toolbelts == has_any_skill_toolbelts
+                        && row.override_stocks == override_stocks
+                        && row.override_skills == override_skills
                 })
             }) {
                 Arc::clone(&row.result)
@@ -1198,6 +2005,9 @@ pub(super) fn passive(
                     demand: demand.clone(),
                     schedule: schedule.clone(),
                     displace,
+                    has_any_skill_toolbelts,
+                    override_stocks,
+                    override_skills,
                     result: Arc::clone(&result),
                 });
                 result
@@ -1224,6 +2034,14 @@ pub(super) fn price(
         .profile
         .owned_pool
         .currency("MelvorBase:PrayerPoints");
+    let gates = scope.gates();
+    if !gates.unknown_gates {
+        let mut req_skills = gates.combat_skills.clone();
+        collect_combat_target_req_skills(catalog, target, &mut req_skills);
+        collect_loadout_req_skills_fast(gates, loadout, &mut req_skills);
+        inputs.record_skills(&scope.req.profile, &req_skills);
+        inputs.record_combat_runes(catalog, &scope.req.profile, loadout, preview_locked);
+    }
     scope
         .prices()
         .combat
@@ -1277,6 +2095,13 @@ pub(super) fn skill(
             .get(animal_id)
             .map(|j| (j.journal_level, j.discovered));
     }
+    let gates = scope.gates();
+    if !gates.unknown_gates {
+        let mut req_skills = BTreeSet::new();
+        collect_skill_target_req_skills(scope.catalog, target, &mut req_skills);
+        collect_loadout_req_skills_fast(gates, loadout, &mut req_skills);
+        inputs.record_skills(&scope.req.profile, &req_skills);
+    }
     scope
         .prices()
         .skills
@@ -1286,7 +2111,7 @@ pub(super) fn skill(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chain::{ChainNodeOverride, ChainTarget};
+    use crate::chain::ChainTarget;
     use mi2_data::profile::ConsumableSlotConfig;
     use mi2_data::{ItemQty, MagicSpell};
 
@@ -1518,7 +2343,36 @@ mod tests {
             .or_default()
             .toolbelt
             .insert("Gloves".into(), "Mitts".into());
-        across(&catalog, &plain, "Mitts", false);
+        // Unrelated Combat probe without Mitts still reuses; a probe equipping the
+        // Cooking toolbelt with Mitts invalidates when Mitts stock changes.
+        across(&catalog, &plain, "Mitts", true);
+        {
+            let book = ProbeBook::default();
+            let cooking_kit = plain.profile.loadout_for_skill("Cooking");
+            let cooking_target = SkillActionTarget::Cooking {
+                recipe_id: "Bread".into(),
+            };
+            let mut changed = plain.clone();
+            changed
+                .profile
+                .owned_pool
+                .set_consumable_quantity("Mitts", 1);
+            let a = skill(
+                Some(&book.scope(&catalog, &plain)),
+                &cooking_target,
+                &cooking_kit,
+                false,
+                SkillTrialOutcome::default,
+            );
+            let b = skill(
+                Some(&book.scope(&catalog, &changed)),
+                &cooking_target,
+                &cooking_kit,
+                false,
+                SkillTrialOutcome::default,
+            );
+            assert!(!Arc::ptr_eq(&a, &b));
+        }
         let mut farm = req.clone();
         farm.profile
             .skill_loadouts
@@ -1612,7 +2466,7 @@ mod tests {
                 display_name: String::new(),
                 icon: String::new(),
                 book: String::new(),
-                element: String::new(),
+                element: "MelvorBase:Air".into(),
                 stats: Default::default(),
                 rune_costs: vec![ItemQty {
                     item_id: "Rune".into(),
@@ -1622,30 +2476,116 @@ mod tests {
                 attack_override: None,
             },
         );
-        let mut req = request();
-        req.node_overrides.insert(
-            "Horn".into(),
-            ChainNodeOverride {
-                loadout: Some(SkillLoadout {
-                    ammo: Some(ConsumableSlotConfig::new("Arrow", Default::default())),
+        catalog.weapon_types.insert(
+            "MelvorBase:Magic".into(),
+            mi2_data::WeaponType {
+                id: "MelvorBase:Magic".into(),
+                display_name: "Magic".into(),
+                stances: vec!["MelvorBase:Spell".into()],
+            },
+        );
+        catalog.attack_stances.insert(
+            "MelvorBase:Spell".into(),
+            mi2_data::AttackStance {
+                id: "MelvorBase:Spell".into(),
+                display_name: "Spell".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Magic".into(),
+                evasion_stat: String::new(),
+                accuracy_stat: String::new(),
+                experience_gain: vec![],
+                bonuses: None,
+            },
+        );
+        catalog.items.insert(
+            "Staff".into(),
+            mi2_data::Item {
+                id: "Staff".into(),
+                display_name: "Staff".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: String::new(),
+                    quantity: 0,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+                capabilities: mi2_data::ItemCapabilities {
+                    weapon: Some(mi2_data::WeaponCapability {
+                        weapon_type: "MelvorBase:Magic".into(),
+                        damage_type: String::new(),
+                        elements: vec!["MelvorBase:Air".into()],
+                        required_ammo_type: None,
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
+                },
             },
         );
-        req.profile.slayer_preferences.enemy_loadouts.insert(
-            "Imp".into(),
-            SkillLoadout {
-                potion: Some(ConsumableSlotConfig::new("Boost", Default::default())),
-                ..Default::default()
-            },
-        );
-        for id in ["Rune", "Arrow", "Boost"] {
+        let req = request();
+        let magic_kit = SkillLoadout {
+            equipment: BTreeMap::from([("MelvorBase:Weapon".into(), "Staff".into())]),
+            rune_depletion_mode: mi2_data::profile::DepletionMode::Deplete,
+            ..Default::default()
+        };
+        let arrow_kit = SkillLoadout {
+            ammo: Some(ConsumableSlotConfig::new("Arrow", Default::default())),
+            ..Default::default()
+        };
+        let boost_kit = SkillLoadout {
+            potion: Some(ConsumableSlotConfig::new("Boost", Default::default())),
+            ..Default::default()
+        };
+        for (id, kit) in [
+            ("Rune", &magic_kit),
+            ("Arrow", &arrow_kit),
+            ("Boost", &boost_kit),
+        ] {
+            let book = ProbeBook::default();
             let mut next = req.clone();
             next.profile.owned_pool.set_consumable_quantity(id, 3);
-            assert_ne!(
-                frozen_inputs(&catalog, &next, &GateInputs::from_catalog(&catalog)),
-                frozen_inputs(&catalog, &req, &GateInputs::from_catalog(&catalog))
+            let a = price(
+                &catalog,
+                Some(&book.scope(&catalog, &req)),
+                &CombatTarget::Enemy("Imp".into()),
+                kit,
+                false,
+                CombatTrialOutcome::default,
+            );
+            let b = price(
+                &catalog,
+                Some(&book.scope(&catalog, &next)),
+                &CombatTarget::Enemy("Imp".into()),
+                kit,
+                false,
+                CombatTrialOutcome::default,
+            );
+            assert!(
+                !Arc::ptr_eq(&a, &b),
+                "stock change for {id} must invalidate active kit"
+            );
+            // Unrelated skill probe must still share across rune/arrow/boost changes.
+            let sa = skill(
+                Some(&book.scope(&catalog, &req)),
+                &SkillActionTarget::Mining {
+                    recipe_id: "Copper".into(),
+                },
+                &SkillLoadout::default(),
+                false,
+                SkillTrialOutcome::default,
+            );
+            let sb = skill(
+                Some(&book.scope(&catalog, &next)),
+                &SkillActionTarget::Mining {
+                    recipe_id: "Copper".into(),
+                },
+                &SkillLoadout::default(),
+                false,
+                SkillTrialOutcome::default,
+            );
+            assert!(
+                Arc::ptr_eq(&sa, &sb),
+                "stock change for {id} should not invalidate unrelated Mining probe"
             );
         }
     }
@@ -2109,5 +3049,170 @@ mod tests {
         assert_eq!(probe(&base, 7), 7);
         assert_eq!(probe(&derived, 99), 7);
         assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn unrelated_non_combat_skill_level_reuses_combat_mining_and_passive_probes_while_relevant_changes_invalidate()
+     {
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Runecrafting".into(),
+            mi2_data::Skill {
+                id: "MelvorBase:Runecrafting".into(),
+                display_name: "Runecrafting".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: Vec::new(),
+            },
+        );
+        catalog.skills.insert(
+            "MelvorBase:Mining".into(),
+            mi2_data::Skill {
+                id: "MelvorBase:Mining".into(),
+                display_name: "Mining".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: Vec::new(),
+            },
+        );
+        catalog.skills.insert(
+            "MelvorBase:Attack".into(),
+            mi2_data::Skill {
+                id: "MelvorBase:Attack".into(),
+                display_name: "Attack".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: true,
+                requirements: Vec::new(),
+            },
+        );
+        let mut req1 = request();
+        req1.profile.set_skill_level("MelvorBase:Runecrafting", 28);
+        req1.profile.set_skill_level("MelvorBase:Mining", 50);
+        req1.profile.set_skill_level("MelvorBase:Attack", 50);
+
+        let mut req2 = req1.clone();
+        req2.profile.set_skill_level("MelvorBase:Runecrafting", 65);
+
+        let mut req_mining = req1.clone();
+        req_mining.profile.set_skill_level("MelvorBase:Mining", 60);
+
+        let mut req_attack = req1.clone();
+        req_attack.profile.set_skill_level("MelvorBase:Attack", 60);
+
+        let book = ProbeBook::default();
+        let mining_target = SkillActionTarget::Mining {
+            recipe_id: "Copper".into(),
+        };
+        let enemy_target = CombatTarget::Enemy("Imp".into());
+
+        let m1 = skill(
+            Some(&book.scope(&catalog, &req1)),
+            &mining_target,
+            &SkillLoadout::default(),
+            false,
+            || SkillTrialOutcome {
+                actions_completed: 11,
+                ..Default::default()
+            },
+        );
+        let m2 = skill(
+            Some(&book.scope(&catalog, &req2)),
+            &mining_target,
+            &SkillLoadout::default(),
+            false,
+            || SkillTrialOutcome {
+                actions_completed: 99,
+                ..Default::default()
+            },
+        );
+        assert!(
+            Arc::ptr_eq(&m1, &m2),
+            "Changing unrelated Runecrafting level must reuse cached Mining probe"
+        );
+        let m3 = skill(
+            Some(&book.scope(&catalog, &req_mining)),
+            &mining_target,
+            &SkillLoadout::default(),
+            false,
+            || SkillTrialOutcome {
+                actions_completed: 22,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !Arc::ptr_eq(&m1, &m3),
+            "Changing Mining level must invalidate Mining probe"
+        );
+
+        let c1 = price(
+            &catalog,
+            Some(&book.scope(&catalog, &req1)),
+            &enemy_target,
+            &SkillLoadout::default(),
+            false,
+            CombatTrialOutcome::default,
+        );
+        let c2 = price(
+            &catalog,
+            Some(&book.scope(&catalog, &req2)),
+            &enemy_target,
+            &SkillLoadout::default(),
+            false,
+            CombatTrialOutcome::default,
+        );
+        assert!(
+            Arc::ptr_eq(&c1, &c2),
+            "Changing unrelated Runecrafting level must reuse cached Combat probe"
+        );
+        let c3 = price(
+            &catalog,
+            Some(&book.scope(&catalog, &req_attack)),
+            &enemy_target,
+            &SkillLoadout::default(),
+            false,
+            CombatTrialOutcome::default,
+        );
+        assert!(
+            !Arc::ptr_eq(&c1, &c3),
+            "Changing Attack level must invalidate Combat probe"
+        );
+
+        let mut req_farming = req1.clone();
+        req_farming
+            .profile
+            .set_skill_level("MelvorBase:Farming", 60);
+        let farm_demand = PassiveDemand::farming("Herb", 10);
+        let p1 = passive(
+            Some(&book.scope(&catalog, &req1)),
+            &farm_demand,
+            &AfkSchedule::Continuous,
+            false,
+            || Some(PassiveTrialOutcome::default()),
+        );
+        let p2 = passive(
+            Some(&book.scope(&catalog, &req2)),
+            &farm_demand,
+            &AfkSchedule::Continuous,
+            false,
+            || Some(PassiveTrialOutcome::default()),
+        );
+        assert!(
+            Arc::ptr_eq(&p1, &p2),
+            "Changing unrelated Runecrafting level must reuse cached passive probe"
+        );
+        let p3 = passive(
+            Some(&book.scope(&catalog, &req_farming)),
+            &farm_demand,
+            &AfkSchedule::Continuous,
+            false,
+            || Some(PassiveTrialOutcome::default()),
+        );
+        assert!(
+            !Arc::ptr_eq(&p1, &p3),
+            "Changing Farming level must invalidate passive probe"
+        );
     }
 }

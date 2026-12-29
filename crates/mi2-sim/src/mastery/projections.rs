@@ -195,7 +195,7 @@ fn hash_projection_key(
     h.finish()
 }
 
-const ORDERS_RETENTION_LIMIT: usize = 128;
+const ORDERS_RETENTION_LIMIT: usize = 32;
 const REPORTS_RETENTION_LIMIT: usize = 64;
 
 /// Bounded strong retention of identical provisional order books for the request
@@ -378,8 +378,21 @@ impl Projections {
         if !self.excluded.is_empty() || probes.is_cancelled() {
             return Arc::default();
         }
+        // Frozen supply procurement never reads mastery guild task progress or
+        // fractional XP within the current skill/journal/technique level.
+        let mut normalized = profile.clone();
+        normalized.mastery_guild_task_progress.clear();
+        for s in normalized.skills.values_mut() {
+            s.xp = 0.0;
+        }
+        for s in normalized.hunting_journal.values_mut() {
+            s.journal_xp = 0.0;
+        }
+        for s in normalized.agility_techniques.values_mut() {
+            s.xp = 0.0;
+        }
         let hash = hash_orders_key(
-            profile,
+            &normalized,
             use_bank,
             &probes.excluded_skills,
             &probes.avoided_sources,
@@ -394,7 +407,7 @@ impl Projections {
                 && b.exclusions == probes.excluded_skills
                 && b.avoided == probes.avoided_sources
                 && b.reserved == probes.reserved_outputs
-                && b.profile == *profile
+                && b.profile == normalized
         }) {
             let orders = Arc::clone(&books[pos].orders);
             // Move hit to back (LRU) so active books stay retained across stages/pilots.
@@ -413,7 +426,7 @@ impl Projections {
         };
         books.push_back(LivePrices {
             hash,
-            profile: profile.clone(),
+            profile: normalized,
             use_bank,
             exclusions: probes.excluded_skills.clone(),
             avoided: probes.avoided_sources.clone(),
@@ -439,7 +452,73 @@ impl Projections {
         if token.is_cancelled() {
             return Err(SimError::Cancelled);
         }
-        let hash = hash_projection_key(skill, threshold, profile, excluded_skills);
+        // Normalize fields that `precompute_skill_activity_rates` never reads in
+        // FrozenSnapshot mode so bank stock changes on unrelated crafting inputs
+        // (e.g. RuneEssence / AirRune) reuse cached activity rates across stages.
+        let normalized_owned;
+        let key_profile: &PlayerProfile = if matches!(
+            skill,
+            "MelvorBase:Woodcutting"
+                | "MelvorBase:Mining"
+                | "MelvorBase:Fishing"
+                | "MelvorBase:Firemaking"
+                | "MelvorBase:Cooking"
+                | "MelvorBase:Smithing"
+                | "MelvorBase:Crafting"
+                | "MelvorBase:Fletching"
+                | "MelvorBase:Herblore"
+                | "MelvorBase:Runecrafting"
+                | "MelvorBase:Agility"
+                | "MelvorBase:Astrology"
+        ) {
+            let mut p = profile.clone();
+            p.mastery_guild_task_progress.clear();
+            for s in p.skills.values_mut() {
+                s.xp = 0.0;
+            }
+            for s in p.hunting_journal.values_mut() {
+                s.journal_xp = 0.0;
+            }
+            for s in p.agility_techniques.values_mut() {
+                s.xp = 0.0;
+            }
+            let mut keep_items: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+            let mut keep_prayer = false;
+            let active_lo = p.loadout_for_skill(skill);
+            for lo in std::iter::once(&active_lo).chain(p.skill_loadouts.values()) {
+                for id in lo.equipment.values().chain(lo.toolbelt.values()) {
+                    keep_items.insert(id.clone());
+                }
+                for slot in [&lo.food, &lo.potion, &lo.ammo, &lo.trap, &lo.bait]
+                    .into_iter()
+                    .flatten()
+                    .chain(lo.extra_consumables.values())
+                {
+                    keep_items.insert(slot.item_id.clone());
+                }
+                if !lo.prayers.is_empty() {
+                    keep_prayer = true;
+                }
+            }
+            p.owned_pool
+                .bank_quantities
+                .retain(|k, _| keep_items.contains(k));
+            p.owned_pool
+                .consumable_quantities
+                .retain(|k, _| keep_items.contains(k));
+            if keep_prayer {
+                p.owned_pool
+                    .currencies
+                    .retain(|k, _| k == "MelvorBase:PrayerPoints");
+            } else {
+                p.owned_pool.currencies.clear();
+            }
+            normalized_owned = p;
+            &normalized_owned
+        } else {
+            profile
+        };
+        let hash = hash_projection_key(skill, threshold, key_profile, excluded_skills);
         let hit = self.snapshots.read().ok().and_then(|guard| {
             guard.buckets.get(&hash).and_then(|bucket| {
                 bucket
@@ -449,7 +528,7 @@ impl Projections {
                         e.skill == skill
                             && e.threshold == threshold
                             && e.excluded_skills == *excluded_skills
-                            && e.profile == *profile
+                            && e.profile == *key_profile
                     })
                     .map(|e| Arc::clone(&e.rates))
             })
@@ -487,7 +566,7 @@ impl Projections {
                     e.skill == skill
                         && e.threshold == threshold
                         && e.excluded_skills == *excluded_skills
-                        && e.profile == *profile
+                        && e.profile == *key_profile
                 })
             }) {
                 Arc::clone(&existing.rates)
@@ -510,7 +589,7 @@ impl Projections {
                     skill: skill.to_owned(),
                     threshold,
                     excluded_skills: excluded_skills.clone(),
-                    profile: profile.clone(),
+                    profile: key_profile.clone(),
                     rates: Arc::clone(&rates),
                 });
                 rates
@@ -751,5 +830,87 @@ mod tests {
         rate.action_setup = None;
         rate.target = ChainTarget::Combat(CombatTarget::Enemy("shark".into()));
         assert!(!rejected.matches(&profile, &rate));
+    }
+
+    #[test]
+    fn normalized_rates_cache_reuses_crafting_rates_across_unrelated_bank_changes_and_invalidates_on_consumable_change()
+     {
+        let catalog = GameCatalog::default();
+        let token = SimJobToken::new();
+        let cache = Projections::default();
+        let mut base = PlayerProfile::default();
+        base.set_skill_level("MelvorBase:Runecrafting", 50);
+        base.owned_pool
+            .set_bank_quantity("MelvorBase:RuneEssence", 100);
+        base.owned_pool
+            .set_consumable_quantity("MelvorBase:RcPotion", 5);
+        base.skill_loadouts.insert(
+            "MelvorBase:Runecrafting".into(),
+            SkillLoadout {
+                potion: Some(mi2_data::profile::ConsumableSlotConfig::new(
+                    "MelvorBase:RcPotion",
+                    Default::default(),
+                )),
+                ..Default::default()
+            },
+        );
+
+        let r1 = cache
+            .rates(
+                &catalog,
+                &base,
+                "MelvorBase:Runecrafting",
+                0.0,
+                &Default::default(),
+                None,
+                &token,
+            )
+            .unwrap();
+
+        // Changing unrelated bank stock and fractional XP within level 50 must hit cache.
+        let mut same_rates = base.clone();
+        same_rates
+            .owned_pool
+            .set_bank_quantity("MelvorBase:RuneEssence", 999);
+        same_rates
+            .owned_pool
+            .set_bank_quantity("MelvorBase:AirRune", 5000);
+        same_rates.set_skill_progress("MelvorBase:Runecrafting", 50, 123_456.0);
+        let r2 = cache
+            .rates(
+                &catalog,
+                &same_rates,
+                "MelvorBase:Runecrafting",
+                0.0,
+                &Default::default(),
+                None,
+                &token,
+            )
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&r1, &r2),
+            "Unrelated bank stock & fractional XP must reuse cached Runecrafting rates"
+        );
+
+        // Changing equipped potion stock must invalidate cache.
+        let mut diff_potion = base.clone();
+        diff_potion
+            .owned_pool
+            .set_consumable_quantity("MelvorBase:RcPotion", 1);
+        let r3 = cache
+            .rates(
+                &catalog,
+                &diff_potion,
+                "MelvorBase:Runecrafting",
+                0.0,
+                &Default::default(),
+                None,
+                &token,
+            )
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&r1, &r3),
+            "Changing equipped potion consumable quantity must invalidate cached rates"
+        );
     }
 }

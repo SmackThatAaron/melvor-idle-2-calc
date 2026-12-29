@@ -61,6 +61,7 @@ pub(super) fn replay(
 ) -> ChainTrialSample {
     let mut sample = run(plan);
     if sample.died
+        || sample.aborted_by_budget
         || !req.effective_displace_global_buffs()
         || plan.nodes.len() == 1
         || (sample.displaced.plots.is_empty() && sample.displaced.lands.is_empty())

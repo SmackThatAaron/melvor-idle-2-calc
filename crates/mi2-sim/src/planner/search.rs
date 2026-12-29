@@ -875,6 +875,18 @@ impl Search {
             self.targets.push(target);
         }
     }
+    fn merge(&mut self, other: Search) {
+        self.evaluated += other.evaluated;
+        for r in other.rejected {
+            self.reject(r);
+        }
+        self.combat.extend(other.combat);
+        self.candidates.extend(other.candidates);
+        for t in other.targets {
+            self.track(t);
+        }
+        self.openings.extend(other.openings);
+    }
     fn take(&mut self, result: Result<Path>) -> Result<Option<Path>> {
         self.evaluated += 1;
         match result {
@@ -1173,7 +1185,7 @@ impl Search {
                     self.reject("Crafting spent some of the final stock");
                     continue;
                 }
-                if !self.candidates.iter().any(|a| {
+                if !self.candidates[prior_count..].iter().any(|a| {
                     a.ops.len() == p.ops.len()
                         && a.ledger
                             .steps
@@ -2039,6 +2051,14 @@ impl Search {
         Ok(())
     }
     fn expand(&mut self, ctx: &Context<'_>, prefix: &Path) -> Result<()> {
+        self.expand_with_target_hint(ctx, prefix, !self.targets.is_empty())
+    }
+    fn expand_with_target_hint(
+        &mut self,
+        ctx: &Context<'_>,
+        prefix: &Path,
+        had_targets: bool,
+    ) -> Result<()> {
         ctx.check()?;
         match &ctx.req.goal {
             Goal::Next {} | Goal::Guide { .. } => {
@@ -2088,7 +2108,7 @@ impl Search {
                     }
                     self.candidates.push(path);
                 }
-                if self.targets.is_empty() {
+                if !had_targets && self.targets.is_empty() {
                     for m in ctx
                         .training_candidates(&prefix.ledger.profile, Some(skill_id), false)
                         .into_iter()
@@ -2393,27 +2413,68 @@ fn candidate_routes(ctx: &Context<'_>, s: &mut Search) -> Result<()> {
                 } else {
                     6
                 };
-                for order in shop::shortlist(ctx, path, s)
+                let shop_orders: Vec<_> = shop::shortlist(ctx, path, s)
                     .into_iter()
                     .take(cap.min(shop_budget))
-                {
-                    ctx.check()?;
-                    shop_budget -= 1;
-                    let trial =
-                        s.prepare_unlock(ctx, path, order.levels.clone(), Some(order), false);
-                    let Some(p) = s.take(trial)? else { continue };
-                    let old = s.candidates.len();
-                    match s.expand(ctx, &p) {
-                        Ok(()) => (),
-                        Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-                        Err(e) => s.reject(message(e)),
+                    .collect();
+                shop_budget -= shop_orders.len();
+                if shop_orders.len() > 1 && !s.targets.is_empty() {
+                    type ShopEval = (Search, Option<(Path, f64)>);
+                    let evaluated: Vec<Result<ShopEval>> = shop_orders
+                        .into_par_iter()
+                        .map(|order| {
+                            ctx.check()?;
+                            let mut local = Search::default();
+                            let trial = local.prepare_unlock(
+                                ctx,
+                                path,
+                                order.levels.clone(),
+                                Some(order),
+                                false,
+                            );
+                            let Some(p) = local.take(trial)? else {
+                                return Ok((local, None));
+                            };
+                            match local.expand_with_target_hint(ctx, &p, true) {
+                                Ok(()) => (),
+                                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                                Err(e) => local.reject(message(e)),
+                            }
+                            let best = local
+                                .candidates
+                                .iter()
+                                .map(Path::cost)
+                                .min_by(f64::total_cmp)
+                                .unwrap_or(f64::INFINITY);
+                            Ok((local, Some((p, best))))
+                        })
+                        .collect();
+                    for item in evaluated {
+                        let (local, maybe_next) = item?;
+                        s.merge(local);
+                        if let Some(entry) = maybe_next {
+                            next.push(entry);
+                        }
                     }
-                    let best = s.candidates[old..]
-                        .iter()
-                        .map(Path::cost)
-                        .min_by(f64::total_cmp)
-                        .unwrap_or(f64::INFINITY);
-                    next.push((p, best));
+                } else {
+                    for order in shop_orders {
+                        ctx.check()?;
+                        let trial =
+                            s.prepare_unlock(ctx, path, order.levels.clone(), Some(order), false);
+                        let Some(p) = s.take(trial)? else { continue };
+                        let old = s.candidates.len();
+                        match s.expand(ctx, &p) {
+                            Ok(()) => (),
+                            Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                            Err(e) => s.reject(message(e)),
+                        }
+                        let best = s.candidates[old..]
+                            .iter()
+                            .map(Path::cost)
+                            .min_by(f64::total_cmp)
+                            .unwrap_or(f64::INFINITY);
+                        next.push((p, best));
+                    }
                 }
             }
             let candidates = upgrades_for(ctx, path, &s.targets);
@@ -2424,68 +2485,147 @@ fn candidate_routes(ctx: &Context<'_>, s: &mut Search) -> Result<()> {
             };
             let candidates: Vec<_> = candidates.into_iter().take(budget.min(remaining)).collect();
             remaining -= candidates.len();
-            let cand_trials: Vec<_> = candidates
-                .par_iter()
-                .map(|c| {
-                    let op = Op::Equip(Box::new(c.clone()));
-                    run_ops(ctx, path, &[op], SEED)
-                })
-                .collect();
-            for (c, trial) in candidates.into_iter().zip(cand_trials) {
-                let Some(p) = s.take(trial)? else {
-                    continue;
-                };
-                let old_len = s.candidates.len();
-                match s.expand(ctx, &p) {
-                    Ok(()) => (),
-                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-                    Err(e) => s.reject(message(e)),
-                }
-                let paid_potion = !c.prep.is_empty()
-                    && matches!(
-                        c.setup,
-                        upgrades::UpgradeSetup::Gear {
-                            slot: upgrades::UpgradeSlot::Potion(_),
-                            ..
+            if candidates.len() > 1 && !s.targets.is_empty() {
+                type CandEval = (Search, Vec<(Path, f64)>);
+                let evaluated: Vec<Result<CandEval>> = candidates
+                    .into_par_iter()
+                    .map(|c| {
+                        let mut local = Search::default();
+                        let mut local_next = Vec::new();
+                        let op = Op::Equip(Box::new(c.clone()));
+                        let trial = run_ops(ctx, path, &[op], SEED);
+                        let Some(p) = local.take(trial)? else {
+                            return Ok((local, local_next));
+                        };
+                        match local.expand_with_target_hint(ctx, &p, true) {
+                            Ok(()) => (),
+                            Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                            Err(e) => local.reject(message(e)),
                         }
-                    );
-                let potion_plan = s.candidates[old_len..]
-                    .iter()
-                    .min_by(|a, b| path_order(a, b))
-                    .and_then(|reference| plan_potion_stock(ctx, path, &c, &p, reference));
-                let keep_probe = match &potion_plan {
-                    None | Some(PotionPlan::Covered) => true,
-                    // A paid 1-craft potion probe that is unused or falls short of
-                    // the route must not be recommended as a standalone upgrade.
-                    // Equipping already-owned stock remains free and finite.
-                    Some(PotionPlan::Unused | PotionPlan::NeedsMore(_)) => !paid_potion,
-                };
-                if keep_probe {
-                    let best = s.candidates[old_len..]
-                        .iter()
-                        .map(Path::cost)
-                        .min_by(f64::total_cmp)
-                        .unwrap_or(f64::INFINITY);
-                    next.push((p, best));
-                } else {
-                    s.candidates.truncate(old_len);
+                        let paid_potion = !c.prep.is_empty()
+                            && matches!(
+                                c.setup,
+                                upgrades::UpgradeSetup::Gear {
+                                    slot: upgrades::UpgradeSlot::Potion(_),
+                                    ..
+                                }
+                            );
+                        let potion_plan = local
+                            .candidates
+                            .iter()
+                            .min_by(|a, b| path_order(a, b))
+                            .and_then(|reference| plan_potion_stock(ctx, path, &c, &p, reference));
+                        let keep_probe = match &potion_plan {
+                            None | Some(PotionPlan::Covered) => true,
+                            // A paid 1-craft potion probe that is unused or falls short of
+                            // the route must not be recommended as a standalone upgrade.
+                            // Equipping already-owned stock remains free and finite.
+                            Some(PotionPlan::Unused | PotionPlan::NeedsMore(_)) => !paid_potion,
+                        };
+                        if keep_probe {
+                            let best = local
+                                .candidates
+                                .iter()
+                                .map(Path::cost)
+                                .min_by(f64::total_cmp)
+                                .unwrap_or(f64::INFINITY);
+                            local_next.push((p, best));
+                        } else {
+                            local.candidates.clear();
+                        }
+                        if let Some(PotionPlan::NeedsMore(Some(batch))) = potion_plan
+                            && let Some(prepared) = local.take(run_ops(
+                                ctx,
+                                path,
+                                &[Op::Equip(Box::new(batch))],
+                                SEED,
+                            ))?
+                        {
+                            let start = local.candidates.len();
+                            match local.expand_with_target_hint(ctx, &prepared, true) {
+                                Ok(()) => (),
+                                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                                Err(e) => local.reject(message(e)),
+                            }
+                            let best = local.candidates[start..]
+                                .iter()
+                                .map(Path::cost)
+                                .min_by(f64::total_cmp)
+                                .unwrap_or(f64::INFINITY);
+                            local_next.push((prepared, best));
+                        }
+                        Ok((local, local_next))
+                    })
+                    .collect();
+                for item in evaluated {
+                    let (local, local_next) = item?;
+                    s.merge(local);
+                    next.extend(local_next);
                 }
-                if let Some(PotionPlan::NeedsMore(Some(batch))) = potion_plan
-                    && let Some(prepared) =
-                        s.take(run_ops(ctx, path, &[Op::Equip(Box::new(batch))], SEED))?
-                {
-                    let start = s.candidates.len();
-                    match s.expand(ctx, &prepared) {
+            } else {
+                let cand_trials: Vec<_> = candidates
+                    .par_iter()
+                    .map(|c| {
+                        let op = Op::Equip(Box::new(c.clone()));
+                        run_ops(ctx, path, &[op], SEED)
+                    })
+                    .collect();
+                for (c, trial) in candidates.into_iter().zip(cand_trials) {
+                    let Some(p) = s.take(trial)? else {
+                        continue;
+                    };
+                    let old_len = s.candidates.len();
+                    match s.expand(ctx, &p) {
                         Ok(()) => (),
                         Err(SimError::Cancelled) => return Err(SimError::Cancelled),
                         Err(e) => s.reject(message(e)),
                     }
-                    let best = s.candidates[start..]
+                    let paid_potion = !c.prep.is_empty()
+                        && matches!(
+                            c.setup,
+                            upgrades::UpgradeSetup::Gear {
+                                slot: upgrades::UpgradeSlot::Potion(_),
+                                ..
+                            }
+                        );
+                    let potion_plan = s.candidates[old_len..]
                         .iter()
-                        .map(Path::cost)
-                        .min_by(f64::total_cmp)
-                        .unwrap_or(f64::INFINITY);
-                    next.push((prepared, best));
+                        .min_by(|a, b| path_order(a, b))
+                        .and_then(|reference| plan_potion_stock(ctx, path, &c, &p, reference));
+                    let keep_probe = match &potion_plan {
+                        None | Some(PotionPlan::Covered) => true,
+                        // A paid 1-craft potion probe that is unused or falls short of
+                        // the route must not be recommended as a standalone upgrade.
+                        // Equipping already-owned stock remains free and finite.
+                        Some(PotionPlan::Unused | PotionPlan::NeedsMore(_)) => !paid_potion,
+                    };
+                    if keep_probe {
+                        let best = s.candidates[old_len..]
+                            .iter()
+                            .map(Path::cost)
+                            .min_by(f64::total_cmp)
+                            .unwrap_or(f64::INFINITY);
+                        next.push((p, best));
+                    } else {
+                        s.candidates.truncate(old_len);
+                    }
+                    if let Some(PotionPlan::NeedsMore(Some(batch))) = potion_plan
+                        && let Some(prepared) =
+                            s.take(run_ops(ctx, path, &[Op::Equip(Box::new(batch))], SEED))?
+                    {
+                        let start = s.candidates.len();
+                        match s.expand(ctx, &prepared) {
+                            Ok(()) => (),
+                            Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                            Err(e) => s.reject(message(e)),
+                        }
+                        let best = s.candidates[start..]
+                            .iter()
+                            .map(Path::cost)
+                            .min_by(f64::total_cmp)
+                            .unwrap_or(f64::INFINITY);
+                        next.push((prepared, best));
+                    }
                 }
             }
         }

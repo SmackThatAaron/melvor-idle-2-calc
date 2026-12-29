@@ -526,11 +526,14 @@ export async function prewarmProfileCache(opts: {
     completedWeight += MASTERY_STEP_WEIGHT;
   };
 
-  try {
+  const runRoutes = async (
+    entries: Array<[string, PlannerRequest]>,
+  ): Promise<boolean> => {
+    if (entries.length === 0) return true;
     suspendDiskCacheWrites();
     try {
-      for (const [key, req] of routes) {
-        if (isAborted()) return { populated, skippedCached };
+      for (const [key, req] of entries) {
+        if (isAborted()) return false;
         activeLabel = req.deep
           ? "Route Planner · refining"
           : "Route Planner · first estimate";
@@ -539,7 +542,7 @@ export async function prewarmProfileCache(opts: {
         const releaseBackground = beginBackgroundSim(key);
         try {
           const report = await planRoute(req, true);
-          if (!canPublish()) return { populated, skippedCached };
+          if (!canPublish()) return false;
           if (report && Array.isArray(report.rejected)) {
             storePlanner(key, profile, report);
             populated++;
@@ -555,6 +558,14 @@ export async function prewarmProfileCache(opts: {
     } finally {
       flushDiskCacheWrites();
     }
+    return true;
+  };
+
+  const quickRoutes = Array.from(routes.entries()).filter(([, req]) => !req.deep);
+  const deepRoutes = Array.from(routes.entries()).filter(([, req]) => req.deep);
+
+  try {
+    if (!(await runRoutes(quickRoutes))) return { populated, skippedCached };
     if (priority?.activeTab === "quests" && questCacheKey) {
       await runQuestStep();
       questStepDone = true;
@@ -660,6 +671,10 @@ export async function prewarmProfileCache(opts: {
     if (!questStepDone) {
       await runQuestStep();
     }
+
+    // Refine remembered deep routes last so fast rankings, Mastery Rush, and Quests
+    // populate and persist to disk first without waiting on multi-upgrade deep search.
+    if (!(await runRoutes(deepRoutes))) return { populated, skippedCached };
   } finally {
     unlisten?.();
     clearStatusOnce();

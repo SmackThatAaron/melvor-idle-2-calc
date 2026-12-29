@@ -433,6 +433,9 @@ pub struct PassiveTrialOutcome {
     pub ranching_pen_peaks: BTreeMap<String, u64>,
     #[serde(skip)]
     pub(crate) shadow_stochastic_rolls: usize,
+    /// Set strictly when a caller-supplied read-only `wall_clock_abort_at` budget cutoff fired.
+    #[serde(skip)]
+    pub(crate) aborted_by_budget: bool,
     /// Total passive wall-clock bottleneck hours across all concurrent/sequential passive allocations.
     pub passive_wall_hours: f64,
     /// Minimal active interaction overhead hours for manual (non-automated) check-in operations.
@@ -3854,6 +3857,31 @@ pub(crate) fn simulate_passive_order_at(
     elapsed_hours: f64,
     demand_starts: Option<&BTreeMap<String, f64>>,
 ) -> PassiveTrialOutcome {
+    simulate_passive_order_at_with_budget(
+        catalog,
+        profile,
+        plan,
+        rng,
+        banked_extras,
+        token,
+        elapsed_hours,
+        demand_starts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simulate_passive_order_at_with_budget(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    plan: &SlotPartitionPlan,
+    rng: &mut Xoshiro256PlusPlus,
+    banked_extras: bool,
+    token: Option<&crate::runner::SimJobToken>,
+    elapsed_hours: f64,
+    demand_starts: Option<&BTreeMap<String, f64>>,
+    wall_clock_budget_hours: Option<f64>,
+) -> PassiveTrialOutcome {
     let mut stock = PassiveStock::Overlay {
         pool: &profile.owned_pool,
         overrides: BTreeMap::new(),
@@ -3861,6 +3889,9 @@ pub(crate) fn simulate_passive_order_at(
     let stop = PassiveStop {
         token,
         banked_extras,
+        wall_clock_abort_at: wall_clock_budget_hours
+            .filter(|h| h.is_finite())
+            .map(|h| elapsed_hours + h.max(0.0)),
         ..Default::default()
     };
     simulate_passive_trial_inner(
@@ -3965,6 +3996,8 @@ struct PassiveStop<'a> {
     shadow_roll_mode: ShadowRollMode,
     token: Option<&'a crate::runner::SimJobToken>,
     goal: Option<PassiveGoal<'a>>,
+    /// Pure read-only wall-clock cutoff (never alters game logic, horizons, or RNG).
+    wall_clock_abort_at: Option<f64>,
 }
 
 impl PassiveStop<'_> {
@@ -4052,6 +4085,7 @@ pub(crate) fn simulate_passive_goal_at(
         goal,
         banked_extras: false,
         shadow_roll_mode: ShadowRollMode::Real,
+        wall_clock_abort_at: None,
     };
     let target_animal_minutes: u64 = plan
         .allocations
@@ -4095,6 +4129,7 @@ pub(crate) fn simulate_passive_window(
         goal,
         banked_extras: false,
         shadow_roll_mode: ShadowRollMode::Real,
+        wall_clock_abort_at: None,
     };
     let out = simulate_passive_trial_inner(
         catalog,
@@ -4420,7 +4455,7 @@ fn simulate_passive_trial_inner(
         }
     }
     loop {
-        if stop.cancelled() {
+        if stop.cancelled() || outcome.aborted_by_budget {
             break;
         }
         // `(alloc_idx, entry_start, active_start, next_event_time)`
@@ -4632,6 +4667,7 @@ fn simulate_passive_trial_inner(
                             shadow_roll_mode: ShadowRollMode::Real,
                             token: stop.token,
                             goal: None,
+                            wall_clock_abort_at: None,
                         },
                     );
                     let offline_cap = effective_offline_cap_hours(&plan.schedule, profile);
@@ -5001,6 +5037,7 @@ fn simulate_passive_trial_inner(
                             shadow_roll_mode: mode,
                             token: stop.token,
                             goal: None,
+                            wall_clock_abort_at: None,
                         };
                         let mut curves: BTreeMap<String, Vec<(f64, u64)>> = BTreeMap::new();
                         let mut max_seen: BTreeMap<String, u64> = BTreeMap::new();
@@ -7008,6 +7045,14 @@ fn simulate_farming_allocation(
             return last_time;
         }
 
+        if stop
+            .wall_clock_abort_at
+            .is_some_and(|lim| ev_time.is_finite() && ev_time > lim + TIME_EPS)
+        {
+            outcome.aborted_by_budget = true;
+            break;
+        }
+
         // Process coincident harvests up to the target before any replanting.
         let due_indices: Vec<usize> = plots
             .iter()
@@ -7913,6 +7958,13 @@ fn simulate_grain_mill_allocation(
             {
                 break;
             }
+            if stop
+                .wall_clock_abort_at
+                .is_some_and(|lim| refill_t.is_finite() && refill_t > lim + TIME_EPS)
+            {
+                outcome.aborted_by_budget = true;
+                break;
+            }
             t = refill_t;
             refill_hopper(&mut hopper, bank_stock, demand.assume_infinite_inputs);
             outcome.active_overhead_hours += MANUAL_INTERACTION_OVERHEAD_HOURS;
@@ -7928,6 +7980,19 @@ fn simulate_grain_mill_allocation(
         };
 
         if tick_t > horizon_end + TIME_EPS {
+            break;
+        }
+
+        let step_t = if next_checkin < tick_t - TIME_EPS {
+            next_checkin
+        } else {
+            tick_t
+        };
+        if stop
+            .wall_clock_abort_at
+            .is_some_and(|lim| step_t.is_finite() && step_t > lim + TIME_EPS)
+        {
+            outcome.aborted_by_budget = true;
             break;
         }
 
@@ -7953,7 +8018,10 @@ fn simulate_grain_mill_allocation(
             && (plan.schedule.is_continuous()
                 || (offline_cap.is_none() && (tick_t - t - gm.interval_hours).abs() <= TIME_EPS))
         {
-            let limit_t = next_checkin.min(horizon_end).min(run_until);
+            let limit_t = next_checkin
+                .min(horizon_end)
+                .min(run_until)
+                .min(stop.wall_clock_abort_at.unwrap_or(f64::INFINITY));
             let time_k = if limit_t.is_finite() {
                 ((limit_t - TIME_EPS - tick_t) / gm.interval_hours)
                     .floor()
@@ -12893,6 +12961,16 @@ fn simulate_ranching_group(
         }
         if next_t > run_until + TIME_EPS {
             yielded_for_run_until = true;
+            break;
+        }
+        if stop
+            .wall_clock_abort_at
+            .is_some_and(|lim| next_t.is_finite() && next_t > lim + TIME_EPS)
+        {
+            outcome.aborted_by_budget = true;
+            for r in &mut runs {
+                r.done = true;
+            }
             break;
         }
         loop_events += 1;
@@ -29491,6 +29569,216 @@ mod phase_and_terminal_tests {
                 .unwrap_or(0),
             180,
             "v62 P1 #2: recovered ChickenCoopIII must run full 3h (180m)"
+        );
+    }
+
+    #[test]
+    fn wall_clock_budget_abort_matches_uncapped_below_limit_and_aborts_above() {
+        let mut catalog = GameCatalog::default();
+        catalog.farming_categories.insert(
+            "Allotment".into(),
+            FarmingCategory {
+                id: "Allotment".into(),
+                display_name: "Allotment".into(),
+                icon: String::new(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                can_water: false,
+                can_compost: false,
+                attracts_disease: false,
+                attracts_pests: false,
+                watering_modifier_template: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_plots.insert(
+            "Plot1".into(),
+            FarmingPlot {
+                id: "Plot1".into(),
+                display_name: "Plot 1".into(),
+                category: "Allotment".into(),
+                costs: mi2_data::CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_recipes.insert(
+            "Wheat".into(),
+            FarmingRecipe {
+                id: "Wheat".into(),
+                display_name: "Wheat".into(),
+                category: "Allotment".into(),
+                icon: String::new(),
+                base_experience: 20.0,
+                base_interval: 3_600_000.0, // 1.0h per harvest
+                product: mi2_data::ItemQty {
+                    item_id: "WheatItem".into(),
+                    quantity: 10,
+                },
+                ingredients: mi2_data::CostBundle {
+                    items: vec![mi2_data::ItemQty {
+                        item_id: "WheatSeed".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: mi2_data::CostBundle::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: None,
+                can_water: Some(false),
+                can_compost: Some(false),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Farming", 50);
+        profile.farming.unlocked_plots.insert("Plot1".into());
+        profile.owned_pool.set_bank_quantity("WheatSeed", 100);
+        let mut demand = PassiveDemand::farming("Wheat", 30); // requires 3 harvests = 3.0h
+        demand.assume_infinite_inputs = false;
+        let plan = partition_passive_slots(
+            &catalog,
+            &profile,
+            &[demand],
+            &AfkSchedule::Continuous,
+            false,
+        );
+        let uncapped = simulate_passive_order_at_with_budget(
+            &catalog,
+            &profile,
+            &plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(99),
+            false,
+            None,
+            0.0,
+            None,
+            None,
+        );
+        assert!(!uncapped.aborted_by_budget);
+        assert_eq!(uncapped.products.get("WheatItem").copied(), Some(30));
+        assert!((uncapped.passive_wall_hours - 3.0).abs() < 1e-6);
+
+        // Budget strictly above completion time must match uncapped bit-for-bit.
+        let within = simulate_passive_order_at_with_budget(
+            &catalog,
+            &profile,
+            &plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(99),
+            false,
+            None,
+            0.0,
+            None,
+            Some(3.5),
+        );
+        assert!(!within.aborted_by_budget);
+        assert_eq!(within.products, uncapped.products);
+        assert_eq!(within.passive_wall_hours, uncapped.passive_wall_hours);
+        assert_eq!(within.xp_by_skill, uncapped.xp_by_skill);
+
+        // Budget below completion time must abort cleanly without altering earlier state.
+        let aborted = simulate_passive_order_at_with_budget(
+            &catalog,
+            &profile,
+            &plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(99),
+            false,
+            None,
+            0.0,
+            None,
+            Some(1.5),
+        );
+        assert!(aborted.aborted_by_budget);
+        assert!(aborted.products.get("WheatItem").copied().unwrap_or(0) < 30);
+
+        // Farming horizon hit before budget must NOT be misclassified as `aborted_by_budget`.
+        let mut capped_demand = PassiveDemand::farming("Wheat", 30);
+        capped_demand.assume_infinite_inputs = false;
+        capped_demand.duration_hours_cap = Some(2.5);
+        let capped_plan = partition_passive_slots(
+            &catalog,
+            &profile,
+            &[capped_demand],
+            &AfkSchedule::Continuous,
+            false,
+        );
+        let capped_out = simulate_passive_order_at_with_budget(
+            &catalog,
+            &profile,
+            &capped_plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(99),
+            false,
+            None,
+            0.0,
+            None,
+            Some(2.6),
+        );
+        assert!(
+            !capped_out.aborted_by_budget,
+            "Farming horizon hit (2.5h) before next harvest (3.0h) must not flag aborted_by_budget"
+        );
+        assert_eq!(capped_out.products.get("WheatItem").copied(), Some(20));
+
+        // Dry Grain Mill under a periodic AFK schedule whose next check-in exceeds budget
+        // must halt cleanly for insufficient stock rather than flagging `aborted_by_budget`.
+        catalog.grain_mill_recipes.insert(
+            "BasicGrain".into(),
+            mi2_data::GrainMillRecipe {
+                id: "BasicGrain".into(),
+                display_name: "Basic Grain".into(),
+                icon: String::new(),
+                category: None,
+                base_experience: 10.0,
+                ingredients: mi2_data::CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "WheatItem".into(),
+                        quantity: 10,
+                    }],
+                    currencies: Vec::new(),
+                },
+                product: ItemQty {
+                    item_id: "GrainItem".into(),
+                    quantity: 20,
+                },
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        let mut mill_profile = PlayerProfile::default();
+        mill_profile.set_skill_level("MelvorBase:Farming", 50);
+        // Zero WheatItem in bank + empty hopper -> cannot refill.
+        let mut mill_demand = PassiveDemand::grain_mill("BasicGrain", 20);
+        mill_demand.assume_infinite_inputs = false;
+        let periodic = AfkSchedule::Repeating(vec![4.0]);
+        let mill_plan =
+            partition_passive_slots(&catalog, &mill_profile, &[mill_demand], &periodic, false);
+        let dry_mill = simulate_passive_order_at_with_budget(
+            &catalog,
+            &mill_profile,
+            &mill_plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(99),
+            false,
+            None,
+            0.0,
+            None,
+            Some(1.0),
+        );
+        assert!(
+            !dry_mill.aborted_by_budget,
+            "Dry Grain Mill with no bank stock must halt cleanly, not flag aborted_by_budget"
+        );
+        assert!(
+            !dry_mill.warnings.is_empty(),
+            "Dry Grain Mill should record insufficient input warning"
         );
     }
 }

@@ -2522,3 +2522,251 @@ fn evaluate_passive_batches_bounded_preserves_farming_chained_tie_break() {
     );
     assert!((rb2 - ru2).abs() < 1e-9);
 }
+
+#[test]
+fn bounded_match_preserves_unbounded_winner_and_never_poisons_orders_cache() {
+    use mi2_data::{
+        FarmingCategory, FarmingPlot, FarmingRecipe, Item, MasteryGuildTask,
+        acquisition::AcquisitionIndex,
+    };
+    let mut cat = GameCatalog::default();
+    cat.farming_categories.insert(
+        "Allotment".into(),
+        FarmingCategory {
+            id: "Allotment".into(),
+            display_name: "Allotment".into(),
+            icon: String::new(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            can_water: false,
+            can_compost: false,
+            attracts_disease: false,
+            attracts_pests: false,
+            watering_modifier_template: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    cat.farming_plots.insert(
+        "Plot1".into(),
+        FarmingPlot {
+            id: "Plot1".into(),
+            display_name: "Plot 1".into(),
+            category: "Allotment".into(),
+            costs: mi2_data::CostBundle::default(),
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    cat.farming_recipes.insert(
+        "SlowHerb".into(),
+        FarmingRecipe {
+            id: "SlowHerb".into(),
+            display_name: "Slow Herb".into(),
+            category: "Allotment".into(),
+            icon: String::new(),
+            base_experience: 10.0,
+            base_interval: 36_000_000.0, // 10.0h per unit
+            product: mi2_data::ItemQty {
+                item_id: "SlowHerbItem".into(),
+                quantity: 1,
+            },
+            ingredients: mi2_data::CostBundle {
+                items: vec![mi2_data::ItemQty {
+                    item_id: "SlowSeed".into(),
+                    quantity: 1,
+                }],
+                currencies: vec![],
+            },
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            automation_costs: mi2_data::CostBundle::default(),
+            automation_requirements: vec![],
+            free_auto_watering_requirements: vec![],
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 0.0,
+            bonuses_when_grown: None,
+            can_water: Some(false),
+            can_compost: Some(false),
+            attracts_disease: Some(false),
+            attracts_pests: Some(false),
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    for id in ["SlowSeed", "SlowHerbItem"] {
+        cat.items.insert(
+            id.into(),
+            Item {
+                id: id.into(),
+                display_name: id.into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+                capabilities: Default::default(),
+            },
+        );
+    }
+    cat.acquisition_index = AcquisitionIndex::build(&cat);
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Farming", 50);
+    profile.set_skill_level("MelvorBase:Runecrafting", 50);
+    profile.farming.unlocked_plots.insert("Plot1".into());
+    profile.owned_pool.set_bank_quantity("SlowSeed", 500);
+
+    // 10 candidates (> chunk size 8) with a slow passive candidate at index 0,
+    // a 3-step 0.5% GP/hr tie-break chain at indices 1..=3, and slower tail candidates.
+    let mk_act = |id: &str, xp_hr: f64, gp_hr: f64, needs_herb: bool| -> ActivityRate {
+        let mut inputs = supplies::Inputs::default();
+        if needs_herb {
+            inputs.per_hour.insert("SlowHerbItem".into(), 10.0);
+        }
+        ActivityRate {
+            target: ChainTarget::SkillAction(SkillActionTarget::Artisan {
+                skill_id: "MelvorBase:Runecrafting".into(),
+                recipe_id: id.into(),
+                alternative_reward_mode_id: None,
+            }),
+            target_id: id.into(),
+            display_name: id.into(),
+            xp_per_hr: xp_hr,
+            actions_per_hr: xp_hr,
+            value_per_hr: gp_hr,
+            is_safe_combat: true,
+            inputs,
+            ..Default::default()
+        }
+    };
+    let rates = vec![
+        mk_act("SlowPassive", 200.0, 10_000.0, true), // 0.5h active + 50h passive = 50.5h
+        mk_act("ChainA", 100.0, 100.0, false),        // 1.000h
+        mk_act("ChainB", 99.6, 200.0, false),         // 1.0040h (beats A within 0.5%)
+        mk_act("ChainC", 99.2, 300.0, false),         // 1.0081h (beats B within 0.5%)
+        mk_act("Tail1", 90.0, 500.0, false),
+        mk_act("Tail2", 85.0, 600.0, false),
+        mk_act("Tail3", 80.0, 700.0, false),
+        mk_act("Tail4", 75.0, 800.0, false),
+        mk_act("Tail5", 70.0, 900.0, false),
+        mk_act("Tail6", 65.0, 1000.0, false),
+    ];
+    let task = MasteryGuildTask {
+        id: "test:XpTask".into(),
+        skill_id: Some("MelvorBase:Runecrafting".into()),
+        category: "MelvorBase:Novice".into(),
+        custom_description: None,
+        goal: Some(serde_json::json!({
+            "Type": "MelvorBase:ArtisanCreateRecipe",
+            "Data": { "MaxProgress": 100.0 }
+        })),
+        condition_goal: None,
+        has_trigger_goal: false,
+        linked_task: None,
+    };
+
+    let token = SimJobToken::new();
+    let shared_orders = std::sync::Arc::new(supplies::Orders::default());
+    let mut est_bounded =
+        supplies::Estimator::new(&cat, &profile, true, None, &token).with_orders(&shared_orders);
+    let (r_b, act_b, st_b, _, _) = match_task_to_best_activity_with_ceiling(
+        &cat,
+        &profile,
+        "MelvorBase:Runecrafting",
+        &task,
+        100.0,
+        &rates,
+        &mut est_bounded,
+        f64::INFINITY,
+    );
+
+    let mut est_unbounded = supplies::Estimator::new(&cat, &profile, true, None, &token);
+    let (r_u, act_u, st_u, _, _) = match_task_to_best_activity(
+        &cat,
+        &profile,
+        "MelvorBase:Runecrafting",
+        &task,
+        100.0,
+        &rates,
+        &mut est_unbounded,
+    );
+    assert_eq!(st_b, MasteryTaskStatus::Ready);
+    assert_eq!(st_b, st_u);
+    assert_eq!(act_b.map(|a| a.target_id.as_str()), Some("ChainC"));
+    assert_eq!(
+        act_b.map(|a| a.target_id.as_str()),
+        act_u.map(|a| a.target_id.as_str())
+    );
+    assert!((r_b - r_u).abs() < 1e-9);
+
+    // SlowPassive aborted via budget cutoff during bounded match; verify that retrying
+    // SlowHerbItem on the SAME shared `Orders` at a sufficient budget (60h) still succeeds!
+    let mut herb_inputs = supplies::Inputs::default();
+    herb_inputs.per_hour.insert("SlowHerbItem".into(), 10.0);
+    let mut est_retry =
+        supplies::Estimator::new(&cat, &profile, true, None, &token).with_orders(&shared_orders);
+    assert!(
+        est_retry.quote_bounded(&herb_inputs, 0.5, 2.0).is_none(),
+        "Tight 2h budget must abort the 50h passive order"
+    );
+    let recovered = est_retry
+        .quote_bounded(&herb_inputs, 0.5, 60.0)
+        .expect("Aborted tight budget must not poison shared Orders for a higher 60h budget");
+    assert!((recovered.hours - 50.0).abs() < 1e-6);
+
+    // P1 #3 regression: ceiling-pruned READY task must NEVER pollute `blocked_inputs`
+    // or fall through to a below-threshold Thieving stealth advisory.
+    let mut below_thieving = mk_act("BelowThreshold", 1000.0, 100.0, false);
+    below_thieving.thieving_advisory = Some(crate::thieving_advisor::ThievingSafetyAdvisory {
+        recipe_id: "BelowThreshold".into(),
+        stealth: 10.0,
+        perception: 100.0,
+        success_chance: 0.4,
+        min_success_threshold: 0.8,
+        meets_threshold: false,
+        stealth_needed_for_threshold: 50,
+        stealth_needed_for_100: 90,
+        levels_needed_for_threshold: 5,
+        levels_needed_for_100: 10,
+        max_damage: 10,
+        damage_avoidance_chance: 0.0,
+        stun_avoidance_chance: 0.0,
+        max_hitpoints: 100.0,
+        auto_eat_threshold_hp: 40.0,
+        needs_food: false,
+        lethal_oneshot_warning: false,
+        food_equipped_name: None,
+        estimated_food_per_hr: 0.0,
+        damage_per_hr: 0.0,
+        summary_badge: String::new(),
+        suggestions: Vec::new(),
+    });
+    let pruned_rates = vec![mk_act("SlowPassive", 200.0, 10_000.0, true), below_thieving];
+    let mut est_pruned = supplies::Estimator::new(&cat, &profile, true, None, &token);
+    let (_, act_p, st_p, reason_p, _) = match_task_to_best_activity_with_ceiling(
+        &cat,
+        &profile,
+        "MelvorBase:Thieving",
+        &task,
+        100.0,
+        &pruned_rates,
+        &mut est_pruned,
+        1.0, // strictly below SlowPassive's 50.5h
+    );
+    assert_eq!(st_p, MasteryTaskStatus::Locked);
+    assert!(
+        act_p.is_none() && reason_p.is_none(),
+        "Ceiling-pruned above-threshold candidate must not emit below-threshold Thieving advisory: {reason_p:?}"
+    );
+    assert!(
+        est_pruned.pilots.blocked_inputs.is_empty(),
+        "Ceiling-pruned candidate must never pollute blocked_inputs: {:?}",
+        est_pruned.pilots.blocked_inputs
+    );
+}
