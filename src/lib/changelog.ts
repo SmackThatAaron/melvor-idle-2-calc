@@ -15,6 +15,16 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.25",
+    date: "2026-12-28",
+    title: "Guide calculation stall fix (16x faster Mastery Rush) & Leveling Guide combat food calibration",
+    highlights: [
+      "Resolved the v0.1.24 guide calculation stall: replaced O(spells + imbuements) per-loot-drop rune scans with O(1) precomputed lookup sets, interned Ranching timer-queue land keys with an exact stack-allocated step cache, and added exact branch-and-bound pruning for Ranching Mastery Rush (~16x overall / 35x per-pass speedup on Mastery Rush Ranching and 2.4x faster Herblore, cutting remembered route prewarm from stalled to seconds).",
+      "Fixed multi-hour Leveling Guide paid replays failing on Slayer and Combat blocks whose short matrix probe under-estimated food burn: calibrated food requirements up front using independent calibration seeds before running each untouched holdout validation trial, while preserving pre-fight one-shot safety screening and AFK loadout switch accounting.",
+      "Verified bit-exact Ranching timer-queue, Farming tie-break, rune settlement, and combat calibration behavior with five new deterministic regression tests and full Astra adversarial sign-off.",
+    ],
+  },
+  {
     version: "0.1.24",
     date: "2026-12-28",
     title: "Incremental ranking cache, DLL-exact mechanics parity & simulator speedups",
