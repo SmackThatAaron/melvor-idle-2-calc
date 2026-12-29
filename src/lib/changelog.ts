@@ -15,6 +15,16 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.27",
+    date: "2026-12-29",
+    title: "Multi-ingredient pricing accuracy, 1.4-7.3x faster guides & combat/skill simulator parity",
+    highlights: [
+      "Accurate multi-ingredient pricing & state carry-over: reserves starting materials up front, credits guaranteed spare outputs and co-products once, carries spent Astrology charges and partial Rare event timers across sequential bills, honors limited shop pack exhaustion and GP/GoldPieces wallet aliases, and validates 130,000 generated cases across 13 property models plus 7,312 catalog quotes.",
+      "Major simulator & guide speedups with bit-exact route parity: accelerated Midgame Hunting by 7.3x (182.9s to 25.0s), Quick Beastcrafting by 5.3x (29.0s to 5.5s), Quick Hunting 80 by 3.1x (34.9s to 11.1s), Deep Crafting by 1.8x (45.5s to 25.7s), Quick Crafting by 1.7x (6.7s to 4.0s), and Quick Herblore by 1.4x (13.9s to 9.8s) via combat bracket handle reuse, whole-XP artisan batching, Woodcutting/Hunting roll reuse, fast requirement group pruning, and deduplicated safety probes.",
+      "Smarter Mastery & Leveling Guide routes and mechanics parity: matched exact game order for Hunting final-bait consumption and trap auto-swap, credited same-skill Crafting preparation XP and recipe unlocks (Deep Apprentice Crafter 32.8h to 25.8h), avoided redundant Bone fights after Prayer goals complete, split oversized combat windows for accurate supply pricing, unlocked constrained recipe-history gates ingredient-by-ingredient, and bumped simCache to v52 so older cached estimates refresh cleanly.",
+    ],
+  },
+  {
     version: "0.1.26",
     date: "2026-12-29",
     title: "Mastery Route Planner 3-7x speedup, live prewarm progress & full tri-platform OTA",
