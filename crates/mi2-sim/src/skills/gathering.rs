@@ -13,6 +13,9 @@ use crate::stats::{
 
 // ==================== Woodcutting (docs/formula-spec.md §5.2) ====================
 
+mod rolls;
+pub(crate) use rolls::WoodRolls;
+
 struct WoodcuttingDropSpec {
     item_id: String,
     chance: f64,
@@ -32,6 +35,157 @@ struct WoodcuttingCache {
     on_hit_items: Vec<WoodcuttingDropSpec>,
     on_cut_items: Vec<WoodcuttingDropSpec>,
     overgrowth_chances: Vec<(String, f64, Vec<String>)>,
+}
+
+impl WoodcuttingCache {
+    #[inline]
+    fn award_cut(
+        &self,
+        rt: &mut SimRuntime<'_>,
+        product: &str,
+        buffer: Option<&mut u64>,
+        rng: &mut Xoshiro256PlusPlus,
+    ) {
+        rt.actions_completed += 1;
+        rt.successful_actions += 1;
+        for drop in &self.on_cut_items {
+            if drop.quantity > 0 && roll_chance(rng, drop.chance) {
+                let mut qty = drop.quantity;
+                if roll_chance(rng, self.doubling_chance) {
+                    qty *= 2;
+                    rt.doubling_procs += 1;
+                }
+                rt.record_byproduct(&drop.item_id, qty, rng);
+            }
+        }
+        let mut qty = self.product_qty;
+        if roll_chance(rng, self.doubling_chance) {
+            qty *= 2;
+            rt.doubling_procs += 1;
+        }
+        if let Some(buffer) = buffer {
+            *buffer += qty;
+        } else {
+            rt.record_primary_item(product, qty, rng);
+        }
+        rt.add_active_skill_xp(self.xp_per_cut, rng);
+    }
+
+    /// With fixed one-point damage and no hit effects, the only intervening
+    /// events are a timeout, cancellation or the requested drop. Still roll
+    /// every hit, and settle the entire cut if its last hit fulfills the order.
+    fn plain_trees(
+        &self,
+        rt: &mut SimRuntime<'_>,
+        hit: &WoodcuttingDropSpec,
+        product: &str,
+        mut buffer: Option<&mut u64>,
+        rng: &mut Xoshiro256PlusPlus,
+    ) {
+        if let Some(logs) = buffer.as_deref_mut()
+            && self.on_cut_items.is_empty()
+            && hit.quantity > 0
+            && hit.chance > 0.
+            && hit.chance < 1.
+            && let StopCondition::TargetItemQty { item_id, quantity } = &rt.cfg.stop_condition
+            && item_id == &hit.item_id
+            && quantity.checked_add(hit.quantity - 1).is_some()
+        {
+            self.roll_hit_order(rt, hit, *quantity, logs, rng);
+            return;
+        }
+        loop {
+            for hp in (1..=self.max_health).rev() {
+                if !rt.advance_ticks(self.interval_ticks) {
+                    return;
+                }
+                rt.sub_actions_performed += 1;
+                rt.woodcutting_damage_dealt += 1;
+                if hit.quantity > 0 && roll_chance(rng, hit.chance) {
+                    rt.record_byproduct(&hit.item_id, hit.quantity, rng);
+                    if hp > 1 && rt.should_stop_now() {
+                        return;
+                    }
+                }
+            }
+            self.award_cut(rt, product, buffer.as_deref_mut(), rng);
+            // The next level may unlock a modifier. Rebuild and recheck
+            // the fast path before the very next hit.
+            if rt.is_stats_dirty() || rt.should_stop_now() {
+                return;
+            }
+        }
+    }
+
+    /// When no other event uses the RNG, the next drop can be several
+    /// hundred hits away. Group the accounting, never the random draws.
+    fn roll_hit_order(
+        &self,
+        rt: &mut SimRuntime<'_>,
+        hit: &WoodcuttingDropSpec,
+        target: u64,
+        logs: &mut u64,
+        rng: &mut Xoshiro256PlusPlus,
+    ) {
+        let hp = self.max_health as u64;
+        let interval = self.interval_ticks.max(1);
+        let mut partial = 0;
+        // advance_ticks handles the first hit, including a partial final
+        // interval. Never consume a hit beyond its next cancellation poll.
+        loop {
+            let block = 64 - (rt.advance_calls & 63);
+            if !rt.advance_ticks(interval) {
+                return;
+            }
+            let mut count =
+                1 + ((rt.effective_limit_ticks - rt.elapsed_ticks) / interval).min(block - 1);
+            // The last cut in a block may unlock new stats, but an earlier
+            // cut must not. Preserve the exact per-cut addition order.
+            if rt.cfg.progression_mode == super::ProgressionMode::Dynamic
+                && rt.active_skill_level < rt.cfg.skill_level_cap
+            {
+                let mut xp = rt.active_skill_xp;
+                for cut in 1..=(partial + count) / hp {
+                    xp += self.xp_per_cut;
+                    if xp >= rt.active_skill_next_xp {
+                        count = cut * hp - partial;
+                        break;
+                    }
+                }
+            }
+            let needed = target - rt.stop_target_produced;
+            let mut gained = 0;
+            for n in 0..count {
+                if next_double(rng) <= hit.chance {
+                    gained += hit.quantity;
+                    if gained >= needed {
+                        count = n + 1;
+                        break;
+                    }
+                }
+            }
+            if rt.cfg.cancel_token.is_some() {
+                rt.advance_calls = rt.advance_calls.wrapping_add(count - 1);
+            }
+            rt.elapsed_ticks += (count - 1) * interval;
+            rt.sub_actions_performed += count;
+            rt.woodcutting_damage_dealt += count;
+            if gained > 0 {
+                rt.record_byproduct(&hit.item_id, gained, rng);
+            }
+            let cuts = (partial + count) / hp;
+            partial = (partial + count) % hp;
+            rt.actions_completed += cuts;
+            rt.successful_actions += cuts;
+            *logs += cuts * self.product_qty;
+            for _ in 0..cuts {
+                rt.add_active_skill_xp(self.xp_per_cut, rng);
+            }
+            if rt.is_stats_dirty() || rt.should_stop_now() {
+                return;
+            }
+        }
+    }
 }
 
 fn build_woodcutting_cache(
@@ -173,7 +327,7 @@ pub(crate) fn simulate_woodcutting(
     rng: &mut Xoshiro256PlusPlus,
     shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
-    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let mut rt = SimRuntime::with_initial(catalog, profile, loadout, target, cfg, shared);
     let Some(recipe) = catalog.woodcutting_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
@@ -194,8 +348,12 @@ pub(crate) fn simulate_woodcutting(
     };
     rt.clear_stats_dirty();
 
-    let fast_primary = !rt.has_triggers()
-        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+    rt.check_output_bound(
+        1 + recipe.random_products_per_hit.len() + recipe.random_products_per_cut.len(),
+    );
+    let fast_primary = rt.capacity.is_none()
+        && !rt.has_triggers()
+        && !rt.needs_live_totals()
         && rt.stop_target_item.as_deref() != Some(recipe.product.item_id.as_str());
     let mut buffered_primary = 0u64;
     let mut tree_hp = cache.max_health;
@@ -228,8 +386,45 @@ pub(crate) fn simulate_woodcutting(
             need_reset = false;
         }
 
-        if !rt.advance_ticks(cache.interval_ticks) {
+        if matches!(cfg.stop_condition, StopCondition::TargetItemQty { .. })
+            && tree_hp == cache.max_health
+            && rt.capacity.is_none()
+            && !rt.has_triggers()
+            && access.is_empty()
+            && rt.active_rare_bonus_event.is_none()
+            && cache.instant_cut_chance == 0.
+            && cache.weak_spot_chance == 0.
+            && cache.double_damage_chance == 0.
+            && cache.doubling_chance == 0.
+            && cache.overgrowth_chances.is_empty()
+            && !active_overgrowth.contains_key(recipe_id)
+            && let [hit] = cache.on_hit_items.as_slice()
+        {
+            if fast_primary
+                && let Some(rolls) = shared.and_then(|s| s.wood_rolls.as_deref())
+                && rolls.apply(&cache, hit, &mut rt, &mut buffered_primary, rng)
+            {
+                need_reset = true;
+                continue;
+            }
+            cache.plain_trees(
+                &mut rt,
+                hit,
+                &recipe.product.item_id,
+                fast_primary.then_some(&mut buffered_primary),
+                rng,
+            );
+            need_reset = true;
+            continue;
+        }
+
+        if !rt.advance_ticks_for_action(cache.interval_ticks) {
             break;
+        }
+        if rt.is_stats_dirty() {
+            cache =
+                std::sync::Arc::new(build_woodcutting_cache(&mut rt, recipe, &active_overgrowth));
+            rt.clear_stats_dirty();
         }
         rt.sub_actions_performed += 1;
 
@@ -316,34 +511,15 @@ pub(crate) fn simulate_woodcutting(
 
         let cut = tree_hp == 0;
         if cut {
-            rt.actions_completed += 1;
-            rt.successful_actions += 1;
             if is_instant {
                 rt.woodcutting_instant_cuts += 1;
             }
-
-            for drop in &cache.on_cut_items {
-                if drop.quantity > 0 && roll_chance(rng, drop.chance) {
-                    let mut qty = drop.quantity;
-                    if roll_chance(rng, cache.doubling_chance) {
-                        qty *= 2;
-                        rt.doubling_procs += 1;
-                    }
-                    rt.record_byproduct(&drop.item_id, qty, rng);
-                }
-            }
-
-            let mut qty = cache.product_qty;
-            if roll_chance(rng, cache.doubling_chance) {
-                qty *= 2;
-                rt.doubling_procs += 1;
-            }
-            if fast_primary {
-                buffered_primary += qty;
-            } else {
-                rt.record_primary_item(&recipe.product.item_id, qty, rng);
-            }
-            rt.add_active_skill_xp(cache.xp_per_cut, rng);
+            cache.award_cut(
+                &mut rt,
+                &recipe.product.item_id,
+                fast_primary.then_some(&mut buffered_primary),
+                rng,
+            );
 
             if let Some(effects) = active_overgrowth.get_mut(recipe_id) {
                 effects.retain(|_, stacks| {
@@ -379,6 +555,7 @@ pub(crate) fn simulate_woodcutting(
             // Defer tree_hp reset until after top-of-loop `is_stats_dirty()` rebuild
             need_reset = true;
         }
+        rt.flush_deferred_rare_tick();
     }
 
     if buffered_primary > 0 {
@@ -522,7 +699,7 @@ pub(crate) fn simulate_mining(
     rng: &mut Xoshiro256PlusPlus,
     shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
-    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let mut rt = SimRuntime::with_initial(catalog, profile, loadout, target, cfg, shared);
     let Some(recipe) = catalog.mining_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
@@ -542,13 +719,15 @@ pub(crate) fn simulate_mining(
     };
     rt.clear_stats_dirty();
     let mut progress = cache.min_prospecting;
+    rt.check_output_bound(2 + recipe.random_products_per_hit.len());
     let primary = &recipe.product.item_id;
     // Use a scalar goal check when this item can only come from rock breaks.
     // Check the potential sources even if their current chance is zero, since
     // a level-up or a charge expiring can change the next hit's stats.
     let primary_goal = match &cfg.stop_condition {
         StopCondition::TargetItemQty { item_id, quantity }
-            if item_id == primary
+            if rt.capacity.is_none()
+                && item_id == primary
                 && !recipe
                     .random_products_per_hit
                     .iter()
@@ -564,8 +743,9 @@ pub(crate) fn simulate_mining(
         _ => None,
     };
     let mut primary_produced = 0;
-    let fast_primary = !rt.has_triggers()
-        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+    let fast_primary = rt.capacity.is_none()
+        && !rt.has_triggers()
+        && !rt.needs_live_totals()
         && (primary_goal.is_some() || rt.stop_target_item.as_deref() != Some(primary.as_str()));
     let mut buffered_primary = 0u64;
     let mut hit_event = TriggerEvent {
@@ -875,7 +1055,7 @@ pub(crate) fn simulate_fishing(
     rng: &mut Xoshiro256PlusPlus,
     shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
-    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let mut rt = SimRuntime::with_initial(catalog, profile, loadout, target, cfg, shared);
     let Some(recipe) = catalog.fishing_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
@@ -911,8 +1091,10 @@ pub(crate) fn simulate_fishing(
     let mut priority_unlocked = is_priority_unlocked(&rt);
     rt.clear_stats_dirty();
 
-    let fast_fish = !rt.has_triggers()
-        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+    rt.check_output_bound(1 + recipe.random_products.len() + recipe.special_products.len());
+    let fast_fish = rt.capacity.is_none()
+        && !rt.has_triggers()
+        && !rt.needs_live_totals()
         && rt.stop_target_item.is_none();
     let mut buffered_fish = if fast_fish {
         vec![0u64; recipe.random_products.len()]
@@ -971,8 +1153,18 @@ pub(crate) fn simulate_fishing(
         }
 
         let interval_ms = next_double_range(rng, cache.min_interval_ms, cache.max_interval_ms);
-        if !rt.advance_ticks(ms_to_ticks(interval_ms)) {
+        if !rt.advance_ticks_for_action(ms_to_ticks(interval_ms)) {
             break;
+        }
+        // The cast length was fixed at start. Rewards read live stats when
+        // the action fires, before the final tick of the rare-event timer.
+        if rt.is_stats_dirty() {
+            if fast_fish {
+                flush_fish(&mut rt, &mut buffered_fish);
+            }
+            cache = std::sync::Arc::new(build_fishing_cache(&rt, recipe));
+            priority_unlocked = is_priority_unlocked(&rt);
+            rt.clear_stats_dirty();
         }
         rt.sub_actions_performed += 1;
         rt.actions_completed += 1;
@@ -1108,6 +1300,7 @@ pub(crate) fn simulate_fishing(
             );
         }
         access.record_after(&mut rt);
+        rt.flush_deferred_rare_tick();
     }
 
     if fast_fish {
@@ -1121,4 +1314,187 @@ pub(crate) fn simulate_fishing(
         Err(c) => c.stats.clone(),
     };
     rt.finish(final_stats)
+}
+
+#[cfg(test)]
+pub(crate) use woodcutting_tests::forest;
+
+#[cfg(test)]
+mod woodcutting_tests {
+    use super::*;
+    use crate::runner::SimJobToken;
+    use crate::skills::ProgressionMode;
+    use mi2_data::{ChanceItemQty, ItemQty, WoodcuttingRecipe};
+    use rand_core::SeedableRng;
+
+    pub(crate) fn forest(hp: i64, chance: f64, with_seed: bool, reference: bool) -> GameCatalog {
+        let drop = |id: &str, chance| ChanceItemQty {
+            item_id: id.into(),
+            quantity: 1,
+            chance,
+            is_collectable: false,
+        };
+        let mut hits = vec![drop("Nest", chance)];
+        if reference {
+            // A second, impossible drop forces the ordinary per-hit path
+            // without consuming a random draw or changing the inventory.
+            hits.push(drop("Never", 0.));
+        }
+        let mut catalog = GameCatalog::default();
+        catalog.woodcutting_recipes.insert(
+            "Tree".into(),
+            WoodcuttingRecipe {
+                id: "Tree".into(),
+                display_name: "Tree".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 3.1,
+                base_interval: 1000.,
+                product: ItemQty {
+                    item_id: "Log".into(),
+                    quantity: 1,
+                },
+                base_max_health: hp,
+                random_products_per_hit: hits,
+                random_products_per_cut: with_seed
+                    .then(|| drop("Seed", 0.12))
+                    .into_iter()
+                    .collect(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog
+    }
+
+    #[test]
+    fn hit_orders_preserve_the_next_cancellation_poll_after_an_unlock() {
+        let mut catalog = forest(3, 1.0_f64.next_down(), false, false);
+        let tree = catalog.woodcutting_recipes.get_mut("Tree").unwrap();
+        tree.random_products_per_hit[0].quantity = 2;
+        let profile = PlayerProfile::default();
+        let loadout = SkillLoadout::default();
+        let target = SkillActionTarget::Woodcutting {
+            recipe_id: "Tree".into(),
+        };
+        let token = SimJobToken::new();
+        let cfg = SkillSimConfig {
+            stop_condition: StopCondition::TargetItemQty {
+                item_id: "Nest".into(),
+                quantity: 95,
+            },
+            cancel_token: Some(token.clone()),
+            ..Default::default()
+        };
+        let mut rt = SimRuntime::new(&catalog, &profile, &loadout, &target, &cfg);
+        let cache = build_woodcutting_cache(
+            &mut rt,
+            &catalog.woodcutting_recipes["Tree"],
+            &profile.woodcutting_overgrowth,
+        );
+        rt.clear_stats_dirty();
+        // The first 17 calls used the previous stats. Cancellation arrives
+        // after that poll, so the next poll precedes hit 48 of this block.
+        rt.advance_calls = 17;
+        token.cancel();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+        let mut expected = rng.clone();
+        for _ in 0..47 {
+            next_double(&mut expected);
+        }
+        let mut logs = 0;
+        cache.plain_trees(
+            &mut rt,
+            &cache.on_hit_items[0],
+            "Log",
+            Some(&mut logs),
+            &mut rng,
+        );
+        assert_eq!(rt.stop_reason, Some(StopReason::Cancelled));
+        assert_eq!(rt.sub_actions_performed, 47);
+        assert_eq!(rt.elapsed_ticks, 47 * cache.interval_ticks);
+        assert_eq!(rt.stop_target_produced, 94);
+        assert_eq!(logs, 15);
+        assert_eq!(rng, expected);
+    }
+
+    #[test]
+    fn plain_trees_match_per_hit_rolls_and_stop_boundaries() {
+        let target = SkillActionTarget::Woodcutting {
+            recipe_id: "Tree".into(),
+        };
+        // The largest NextDouble still succeeds on the inclusive boundary,
+        // but unlike a 100% drop it consumes one RNG draw on every hit.
+        let always_rolled = 1.0_f64.next_down();
+        for (hp, chance, with_seed) in [
+            (3, 0.0025, false),
+            (4, 0.25, true),
+            (5, 1., true),
+            (1, always_rolled, false),
+            (65, always_rolled, false),
+        ] {
+            let fast = forest(hp, chance, with_seed, false);
+            let reference = forest(hp, chance, with_seed, true);
+            for seed in 0..12 {
+                for (id, quantity, seconds) in [
+                    ("Nest", 1, 3600.),
+                    ("Nest", hp as u64, 3600.),
+                    ("Nest", 50, 86_400.),
+                    ("Nest", 64, 64.0),
+                    ("Nest", 65, 64.5),
+                    ("Nest", 66, 65.0),
+                    ("Seed", 21, 1200.),
+                    ("Log", 75, 3600.),
+                    ("Log", 100, 64.5),
+                ] {
+                    let token = SimJobToken::new();
+                    if seed == 0 {
+                        token.cancel();
+                    }
+                    let cfg = SkillSimConfig {
+                        stop_condition: StopCondition::TargetItemQty {
+                            item_id: id.into(),
+                            quantity,
+                        },
+                        cancel_token: (seed % 3 != 1).then_some(token),
+                        max_duration_hours: seconds / 3600.,
+                        progression_mode: if seed % 2 == 0 {
+                            ProgressionMode::Dynamic
+                        } else {
+                            ProgressionMode::FrozenSnapshot
+                        },
+                        ..Default::default()
+                    };
+                    let run = |catalog| {
+                        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+                        let out = simulate_woodcutting(
+                            catalog,
+                            &PlayerProfile::default(),
+                            &SkillLoadout::default(),
+                            &target,
+                            "Tree",
+                            &cfg,
+                            &mut rng,
+                            None,
+                        );
+                        (out, rng)
+                    };
+                    let actual = run(&fast);
+                    assert_eq!(
+                        actual,
+                        run(&reference),
+                        "{hp} HP, {id} × {quantity}, seed {seed}"
+                    );
+                    if seed == 0 {
+                        assert_eq!(actual.0.stop_reason, StopReason::Cancelled);
+                    } else if chance >= always_rolled && id == "Nest" && quantity <= seconds as u64
+                    {
+                        assert_eq!(actual.0.sub_actions_performed, quantity);
+                        assert_eq!(actual.0.actions_completed, quantity / hp as u64);
+                    }
+                }
+            }
+        }
+    }
 }

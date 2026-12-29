@@ -38,6 +38,9 @@ impl SetupBudget {
 
 #[derive(Default)]
 pub(in crate::planner) struct RankPurchases {
+    pub deep: bool,
+    pub ingredient_policy: crate::planner::mastery::IngredientPolicy,
+    pub pilot_cap: Option<f64>,
     pub remaining: SetupBudget,
     pub guild: crate::mastery::projections::Projections,
     pub milestones: Vec<UnlockMilestone>,

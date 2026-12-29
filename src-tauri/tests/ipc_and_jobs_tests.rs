@@ -1057,6 +1057,7 @@ fn test_profiles_and_all_sim_commands_roundtrip() {
     let rank_job = state
         .start_skill_rankings_core(
             RankingRequest {
+                force_refresh: false,
                 profile: profile.clone(),
                 skill_id: None,
                 objective: ObjectiveMetric::TrueNetGpPerHr,
@@ -1117,6 +1118,7 @@ fn test_profiles_and_all_sim_commands_roundtrip() {
     for event in &rank_events {
         match event {
             SimIpcEvent::RankingsBatch(p) => {
+                assert!(p.completed > 0 && p.completed <= p.total);
                 assert!(
                     p.rows.iter().all(|r| !r.icon.starts_with("res://")),
                     "rankings:batch payload must never leak unresolved res:// icon URIs"
@@ -1645,6 +1647,7 @@ fn test_live_steam_end_to_end_ipc_and_dto_export() {
     let rank_job = state
         .start_skill_rankings_core(
             RankingRequest {
+                force_refresh: false,
                 profile: profile.clone(),
                 skill_id: Some("MelvorBase:Firemaking".to_string()),
                 objective: ObjectiveMetric::TrueNetGpPerHr,

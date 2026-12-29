@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RankingSelection } from "../../rankings/RankingsView";
 import { rankedGear, writePlan } from "../savedPlan";
 import { loadWidgetLayout } from "../../../lib/widgetLayout";
-import { buildProfileCatalogFingerprint, buildPlannerCacheKey, buildRankingsCacheKey, clearSimCache, setCachedRankings, storePlanner } from "../../../lib/simCache";
+import { buildChainCacheKey, getCachedChainReport, buildProfileCatalogFingerprint, buildPlannerCacheKey, buildRankingsCacheKey, clearSimCache, setCachedRankings, storePlanner } from "../../../lib/simCache";
 import { beginBackgroundSim, hasActiveForegroundSim } from "../../../lib/simScheduler";
 import { initialSpecificRoute, rememberedRoutes, type PlannerReport } from "../../../lib/planner";
 import { formatHours } from "../../../lib/format";
@@ -1248,6 +1248,7 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
       await userEvent.setup().click(await screen.findByRole("button", { name: /Resume plan/ }));
       await waitFor(() => expect(requests.length).toBeGreaterThan(0));
       expect(requests[0].mode).toEqual(mode);
+      expect(requests[0]).toMatchObject({ no_bank_consumables: true, self_supply_quantity: true });
       expect(requests[0].node_overrides).toEqual(scenario === "unchanged"
         ? { ore: { ...pin, loadout: gear }, root: { loadout: gear } }
         : { ore: pin });
@@ -2552,6 +2553,59 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(screen.queryByText("Safe")).toBeNull();
   });
 
+  it("keeps a finishing chain in its launch catalog while a replacement is settling", async () => {
+    const first = buildMockCatalog();
+    const next = structuredClone(first);
+    next.fingerprint!.melvor_base_md5 = "patched-catalog";
+    const profile = buildMockProfile(first);
+    const target = { Item: { item_id: "MelvorBase:BronzeBar" } };
+    const requests: ChainRequest[] = [];
+    mockInvoke.mockImplementation(async (cmd: string, args) =>
+      cmd === "start_chain_sim" ? { job_id: requests.push(args.req) } : null);
+    const view = (catalog: CatalogIndexDto) => (
+      <CalculatorView catalog={catalog} profile={profile} selectedTarget={target}
+        syncStatus={buildMockSyncStatus(catalog)} denominator="ActiveTime" previewLocked={false}
+        trialDepth={2000} onSelectTarget={vi.fn()} onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn()} onOpenAfkSchedule={vi.fn()} onOpenCombatLab={vi.fn()} />
+    );
+    const { rerender } = render(view(first));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    rerender(view(next));
+    act(() => emitTauriEvent("sim:complete", {
+      job_id: 1, trials_completed: 2000, report: buildMockReport(),
+    }));
+    expect(getCachedChainReport(buildChainCacheKey(requests[0], next))).toBeNull();
+    await waitFor(() => expect(requests).toHaveLength(2));
+    act(() => emitTauriEvent("sim:complete", {
+      job_id: 2, trials_completed: 2000, report: buildMockReport(),
+    }));
+    act(() => emitTauriEvent("sim:error", { job_id: 2, message: "Late error after final" }));
+    expect(screen.queryByText("Late error after final")).toBeNull();
+  });
+
+  it("local cancellation clears the pending edit and keeps a stage-one preview out of baselines", async () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const target = { Item: { item_id: "MelvorBase:BronzeBar" } };
+    let launches = 0;
+    mockInvoke.mockImplementation(async (cmd: string) =>
+      cmd === "start_chain_sim" ? { job_id: ++launches } : null);
+    const view = (depth: 2000 | 10000) => (
+      <CalculatorView catalog={catalog} profile={profile} selectedTarget={target}
+        syncStatus={buildMockSyncStatus(catalog)} denominator="ActiveTime" previewLocked={false}
+        trialDepth={depth} onSelectTarget={vi.fn()} onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn()} onOpenAfkSchedule={vi.fn()} onOpenCombatLab={vi.fn()} />
+    );
+    const { rerender } = render(view(2000));
+    await waitFor(() => expect(launches).toBe(1));
+    act(() => emitTauriEvent("sim:stage1", { job_id: 1, trials_completed: 150, report: buildMockReport() }));
+    expect(screen.getByRole("button", { name: /pin baseline/i })).toBeDisabled();
+    rerender(view(10000));
+    fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 180)); });
+    expect(launches).toBe(1);
+  });
+
   it("hides mounted reports after shop edits and ignores late events across profiles", async () => {
     const catalog = buildMockCatalog();
     const profile = buildMockProfile(catalog);
@@ -3444,6 +3498,13 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(scheduled).toHaveTextContent(`Fastest option · ${formatHours(5)}`);
     expect(scheduled).toHaveTextContent("Refined");
     expect(scheduled).toHaveTextContent("Fewer switches · 1 within 5%");
+    const partial = schedule(true, 5);
+    partial.fastest!.completed = 23;
+    partial.fewer_switches!.completed = 23;
+    act(() => { storePlanner(deepKey, profile, partial); });
+    expect(masteryTab()).toHaveTextContent("23/24");
+    expect(scheduled).toHaveTextContent("23/24 replays reached the rank");
+    expect(scheduled).toHaveTextContent("Time averages completed replays only");
     expect(mockInvoke.mock.calls.filter(([name]) => name === "plan_route")).toHaveLength(2);
     // Redundant skill dropdown must be hidden when locked inside the per-skill view
     expect(screen.queryByLabelText(/Mastery rush skill/i)).not.toBeInTheDocument();

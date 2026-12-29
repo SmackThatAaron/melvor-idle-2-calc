@@ -172,16 +172,22 @@ fn installed_heist_stages_and_aurora_expiration() {
         charges_left: 1,
         is_activated: true,
     });
-    let out = run(
-        &p,
-        &Default::default(),
-        SkillActionTarget::Astrology {
-            constellation_id: "MelvorBase:Deedree".into(),
-        },
-        2,
+    // The timer arms the next study before the completion handler spends
+    // the last charge. The third interval is the first unboosted one.
+    let study = SkillActionTarget::Astrology {
+        constellation_id: "MelvorBase:Deedree".into(),
+    };
+    let first = run(&p, &Default::default(), study.clone(), 1);
+    assert_eq!(first.elapsed_ticks, ms_to_ticks(2910.));
+    assert!(first.final_active_astrology_bonus_event.is_none());
+    let second = run(&p, &Default::default(), study.clone(), 2);
+    assert_eq!(second.elapsed_ticks, 2 * ms_to_ticks(2910.));
+    let third = run(&p, &Default::default(), study, 3);
+    assert_eq!(
+        third.elapsed_ticks,
+        second.elapsed_ticks + ms_to_ticks(3000.)
     );
-    assert_eq!(out.elapsed_ticks, ms_to_ticks(2910.) + ms_to_ticks(3000.));
-    assert!(out.final_active_astrology_bonus_event.is_none());
+    assert!(third.final_active_astrology_bonus_event.is_none());
 }
 
 #[test]

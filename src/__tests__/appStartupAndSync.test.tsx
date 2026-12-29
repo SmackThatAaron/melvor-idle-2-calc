@@ -407,7 +407,11 @@ describe("App startup hydration, Steam sync, cancel preservation, and prewarm re
       if (cmd === "get_catalog_index") return catalog;
       if (cmd === "list_profiles") return [{ id: original.id, name: original.name, total_level: 2 }];
       if (cmd === "load_profile") return original;
-      if (cmd === "discover_local_saves") return [{ path: original.source_save_path }];
+      if (cmd === "discover_local_saves") return [
+        { path: original.source_save_path, header: { uuid: "other" } },
+        { path: "/saves/clock-new.sav", header: { uuid: "clock" } },
+        { path: "/saves/clock-old.sav", header: { uuid: "clock" } },
+      ];
       if (cmd === "import_local_save") return { profile: imported, warnings: [] };
       if (cmd === "start_skill_rankings") return { job_id: ++jobs };
       if (cmd === "prewarm_skill_rankings") return [];
@@ -424,6 +428,8 @@ describe("App startup hydration, Steam sync, cancel preservation, and prewarm re
       expect(rankingCalls().length).toBeGreaterThan(0);
     });
     expect(rankingCalls()[0][1].req.profile.skills[skill]).toEqual({ xp: 10, level: 1 });
+    expect(importCalls()[0]?.[1]).toEqual({ path: "/saves/clock-new.sav", save_to_profiles: false });
+    expect(mockInvoke).toHaveBeenCalledWith("save_profile", { profile: expect.objectContaining({ id: original.id }) });
     const importsBefore = importCalls().length;
     const callsBefore = rankingCalls().length;
     imported = structuredClone(original);
@@ -659,6 +665,47 @@ describe("App startup hydration, Steam sync, cancel preservation, and prewarm re
       });
     });
     expect(screen.queryByTestId("ranking-row-MelvorBase:StagLate")).not.toBeInTheDocument();
+  });
+
+  it("resumes the rest of a forced refresh across foreground work, even on a fully warm profile", async ({ onTestFinished }) => {
+    stubMemoryLocalStorage();
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const catalog = makeCatalog("forced-resume");
+    const profile = createDefaultProfile("force", "Profile", catalog);
+    const user = userEvent.setup();
+    const forced: string[] = [];
+    let keepGoing!: (rows: SkillRankingRow[]) => void;
+    mockInvoke.mockImplementation(async (cmd: string, args) => {
+      if (cmd === "get_sync_status") return makeSyncStatus(catalog);
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") return [{ id: profile.id, name: profile.name }];
+      if (cmd === "load_profile") return profile;
+      if (cmd === "discover_local_saves") return [];
+      if (cmd === "prewarm_mastery_rush") return { skill_id: args.req.skill_id };
+      if (cmd === "prewarm_skill_rankings") {
+        if (args.req.force_refresh) {
+          forced.push(JSON.stringify([args.req.objective, args.req.skill_id, args.req.use_bank_stock]));
+          if (forced.length === 1) return new Promise<SkillRankingRow[]>((resolve) => { keepGoing = resolve; });
+          if (forced.length === 3) throw new Error("Test rejection");
+        }
+        return [];
+      }
+      return null;
+    });
+    render(<App />);
+    await waitFor(() => expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "prewarm_skill_rankings")).toHaveLength(4));
+    await user.click(screen.getByRole("button", { name: "Simulation Settings" }));
+    await user.click(await screen.findByRole("button", { name: "Refresh background estimates" }));
+    await waitFor(() => expect(forced).toHaveLength(1));
+    let resume!: () => void;
+    act(() => { resume = acquireForegroundSim(); });
+    await act(async () => { keepGoing([]); });
+    expect(forced).toHaveLength(1);
+    act(() => { resume(); });
+    await waitFor(() => expect(forced).toHaveLength(4));
+    expect(new Set(forced).size).toBe(4);
+    expect(await screen.findByText(/1 failed, including Money Guide/)).toBeVisible();
+    expect(screen.queryByText(/All simulations refreshed/)).toBeNull();
   });
 
   it("passes canKeepResult to prewarm so foreground preemption preserves completed results while explicit Cancel Prewarm discards them", async ({

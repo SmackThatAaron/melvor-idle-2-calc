@@ -353,20 +353,20 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     await user.click(screen.getByRole("button", { name: /Expand sidebar/i }));
     expect(screen.getByLabelText(/Skill directory and character sidebar/i)).toBeInTheDocument();
 
-    // Settings popover defaults to 10,000 Deep, toggles Wall-Clock, 2,000 Fast, Preview Locked (What-If) and dismisses on Escape
+    // Automatic chains use Fast. Deep remains an explicit choice, saved per profile.
     await user.click(screen.getByRole("button", { name: /Simulation Settings/i }));
     const popover = screen.getByRole("dialog", { name: /Simulation Settings/i });
-    expect(within(popover).getByRole("button", { name: /10,000 Deep/i })).toHaveAttribute(
+    expect(within(popover).getByRole("button", { name: /2,000 Fast/i })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
     await user.click(within(popover).getByRole("button", { name: /Wall-Clock/i }));
-    await user.click(within(popover).getByRole("button", { name: /2,000 Fast/i }));
+    await user.click(within(popover).getByRole("button", { name: /10,000 Deep/i }));
     await user.click(within(popover).getByRole("switch", { name: /Preview Locked \(What-If\)/i }));
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: /Simulation Settings/i })).not.toBeInTheDocument();
     expect(screen.getByText("What-If")).toBeInTheDocument();
-    expect(screen.getByText("2k Fast")).toBeInTheDocument();
+    expect(screen.getByText("10k Deep")).toBeInTheDocument();
 
     // Enter Apple Customize Widgets mode, add Equipped Gear & Buffs, switch preset, and finish
     await user.click(screen.getByRole("button", { name: /Customize/i }));

@@ -18,7 +18,7 @@ use crate::combat::tick::{
     ActiveConsumableMask, CombatSessionState, EncounterSample, FightStaticSnapshot,
     run_enemy_encounter, summarize_snapshot,
 };
-use crate::skills::{ProgressionMode, standard_level_from_xp};
+use crate::skills::{ProgressionMode, standard_xp_for_level};
 
 pub const DEFAULT_BRACKET_SAMPLE_COUNT: usize = 64;
 
@@ -78,6 +78,8 @@ pub struct MicroBracketEntry {
     pub max_runes_consumed: BTreeMap<String, u64>,
     pub max_consumables_consumed: BTreeMap<String, u64>,
     pub max_required_items: BTreeMap<String, u64>,
+    // Actual debits across all slots, distinct from charges that were preserved.
+    max_items_consumed: Vec<(String, u64)>,
     pub has_any_deaths: bool,
     pub enemy_worst_case_hit: i64,
     pub auto_eat_safe_max_hit: f64,
@@ -100,6 +102,7 @@ impl MicroBracketEntry {
         let mut max_runes_consumed: BTreeMap<String, u64> = BTreeMap::new();
         let mut max_consumables_consumed: BTreeMap<String, u64> = BTreeMap::new();
         let mut max_required_items: BTreeMap<String, u64> = BTreeMap::new();
+        let mut max_items_consumed: BTreeMap<&str, u64> = BTreeMap::new();
         let mut has_any_deaths = false;
 
         for s in &samples {
@@ -124,9 +127,17 @@ impl MicroBracketEntry {
                 let entry = max_required_items.entry(k.clone()).or_insert(0);
                 *entry = (*entry).max(v);
             }
+            for (id, &qty) in &s.items_consumed {
+                let peak = max_items_consumed.entry(id).or_default();
+                *peak = (*peak).max(qty);
+            }
         }
 
         Self {
+            max_items_consumed: max_items_consumed
+                .into_iter()
+                .map(|(id, qty)| (id.to_owned(), qty))
+                .collect(),
             samples,
             snapshot,
             max_sample_ticks,
@@ -430,6 +441,26 @@ impl MicroBracketCache {
         is_dungeon: bool,
         cfg: &CombatSimConfig,
     ) -> Option<Arc<MicroBracketEntry>> {
+        // Callers of the public API can edit the profile between lookups.
+        // An ongoing trial changes levels only through award_skill_xp,
+        // which already invalidates the session handle on every level-up.
+        if let Some(handle) = session.cached_bracket_handle.get_mut()
+            && handle.levels != levels_tuple(CombatLevelBracket::from_profile(&session.profile))
+        {
+            session.invalidate_snapshots();
+        }
+        self.get_for_trial(catalog, session, target_id, area_id, is_dungeon, cfg)
+    }
+
+    pub(super) fn get_for_trial(
+        &self,
+        catalog: &GameCatalog,
+        session: &mut CombatSessionState,
+        target_id: &str,
+        area_id: Option<&str>,
+        is_dungeon: bool,
+        cfg: &CombatSimConfig,
+    ) -> Option<Arc<MicroBracketEntry>> {
         // Never populate or consult the stationary bracket cache when charge-draining bonus events,
         // lingering player combat effects, or inactive food are present (prevents cache poisoning!).
         if cfg.cancelled()
@@ -447,9 +478,7 @@ impl MicroBracketCache {
             .flatten();
         let epoch = self.clear_epoch.load(Ordering::Acquire);
         let cfg_key = hash_cfg_env(cfg);
-        let level_bracket = CombatLevelBracket::from_profile(&session.profile);
-        let lvls = levels_tuple(level_bracket);
-        if let Some(handle) = session.cached_bracket_handle.borrow().as_ref()
+        if let Some(handle) = session.cached_bracket_handle.get_mut()
             && handle.cache_id == self.cache_id
             && handle.clear_epoch == epoch
             && handle.target_id == target_id
@@ -459,7 +488,6 @@ impl MicroBracketCache {
             && handle.cfg_key == cfg_key
             && handle.fighting_slayer_task == eff_slayer
             && handle.slayer_master_id.as_deref() == eff_master
-            && handle.levels == lvls
         {
             return handle.entry.clone();
         }
@@ -469,6 +497,8 @@ impl MicroBracketCache {
             return None;
         }
 
+        let level_bracket = CombatLevelBracket::from_profile(&session.profile);
+        let lvls = levels_tuple(level_bracket);
         let env_hash = match session.cached_env_hash.get() {
             Some((cached_cfg, env)) if cached_cfg == cfg_key => env,
             _ => {
@@ -664,6 +694,7 @@ pub fn can_safely_bootstrap_next(
 ) -> bool {
     if entry.samples.is_empty()
         || entry.has_any_deaths
+        || (!session.hp_initialized && session.profile.current_hp.is_some())
         || (session.hp_initialized && entry.stationary_hp != Some(session.auto_eat.current_hp))
     {
         return false;
@@ -802,6 +833,18 @@ pub fn can_safely_bootstrap_next(
         }
     }
 
+    // A cached encounter rolls loot before applying its aggregate costs.
+    // An override can outlast the actual bank stack. Replay the ticks if
+    // freeing that stack could admit another drop, even with slots currently
+    // available (one kill can roll several different items).
+    for (id, qty) in &entry.max_items_consumed {
+        if session.bank.would_free_stack(id, *qty)
+            && session_item_is_deplete(catalog, session, entry.snapshot.as_ref(), id)
+        {
+            return false;
+        }
+    }
+
     // Check finite per-item peak requirements (catches 100%-preserved slots & buffs with 0 burn)
     for (item_id, &max_req) in &entry.max_required_items {
         if session_item_is_deplete(catalog, session, entry.snapshot.as_ref(), item_id)
@@ -875,17 +918,19 @@ pub fn sample_crosses_level_boundary(
     cfg: &CombatSimConfig,
 ) -> bool {
     sample.xp_gained.iter().any(|(skill, gain)| {
-        let xp = session
+        let (level, previous) = session
             .profile
             .skills
             .get(skill)
-            .map_or(0.0, |state| state.xp)
-            + gain;
+            .map_or((1, 0.), |state| (state.level, state.xp));
+        let xp = previous + gain;
         // Even a frozen trial needs the exact attack tick of the final award.
         session.would_reach_goal(skill, xp)
             || (cfg.progression_mode == ProgressionMode::Dynamic
-                && standard_level_from_xp(xp, cfg.skill_level_cap)
-                    > session.profile.skill_level(skill))
+                && (level == 0
+                    || (level < cfg.skill_level_cap
+                        && xp.is_finite()
+                        && xp >= standard_xp_for_level(level + 1))))
     })
 }
 
@@ -946,6 +991,7 @@ pub fn apply_bootstrapped_sample_to_session(
             .auto_eat
             .food_remaining
             .saturating_sub(sample.food_consumed);
+        session.bank.consume(&food_id, sample.food_consumed);
         session.sync_pool_stock(&food_id, session.auto_eat.food_remaining);
     }
 
@@ -953,13 +999,7 @@ pub fn apply_bootstrapped_sample_to_session(
     if sample.prayer_points_consumed > 0
         && session.base_loadout.prayer_depletion_mode == DepletionMode::Deplete
     {
-        session.prayer_points_remaining = session
-            .prayer_points_remaining
-            .saturating_sub(sample.prayer_points_consumed);
-        session.profile.owned_pool.set_currency(
-            "MelvorBase:PrayerPoints",
-            session.prayer_points_remaining as i64,
-        );
+        session.pay_prayer_points(sample.prayer_points_consumed);
     }
 
     // Deduct finite ammo (supports `loadout.ammo`, `MelvorBase:Ammo`, and thrown weapons)
@@ -1534,6 +1574,7 @@ fn hash_equipment_unlocks(catalog: &GameCatalog, profile: &PlayerProfile, h: &mu
 
 fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&GameCatalog>) -> u64 {
     let mut h = FnvHasher::new();
+    profile.current_hp.map(f64::to_bits).hash(&mut h);
     profile.is_demo.hash(&mut h);
     cfg.ignore_unlock_requirements.hash(&mut h);
     cfg.max_duration_hours.to_bits().hash(&mut h);
@@ -2330,6 +2371,7 @@ mod tests {
         synthetic_sample
             .consumables_consumed
             .insert("extra:1".into(), 4);
+        synthetic_sample.record_item_consumed("extra:1", 4);
         let mut synthetic_entry = MicroBracketEntry::from_samples(
             vec![synthetic_sample.clone()],
             e_entry.snapshot.clone(),
@@ -2358,6 +2400,55 @@ mod tests {
         assert_eq!(ok_session.prayer_points_remaining, 98);
         assert_eq!(ok_session.stock_of("rune:1"), 98);
         assert_eq!(ok_session.stock_of("extra:1"), 96);
+
+        // The override remains funded for many kills but after one kill the
+        // physical stack has just four charges left. Its timing matters if
+        // two different rewards compete for the one remaining bank slot.
+        let mut crowded = profile.clone();
+        crowded.owned_pool.set_bank_quantity("extra:1", 8);
+        for slot in 0..94 {
+            crowded
+                .owned_pool
+                .set_bank_quantity(format!("filler:{slot}"), 1);
+        }
+        let mut overridden = loadout.clone();
+        overridden
+            .extra_consumables
+            .get_mut("slot:extra")
+            .unwrap()
+            .quantity_override = Some(100);
+        let mut paid = CombatSessionState::new(&catalog, &crowded, &overridden, 990, &cfg);
+        assert!(can_safely_bootstrap_next(&catalog, &paid, &synthetic_entry));
+        apply_bootstrapped_sample_to_session(
+            &catalog,
+            &mut paid,
+            &synthetic_sample,
+            &synthetic_entry,
+            &cfg,
+        );
+        assert_eq!(paid.stock_of("extra:1"), 96);
+        assert_eq!(paid.bank.free_slots(), 1);
+        assert!(!can_safely_bootstrap_next(
+            &catalog,
+            &paid,
+            &synthetic_entry
+        ));
+        let mut before = paid.bank.clone();
+        assert!(before.credit("reward:a", 1));
+        assert!(!before.credit("reward:b", 1));
+        paid.bank.consume("extra:1", 4);
+        assert!(paid.bank.credit("reward:a", 1));
+        assert!(paid.bank.credit("reward:b", 1));
+
+        // A reserved stack cannot release a slot, even on the final charge.
+        crowded.bank_placeholders.insert("extra:1".into());
+        crowded.owned_pool.set_bank_quantity("extra:1", 4);
+        let reserved = CombatSessionState::new(&catalog, &crowded, &overridden, 990, &cfg);
+        assert!(can_safely_bootstrap_next(
+            &catalog,
+            &reserved,
+            &synthetic_entry
+        ));
 
         // Low extra_consumables stock must reject bootstrap.
         let mut low_extra = profile.clone();
@@ -2451,5 +2542,530 @@ mod tests {
         let bounded = MicroBracketCache::with_capacity(8, 2);
         assert_eq!(bounded.max_entries_per_shard(), 2);
         assert!(bounded.is_empty());
+    }
+
+    #[test]
+    fn bracket_handle_reuse_invalidation_and_wallet_sync() {
+        use crate::combat::{CombatStopCondition, CombatTarget, simulate_combat_trial_with_config};
+
+        let mut catalog = GameCatalog::default();
+        let make_item = |id: &str, caps: ItemCapabilities| Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: caps,
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        catalog.items.insert(
+            "food:1".into(),
+            make_item(
+                "food:1",
+                ItemCapabilities {
+                    food: Some(FoodCapability {
+                        base_healing: 50,
+                        bonuses: None,
+                        bonuses_component: None,
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        catalog.items.insert(
+            "ring:alt".into(),
+            make_item(
+                "ring:alt",
+                ItemCapabilities {
+                    equipment: Some(EquipmentCapability {
+                        equipment_type: "MelvorBase:Ring".into(),
+                        occupies_slots: vec![],
+                        requirements: vec![],
+                        stats: CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: false,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![],
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        catalog.prayer_slots.insert(
+            "MelvorBase:CombatSlot1".into(),
+            mi2_data::PrayerSlot {
+                id: "MelvorBase:CombatSlot1".into(),
+                fits_type: "MelvorBase:Combat".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        catalog.prayers.insert(
+            "prayer:guard".into(),
+            mi2_data::Prayer {
+                id: "prayer:guard".into(),
+                display_name: "Guard".into(),
+                icon: String::new(),
+                fits_in_slot: "MelvorBase:Combat".into(),
+                unlock_requirements: vec![],
+                cost: CurrencyQty {
+                    currency_id: "MelvorBase:PrayerPoints".into(),
+                    quantity: 2,
+                },
+                bonuses: None,
+                consumes_on: Some(mi2_data::TypedData {
+                    kind: "MelvorBase:AttackPerformed".into(),
+                    data: json!({}),
+                }),
+            },
+        );
+        catalog.attack_stances.insert(
+            "MelvorBase:Stab".into(),
+            mi2_data::AttackStance {
+                id: "MelvorBase:Stab".into(),
+                display_name: "Stab".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Melee".into(),
+                evasion_stat: "MelvorBase:StabDefenceBonus".into(),
+                accuracy_stat: "MelvorBase:StabAttackBonus".into(),
+                bonuses: None,
+                experience_gain: vec![mi2_data::DamageExperienceGain {
+                    skill_id: "MelvorBase:Attack".into(),
+                    experience_per_damage: 1.0,
+                }],
+            },
+        );
+        let mut e_levels = BTreeMap::new();
+        e_levels.insert("MelvorBase:Hitpoints".into(), 2u32);
+        let mut e_stats = CombatStatsBlock::default();
+        e_stats
+            .stats
+            .insert("MelvorBase:AttackInterval".into(), 300_000.0);
+        catalog.enemies.insert(
+            "enemy:1".into(),
+            Enemy {
+                id: "enemy:1".into(),
+                display_name: "Dummy".into(),
+                icon: String::new(),
+                levels: e_levels,
+                stats: e_stats,
+                damage_type: None,
+                element: None,
+                stances: vec![mi2_data::EnemyStanceWeight {
+                    stance_id: "MelvorBase:Stab".into(),
+                    weight: 1.0,
+                }],
+                drops: DropPool::default(),
+                attacks: vec![],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.combat_areas.insert(
+            "area:1".into(),
+            CombatArea {
+                id: "area:1".into(),
+                display_name: "Area 1".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec!["enemy:1".into()],
+                passives: vec![],
+                effect: None,
+                rewards: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.combat_areas.insert(
+            "area:2".into(),
+            CombatArea {
+                id: "area:2".into(),
+                display_name: "Area 2".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec!["enemy:1".into()],
+                passives: vec![],
+                effect: None,
+                rewards: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.dungeons.insert(
+            "dung:1".into(),
+            mi2_data::Dungeon {
+                id: "dung:1".into(),
+                display_name: "Dung".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                waves: vec![mi2_data::DungeonWave {
+                    enemies: vec![mi2_data::DungeonWaveEnemy {
+                        enemy_id: "enemy:1".into(),
+                        weight: 1.0,
+                    }],
+                    count: 1,
+                }],
+                rewards: DropPool::default(),
+                passives: vec![],
+                effect: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_progress("MelvorBase:Hitpoints", 80, standard_xp_for_level(80));
+        profile.set_skill_progress("MelvorBase:Attack", 50, standard_xp_for_level(50));
+        profile.set_skill_progress("MelvorBase:Strength", 80, standard_xp_for_level(80));
+        profile.owned_pool.set_bank_quantity("food:1", 10_000);
+        profile
+            .owned_pool
+            .set_currency("MelvorBase:PrayerPoints", 10_000);
+
+        let mut loadout = SkillLoadout {
+            food: Some(ConsumableSlotConfig::new("food:1", DepletionMode::Deplete)),
+            prayer_depletion_mode: DepletionMode::Deplete,
+            ..Default::default()
+        };
+        loadout
+            .prayers
+            .insert("MelvorBase:CombatSlot1".into(), "prayer:guard".into());
+
+        let cfg = CombatSimConfig::default();
+        let cache = MicroBracketCache::with_sample_count(8);
+        let mut session = CombatSessionState::new(&catalog, &profile, &loadout, 800, &cfg);
+
+        // 1. Repeated `get_for_trial` reuses the exact handle entry.
+        let e1 = cache
+            .get_for_trial(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg,
+            )
+            .expect("enemy bracket populates");
+        let e1_again = cache
+            .get_for_trial(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg,
+            )
+            .expect("reused handle hit");
+        assert!(Arc::ptr_eq(&e1, &e1_again));
+
+        // 2. Target / area / dungeon changes never reuse a mismatched handle.
+        let e_area2 = cache
+            .get_for_trial(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:2"),
+                false,
+                &cfg,
+            )
+            .expect("area:2 bracket");
+        assert!(!Arc::ptr_eq(&e1, &e_area2));
+        let d1 = cache
+            .get_for_trial(&catalog, &mut session, "dung:1", Some("dung:1"), true, &cfg)
+            .expect("dungeon bracket");
+        assert!(!Arc::ptr_eq(&e1, &d1));
+
+        // 3. Config change invalidates handle lookup.
+        let mut cfg_alt = cfg.clone();
+        cfg_alt.ignore_unlock_requirements = true;
+        let e_cfg = cache
+            .get_for_trial(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg_alt,
+            )
+            .expect("alt cfg bracket");
+        assert!(!Arc::ptr_eq(&e1, &e_cfg));
+
+        // 4. Equipment change + loadout invalidation switches bracket.
+        let _ = cache.get_for_trial(
+            &catalog,
+            &mut session,
+            "enemy:1",
+            Some("area:1"),
+            false,
+            &cfg,
+        );
+        session
+            .base_loadout
+            .equipment
+            .insert("MelvorBase:Ring".into(), "ring:alt".into());
+        session.invalidate_loadout_snapshots();
+        let e_ring = cache
+            .get_for_trial(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg,
+            )
+            .expect("ring bracket");
+        assert!(!Arc::ptr_eq(&e1, &e_ring));
+        session.base_loadout.equipment.remove("MelvorBase:Ring");
+        session.invalidate_loadout_snapshots();
+
+        // 5. `award_skill_xp` level-up invalidates the session handle automatically.
+        let before_lvl = cache
+            .get_for_trial(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg,
+            )
+            .expect("level 50 bracket");
+        let need_xp = standard_xp_for_level(51) - standard_xp_for_level(50) + 1.0;
+        assert!(session.award_skill_xp("MelvorBase:Attack", need_xp, &cfg));
+        assert!(session.cached_bracket_handle.borrow().is_none());
+        let after_lvl = cache
+            .get_for_trial(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg,
+            )
+            .expect("level 51 bracket");
+        assert!(!Arc::ptr_eq(&before_lvl, &after_lvl));
+
+        // 6. Public `get_or_populate` detects externally edited profile levels and refreshes
+        // `cached_env_hash` so it hits the exact same cache entry as a fresh session at that level.
+        let mut ext_profile = profile.clone();
+        ext_profile.set_skill_progress("MelvorBase:Attack", 60, standard_xp_for_level(60));
+        let mut fresh_60 = CombatSessionState::new(&catalog, &ext_profile, &loadout, 800, &cfg);
+        let expected_60 = cache
+            .get_or_populate(
+                &catalog,
+                &mut fresh_60,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg,
+            )
+            .expect("fresh level 60 bracket");
+        session
+            .profile
+            .set_skill_progress("MelvorBase:Attack", 60, standard_xp_for_level(60));
+        let mutated_60 = cache
+            .get_or_populate(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg,
+            )
+            .expect("mutated level 60 bracket");
+        assert!(
+            Arc::ptr_eq(&expected_60, &mutated_60),
+            "external level edit via get_or_populate must refresh env_hash and hit canonical bracket"
+        );
+
+        // 7. Cache clear bumps epoch and invalidates the handle.
+        cache.clear();
+        let after_clear = cache
+            .get_for_trial(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg,
+            )
+            .expect("repopulated after clear");
+        assert!(!Arc::ptr_eq(&mutated_60, &after_clear));
+
+        // 8. End-to-end Enemy & Dungeon trials actually bootstrap cache hits, cross level-ups,
+        // stop cleanly on FrozenSnapshot target XP, and synchronize PrayerPoints wallet.
+        let mut near_lvl = profile.clone();
+        near_lvl.set_skill_progress("MelvorBase:Attack", 50, standard_xp_for_level(51) - 100.0);
+        let enemy_out = simulate_combat_trial_with_config(
+            &catalog,
+            &near_lvl,
+            &loadout,
+            &CombatTarget::Enemy("enemy:1".into()),
+            CombatStopCondition::Kills(30),
+            Some(&cache),
+            &cfg,
+            &mut Xoshiro256PlusPlus::seed_from_u64(42),
+        );
+        assert!(enemy_out.used_cache);
+        assert!(enemy_out.cache_bootstrapped_encounters > 0);
+        assert!(enemy_out.direct_simulated_encounters >= 1);
+        assert_eq!(
+            enemy_out.final_skill_levels.get("MelvorBase:Attack"),
+            Some(&51)
+        );
+        assert!(enemy_out.prayer_points_consumed > 0);
+
+        let dung_out = simulate_combat_trial_with_config(
+            &catalog,
+            &profile,
+            &loadout,
+            &CombatTarget::Dungeon("dung:1".into()),
+            CombatStopCondition::DungeonClears(20),
+            Some(&cache),
+            &cfg,
+            &mut Xoshiro256PlusPlus::seed_from_u64(43),
+        );
+        assert!(dung_out.used_cache);
+        assert!(dung_out.cache_bootstrapped_encounters > 0);
+        assert_eq!(dung_out.dungeon_clears, 20);
+        assert!(dung_out.prayer_points_consumed > 0);
+
+        let frozen_cfg = CombatSimConfig {
+            progression_mode: ProgressionMode::FrozenSnapshot,
+            ..cfg.clone()
+        };
+        let frozen_out = simulate_combat_trial_with_config(
+            &catalog,
+            &near_lvl,
+            &loadout,
+            &CombatTarget::Enemy("enemy:1".into()),
+            CombatStopCondition::TargetLevel {
+                skill_id: "MelvorBase:Attack".into(),
+                target_level: 51,
+            },
+            Some(&cache),
+            &frozen_cfg,
+            &mut Xoshiro256PlusPlus::seed_from_u64(44),
+        );
+        assert!(frozen_out.used_cache);
+        assert!(frozen_out.cache_bootstrapped_encounters > 0);
+        assert_eq!(frozen_out.direct_simulated_encounters, 1);
+        assert_eq!(
+            frozen_out.stop_reason,
+            crate::combat::CombatStopReason::TargetLevelReached
+        );
+        assert_eq!(
+            frozen_out.final_skill_levels.get("MelvorBase:Attack"),
+            Some(&50)
+        );
+
+        // 9. `pay_prayer_points` syncs wallet both when currency exists and when absent, saturating at 0.
+        let mut wallet_session = CombatSessionState::new(&catalog, &profile, &loadout, 800, &cfg);
+        wallet_session.pay_prayer_points(35);
+        assert_eq!(wallet_session.prayer_points_remaining, 9_965);
+        assert_eq!(
+            wallet_session
+                .profile
+                .owned_pool
+                .currency("MelvorBase:PrayerPoints"),
+            9_965
+        );
+        wallet_session
+            .profile
+            .owned_pool
+            .currencies
+            .remove("MelvorBase:PrayerPoints");
+        wallet_session.pay_prayer_points(20_000);
+        assert_eq!(wallet_session.prayer_points_remaining, 0);
+        assert_eq!(
+            wallet_session
+                .profile
+                .owned_pool
+                .currency("MelvorBase:PrayerPoints"),
+            0
+        );
+    }
+
+    #[test]
+    fn sample_crosses_level_boundary_matches_reference_across_edges() {
+        use crate::skills::standard_level_from_xp;
+
+        let catalog = GameCatalog::default();
+        let loadout = SkillLoadout::default();
+        let mut sample = EncounterSample::default();
+
+        for cap in [0u32, 1, 2, 50, 99, 120, 125] {
+            let cfg = CombatSimConfig {
+                progression_mode: ProgressionMode::Dynamic,
+                skill_level_cap: cap,
+                ..CombatSimConfig::default()
+            };
+            for (stored, prev_xp, gain) in [
+                (None, 0.0, 0.0),
+                (None, 0.0, standard_xp_for_level(2) - 1e-6),
+                (None, 0.0, standard_xp_for_level(2)),
+                (Some(0u32), 0.0, 0.0),
+                (Some(0u32), 0.0, f64::NAN),
+                (Some(1u32), 0.0, standard_xp_for_level(2) - 0.5),
+                (Some(1u32), 0.0, standard_xp_for_level(2)),
+                (Some(50u32), standard_xp_for_level(50), 10.0),
+                (Some(50u32), standard_xp_for_level(51) - 1.0, 0.999_999),
+                (Some(50u32), standard_xp_for_level(51) - 1.0, 1.0),
+                (Some(50u32), standard_xp_for_level(50), f64::NAN),
+                (Some(50u32), standard_xp_for_level(50), f64::INFINITY),
+                (Some(50u32), standard_xp_for_level(50), f64::NEG_INFINITY),
+                (Some(120u32), standard_xp_for_level(121) - 10.0, 10.0),
+                (Some(125u32), standard_xp_for_level(125), 1e12),
+            ] {
+                let profile = PlayerProfile::default();
+                let mut session = CombatSessionState::new(&catalog, &profile, &loadout, 100, &cfg);
+                let skill = "MelvorBase:Woodcutting";
+                session.profile.skills.remove(skill);
+                if let Some(level) = stored {
+                    session.profile.set_skill_progress(skill, level, prev_xp);
+                }
+                sample.xp_gained.clear();
+                sample.xp_gained.insert(skill.into(), gain);
+
+                let expected = standard_level_from_xp(prev_xp + gain, cap)
+                    > session.profile.skill_level(skill);
+                let actual = sample_crosses_level_boundary(&session, &sample, &cfg);
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for cap={cap}, stored={stored:?}, prev_xp={prev_xp}, gain={gain}"
+                );
+
+                // Frozen mode ignores Dynamic level crossings unless a goal threshold is reached.
+                let frozen_cfg = CombatSimConfig {
+                    progression_mode: ProgressionMode::FrozenSnapshot,
+                    ..cfg.clone()
+                };
+                assert!(!sample_crosses_level_boundary(
+                    &session,
+                    &sample,
+                    &frozen_cfg
+                ));
+                if (2..=cap).contains(&51) && stored == Some(50) && gain.is_finite() {
+                    session.set_level_goal(skill, 51, &frozen_cfg);
+                    let want_goal = (prev_xp + gain) >= standard_xp_for_level(51);
+                    assert_eq!(
+                        sample_crosses_level_boundary(&session, &sample, &frozen_cfg),
+                        want_goal
+                    );
+                }
+            }
+        }
     }
 }

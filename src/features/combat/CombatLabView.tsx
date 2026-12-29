@@ -61,6 +61,7 @@ import { StatInspectorDrawer } from "../calculator/StatInspectorDrawer";
 import { isTier1DisabledEntity, resolveIconForEntity } from "../calculator/TargetPicker";
 import { syncLegacyEquippedMirrors } from "../profile/legacyEquipped";
 import { AutoEatGauge } from "./AutoEatGauge";
+import { slayerAlternatives, slayerComparison, type SlayerComparison } from "./slayerPolicies";
 
 export interface CombatLabViewProps {
   catalog: CatalogIndexDto | null;
@@ -216,7 +217,7 @@ export function CombatLabView({
   const [chosenDuration, setChosenDuration] = useState<number | null>(null);
   const afkWindowHours = getAfkWindowHours(profile);
   const durationHours = chosenDuration ?? afkWindowHours ?? 1;
-  const [progressionMode, setProgressionMode] = useState<ProgressionMode>("FrozenSnapshot");
+  const [progressionMode, setProgressionMode] = useState<ProgressionMode>("Dynamic");
   const [fightingSlayerTask, setFightingSlayerTask] = useState<boolean>(false);
   const [includeConsumablesAutoEquip, setIncludeConsumablesAutoEquip] = useState<boolean>(false);
 
@@ -251,6 +252,10 @@ export function CombatLabView({
     message: string;
   } | null>(null);
   const [isRunning, setIsRunning] = useState(false);
+  const [comparison, setComparison] = useState<{
+    source: CombatLabReport;
+    rows: SlayerComparison[];
+  } | null>(null);
   const [cachedFromAtMs, setCachedFromAtMs] = useState<number | null>(null);
   const [isAutoEquipping, setIsAutoEquipping] = useState(false);
   const [savingAutoEquip, setSavingAutoEquip] = useState(false);
@@ -395,6 +400,7 @@ export function CombatLabView({
 
   const executeCombatLab = useCallback(
     async (req: CombatLabRequest, opts?: { forceRefresh?: boolean }) => {
+      setComparison(null);
       const reqKey = combatTargetKey(req.target);
       const reqDuration = req.duration_hours ?? 1;
       const cacheKey = buildCombatLabCacheKey(req, catalogRef.current);
@@ -837,12 +843,53 @@ export function CombatLabView({
       .map((pid) => prayerMap.get(pid)?.display_name ?? shortEntityId(pid));
   }, [report, prayerMap]);
 
+  const alternatives = useMemo(() =>
+    catalog && combatRequest && report && !visibleBundle?.isPrior && visibleBundle?.request === combatRequest
+      ? slayerAlternatives(catalog, combatRequest, report)
+      : [], [catalog, combatRequest, report, visibleBundle]);
+
+  async function compareSlayerRules() {
+    if (!report || isRunningRef.current || !alternatives.length) return;
+    const baseline = slayerComparison(report);
+    if (!baseline) return;
+    // Combat Lab has one native cancellation channel. Keep these requests
+    // sequential and bind the comparison to the exact displayed report.
+    const seq = ++runSeqRef.current;
+    const release = acquireForegroundSim();
+    combatReleaseRef.current = release;
+    isRunningRef.current = true;
+    setIsRunning(true);
+    setErrorBundle(null);
+    const rows = [baseline];
+    setComparison({ source: report, rows: [...rows] });
+    try {
+      for (const option of alternatives) {
+        const result = await runCombatLab(option.order);
+        if (!isMountedRef.current || seq !== runSeqRef.current) return;
+        const row = slayerComparison(result, option);
+        if (row) rows.push(row);
+        setComparison({ source: report, rows: [...rows] });
+      }
+    } catch (err) {
+      if (!isMountedRef.current || seq !== runSeqRef.current) return;
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/cancelled/i.test(message)) setErrorBundle({ targetKey: currentTargetKey, message });
+    } finally {
+      if (isMountedRef.current && seq === runSeqRef.current) {
+        isRunningRef.current = false;
+        setIsRunning(false);
+      }
+      if (combatReleaseRef.current === release) combatReleaseRef.current = null;
+      release();
+    }
+  }
+
   // Build Slayer Master pool rows combining catalog pool + profile block/skip/extend + sim telemetry
   const slayerPoolRows = useMemo(() => {
     if (!selectedSlayerMasterId || !catalog) return [];
     const master = catalog.slayer_masters.find((m) => m.id === selectedSlayerMasterId);
     const prefs = profile.slayer_preferences.masters[selectedSlayerMasterId];
-    const blocked = new Set(prefs?.blocked_enemies ?? []);
+    const blocked = new Set(report?.slayer_blocked_enemies ?? []);
     const skipped = new Set([
       ...(prefs?.skipped_enemies ?? []),
       ...(profile.slayer_preferences.global_skip_enemies ?? []),
@@ -869,8 +916,10 @@ export function CombatLabView({
         "";
       const area = areaId ? areaMap.get(areaId) : null;
       const isBlocked = blocked.has(eid);
-      const isSkipped = !isBlocked && skipped.has(eid);
-      const isExtended = !isBlocked && !isSkipped && extended.has(eid);
+      const isSkipped = (breakdown?.tasks_skipped ?? 0) > 0;
+      const isExtended = (breakdown?.tasks_extended ?? 0) > 0;
+      const unavailable = report?.slayer_available_enemies != null &&
+        !report.slayer_available_enemies.includes(eid);
 
       const elapsed = breakdown?.elapsed_hours ?? 0;
       const kph = elapsed > 1e-6 && breakdown ? breakdown.kills / elapsed : 0;
@@ -886,16 +935,17 @@ export function CombatLabView({
         iconUrl: enemy?.icon_url ?? resolveIconForEntity(catalog, eid),
         areaId,
         areaName: area?.display_name ?? (areaId ? shortEntityId(areaId) : "—"),
-        status: isBlocked
-          ? ("Blocked" as const)
-          : isSkipped
-            ? ("Skipped" as const)
-            : isExtended
-              ? ("Extended" as const)
-              : ("Active" as const),
+        status: isBlocked ? "Blocked" : unavailable ? "Unavailable"
+          : isSkipped ? "Skipped" : isExtended ? "Extended" : "Active",
+        ruleNote: isBlocked && breakdown?.kills ? "Current task still applies"
+          : !isBlocked && prefs?.blocked_enemies.includes(eid) ? "Block inactive"
+          : !unavailable && skipped.has(eid) && !isSkipped ? "Reroll requested, none used"
+          : !unavailable && extended.has(eid) && !isExtended ? "Extension requested, none used"
+          : null,
         tasksAssigned: breakdown?.tasks_assigned ?? 0,
         tasksCompleted: breakdown?.tasks_completed ?? 0,
         tasksSkipped: breakdown?.tasks_skipped ?? 0,
+        tasksExtended: breakdown?.tasks_extended ?? 0,
         taskShare: share,
         killsPerHr: kph,
         slayerXpPerHr: slayerXpHr,
@@ -903,7 +953,7 @@ export function CombatLabView({
         deaths: breakdown?.deaths ?? 0,
       };
     });
-  }, [selectedSlayerMasterId, catalog, profile.slayer_preferences, report?.slayer_per_enemy, enemyMap, areaMap]);
+  }, [selectedSlayerMasterId, catalog, profile.slayer_preferences, report?.slayer_per_enemy, report?.slayer_blocked_enemies, report?.slayer_available_enemies, enemyMap, areaMap]);
 
   const handlePickerKindSwitch = (kind: CombatPickerKind) => {
     setPickerKind(kind);
@@ -1139,7 +1189,7 @@ export function CombatLabView({
 
           {/* Simulate Button */}
           <div className="flex items-center gap-2">
-            <PlannerLink text="Plan AFK supplies" goal={combatRequest && {Combat:{target:combatRequest.target,
+            <PlannerLink text={progressionMode === "Dynamic" ? "Plan AFK supplies" : "Plan AFK supplies (dynamic XP)"} goal={combatRequest && {Combat:{target:combatRequest.target,
               duration_hours:chosenDuration,loadout_override:combatRequest.loadout_override,fighting_slayer_task:combatRequest.fighting_slayer_task}}} />
             {report && !visibleBundle?.isPrior && cachedFromAtMs !== null && !isRunning && (
               <span
@@ -1490,7 +1540,7 @@ export function CombatLabView({
 
             <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-3 tabular-nums">
               <div className="text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
-                Slayer Coins / active hr
+                Net Slayer Coins / active hr
               </div>
               <div className="mt-1 text-base font-bold text-amber-200">
                 {formatNumber(report.slayer_coins_per_hr, 0)} SC/hr
@@ -2091,6 +2141,31 @@ export function CombatLabView({
                 </div>
               </div>
 
+              {alternatives.length > 0 && report.window && (
+                <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs">
+                  <button type="button" disabled={isRunning} onClick={() => void compareSlayerRules()}
+                    className="rounded border border-slate-600 px-3 py-1.5 font-medium text-slate-100 hover:bg-slate-800 disabled:opacity-50">
+                    Compare blocks and rerolls ({alternatives.length})
+                  </button>
+                  <p className="text-slate-400">
+                    Tests selected alternatives over this window. New blocks are paid up front.
+                    Global skips and saved assignments stay in effect. Your profile stays unchanged.
+                  </p>
+                  {comparison?.source === report && (
+                    <ul aria-label="Slayer rule comparison" className="divide-y divide-slate-800 tabular-nums">
+                      {comparison.rows.map((row) => (
+                        <li key={row.label} className="flex flex-wrap justify-between gap-2 py-1.5">
+                          <span>{row.label}{row.fee > 0 && ` (−${formatNumber(row.fee)} SC)`}</span>
+                          {row.risk
+                            ? <span className="text-amber-300">Death, lethal hit risk or stall</span>
+                            : <span>{formatHourly(row.net)} net SC/hr · {formatHourly(row.xp)} Slayer XP/hr</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
               <div
                 tabIndex={0}
                 role="region"
@@ -2111,7 +2186,7 @@ export function CombatLabView({
                         Enemy / Area
                       </th>
                       <th scope="col" className="border-b border-slate-800 px-3 py-2">
-                        Rule Status
+                        Rule / average uses per trial
                       </th>
                       <th scope="col" className="border-b border-slate-800 px-3 py-2 text-right">
                         Tasks (Share)
@@ -2123,7 +2198,7 @@ export function CombatLabView({
                         Slayer XP / hr
                       </th>
                       <th scope="col" className="border-b border-slate-800 px-3 py-2 text-right">
-                        Slayer Coins / hr
+                        Gross Slayer Coins / hr
                       </th>
                       <th scope="col" className="border-b border-slate-800 px-3 py-2 text-right">
                         Deaths
@@ -2174,7 +2249,7 @@ export function CombatLabView({
                         <td className="border-b border-slate-800/70 px-3 py-2">
                           <span
                             className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
-                              row.status === "Blocked"
+                              row.status === "Blocked" || row.status === "Unavailable"
                                 ? "border-rose-500/45 bg-rose-500/15 text-rose-200"
                                 : row.status === "Skipped"
                                   ? "border-amber-500/45 bg-amber-500/15 text-amber-200"
@@ -2183,8 +2258,15 @@ export function CombatLabView({
                                     : "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
                             }`}
                           >
-                            {row.status}
+                            {row.status === "Skipped"
+                              ? `Skipped × ${formatSlayerCount(row.tasksSkipped)}`
+                              : row.status === "Extended"
+                                ? `Extended × ${formatSlayerCount(row.tasksExtended)}`
+                                : row.status}
                           </span>
+                          {row.ruleNote && <div className="mt-1 text-[10px] text-slate-400">{row.ruleNote}</div>}
+                          {row.status !== "Extended" && row.tasksExtended > 0 &&
+                            <div>Extended × {formatSlayerCount(row.tasksExtended)}</div>}
                         </td>
 
                         <td className="border-b border-slate-800/70 px-3 py-2 text-right text-slate-200">

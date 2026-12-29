@@ -35,6 +35,7 @@ Production forecasts and UI always use the single current save. The in-session *
 
 | Question | Evidence |
 | --- | --- |
+| What changed in route choice, replay accuracy and runtime? | [December 29 implementation and validation results](2026-12-29-simulator-fixes.md) and [follow-up performance and replay checks](2026-12-29-guide-performance.md) |
 | Where can the mastery planner miss progress or choose extra work? | [Guild mechanics, accessible content and route reproductions](2026-12-26-mastery-review.md) |
 | How does the Leveling Guide price guild ranks and order mastery work? | [Rank costs, skill order and passive overlap](2026-12-26-mastery-review.md#leveling-guide-on-0121) |
 | Which items and sources were tested? | [Every installed item](2026-12-20-item-execution.csv), [base yields and conditional drops](2026-12-19-live-sources.csv), [independent catalog checks](2026-12-19-live-catalog-audit.md) |

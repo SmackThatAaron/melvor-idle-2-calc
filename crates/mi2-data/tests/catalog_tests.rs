@@ -825,6 +825,48 @@ msgstr "Patch Log (Localised)"
 }
 
 #[test]
+fn filtered_sources_match_unlocked_previews_across_catalog() {
+    let Some(shared) = real_catalog() else {
+        eprintln!("skipping acquisition parity test without a local catalog");
+        return;
+    };
+    let catalog = &shared.catalog;
+    let index = &catalog.acquisition_index;
+    let mut profile = PlayerProfile::default();
+    for level in [1, 35, 99] {
+        if level > 1 {
+            for skill_id in catalog.skills.keys() {
+                profile.set_skill_level(skill_id.clone(), level);
+            }
+            profile.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
+            profile.claimable_quests = catalog.quests.keys().cloned().collect();
+        }
+        if level == 99 {
+            profile.completed_quests = std::mem::take(&mut profile.claimable_quests);
+            profile.mastery_guild_bonuses = catalog.mastery_guild_bonuses.keys().cloned().collect();
+        }
+        for id in catalog.items.keys() {
+            let mut expected = index.sources_for_item(id, &profile, true);
+            expected.retain(|s| s.status.is_unlocked());
+            assert_eq!(
+                index.sources_for_item(id, &profile, false),
+                expected,
+                "{id} at {level}"
+            );
+        }
+        for id in catalog.currencies.keys() {
+            let mut expected = index.sources_for_currency(id, &profile, true);
+            expected.retain(|s| s.status.is_unlocked());
+            assert_eq!(
+                index.sources_for_currency(id, &profile, false),
+                expected,
+                "{id} at {level}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_acquisition_index_covers_multi_source_items_and_slayer_coins() {
     let Some(shared) = real_catalog() else {
         eprintln!("skipping real acquisition test: local Steam install not found");

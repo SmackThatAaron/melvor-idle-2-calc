@@ -1,3 +1,4 @@
+import { stableHash } from "./fingerprint";
 import { stableStringify } from "./stableStringify";
 import { MAX_LIVE_SKILL_LEVEL } from "./types";
 import type {
@@ -539,12 +540,51 @@ export function initialSpecificRoute(
     : previous;
 }
 
+export const GUIDE_MODEL = 16;
+
+export function guideConditions(profile: PlayerProfile, fingerprint?: CatalogIndexDto["fingerprint"]) {
+  return stableHash({
+    model: GUIDE_MODEL,
+    fingerprint,
+    mode: profile.gamemode,
+    schema: profile.schema_version,
+    autoSwap: profile.hunting_auto_swap ?? false,
+    keep: [...(profile.keep_items ?? [])].sort(),
+    afk: profile.afk_schedule,
+    cap: profile.offline_cap_hours,
+    weather: profile.time_weather,
+    gear: profile.equipped_items,
+    tools: profile.equipped_toolbelt_items,
+    kits: profile.skill_loadouts,
+    animalKits: profile.hunting_animal_configs ?? {},
+    enemyKits: profile.slayer_preferences.enemy_loadouts,
+    skippedEnemies: [...profile.slayer_preferences.global_skip_enemies].sort(),
+    // Live task progress changes on every kill. Only compare the player's
+    // assignment rules when deciding whether a pinned guide is out of date.
+    masterPolicies: Object.fromEntries(Object.entries(profile.slayer_preferences.masters).map(([id, m]) => [
+      id,
+      {
+        blocked: [...m.blocked_enemies].sort(),
+        skipped: [...m.skipped_enemies].sort(),
+        extended: [...m.extended_enemies].sort(),
+        auto: m.auto_slayer,
+        resume: m.resume_current_task ?? false,
+      },
+    ])),
+    sources: profile.preferred_sources,
+    locks: [...(profile.locked_bank_items ?? [])].sort(),
+  });
+}
+
 export interface PinnedGuideRecord {
   version: 1;
   savedAtMs: number;
   settings: PlannerSettings;
   report: PlannerReport;
   baselineLevels: Record<string, number>;
+  baselineXp?: Record<string, number>;
+  conditions?: string;
+  sessionOnly?: boolean;
   baselineBank: Record<string, number>;
 }
 
@@ -582,6 +622,7 @@ export function loadPinnedGuide(profileId: string): PinnedGuideRecord | null {
       typeof parsed.savedAtMs !== "number" ||
       !Number.isFinite(parsed.savedAtMs) ||
       !isValidNumberRecord(parsed.baselineLevels) ||
+      (parsed.baselineXp != null && !isValidNumberRecord(parsed.baselineXp)) ||
       !isValidNumberRecord(parsed.baselineBank) ||
       !isRecord(parsed.report) ||
       !Array.isArray(parsed.report.warnings) ||
@@ -608,6 +649,7 @@ export function savePinnedGuide(
   settings: PlannerSettings,
   report: PlannerReport,
   profile: PlayerProfile,
+  catalog?: CatalogIndexDto,
 ): PinnedGuideRecord | null {
   if (!report.guide || report.guide.is_preview) return null;
   const baselineLevels: Record<string, number> = {};
@@ -627,6 +669,8 @@ export function savePinnedGuide(
     settings: canonicalSettings(settings),
     report: persistedReport,
     baselineLevels,
+    baselineXp: Object.fromEntries(Object.entries(profile.skills).map(([id, skill]) => [id, skill.xp])),
+    conditions: guideConditions(profile, catalog?.fingerprint),
     baselineBank: {
       ...profile.owned_pool.bank_quantities,
       ...profile.owned_pool.consumable_quantities,
@@ -635,6 +679,7 @@ export function savePinnedGuide(
   try {
     localStorage.setItem(pinnedGuideKey(profileId), JSON.stringify(record));
   } catch {
+    record.sessionOnly = true;
     // Remove any stale persisted guide so an older record is never reloaded after QuotaExceededError.
     try {
       localStorage.removeItem(pinnedGuideKey(profileId));

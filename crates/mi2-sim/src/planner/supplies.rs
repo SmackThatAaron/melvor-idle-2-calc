@@ -40,6 +40,7 @@ pub(super) fn apply_skill(
                 | StopReason::PlayerDied
                 | StopReason::MaxDurationSafetyCap
                 | StopReason::MissingRequiredInput
+                | StopReason::BankFull
         )
         || (!restock
             && matches!(
@@ -185,6 +186,12 @@ fn set_stock(profile: &mut PlayerProfile, catalog: &GameCatalog, stock: &Stock) 
 }
 pub(super) fn carry_progress(p: &mut PlayerProfile, out: &SkillTrialOutcome) {
     use crate::skills::{agility_technique_xp_for_level, hunting_journal_xp_for_level};
+    if let Some(hp) = out.final_hp {
+        p.current_hp = Some(hp);
+    }
+    if let Some(blocked) = out.final_hunting_survey_blocked {
+        p.hunting_survey_blocked = blocked;
+    }
     if let Some(stacks) = &out.final_overgrowth {
         p.woodcutting_overgrowth.clone_from(stacks);
     }
@@ -221,6 +228,37 @@ enum MeasureErr {
     Calib(ledger::CalibErr),
 }
 
+pub(super) fn remaining_task(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+    id: &str,
+    target: u64,
+) -> u64 {
+    let saved = profile.mastery_guild_task_progress.get(skill);
+    let mut progress = 0.0_f64;
+    let mut cur = Some(id);
+    let mut visited = BTreeSet::new();
+    while let Some(key) = cur {
+        if !visited.insert(key) {
+            break;
+        }
+        let task = catalog.mastery_guild_tasks.get(key);
+        if let Some(entry) = saved.and_then(|m| m.get(key)) {
+            progress = progress.max(entry.progress);
+            if entry.completed {
+                let cap = task
+                    .and_then(|t| t.goal.as_ref())
+                    .and_then(|g| g["Data"]["MaxProgress"].as_f64())
+                    .unwrap_or(0.);
+                progress = progress.max(cap);
+            }
+        }
+        cur = task.and_then(|t| t.linked_task.as_deref());
+    }
+    target.saturating_sub(progress.floor() as u64)
+}
+
 impl Batch {
     // Store absolute counters on the route. Recompute the remaining work for
     // each replay, since other tasks, training or prep may advance this goal.
@@ -239,34 +277,14 @@ impl Batch {
         let StopCondition::MasteryTasks(goals) = &self.stop else {
             return self.stop.clone();
         };
-        let saved = profile
-            .mastery_guild_task_progress
-            .get(self.target.skill_id());
         StopCondition::MasteryTasks(
             goals
                 .iter()
                 .map(|(id, &target)| {
-                    let mut progress = 0.0_f64;
-                    let mut cur = Some(id);
-                    let mut visited = BTreeSet::new();
-                    while let Some(key) = cur {
-                        if !visited.insert(key) {
-                            break;
-                        }
-                        let task = catalog.mastery_guild_tasks.get(key);
-                        if let Some(entry) = saved.and_then(|m| m.get(key)) {
-                            progress = progress.max(entry.progress);
-                            if entry.completed {
-                                let cap = task
-                                    .and_then(|t| t.goal.as_ref())
-                                    .and_then(|g| g["Data"]["MaxProgress"].as_f64())
-                                    .unwrap_or(0.);
-                                progress = progress.max(cap);
-                            }
-                        }
-                        cur = task.and_then(|t| t.linked_task.as_ref());
-                    }
-                    (id.clone(), target.saturating_sub(progress.floor() as u64))
+                    (
+                        id.clone(),
+                        remaining_task(catalog, profile, self.target.skill_id(), id, target),
+                    )
                 })
                 .collect(),
         )
@@ -351,6 +369,7 @@ impl Batch {
         profile: &'a PlayerProfile,
         finite: bool,
         progression_mode: ProgressionMode,
+        record_progress: bool,
     ) -> SkillTrials<'a> {
         let mut lo = self.setup.clone();
         for slot in [
@@ -398,6 +417,10 @@ impl Batch {
         let cfg = SkillSimConfig {
             cancel_token: Some(ctx.token.clone()),
             progression_mode,
+            // Calibration only measures demand and goal completion. Avoid
+            // rescanning all guild tasks per seed until a real ledger replay.
+            evaluate_mastery_hints: record_progress,
+            ignore_bank_capacity: !record_progress,
             stop_condition: self.residual(ctx.catalog(), profile),
             max_duration_hours: self.guard_hours.unwrap_or(10_000.),
             skill_level_cap: mi2_data::requirements::MAX_LIVE_SKILL_LEVEL,
@@ -414,11 +437,12 @@ impl Batch {
         finite: bool,
         seed: u64,
     ) -> SkillTrialOutcome {
-        self.trials(ctx, profile, finite, ProgressionMode::Dynamic)
+        self.trials(ctx, profile, finite, ProgressionMode::Dynamic, true)
             .run(&mut Xoshiro256PlusPlus::seed_from_u64(seed))
     }
     fn finished(&self, out: &SkillTrialOutcome) -> bool {
         if out.deaths != 0
+            || out.stop_reason == StopReason::BankFull
             || (matches!(self.target, SkillActionTarget::Hunting { .. })
                 && self.setup.bait.as_ref().is_some_and(|s| s.enabled)
                 && out.hunting_traps_with_bait < out.actions_completed)
@@ -444,9 +468,10 @@ impl Batch {
     }
     fn format_calib_err(&self, err: ledger::CalibErr) -> SimError {
         match err {
-            ledger::CalibErr::Death => {
-                SimError::UnsafeRoute(format!("{} caused a death", self.label))
-            }
+            ledger::CalibErr::Death => SimError::UnsafeRoute(format!(
+                "{} caused a death during supply calibration",
+                self.label
+            )),
             ledger::CalibErr::FullSupplyDeath => SimError::UnsafeRoute(format!(
                 "{} caused a death with full supplies. Check maximum hit, Auto-Eat and protection.",
                 self.label
@@ -537,6 +562,31 @@ impl Batch {
             })
     }
 
+    // A trap and its optional bait have identical effects in finite and
+    // self-supplied hunts until a stack empties. Restrict the shortcut to
+    // orders covering exactly those slots and inventory-independent stops.
+    fn simple_hunting_order(&self, order: &Stock) -> bool {
+        let setup = &self.setup;
+        matches!(self.target, SkillActionTarget::Hunting { .. })
+            && matches!(
+                self.stop,
+                StopCondition::TargetLevel { .. } | StopCondition::Actions(_)
+            )
+            && setup.trap.is_some()
+            && order.len() == 1 + usize::from(setup.bait.is_some())
+            && setup.trap.iter().chain(&setup.bait).all(|slot| {
+                slot.enabled
+                    && slot.depletion_mode == DepletionMode::SelfSustain
+                    && order.get(&slot.item_id).is_some_and(|n| *n > 0)
+            })
+            && *setup
+                == (SkillLoadout {
+                    trap: setup.trap.clone(),
+                    bait: setup.bait.clone(),
+                    ..Default::default()
+                })
+    }
+
     // Report a failed holdout on the timeline, but never execute it on a goal route.
     fn measure_inner(
         &self,
@@ -562,10 +612,14 @@ impl Batch {
             &self.target,
             true,
         );
-        let unlimited = self.trials(ctx, profile, false, mode);
-        let pilot = unlimited.run(&mut Xoshiro256PlusPlus::seed_from_u64(
-            base_seed.wrapping_add(700),
-        ));
+        let unlimited = self.trials(ctx, profile, false, mode, false);
+        let init = Xoshiro256PlusPlus::seed_from_u64(base_seed.wrapping_add(700));
+        let mut rng = init.clone();
+        let pilot = unlimited.run(&mut rng);
+        // A trial which never consumed a random draw cannot change its
+        // unlimited demand with a different seed. The finite-stock checks
+        // still run independently, including cases that activate new effects.
+        let fixed = init == rng && self.finished(&pilot);
         check()?;
         if pilot.deaths > 0 {
             return Err(MeasureErr::Calib(ledger::CalibErr::Death));
@@ -591,23 +645,25 @@ impl Batch {
             return Ok(None);
         }
         let n = if ctx.req.deep { 96usize } else { 40 };
-        let rows: Vec<_> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                check()?;
-                let out = unlimited.run(&mut Xoshiro256PlusPlus::seed_from_u64(
-                    base_seed.wrapping_add(1000 + i as u64),
-                ));
-                check()?;
-                if out.deaths > 0 {
-                    return Err(MeasureErr::Calib(ledger::CalibErr::Death));
-                }
-                if !self.finished(&out) {
-                    return Err(MeasureErr::Calib(ledger::CalibErr::StoppedBeforeGoal));
-                }
-                Ok(self.batch_demand_with_access(&out, &required_access))
-            })
-            .collect::<std::result::Result<_, MeasureErr>>()?;
+        let rows: Vec<_> = if fixed {
+            vec![self.batch_demand_with_access(&pilot, &required_access); n]
+        } else {
+            (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    check()?;
+                    let out = unlimited.measure_demand(base_seed.wrapping_add(1000 + i as u64));
+                    check()?;
+                    if out.deaths > 0 {
+                        return Err(MeasureErr::Calib(ledger::CalibErr::Death));
+                    }
+                    if !self.finished(&out) {
+                        return Err(MeasureErr::Calib(ledger::CalibErr::StoppedBeforeGoal));
+                    }
+                    Ok(self.batch_demand_with_access(&out, &required_access))
+                })
+                .collect::<std::result::Result<_, MeasureErr>>()?
+        };
         // Variable demand has a tail that a short pilot can miss entirely.
         // Keep the rounded baseline fixed if validation informs a second order.
         let trials = if rows.iter().all(|row| row == &rows[0]) {
@@ -623,6 +679,22 @@ impl Batch {
                     SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
                 )
         });
+        // A 95th-percentile consumable is fine for a recoverable
+        // shortage, but a shortfall here can kill the player. Size the
+        // reserve before observing any holdout, including the route pilot.
+        if let Some(f) = food {
+            let peak = rows
+                .iter()
+                .filter_map(|r| r.get(&f.item_id))
+                .copied()
+                .max()
+                .unwrap_or_default();
+            let average = mean.get(&f.item_id).copied().unwrap_or_default();
+            if peak > average {
+                let qty = recommended.entry(f.item_id.clone()).or_default();
+                *qty = (*qty).max(peak.saturating_add(peak - average));
+            }
+        }
         let mut covered = 0;
         let mut failed_seeds = Vec::new();
         let max_cohorts = if food.is_some() { 4 } else { 2 };
@@ -638,12 +710,12 @@ impl Batch {
                 order.entry(req.item_id.clone()).or_default();
             }
             set_stock(&mut finite, ctx.catalog(), &order);
-            let finite_trials = self.trials(ctx, &finite, true, mode);
+            let finite_trials = self.trials(ctx, &finite, true, mode, false);
             // A replacement order has to resolve the actual fatal examples
             // as well as pass a fresh holdout. Never include these in its score.
             for &seed in &failed_seeds {
                 check()?;
-                let out = finite_trials.run(&mut Xoshiro256PlusPlus::seed_from_u64(seed));
+                let out = finite_trials.measure_demand(seed);
                 if out.deaths > 0 || !self.finished(&out) {
                     return Err(MeasureErr::Calib(ledger::CalibErr::StillFailedAfterFood));
                 }
@@ -654,32 +726,55 @@ impl Batch {
                     self.target,
                     SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
                 );
+            let finite_first = !fixed
+                && simple_no_death
+                && self.finished(&pilot)
+                && self.simple_hunting_order(&order);
             let checks = (0..trials)
                 .into_par_iter()
                 .map(|j| {
                     check()?;
                     let seed = base_seed.wrapping_add(3000 + (i * trials + j) as u64);
-                    let full = unlimited.run(&mut Xoshiro256PlusPlus::seed_from_u64(seed));
+                    // Always run the independent finite check. Only reuse
+                    // its demand when stock stayed strictly positive. The
+                    // last trap can change stats or trigger an auto-swap.
+                    let finite_draw = finite_first.then(|| finite_trials.measure_demand(seed));
+                    if let Some(out) = &finite_draw
+                        && self.finished(out)
+                        && order.iter().all(|(id, qty)| {
+                            out.consumables_consumed.get(id).copied().unwrap_or(0) < *qty
+                        })
+                    {
+                        let need = self.batch_demand_with_access(out, &required_access);
+                        return Ok((covers(&recommended, &need), need, None));
+                    }
+                    let draw;
+                    let full = if fixed {
+                        &pilot
+                    } else {
+                        draw = unlimited.measure_demand(seed);
+                        &draw
+                    };
                     if full.deaths > 0 {
                         return Err(MeasureErr::Calib(ledger::CalibErr::FullSupplyDeath));
                     }
-                    let need = self.batch_demand_with_access(&full, &required_access);
-                    if simple_no_death && (!self.finished(&full) || !covers(&recommended, &need)) {
+                    let need = self.batch_demand_with_access(full, &required_access);
+                    if simple_no_death && (!self.finished(full) || !covers(&recommended, &need)) {
                         return Ok((false, need, None));
                     }
                     // A fallback to unbaited hunting or the loss of a food
                     // bonus can change success on the very same roll.
-                    let out = finite_trials.run(&mut Xoshiro256PlusPlus::seed_from_u64(seed));
+                    let out = finite_draw.unwrap_or_else(|| finite_trials.measure_demand(seed));
                     let fatal = out.deaths > 0;
                     if fatal
                         && !food.is_some_and(|f| {
-                            self.finished(&full)
+                            self.finished(full)
                                 && need.get(&f.item_id).copied().unwrap_or(0) > order[&f.item_id]
                         })
                     {
                         return Err(MeasureErr::Calib(ledger::CalibErr::Death));
                     }
-                    let passed = self.finished(&full)
+                    let passed = self.finished(full)
                         && covers(&recommended, &need)
                         && self.finished(&out)
                         && covers(
@@ -1207,7 +1302,10 @@ impl Context<'_> {
             let forecast = b.run(self, &p.ledger.profile, false, quote_seed);
             self.check()?;
             if forecast.deaths > 0 {
-                return Err(SimError::UnsafeRoute(format!("{} caused a death", b.label)));
+                return Err(SimError::UnsafeRoute(format!(
+                    "{} caused a death during the supply forecast",
+                    b.label
+                )));
             }
             if !b.finished(&forecast) {
                 return Err(invalid(format!(
@@ -1259,7 +1357,10 @@ impl Context<'_> {
         let out = b.run(self, &p.ledger.profile, true, seed);
         self.check()?;
         if out.deaths > 0 {
-            return Err(SimError::UnsafeRoute(format!("{} caused a death", b.label)));
+            return Err(SimError::UnsafeRoute(format!(
+                "{} caused a death during the funded replay",
+                b.label
+            )));
         }
         // A rank inside the guide uses Goal::Mastery. Both can react
         // to depletion with a new paid order. Fixed bulk orders cannot.
@@ -1277,6 +1378,10 @@ impl Context<'_> {
                 b.stop,
                 StopCondition::TargetLevel { .. }
                     | StopCondition::MasteryTasks(_)
+                    | StopCondition::HuntingJournalLevel(_)
+                    | StopCondition::HuntingSpecies { .. }
+                    | StopCondition::AstrologyKnowledge(_)
+                    | StopCondition::AstrologyObservation { .. }
                     | StopCondition::TargetItemQty { .. }
             )
             && !matches!(
@@ -1368,7 +1473,7 @@ impl Context<'_> {
                 ..
             }
         ) {
-            p.ledger.align_combat_window(hours)?
+            p.ledger.align_combat_window(self.catalog(), hours)?
         } else {
             0.
         };
@@ -1458,6 +1563,30 @@ impl Context<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unrelated_skills_do_not_reset_injuries_or_survey_eligibility() {
+        let mut profile = PlayerProfile::default();
+        carry_progress(
+            &mut profile,
+            &SkillTrialOutcome {
+                final_hp: Some(42.0),
+                final_hunting_survey_blocked: Some(true),
+                ..Default::default()
+            },
+        );
+        carry_progress(&mut profile, &SkillTrialOutcome::default());
+        assert_eq!(profile.current_hp, Some(42.0));
+        assert!(profile.hunting_survey_blocked);
+        carry_progress(
+            &mut profile,
+            &SkillTrialOutcome {
+                final_hunting_survey_blocked: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!profile.hunting_survey_blocked);
+    }
+
     #[test]
     fn tails_are_joint() {
         let mut rows = vec![Stock::from([("a".into(), 1), ("b".into(), 1)]); 100];
@@ -1982,6 +2111,51 @@ mod tests {
         assert!(b.finished(&b.run(&ctx, &req.profile, true, SEED)));
         b.setup.trapless_enabled = false;
         assert!(!b.finished(&b.run(&ctx, &req.profile, true, SEED)));
+    }
+
+    #[test]
+    fn hunting_holdouts_match_full_and_finite_replay_with_variable_demand() {
+        let (runner, req, mut batch) = hunt(0.35);
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        batch.setup.trapless_enabled = false;
+        batch.setup.trap = Some(Slot::new("trap", DepletionMode::SelfSustain));
+        batch.stop = StopCondition::Actions(32);
+        let mut stock = Stock::from([("trap".into(), 5)]);
+        for baited in [false, true] {
+            if baited {
+                batch.setup.bait = Some(Slot::new("bait", DepletionMode::SelfSustain));
+                assert!(!batch.simple_hunting_order(&stock));
+                stock.insert("bait".into(), 4);
+            }
+            let mut reference = batch.clone();
+            // The disabled slot has no bonuses but forces two separate replays.
+            let mut disabled = Slot::new("potion", DepletionMode::Deplete);
+            disabled.enabled = false;
+            reference.setup.potion = Some(disabled);
+            assert!(batch.simple_hunting_order(&stock));
+            assert!(!reference.simple_hunting_order(&stock));
+            for seed in [SEED, 20261229] {
+                let run = |b: &Batch| {
+                    b.measure(&ctx, &req.profile, ProgressionMode::Dynamic, seed)
+                        .unwrap()
+                        .unwrap()
+                };
+                let expected = run(&reference);
+                let actual = run(&batch);
+                assert!(actual.trials >= 128);
+                assert_eq!(
+                    serde_json::to_value(actual).unwrap(),
+                    serde_json::to_value(expected).unwrap()
+                );
+            }
+        }
+        batch.setup.trap.as_mut().unwrap().depletion_mode = DepletionMode::Deplete;
+        assert!(!batch.simple_hunting_order(&stock));
     }
 
     #[test]

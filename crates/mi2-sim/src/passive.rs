@@ -416,6 +416,9 @@ pub(crate) struct PassiveEvents {
 /// Complete outcome of a single stochastic passive trial produced by [`simulate_passive_trial`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PassiveTrialOutcome {
+    /// Unspent inputs that were already loaded in the imported mill.
+    #[serde(skip)]
+    pub successor_mill: Option<mi2_data::profile::SavedGrainMill>,
     #[serde(skip)]
     pub successor_plots: BTreeMap<String, FarmingPlotAssignment>,
     #[serde(skip)]
@@ -497,6 +500,9 @@ impl PassiveTrialOutcome {
         slots: &BTreeSet<String>,
     ) -> Self {
         let mut part = Self::default();
+        if matches!(target, PassiveTarget::GrainMill { .. }) {
+            part.successor_mill.clone_from(&self.successor_mill);
+        }
         if let Some(&n) = self.harvests_completed.get(demand) {
             part.harvests_completed.insert(demand.into(), n);
         }
@@ -1181,9 +1187,10 @@ fn resolve_farming_slot_detail(
     };
 
     let watered = if category.can_water {
-        demand
-            .water_override
-            .unwrap_or(profile.farming.default_water_plots)
+        free_auto_water
+            || demand
+                .water_override
+                .unwrap_or(profile.farming.default_water_plots)
     } else {
         false
     };
@@ -1778,7 +1785,16 @@ fn estimate_grain_mill_demand_hours(
             hopper_crafts = crafts_per_batch;
             next_checkin = next_strict_scheduled_checkin(t, schedule).unwrap_or(f64::INFINITY);
         }
-        let next_t = advance_passive_timer(t, gm.interval_hours, schedule, offline_cap);
+        let interval = if rem == crafts {
+            first_mill_interval(
+                profile.farming.grain_mill.as_ref(),
+                &recipe.id,
+                gm.interval_hours,
+            )
+        } else {
+            gm.interval_hours
+        };
+        let next_t = advance_passive_timer(t, interval, schedule, offline_cap);
         if next_checkin < next_t - TIME_EPS {
             if hopper_crafts < crafts_per_batch {
                 hopper_crafts = crafts_per_batch;
@@ -3619,6 +3635,37 @@ impl<'a> PassiveStock<'a> {
         }
     }
 
+    fn accepts(&self, catalog: &GameCatalog, profile: &PlayerProfile, id: &str) -> bool {
+        let overrides = match self {
+            Self::Owned { map, .. } => &**map,
+            Self::Overlay { overrides, .. } => overrides,
+        };
+        if overrides.get(id).is_some_and(|&q| q > 0) {
+            return true;
+        }
+        crate::stats::BankCapacity::new(catalog, profile).accepts_after(id, overrides)
+    }
+
+    /// Nontransactional passive awards (ranch and mill) still consume inputs
+    /// and grant XP when a new stack cannot be added. Never credit a lost item.
+    fn accepts_reward(
+        &self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        id: &str,
+        unlimited: bool,
+        outcome: &mut PassiveTrialOutcome,
+    ) -> bool {
+        if unlimited || self.accepts(catalog, profile, id) {
+            return true;
+        }
+        let warning = format!("Bank full. Could not store {id}.");
+        if !outcome.warnings.contains(&warning) {
+            outcome.warnings.push(warning);
+        }
+        false
+    }
+
     #[inline]
     fn debit(&mut self, id: &str, qty: u64) {
         if qty == 0 {
@@ -5182,6 +5229,7 @@ fn simulate_passive_trial_inner(
                                         recipe_id,
                                         wave_start,
                                         ev_t,
+                                        earliest,
                                         &mut sh_mills[j],
                                         &mut sh_stock,
                                         &mut sh_funds,
@@ -5477,6 +5525,7 @@ fn simulate_passive_trial_inner(
                 recipe_id,
                 wave_start,
                 run_until,
+                earliest,
                 &mut mills[idx],
                 stock,
                 &mut funds,
@@ -6504,6 +6553,114 @@ impl PlotSimState {
     }
 }
 
+fn bonus_durations<'a, 'b>(
+    catalog: &'b GameCatalog,
+    profile: &'a PlayerProfile,
+) -> impl Iterator<Item = (&'a String, u32)> + use<'a, 'b> {
+    profile
+        .farming
+        .plot_assignments
+        .iter()
+        .filter_map(move |(plot, a)| {
+            if !a.providing_bonuses {
+                return None;
+            }
+            let recipe = catalog.farming_recipes.get(a.recipe_id.as_ref()?)?;
+            if recipe.grown_interval <= 0. || recipe.bonuses_when_grown.is_none() {
+                return None;
+            }
+            let full = crate::stats::ms_to_ticks(recipe.grown_interval).min(u32::MAX as u64) as u32;
+            Some((
+                plot,
+                profile
+                    .farming
+                    .bonus_ticks_left
+                    .get(plot)
+                    .copied()
+                    .unwrap_or(full)
+                    .min(full),
+            ))
+        })
+}
+
+/// Timers are saved relative to the start of the schedule, even when
+/// another allocation uses the same production lane first.
+fn flower_expiries<'a>(
+    catalog: &GameCatalog,
+    profile: &'a PlayerProfile,
+    plan: &SlotPartitionPlan,
+    start: f64,
+) -> Vec<(f64, &'a String)> {
+    let cap = effective_offline_cap_hours(&plan.schedule, profile);
+    let mut times: Vec<_> = bonus_durations(catalog, profile)
+        .map(|(plot, ticks)| {
+            let duration = f64::from(ticks) / (crate::stats::TICKS_PER_SECOND * 3600.);
+            (
+                advance_passive_timer(start, duration, &plan.schedule, cap),
+                plot,
+            )
+        })
+        .collect();
+    times.sort_by(|a, b| b.0.total_cmp(&a.0));
+    times
+}
+
+fn expire_flowers_before(
+    profile: &mut std::borrow::Cow<'_, PlayerProfile>,
+    times: &mut Vec<(f64, &String)>,
+    time: f64,
+) -> bool {
+    let mut changed = false;
+    while times.last().is_some_and(|(t, _)| *t + TIME_EPS < time) {
+        let (_, id) = times.pop().unwrap();
+        if let Some(plot) = profile.to_mut().farming.plot_assignments.get_mut(id) {
+            plot.providing_bonuses = false;
+            plot.recipe_id = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(crate) fn age_farming_bonuses(
+    catalog: &GameCatalog,
+    profile: &mut PlayerProfile,
+    start: f64,
+    end: f64,
+) {
+    if profile.farming.plot_assignments.is_empty() || end <= start {
+        return;
+    }
+    let schedule = &profile.afk_schedule;
+    let cap = effective_offline_cap_hours(schedule, profile);
+    // Round absolute times, not each duration separately. Splitting a
+    // route at overlapping completions must conserve the total tick count.
+    let ticks_at = |h| {
+        (passive_active_hours_at(h, schedule, cap) * crate::stats::TICKS_PER_SECOND * 3600.).round()
+    };
+    let ticks = (ticks_at(end) - ticks_at(start)) as u32;
+    if ticks == 0 {
+        return;
+    }
+    let active: Vec<_> = bonus_durations(catalog, profile)
+        .map(|(k, t)| (k.clone(), t))
+        .collect();
+    for (id, remaining) in active {
+        if let Some(a) = profile.farming.plot_assignments.get_mut(&id) {
+            if ticks >= remaining {
+                a.providing_bonuses = false;
+                a.recipe_id = None;
+                profile.farming.bonus_ticks_left.remove(&id);
+            } else {
+                profile
+                    .farming
+                    .bonus_ticks_left
+                    .insert(id, remaining - ticks);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn simulate_farming_allocation(
     catalog: &GameCatalog,
@@ -6539,7 +6696,7 @@ fn simulate_farming_allocation(
     let offline_cap = effective_offline_cap_hours(&plan.schedule, profile);
     let lag = sanitize_lag_hours(profile.farming.manual_checkin_lag_hours);
 
-    let saved_stats = |plot_id: &str, loadout: &SkillLoadout| {
+    let saved_stats = |profile: &PlayerProfile, plot_id: &str, loadout: &SkillLoadout| {
         let a = &profile.farming.plot_assignments[plot_id];
         compute_farming_plot_stats(
             catalog,
@@ -6554,24 +6711,12 @@ fn simulate_farming_allocation(
             &plan.displaced_ranching_lands,
         )
     };
-    let rebuild_farming_plot_stats = |plot: &mut PlotSimState, cur_loadout: &SkillLoadout| {
-        if plot.imported_stats.is_some() {
-            plot.imported_stats = Some(saved_stats(&plot.plot_id, cur_loadout));
-        }
-        plot.init_stats = compute_farming_plot_stats(
-            catalog,
-            profile,
-            cur_loadout,
-            recipe,
-            category,
-            &plot.plot_id,
-            plot.detail.watered,
-            plot.detail.compost_item_id.as_deref(),
-            &plan.displaced_farming_plots,
-            &plan.displaced_ranching_lands,
-        );
-        plot.init_no_compost_stats = if plot.detail.compost_item_id.is_some() {
-            compute_farming_plot_stats(
+    let rebuild_farming_plot_stats =
+        |profile: &PlayerProfile, plot: &mut PlotSimState, cur_loadout: &SkillLoadout| {
+            if plot.imported_stats.is_some() {
+                plot.imported_stats = Some(saved_stats(profile, &plot.plot_id, cur_loadout));
+            }
+            plot.init_stats = compute_farming_plot_stats(
                 catalog,
                 profile,
                 cur_loadout,
@@ -6579,31 +6724,11 @@ fn simulate_farming_allocation(
                 category,
                 &plot.plot_id,
                 plot.detail.watered,
-                None,
+                plot.detail.compost_item_id.as_deref(),
                 &plan.displaced_farming_plots,
                 &plan.displaced_ranching_lands,
-            )
-        } else {
-            plot.init_stats.clone()
-        };
-        plot.replant_stats = compute_farming_plot_stats(
-            catalog,
-            profile,
-            cur_loadout,
-            recipe,
-            category,
-            &plot.plot_id,
-            plot.detail.auto_water,
-            if plot.detail.auto_compost {
-                plot.detail.compost_item_id.as_deref()
-            } else {
-                None
-            },
-            &plan.displaced_farming_plots,
-            &plan.displaced_ranching_lands,
-        );
-        plot.replant_no_compost_stats =
-            if plot.detail.auto_compost && plot.detail.compost_item_id.is_some() {
+            );
+            plot.init_no_compost_stats = if plot.detail.compost_item_id.is_some() {
                 compute_farming_plot_stats(
                     catalog,
                     profile,
@@ -6611,33 +6736,66 @@ fn simulate_farming_allocation(
                     recipe,
                     category,
                     &plot.plot_id,
-                    plot.detail.auto_water,
+                    plot.detail.watered,
                     None,
                     &plan.displaced_farming_plots,
                     &plan.displaced_ranching_lands,
                 )
             } else {
-                plot.replant_stats.clone()
+                plot.init_stats.clone()
             };
-        if plot.unwatered_fallback.is_some() {
-            plot.unwatered_fallback = Some(compute_farming_plot_stats(
+            plot.replant_stats = compute_farming_plot_stats(
                 catalog,
                 profile,
                 cur_loadout,
                 recipe,
                 category,
                 &plot.plot_id,
-                false,
-                if plot.compost_applied {
+                plot.detail.auto_water,
+                if plot.detail.auto_compost {
                     plot.detail.compost_item_id.as_deref()
                 } else {
                     None
                 },
                 &plan.displaced_farming_plots,
                 &plan.displaced_ranching_lands,
-            ));
-        }
-    };
+            );
+            plot.replant_no_compost_stats =
+                if plot.detail.auto_compost && plot.detail.compost_item_id.is_some() {
+                    compute_farming_plot_stats(
+                        catalog,
+                        profile,
+                        cur_loadout,
+                        recipe,
+                        category,
+                        &plot.plot_id,
+                        plot.detail.auto_water,
+                        None,
+                        &plan.displaced_farming_plots,
+                        &plan.displaced_ranching_lands,
+                    )
+                } else {
+                    plot.replant_stats.clone()
+                };
+            if plot.unwatered_fallback.is_some() {
+                plot.unwatered_fallback = Some(compute_farming_plot_stats(
+                    catalog,
+                    profile,
+                    cur_loadout,
+                    recipe,
+                    category,
+                    &plot.plot_id,
+                    false,
+                    if plot.compost_applied {
+                        plot.detail.compost_item_id.as_deref()
+                    } else {
+                        None
+                    },
+                    &plan.displaced_farming_plots,
+                    &plan.displaced_ranching_lands,
+                ));
+            }
+        };
 
     let horizon_end = demand
         .duration_hours_cap
@@ -6738,6 +6896,10 @@ fn simulate_farming_allocation(
             )
         };
 
+    // A flower on an unassigned plot contributes only until its saved timer
+    // runs out. Preserve a crop's already scheduled completion on expiry.
+    let mut expiries = flower_expiries(catalog, profile, plan, imported_at.unwrap_or(0.));
+    let mut timed_profile = std::borrow::Cow::Borrowed(profile);
     // Initialize plots at `start_hours`
     let FarmingProgress {
         mut plots,
@@ -6758,7 +6920,7 @@ fn simulate_farming_allocation(
     });
     if loadout != consumables.working_loadout {
         for plot in &mut plots {
-            rebuild_farming_plot_stats(plot, &consumables.working_loadout);
+            rebuild_farming_plot_stats(profile, plot, &consumables.working_loadout);
         }
     }
     let initial_slots = if plots.is_empty() {
@@ -6867,7 +7029,8 @@ fn simulate_farming_allocation(
         if let Some(imported_at) = imported_at
             && let Some(crop) = imported_crop(profile, plot_id, recipe)
         {
-            plot_state.imported_stats = Some(saved_stats(plot_id, &consumables.working_loadout));
+            plot_state.imported_stats =
+                Some(saved_stats(profile, plot_id, &consumables.working_loadout));
             plot_state.is_regrowing = crop.regrows_after_harvest.is_some();
             plot_state.regrows_left = crop
                 .regrows_after_harvest
@@ -6965,9 +7128,9 @@ fn simulate_farming_allocation(
                 &plan.displaced_farming_plots,
                 &plan.displaced_ranching_lands,
             );
-            rebuild_farming_plot_stats(&mut plot_state, &consumables.working_loadout);
+            rebuild_farming_plot_stats(profile, &mut plot_state, &consumables.working_loadout);
             for existing in &mut plots {
-                rebuild_farming_plot_stats(existing, &consumables.working_loadout);
+                rebuild_farming_plot_stats(profile, existing, &consumables.working_loadout);
             }
         }
 
@@ -7053,6 +7216,15 @@ fn simulate_farming_allocation(
             break;
         }
 
+        // An allotment harvest on the exact expiration tick is processed
+        // before flower expiry. Later events must use the unboosted stats.
+        if expire_flowers_before(&mut timed_profile, &mut expiries, ev_time) {
+            for plot in &mut plots {
+                rebuild_farming_plot_stats(&timed_profile, plot, &consumables.working_loadout);
+            }
+        }
+        let profile: &PlayerProfile = &timed_profile;
+
         // Process coincident harvests up to the target before any replanting.
         let due_indices: Vec<usize> = plots
             .iter()
@@ -7126,7 +7298,7 @@ fn simulate_farming_allocation(
                         &plan.displaced_ranching_lands,
                     );
                     for p in &mut plots {
-                        rebuild_farming_plot_stats(p, &consumables.working_loadout);
+                        rebuild_farming_plot_stats(profile, p, &consumables.working_loadout);
                     }
                 }
                 snap_qty
@@ -7161,6 +7333,19 @@ fn simulate_farming_allocation(
             if roll_shadow_or_real(stop.shadow_roll_mode, rng, doubling_chance, outcome) {
                 qty = qty.saturating_mul(2);
             }
+            if !demand.assume_infinite_inputs
+                && !stock.accepts(catalog, profile, &recipe.product.item_id)
+            {
+                // Harvest is transactional. A full bank leaves the grown
+                // crop on the plot and grants neither XP nor produce.
+                plots[p_idx].pending_manual_harvest_qty = Some(ready_product_qty);
+                plots[p_idx].next_event_time = f64::INFINITY;
+                outcome.warnings.push(format!(
+                    "Bank full. {} remains ready to harvest.",
+                    recipe.display_name
+                ));
+                continue;
+            }
             add_u64(&mut outcome.products, &recipe.product.item_id, qty);
             record_arrival(&mut timeline, ev_time, &recipe.product.item_id, qty);
             stock.credit_produced(recipe.product.item_id.clone(), qty);
@@ -7192,7 +7377,7 @@ fn simulate_farming_allocation(
                     &plan.displaced_ranching_lands,
                 );
                 for p in &mut plots {
-                    rebuild_farming_plot_stats(p, &consumables.working_loadout);
+                    rebuild_farming_plot_stats(profile, p, &consumables.working_loadout);
                 }
             }
             if consumables.fire(
@@ -7214,7 +7399,7 @@ fn simulate_farming_allocation(
                     &plan.displaced_ranching_lands,
                 );
                 for p in &mut plots {
-                    rebuild_farming_plot_stats(p, &consumables.working_loadout);
+                    rebuild_farming_plot_stats(profile, p, &consumables.working_loadout);
                 }
             }
 
@@ -7259,12 +7444,11 @@ fn simulate_farming_allocation(
                 }
                 // Replant:
                 // Per DLL `ActiveFarmingPlot.PerformStateChangeAutomation`:
-                // Entering `CanPlant` after an automatic harvest runs `PerformAutoCompost`
+                // Entering `CanPlant` after any harvest runs `PerformAutoCompost`
                 // independently of `auto_plant` (paying automation cost before checking
                 // compost stock), and then conditionally runs `PerformAutoPlant`.
                 let mut auto_compost_attempted = false;
-                if !was_manual_harvest
-                    && !manual_plant_due
+                if !manual_plant_due
                     && plots[p_idx].detail.auto_compost
                     && let Some(cid) = plots[p_idx].detail.compost_item_id.clone()
                 {
@@ -7305,10 +7489,10 @@ fn simulate_farming_allocation(
                         funds,
                         &plots[p_idx].replant_no_compost_stats.auto_currency_costs,
                     );
-                let (replant_t, is_auto_replant) = if was_manual_harvest || manual_plant_due {
-                    (ev_time, false)
-                } else if can_auto_plant_now {
+                let (replant_t, is_auto_replant) = if !manual_plant_due && can_auto_plant_now {
                     (ev_time, true)
+                } else if was_manual_harvest || manual_plant_due {
+                    (ev_time, false)
                 } else {
                     (
                         next_checkin_at_or_after(ev_time, &plan.schedule, lag),
@@ -7413,7 +7597,7 @@ fn simulate_farming_allocation(
                         &plan.displaced_ranching_lands,
                     );
                     for p in &mut plots {
-                        rebuild_farming_plot_stats(p, &consumables.working_loadout);
+                        rebuild_farming_plot_stats(profile, p, &consumables.working_loadout);
                     }
                 }
 
@@ -7496,17 +7680,17 @@ fn simulate_farming_allocation(
             };
             saved.compost_item_id = plot.detail.compost_item_id.filter(|_| plot.compost_applied);
         }
-        saved.crop = if !plot.next_event_time.is_finite()
-            || plot.pending_manual_plant
-            || plot.in_providing_bonuses
-        {
-            None
-        } else if let Some(quantity) = plot.pending_manual_harvest_qty {
+        saved.crop = if let Some(quantity) = plot.pending_manual_harvest_qty {
             Some(FarmingCrop::Ready {
                 item_id: recipe.product.item_id.clone(),
                 quantity: quantity.min(u32::MAX as u64) as u32,
                 regrows_remaining: plot.regrows_left,
             })
+        } else if !plot.next_event_time.is_finite()
+            || plot.pending_manual_plant
+            || plot.in_providing_bonuses
+        {
+            None
         } else {
             let ticks_left = ((active(plot.next_event_time) - active(end)).max(0.0)
                 * crate::stats::TICKS_PER_SECOND
@@ -7761,8 +7945,40 @@ fn apply_farming_plant_costs(
 
 // ==================== Grain Mill Simulation ====================
 
+fn first_mill_interval(
+    mill: Option<&mi2_data::profile::SavedGrainMill>,
+    recipe: &str,
+    full: f64,
+) -> f64 {
+    mill.filter(|m| m.recipe_id.as_deref() == Some(recipe))
+        .and_then(|m| m.ticks_left)
+        .filter(|ticks| *ticks > 0)
+        .map_or(full, |ticks| {
+            f64::from(ticks) / (crate::stats::TICKS_PER_SECOND * 3600.)
+        })
+}
+
+/// Use preloaded quantities first. Only the remainder is bank demand.
+fn debit_mill_input(
+    saved: &mut Option<mi2_data::profile::SavedGrainMill>,
+    outcome: &mut PassiveTrialOutcome,
+    id: &str,
+    spent: u64,
+) {
+    let mut due = spent;
+    if let Some(left) = saved.as_mut().and_then(|mill| mill.hopper.get_mut(id)) {
+        let covered = (*left).min(due);
+        *left -= covered;
+        due -= covered;
+    }
+    if due > 0 {
+        add_u64(&mut outcome.ingredients_consumed, id, due);
+    }
+}
+
 #[derive(Clone)]
 struct MillProgress {
+    imported: Option<mi2_data::profile::SavedGrainMill>,
     hopper: BTreeMap<String, u64>,
     t: f64,
     produced: u64,
@@ -7781,6 +7997,7 @@ fn simulate_grain_mill_allocation(
     recipe_id: &str,
     start_hours: f64,
     run_until: f64,
+    imported_at: f64,
     pending: &mut Option<MillProgress>,
     bank_stock: &mut PassiveStock<'_>,
     funds: &mut BTreeMap<String, u64>,
@@ -7807,6 +8024,9 @@ fn simulate_grain_mill_allocation(
     );
     let offline_cap = effective_offline_cap_hours(&plan.schedule, profile);
     let lag = sanitize_lag_hours(profile.farming.manual_checkin_lag_hours);
+    let mut timed_profile = std::borrow::Cow::Borrowed(profile);
+    let mut expiries = flower_expiries(catalog, profile, plan, imported_at);
+    let mut xp_per_action = gm.xp_per_action;
 
     let horizon_end = demand
         .duration_hours_cap
@@ -7874,6 +8094,7 @@ fn simulate_grain_mill_allocation(
     };
 
     let MillProgress {
+        mut imported,
         mut hopper,
         mut t,
         mut produced,
@@ -7882,12 +8103,25 @@ fn simulate_grain_mill_allocation(
         mut next_grain_tick,
         ..
     } = pending.take().unwrap_or_else(|| {
-        let mut hopper = BTreeMap::new();
+        let imported = outcome
+            .successor_mill
+            .as_ref()
+            .or(profile.farming.grain_mill.as_ref())
+            .cloned();
+        let mut hopper = imported
+            .as_ref()
+            .map(|mill| mill.hopper.clone())
+            .unwrap_or_default();
+        let interval = if hopper_can_mill(&hopper) {
+            first_mill_interval(imported.as_ref(), recipe_id, gm.interval_hours)
+        } else {
+            gm.interval_hours
+        };
         refill_hopper(&mut hopper, bank_stock, demand.assume_infinite_inputs);
         MillProgress {
-            next_grain_tick: hopper_can_mill(&hopper).then(|| {
-                advance_passive_timer(start_hours, gm.interval_hours, &plan.schedule, offline_cap)
-            }),
+            next_grain_tick: hopper_can_mill(&hopper)
+                .then(|| advance_passive_timer(start_hours, interval, &plan.schedule, offline_cap)),
+            imported,
             hopper,
             t: start_hours,
             produced: 0,
@@ -7923,6 +8157,7 @@ fn simulate_grain_mill_allocation(
         );
         if next_time > run_until + TIME_EPS && next_time <= horizon_end + TIME_EPS {
             *pending = Some(MillProgress {
+                imported,
                 hopper,
                 t,
                 produced,
@@ -8009,6 +8244,20 @@ fn simulate_grain_mill_allocation(
             continue;
         }
 
+        // Marigold modifies Farming XP, including mill rewards. The
+        // interval already in progress and the hopper are unaffected.
+        if expire_flowers_before(&mut timed_profile, &mut expiries, tick_t) {
+            xp_per_action = compute_grain_mill_stats(
+                catalog,
+                &timed_profile,
+                &loadout,
+                recipe,
+                &plan.displaced_farming_plots,
+                &plan.displaced_ranching_lands,
+            )
+            .xp_per_action;
+        }
+
         // Exact O(1) batch fast-forward across interior ticks within a single continuous
         // active window when no per-craft arrival timeline or extra stop predicate is needed.
         if timeline.is_none()
@@ -8019,6 +8268,7 @@ fn simulate_grain_mill_allocation(
                 || (offline_cap.is_none() && (tick_t - t - gm.interval_hours).abs() <= TIME_EPS))
         {
             let limit_t = next_checkin
+                .min(expiries.last().map_or(f64::INFINITY, |&(t, _)| t))
                 .min(horizon_end)
                 .min(run_until)
                 .min(stop.wall_clock_abort_at.unwrap_or(f64::INFINITY));
@@ -8082,7 +8332,7 @@ fn simulate_grain_mill_allocation(
                     if let Some(h) = hopper.get_mut(item_id) {
                         *h = h.saturating_sub(spent);
                     }
-                    add_u64(&mut outcome.ingredients_consumed, item_id, spent);
+                    debit_mill_input(&mut imported, outcome, item_id, spent);
                 }
                 if !demand.assume_infinite_inputs {
                     for (curr_id, qty) in &gm.currency_costs {
@@ -8097,23 +8347,31 @@ fn simulate_grain_mill_allocation(
                     record_currency_cost(outcome, curr_id, qty.saturating_mul(bulk));
                 }
                 let total_prod = gm.product_qty.saturating_mul(bulk);
-                add_u64(&mut outcome.products, &recipe.product.item_id, total_prod);
-                bank_stock.credit_produced(recipe.product.item_id.clone(), total_prod);
+                if bank_stock.accepts_reward(
+                    catalog,
+                    profile,
+                    &recipe.product.item_id,
+                    demand.assume_infinite_inputs,
+                    outcome,
+                ) {
+                    add_u64(&mut outcome.products, &recipe.product.item_id, total_prod);
+                    bank_stock.credit_produced(recipe.product.item_id.clone(), total_prod);
+                    produced = produced.saturating_add(total_prod);
+                }
                 // Preserve exact left-fold IEEE-754 summation order for XP.
                 let mut xp_sum = outcome
                     .xp_by_skill
                     .get("MelvorBase:Farming")
                     .copied()
                     .unwrap_or(0.0);
-                if gm.xp_per_action > 0.0 && gm.xp_per_action.is_finite() {
+                if xp_per_action > 0.0 && xp_per_action.is_finite() {
                     for _ in 0..bulk {
-                        xp_sum += gm.xp_per_action;
+                        xp_sum += xp_per_action;
                     }
                     outcome
                         .xp_by_skill
                         .insert("MelvorBase:Farming".to_string(), xp_sum);
                 }
-                produced = produced.saturating_add(total_prod);
                 crafts += bulk;
                 next_grain_tick = Some(t + gm.interval_hours);
                 continue;
@@ -8128,7 +8386,7 @@ fn simulate_grain_mill_allocation(
             if let Some(h) = hopper.get_mut(item_id) {
                 *h = h.saturating_sub(*qty);
             }
-            add_u64(&mut outcome.ingredients_consumed, item_id, *qty);
+            debit_mill_input(&mut imported, outcome, item_id, *qty);
         }
         if !demand.assume_infinite_inputs {
             debit_affordable(funds, &gm.currency_costs);
@@ -8138,11 +8396,19 @@ fn simulate_grain_mill_allocation(
         }
 
         let qty = gm.product_qty;
-        add_u64(&mut outcome.products, &recipe.product.item_id, qty);
-        record_arrival(&mut timeline, t, &recipe.product.item_id, qty);
-        bank_stock.credit_produced(recipe.product.item_id.clone(), qty);
-        record_xp(outcome, "MelvorBase:Farming", gm.xp_per_action, t);
-        produced = produced.saturating_add(qty);
+        if bank_stock.accepts_reward(
+            catalog,
+            profile,
+            &recipe.product.item_id,
+            demand.assume_infinite_inputs,
+            outcome,
+        ) {
+            add_u64(&mut outcome.products, &recipe.product.item_id, qty);
+            record_arrival(&mut timeline, t, &recipe.product.item_id, qty);
+            bank_stock.credit_produced(recipe.product.item_id.clone(), qty);
+            produced = produced.saturating_add(qty);
+        }
+        record_xp(outcome, "MelvorBase:Farming", xp_per_action, t);
         crafts += 1;
 
         if (target_qty > 0 && produced >= target_qty) || stop.reached(catalog, outcome, crafts, 0) {
@@ -8177,10 +8443,28 @@ fn simulate_grain_mill_allocation(
     // Return any unmilled items sitting in the hopper back to shared bank stock for sibling allocations
     if !demand.assume_infinite_inputs {
         for (item_id, leftover) in hopper {
-            if leftover > 0 {
-                bank_stock.credit(item_id, leftover);
+            let preloaded = imported
+                .as_ref()
+                .and_then(|m| m.hopper.get(&item_id))
+                .copied()
+                .unwrap_or_default();
+            if leftover > preloaded {
+                bank_stock.credit(item_id, leftover - preloaded);
             }
         }
+    }
+    if let Some(mut saved) = imported {
+        saved.hopper.retain(|_, qty| *qty > 0);
+        saved.recipe_id = Some(recipe_id.to_owned());
+        saved.ticks_left = next_grain_tick
+            .filter(|tick| *tick > horizon_end && hopper_can_mill(&saved.hopper))
+            .map(|tick| {
+                let active = |h| passive_active_hours_at(h, &plan.schedule, offline_cap);
+                ((active(tick) - active(horizon_end)) * crate::stats::TICKS_PER_SECOND * 3600.)
+                    .round()
+                    .max(1.) as u32
+            });
+        outcome.successor_mill = Some(saved);
     }
 
     add_u64(&mut outcome.harvests_completed, &demand.demand_id, crafts);
@@ -12816,6 +13100,15 @@ fn simulate_ranching_group(
     // Continuous-mode pending manual check-in timestamps per enclosure (rebuy, repair, petting)
     debug_assert_eq!(pending_manual_rebuy.len(), enclosures.len());
     let mut updates = Vec::new();
+    // Without consumables, output grants cannot change stats before XP.
+    // Keep one ordered XP row for homogeneous pens and replay the individual
+    // additions after grants. This preserves both float rounding and RNG order.
+    let unlimited_rewards = batch.iter().all(|b| b.alloc.demand.assume_infinite_inputs);
+    let simple_herd = unassigned_lands.is_empty()
+        && enclosures.iter().all(|enc| enc.other_species.is_empty())
+        && shared_trackers.iter().all(|(_, _, t)| t.entries.is_empty());
+    let mut simple_xp = Vec::new();
+    let mut animal_order: Vec<(usize, EncAnimalRef)> = Vec::new();
     let mut happiness_cache: Vec<Vec<f64>> = Vec::new();
     let mut yielded_for_run_until = false;
     let min_horizon_end = batch
@@ -13041,6 +13334,7 @@ fn simulate_ranching_group(
                 Unassigned(usize),
             }
             happiness_cache.clear();
+            simple_xp.clear();
             let mut tick_totals: BTreeMap<String, f64> = BTreeMap::new();
             let mut item_trackers: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
             let mut ordered_by_land: Vec<Vec<ProdAnimalRef>> =
@@ -13068,7 +13362,8 @@ fn simulate_ranching_group(
                                     .count() as u32
                             })
                             .collect();
-                        let mut ordered: Vec<(usize, EncAnimalRef)> = Vec::new();
+                        let ordered = &mut animal_order;
+                        ordered.clear();
                         for (a_idx, a) in enc.animals.iter().enumerate() {
                             ordered.push((a.order_idx, EncAnimalRef::Target(a_idx)));
                         }
@@ -13080,10 +13375,13 @@ fn simulate_ranching_group(
                             }
                         }
                         ordered.sort_unstable_by_key(|(ord, _)| *ord);
-                        let mut h_row = Vec::with_capacity(ordered.len());
-                        let mut refs = Vec::with_capacity(ordered.len());
-                        for (_, aref) in ordered {
-                            refs.push(ProdAnimalRef::Enc(aref));
+                        let capacity = if simple_herd { 0 } else { ordered.len() };
+                        let mut h_row = Vec::with_capacity(capacity);
+                        let mut refs = Vec::with_capacity(capacity);
+                        for &(_, aref) in ordered.iter() {
+                            if !simple_herd {
+                                refs.push(ProdAnimalRef::Enc(aref));
+                            }
                             match aref {
                                 EncAnimalRef::Target(a_idx) => {
                                     let a = &enc.animals[a_idx];
@@ -13100,7 +13398,11 @@ fn simulate_ranching_group(
                                         alive_count,
                                         vstats.flat_happiness,
                                     );
-                                    h_row.push(happiness);
+                                    if simple_herd {
+                                        simple_xp.push(vstats.xp_to_add * happiness);
+                                    } else {
+                                        h_row.push(happiness);
+                                    }
                                     if a.hunger > 0.0 && a.safety.unwrap_or(enc.maintenance) > 0.0 {
                                         for (item_id, base_mod) in &vstats.products_base {
                                             let mut amt = *base_mod * happiness;
@@ -13111,6 +13413,9 @@ fn simulate_ranching_group(
                                                 *v += amt;
                                             } else {
                                                 tick_totals.insert(item_id.clone(), amt);
+                                            }
+                                            if simple_herd {
+                                                continue;
                                             }
                                             if let Some(tr_list) =
                                                 item_trackers.get_mut(item_id.as_str())
@@ -13267,7 +13572,9 @@ fn simulate_ranching_group(
             let mut stats_dirty = false;
             for (item_id, total_f64) in tick_totals {
                 let qty = total_f64.floor().max(0.0) as u64;
-                if qty == 0 {
+                if qty == 0
+                    || !stock.accepts_reward(catalog, profile, &item_id, unlimited_rewards, outcome)
+                {
                     continue;
                 }
                 record_arrival(&mut timeline, next_t, &item_id, qty);
@@ -13341,6 +13648,9 @@ fn simulate_ranching_group(
                 }
             }
 
+            for &xp in &simple_xp {
+                record_xp(outcome, "MelvorBase:Ranching", xp, next_t);
+            }
             // Per-animal `GrantRewards()` XP + `GainExperience` trigger in exact DLL land &
             // insertion order (assigned + unassigned), recomputing happiness/XP live whenever an
             // earlier trigger depletes a ranching consumable (e.g., SuperRanchingPotionP2B).
@@ -13381,7 +13691,7 @@ fn simulate_ranching_group(
                                             vstats.flat_happiness,
                                         )
                                     };
-                                    (vstats.xp_to_add * happiness, animal.id.clone())
+                                    (vstats.xp_to_add * happiness, animal.id.as_str())
                                 }
                                 EncAnimalRef::Other(o_idx, i_idx) => {
                                     let enc = &enclosures[e_idx];
@@ -13415,7 +13725,7 @@ fn simulate_ranching_group(
                                             vstats.flat_happiness,
                                         )
                                     };
-                                    (vstats.xp_to_add * happiness, other.animal_id.clone())
+                                    (vstats.xp_to_add * happiness, other.animal_id.as_str())
                                 }
                             };
                             if xp > 0.0 && xp.is_finite() {
@@ -13432,7 +13742,7 @@ fn simulate_ranching_group(
                                     None,
                                     None,
                                     None,
-                                    Some(&species_id),
+                                    Some(species_id),
                                     None,
                                     Some(xp),
                                     stock,
@@ -13506,7 +13816,7 @@ fn simulate_ranching_group(
                                         vstats.flat_happiness,
                                     )
                                 };
-                                (vstats.xp_to_add * happiness, a.species_id.clone())
+                                (vstats.xp_to_add * happiness, a.species_id.as_str())
                             };
                             if xp > 0.0 && xp.is_finite() {
                                 record_xp(outcome, "MelvorBase:Ranching", xp, next_t);
@@ -13516,7 +13826,7 @@ fn simulate_ranching_group(
                                         None,
                                         None,
                                         None,
-                                        Some(&species_id),
+                                        Some(species_id),
                                         None,
                                         Some(xp),
                                         stock,
@@ -13654,7 +13964,8 @@ fn simulate_ranching_group(
                         // iterate ALL active animals in exact insertion (`order_idx`) order so shared
                         // feed stock (e.g. Raw Meat across BlueDragon and GreenDragon) and `AnimalFed`
                         // triggers (`GiantHoneycomb`) match the DLL regardless of which species is targeted.
-                        let mut feed_order: Vec<(usize, EncAnimalRef)> = Vec::new();
+                        let feed_order = &mut animal_order;
+                        feed_order.clear();
                         for (a_idx, a) in enclosures[e_idx].animals.iter().enumerate() {
                             feed_order.push((a.order_idx, EncAnimalRef::Target(a_idx)));
                         }
@@ -13667,14 +13978,14 @@ fn simulate_ranching_group(
                             }
                         }
                         feed_order.sort_unstable_by_key(|(ord, _)| *ord);
-                        for (_, aref) in feed_order {
+                        for &(_, aref) in feed_order.iter() {
                             let (species_id, fed_subscribed) = match aref {
                                 EncAnimalRef::Target(a_idx) => (
-                                    animal.id.clone(),
+                                    animal.id.as_str(),
                                     enclosures[e_idx].animals[a_idx].fed_event_subscribed,
                                 ),
                                 EncAnimalRef::Other(o_idx, i_idx) => (
-                                    enclosures[e_idx].other_species[o_idx].animal_id.clone(),
+                                    enclosures[e_idx].other_species[o_idx].animal_id.as_str(),
                                     enclosures[e_idx].other_species[o_idx].instances[i_idx]
                                         .fed_event_subscribed,
                                 ),
@@ -13692,7 +14003,7 @@ fn simulate_ranching_group(
                                     None,
                                     None,
                                     None,
-                                    Some(&species_id),
+                                    Some(species_id),
                                     None,
                                     None,
                                     stock,

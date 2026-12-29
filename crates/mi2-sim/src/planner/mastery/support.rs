@@ -291,6 +291,87 @@ fn producer_trials(
     Ok(out)
 }
 
+fn projected_level(report: &MasteryRushReport) -> Option<u32> {
+    report
+        .recommended_steps
+        .first()
+        .filter(|r| r.incremental_hours >= 1.0)
+        .and_then(|r| r.level_after_step)
+}
+
+/// A long bridge can hide the common supplier for multiple recipes.
+/// Project only the consumer's level to discover those inputs. A real
+/// access search must still pay for the supplier, stock and any gates.
+fn future_producer(
+    ctx: &Context<'_>,
+    path: &Path,
+    report: &MasteryRushReport,
+) -> Result<Option<OptionPlan>> {
+    let catalog = ctx.catalog();
+    let profile = &path.ledger.profile;
+    let skill = &report.skill_id;
+    let current = profile.skill_level(skill);
+    let Some(level) = projected_level(report).filter(|&level| level > current) else {
+        return Ok(None);
+    };
+    let mut projected = profile.clone();
+    projected.set_skill_progress(skill, level, crate::skills::standard_xp_for_level(level));
+    let mut demand = BTreeMap::new();
+    for r in catalog
+        .artisan_recipes
+        .values()
+        .filter(|r| &r.skill_id == skill)
+    {
+        let reqs = catalog.effective_artisan_recipe_requirements(r);
+        if !evaluate_requirements(&reqs, &projected, catalog).is_unlocked()
+            || evaluate_requirements(&reqs, profile, catalog).is_unlocked()
+        {
+            continue;
+        }
+        for i in &r.ingredients.items {
+            if i.quantity > 0
+                && profile.owned_pool.consumable_quantity(&i.item_id) < i.quantity as u64
+            {
+                *demand.entry(&i.item_id).or_insert(0usize) += 1;
+            }
+        }
+    }
+    let mut common = demand
+        .into_iter()
+        .filter(|(id, n)| *n >= 2 && !report.blocked_inputs.iter().flatten().any(|k| k == *id))
+        .collect::<Vec<_>>();
+    common.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    for (id, _) in common {
+        if !catalog
+            .acquisition_index
+            .planning_sources_for_item(id, profile)
+            .iter()
+            .any(|s| {
+                matches!(&s.kind, SourceKind::Recipe {skill_id,..} if skill_id!=skill)
+                    && !s.status.is_unlocked()
+            })
+        {
+            continue;
+        }
+        let mut options = producer_trials(
+            ctx,
+            path,
+            skill,
+            &BTreeSet::from([vec![id.clone()]]),
+            |id, src| {
+                if !matches!(src.kind, SourceKind::Recipe { .. }) {
+                    return Err(invalid("Expected a producer recipe"));
+                }
+                prepare_producer(ctx, path, id, src)
+            },
+        )?;
+        if let Some(option) = options.pop() {
+            return Ok(Some(option));
+        }
+    }
+    Ok(None)
+}
+
 fn candidates(ctx: &Context<'_>, path: &Path, r: &MasteryRushReport) -> Result<Vec<OptionPlan>> {
     let c = ctx.catalog();
     let p = &path.ledger.profile;
@@ -298,6 +379,9 @@ fn candidates(ctx: &Context<'_>, path: &Path, r: &MasteryRushReport) -> Result<V
     let mut out = Vec::new();
     if uses_suppliers(c, skill) {
         out.extend(producer_choices(ctx, path, skill, &r.blocked_inputs)?);
+        if let Some(option) = future_producer(ctx, path, r)? {
+            out.push(option);
+        }
     }
     // The shop has skill-specific stations, tools and similar permanent
     // action bonuses. Their real prices include materials and gate training.
@@ -391,9 +475,49 @@ fn candidates(ctx: &Context<'_>, path: &Path, r: &MasteryRushReport) -> Result<V
                 }],
             });
         }
+        if skill == "MelvorBase:Defence" {
+            out.extend(defence_training(ctx, path));
+        }
         out.extend(weapon_options(ctx, path, skill)?);
     }
     Ok(out)
+}
+
+// A defensive stance can earn Defence without ever raising melee damage
+// or accuracy. Consider those levels on their own, even when no new weapon
+// is available. Each option costs one upgrade and is paid by CombatLevel.
+// The same rank replan as gear must recover the whole detour. A second
+// skill can win on a later pass only if budget remains after the first.
+fn defence_training(ctx: &Context<'_>, path: &Path) -> Vec<OptionPlan> {
+    let mut out = Vec::new();
+    if !path.can_expand_rank() {
+        return out;
+    }
+    let excluded =
+        |skill| upgrades::excludes_training(ctx.catalog(), &ctx.req.excluded_skills, skill);
+    if excluded("MelvorBase:Defence") || excluded("MelvorBase:Hitpoints") {
+        return out;
+    }
+    // Bound discovery to early tiers. Smaller gates remain available if
+    // the player cannot afford the entire level or supply order.
+    for (skill, cap) in [("MelvorBase:Strength", 30), ("MelvorBase:Attack", 20)] {
+        if excluded(skill) {
+            continue;
+        }
+        let current = path.ledger.profile.skill_level(skill);
+        for level in [10, 20, 30] {
+            if level <= current || level > cap {
+                continue;
+            }
+            out.push(OptionPlan {
+                kind: "Training",
+                id: format!("defence:{skill}:{level}"),
+                label: format!("Train {} to {level} for Defence tasks", short(skill)),
+                actions: vec![Op::CombatLevel { skill, level }],
+            });
+        }
+    }
+    out
 }
 
 fn weapon_options(ctx: &Context<'_>, path: &Path, skill: &str) -> Result<Vec<OptionPlan>> {
@@ -793,6 +917,7 @@ pub(super) fn choose(
             total_rush_hours_bits: canon_bits(r.total_rush_hours),
             rush_points_gained: r.rush_points_gained,
             blocked_inputs: r.blocked_inputs.clone(),
+            future_level: projected_level(r),
             ranching_animals,
             excluded_skills: ctx.req.excluded_skills.clone(),
             avoided_sources: ctx.plans.probes.avoided_sources.clone(),
@@ -1139,6 +1264,68 @@ mod tests {
     }
 
     #[test]
+    fn defence_support_prices_real_training_and_honors_budgets_and_exclusions() {
+        let Some(c) = guide::game::real_catalog() else {
+            return;
+        };
+        let strength = "MelvorBase:Strength";
+        let attack = "MelvorBase:Attack";
+        let skill = "MelvorBase:Defence";
+        let mut p = PlayerProfile::default();
+        p.set_item_statistic("MelvorBase:FishingItemGained", "MelvorBase:RawShrimp", 20.);
+        p.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
+        p.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+        for (id, level) in [
+            ("Hitpoints", 25),
+            ("Strength", 9),
+            ("Attack", 9),
+            ("Defence", 20),
+        ] {
+            p.set_skill_progress(
+                format!("MelvorBase:{id}"),
+                level,
+                crate::skills::standard_xp_for_level(level),
+            );
+        }
+        p.owned_pool.set_bank_quantity("MelvorBase:StoneSword", 1);
+        p.owned_pool.set_bank_quantity("MelvorBase:Shrimp", 3000);
+        let req = request(p, skill);
+        let runner = SimRunner::new(c.clone().into(), req.profile.clone());
+        let token = SimJobToken::new();
+        let mut path = Path::new(&req);
+        let context = |req| Context {
+            runner: &runner,
+            req,
+            token: &token,
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        assert!(defence_training(&context(&req), &path).is_empty());
+        path.rank_budget = guide::access::SetupBudget {
+            count: 1,
+            hours: 2.,
+        };
+        let options = defence_training(&context(&req), &path);
+        for sid in [strength, attack] {
+            let candidate = options.iter().find(|o| matches!(&o.actions[..], [Op::CombatLevel { skill, level: 10 }] if *skill == sid)).unwrap();
+            let paid = search::run_ops(&context(&req), &path, &candidate.actions, SEED).unwrap();
+            assert!(paid.ledger.elapsed_hours > 0.);
+            assert!(paid.ledger.profile.skill_level(sid) >= 10);
+            assert_eq!(path.ledger.profile.skill_level(sid), 9);
+        }
+        let mut filtered_req = req.clone();
+        filtered_req.excluded_skills.insert(strength.into());
+        let filtered = defence_training(&context(&filtered_req), &path);
+        assert!(!filtered.is_empty());
+        assert!(filtered.iter().all(
+            |o| matches!(&o.actions[..], [Op::CombatLevel { skill, .. }] if *skill == attack)
+        ));
+        let mut none = req.clone();
+        none.excluded_skills
+            .extend([attack.into(), strength.into()]);
+        assert!(defence_training(&context(&none), &path).is_empty());
+    }
+
+    #[test]
     fn an_owned_weapon_can_pay_for_attack_training_unless_excluded() {
         let Some(c) = guide::game::real_catalog() else {
             return;
@@ -1200,6 +1387,59 @@ mod tests {
             assert!(paid.ledger.elapsed_hours > 0.);
             assert_eq!(path.ledger.profile.skill_level(attack), 9);
         }
+    }
+
+    #[test]
+    fn a_long_crafting_bridge_surfaces_a_payable_smithing_gate() {
+        let Some(c) = guide::game::real_catalog() else {
+            return;
+        };
+        let skill = "MelvorBase:Crafting";
+        let mut p = PlayerProfile::default();
+        p.set_skill_progress(
+            "MelvorBase:Hitpoints",
+            10,
+            crate::skills::standard_xp_for_level(10),
+        );
+        for (id, lvl) in [("MelvorBase:Woodcutting", 5), ("MelvorBase:Mining", 2)] {
+            p.set_skill_progress(id, lvl, crate::skills::standard_xp_for_level(lvl));
+        }
+        let req = request(p.clone(), skill);
+        let runner = SimRunner::new(c.clone().into(), p.clone());
+        let token = SimJobToken::new();
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &token,
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        let mut path = Path::new(&req);
+        path.rank_budget = guide::access::SetupBudget {
+            count: 4,
+            hours: 10.,
+        };
+        let mut preview = crate::mastery::plan_mastery_rush(
+            c,
+            &MasteryRushRequest {
+                profile: p,
+                skill_id: skill.into(),
+                target_rank_id: Some("MelvorBase:ApprenticeCrafter".into()),
+                use_bank_stock: true,
+                include_locked: true,
+                min_thieving_success_chance: None,
+            },
+            Some(runner.cache()),
+            &token,
+        )
+        .unwrap();
+        let option = future_producer(&ctx, &path, &preview)
+            .unwrap()
+            .expect("supplier ahead of a long bridge");
+        assert!(option.id.ends_with(":IronBar"), "{}", option.id);
+        assert!(!option.actions.is_empty());
+        assert_eq!(path.ledger.profile.skill_level("MelvorBase:Smithing"), 1);
+        preview.recommended_steps[0].incremental_hours = 0.1;
+        assert!(future_producer(&ctx, &path, &preview).unwrap().is_none());
     }
 
     #[test]

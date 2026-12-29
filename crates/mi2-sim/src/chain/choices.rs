@@ -15,6 +15,9 @@ pub(super) struct Choices {
     pub(super) items: FxHashMap<String, Candidates>,
     pub(super) currencies: FxHashMap<String, Candidates>,
     pub(super) hunts: FxHashMap<String, Kits>,
+    /// Per-unit direct hunt duration before traps and bait. Zero when a
+    /// non-hunting supply is possible.
+    pub(super) hunt_floors: FxHashMap<String, f64>,
     pub(super) harvests: FxHashMap<String, Option<Arc<CandidateSource>>>,
 }
 

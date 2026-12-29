@@ -26,6 +26,107 @@ fn request(profile: PlayerProfile, sid: &str, level: u32) -> PlannerRequest {
     }
 }
 
+// Replay the entire funded route. A snapshot-only Rush cannot open the
+// starting gates, and a successful pilot alone misses early-drop failures.
+#[test]
+#[ignore = "full mastery campaigns, run with the optimized profile and game catalog"]
+fn fresh_mastery_replays_pay_for_prerequisites_and_finish() {
+    let catalog = game::real_catalog().expect("provide MI2_BASE_JSON or install the game");
+    let runner = SimRunner::new(catalog.clone().into(), fresh());
+    for (skill, rank) in [
+        ("Thieving", "Thief"),
+        ("Runecrafting", "Runecrafter"),
+        ("Astrology", "Astrologer"),
+        ("Hunting", "Hunter"),
+        ("Farming", "Farmer"),
+    ] {
+        let mut req = request(fresh(), skill, 1);
+        req.goal = Goal::Mastery {
+            skill_id: format!("MelvorBase:{skill}"),
+            rank_id: Some(format!("MelvorBase:Apprentice{rank}")),
+            min_thieving_success_chance: None,
+        };
+        let result = crate::planner::plan_route(&runner, &req, &SimJobToken::new()).unwrap();
+        let route = result
+            .fastest
+            .unwrap_or_else(|| panic!("{skill}: {:?}", result.rejected));
+        assert!(route.hours.is_finite() && route.hours > 0., "{skill}");
+        assert!(route.trials >= 5, "{skill}");
+        assert_eq!(route.completed, route.trials, "{skill}");
+    }
+}
+
+#[test]
+#[ignore = "full paid Crafting guide, run with the optimized profile and game catalog"]
+fn fresh_crafter_reprices_a_recipe_and_pays_for_both_forms_of_progress() {
+    let catalog = game::real_catalog().expect("provide MI2_BASE_JSON or install the game");
+    let skill = "MelvorBase:Crafting";
+    let rank = "MelvorBase:ApprenticeCrafter";
+    let mut req = request(fresh(), skill, 1);
+    req.max_upgrades = 4;
+    req.setup_hours = 10.;
+    // Retain the already-met Crafting target, as guide_bench does for
+    // rank-only guides. Empty targets would select the all-skills preset.
+    if let Goal::Guide {
+        mastery_targets, ..
+    } = &mut req.goal
+    {
+        mastery_targets.insert(skill.into(), rank.into());
+    }
+    let runner = SimRunner::new(catalog.clone().into(), req.profile.clone());
+    let report = plan_guide(&runner, &req, &SimJobToken::new()).unwrap();
+    let route = report.guide.unwrap().fastest.unwrap();
+    assert_eq!(route.route.completed, route.route.trials);
+    assert!(route.final_mastery_ranks[skill].iter().any(|r| r == rank));
+    let gem = "MelvorBase:Topaz";
+    let mut cut = 0;
+    let mut products = Vec::new();
+    for step in route.route.steps.iter().map(|s| &s.step) {
+        if step.skill_id != skill {
+            continue;
+        }
+        cut += step.outputs.get(gem).copied().unwrap_or_default();
+        if let Some(&used) = step.inputs.get(gem) {
+            // The level order and the item-value task should each pay for
+            // just the gems used, even though the cuts also advance them.
+            assert_eq!(cut, used);
+            assert_eq!(step.actions, used);
+            cut = 0;
+            products.push(step.activity_id.as_str());
+        }
+    }
+    assert!(products.starts_with(&["MelvorBase:SilverTopazRing", "MelvorBase:SilverTopazAmulet"]));
+}
+
+#[test]
+fn unpaid_fight_explains_the_locked_goal_and_respects_cooking_exclusion() {
+    let Some(catalog) = game::real_catalog() else {
+        return;
+    };
+    let mut req = request(fresh(), "MelvorBase:Runecrafting", 5);
+    req.excluded_skills.insert("MelvorBase:Cooking".into());
+    req.profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Shrimp", 1_000);
+    let runner = SimRunner::new(catalog.clone().into(), req.profile.clone());
+    let report = plan_guide(&runner, &req, &SimJobToken::new()).unwrap();
+    let route = report.fastest.unwrap();
+    assert_eq!(route.completed, 0);
+    assert!(
+        route.warnings.iter().any(|s| s.contains("Runecrafting")
+            && s.contains("Cooking is excluded")
+            && s.contains("0/10")),
+        "{:?}",
+        route.warnings
+    );
+    assert!(
+        route
+            .steps
+            .iter()
+            .all(|step| step.step.skill_id != "MelvorBase:Cooking")
+    );
+}
+
 #[test]
 fn paid_navigation_and_replay() {
     let Some(catalog) = game::real_catalog() else {
@@ -192,6 +293,60 @@ fn direct_training_can_pay_nested_prerequisites_without_granting_an_unlock() {
         }
         assert_eq!(start.cost(), 0.);
         assert!(start.ledger.steps.is_empty());
+    }
+}
+
+#[test]
+fn a_recipe_history_gate_can_fund_locked_ingredients_without_woodcutting() {
+    let Some(catalog) = game::real_catalog() else {
+        return;
+    };
+    let mut profile = fresh();
+    for skill in catalog.skills.keys() {
+        profile.set_skill_progress(skill, 65, crate::skills::standard_xp_for_level(65));
+    }
+    let sid = "MelvorBase:Hunting";
+    let snare = "MelvorBase:BasicSnare";
+    let stat = "MelvorBase:CraftingItemGained";
+    profile.set_item_statistic(stat, snare, 2.);
+    profile.owned_pool.set_bank_quantity(snare, 99);
+    let runner = SimRunner::new(catalog.clone().into(), profile.clone());
+    let token = SimJobToken::new();
+    let mut req = request(profile, sid, 70);
+    req.excluded_skills = BTreeSet::from([
+        "MelvorBase:Woodcutting".into(),
+        "MelvorBase:Thieving".into(),
+    ]);
+    let ctx = Context {
+        runner: &runner,
+        req: &req,
+        token: &token,
+        plans: Plans::for_guide(&req.goal, &token, &req.excluded_skills),
+    };
+    let pilot = ctx.open_skill(&Path::new(&req), sid).unwrap();
+    for seed in [2, 71, 509] {
+        let replay = access::replay(&ctx, &pilot.ops, seed).unwrap();
+        let ledger = replay.ledger;
+        assert_eq!(ledger.profile.item_statistic(stat, snare), 5.);
+        assert_eq!(ledger.profile.owned_pool.bank_quantity(snare), 102);
+        assert!(
+            ledger
+                .steps
+                .iter()
+                .all(|s| !req.excluded_skills.contains(&s.step.skill_id))
+        );
+        assert!(
+            ledger
+                .steps
+                .iter()
+                .any(|s| s.step.skill_id == "MelvorBase:Combat")
+        );
+        assert!(
+            ledger
+                .steps
+                .iter()
+                .any(|s| s.step.skill_id == "MelvorBase:Cooking")
+        );
     }
 }
 
@@ -474,10 +629,22 @@ fn a_supply_chain_harvest_advances_history_and_guild_tasks_once() {
 
 #[test]
 fn sale_requirement_reprices_harvests_without_touching_opening_stock() {
+    for allow_surplus in [true, false] {
+        check_dedicated_harvest_sales(allow_surplus);
+    }
+}
+
+fn check_dedicated_harvest_sales(allow_surplus: bool) {
     let Some(catalog) = game::real_catalog() else {
         return;
     };
     let mut req = request(fresh(), "MelvorBase:Ranching", 5);
+    if let Goal::Guide {
+        allow_sell_surplus, ..
+    } = &mut req.goal
+    {
+        *allow_sell_surplus = allow_surplus;
+    }
     let log = "MelvorBase:NormalLog";
     req.profile.owned_pool.set_bank_quantity(log, 100_000);
     let token = SimJobToken::new();
@@ -1288,6 +1455,63 @@ fn bone_ammo_needs_an_allowed_coin_source_or_an_already_funded_wallet() {
 }
 
 #[test]
+fn a_short_geode_stack_pays_for_misses_then_mines_the_balance_directly() {
+    let Some(c) = game::real_catalog() else {
+        return;
+    };
+    let mut p = fresh();
+    let geode = "MelvorBase:Geode";
+    let stone = "MelvorBase:Stone";
+    p.set_skill_level("MelvorBase:Mining", 70);
+    p.set_skill_level("MelvorBase:Woodcutting", 10);
+    p.owned_pool.set_bank_quantity(geode, 24);
+    let runner = SimRunner::new(c.clone().into(), fresh());
+    let token = SimJobToken::new();
+    let req = request(p, "MelvorBase:Crafting", 47);
+    let ctx = Context {
+        runner: &runner,
+        req: &req,
+        token: &token,
+        plans: Plans::for_guide(&req.goal, &token, &req.excluded_skills),
+    };
+    let order = BTreeMap::from([(stone.into(), 250)]);
+    let mut partial = false;
+    let mut full = false;
+    for seed in 1..=16 {
+        let mut path = Path::new(&req);
+        ctx.procure(&mut path, &order, seed).unwrap();
+        let steps = &path.ledger.steps;
+        let first = &steps[0].step;
+        assert_eq!(first.activity_id, "openable:MelvorBase:Geode");
+        assert!(first.actions <= 24);
+        assert_eq!(first.inputs[geode], first.actions);
+        assert_eq!(first.outputs["MelvorBase:GeodeDust"], first.actions * 10);
+        let opened = first.outputs.get(stone).copied().unwrap_or_default();
+        if opened < 250 {
+            assert_eq!(first.actions, 24);
+            assert_eq!(steps.len(), 2);
+            assert_eq!(steps[1].step.activity_id, stone);
+            assert_eq!(steps[1].step.outputs[stone], 250 - opened);
+            partial = true;
+        } else {
+            assert_eq!(steps.len(), 1);
+            full = true;
+        }
+        assert!(path.ledger.profile.owned_pool.bank_quantity(stone) >= 250);
+    }
+    assert!(partial && full);
+
+    let mut pinned = Path::new(&req);
+    pinned.ledger.profile.preferred_sources.insert(
+        stone.into(),
+        "gather:MelvorBase:Mining:MelvorBase:Stone".into(),
+    );
+    ctx.procure(&mut pinned, &order, 1).unwrap();
+    assert_eq!(pinned.ledger.steps.len(), 1);
+    assert_eq!(pinned.ledger.steps[0].step.activity_id, stone);
+}
+
+#[test]
 fn banked_geodes_can_beat_a_nearby_mining_unlock() {
     let Some(c) = game::real_catalog() else {
         return;
@@ -1335,6 +1559,32 @@ fn banked_geodes_can_beat_a_nearby_mining_unlock() {
         miss |= paid.ledger.profile.skill_level("MelvorBase:Mining") >= 12;
     }
     assert!(hit && miss);
+
+    // With too few packs to cover the order, both zero and partial
+    // payouts must lead to the same absolute target after unlocking.
+    let mut saw_empty = false;
+    let mut saw_partial = false;
+    for seed in 1..=32 {
+        let mut paid = Path::new(&req);
+        paid.ledger.profile.owned_pool.set_bank_quantity(geode, 5);
+        ctx.procure(&mut paid, &BTreeMap::from([(gem.into(), 8)]), seed)
+            .unwrap();
+        let first = &paid.ledger.steps[0].step;
+        let made = first.outputs.get(gem).copied().unwrap_or_default();
+        assert_eq!(first.inputs[geode], first.actions);
+        assert_eq!(first.outputs["MelvorBase:GeodeDust"], first.actions * 10);
+        if made < 8 {
+            assert_eq!(first.actions, 5);
+            assert!(paid.ledger.profile.skill_level("MelvorBase:Mining") >= 12);
+            saw_empty |= made == 0;
+            saw_partial |= made > 0;
+        }
+        assert!(paid.ledger.profile.owned_pool.bank_quantity(gem) >= 8);
+        if saw_empty && saw_partial {
+            break;
+        }
+    }
+    assert!(saw_empty && saw_partial);
 }
 
 #[test]

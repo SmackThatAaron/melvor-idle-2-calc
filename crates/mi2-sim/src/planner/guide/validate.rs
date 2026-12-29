@@ -85,7 +85,7 @@ struct TrialOutput {
     check_ins: u64,
     wait_hours: f64,
     warnings: Vec<String>,
-    combat_setups: Vec<combat::CombatBlockCandidate>,
+    combat_quotes: Vec<(PlayerProfile, combat::CombatBlockRequest, String)>,
     completed: bool,
 }
 
@@ -495,7 +495,15 @@ pub(in crate::planner) fn sanitize_loadout_for_ledger(
                 mi2_data::profile::DepletionMode::Deplete,
             ));
         }
+        // Each Hunting column specifies a complete kit. An unbaited or
+        // trapped order must not inherit the previous kit's other mode.
+        if skill_id == "MelvorBase:Hunting" && (cand.trapless_enabled || cand.trap.is_some()) {
+            lo.trap = None;
+            lo.bait = None;
+            lo.trapless_enabled = cand.trapless_enabled;
+        }
         if let Some(trap) = &cand.trap
+            && trap.enabled
             && (profile.owned_pool.consumable_quantity(&trap.item_id) > 0
                 || profile.owned_pool.bank_quantity(&trap.item_id) > 0)
         {
@@ -508,6 +516,7 @@ pub(in crate::planner) fn sanitize_loadout_for_ledger(
             lo.trapless_enabled = true;
         }
         if let Some(bait) = &cand.bait
+            && bait.enabled
             && (profile.owned_pool.consumable_quantity(&bait.item_id) > 0
                 || profile.owned_pool.bank_quantity(&bait.item_id) > 0)
         {
@@ -2040,21 +2049,243 @@ fn grow_farming_item_honestly(
     for (id, n) in &dir.expected_outputs {
         *newly_produced.entry(id.clone()).or_default() += n;
     }
-    trial.elapsed_hours += dir.duration_hours;
+    trial.advance_elapsed(catalog, trial.elapsed_hours + dir.duration_hours);
     *ledger = trial;
     passive_summary.push(dir);
     true
 }
 
+// Only sell the tracked balance of new production. Spending a starting
+// stack must not permanently reserve the same quantity from a later harvest.
+#[allow(clippy::too_many_arguments)]
+fn sell_surplus_for_gp(
+    catalog: &GameCatalog,
+    campaign: &CampaignState,
+    applied: &BTreeSet<usize>,
+    purchase_inputs: &BTreeMap<String, u64>,
+    ledger: &mut Ledger,
+    newly_produced: &mut BTreeMap<String, u64>,
+    surplus_allowance: &mut BTreeMap<String, u64>,
+    need_gp: u64,
+) {
+    if !campaign.matrix.allow_sell_surplus || need_gp == 0 {
+        return;
+    }
+    let have_gp = ledger.profile.owned_pool.currency(GOLD).max(0) as u64;
+    if have_gp >= need_gp {
+        return;
+    }
+    let mut missing = need_gp - have_gp;
+    let mut sold_items = BTreeMap::new();
+    let mut earned = 0u64;
+    let mut sale_candidates: Vec<(String, u64, f64)> = newly_produced
+        .iter()
+        .filter_map(|(iid, &qty)| {
+            if qty == 0
+                || ledger.profile.locked_bank_items.contains(iid)
+                || ledger.profile.keep_items.contains(iid)
+            {
+                return None;
+            }
+            let price = item_sell_price_gp(catalog, iid);
+            if price <= 0.0 {
+                return None;
+            }
+            let rem_surplus = surplus_allowance.get(iid).copied().unwrap_or(0);
+            let lp_consumed = campaign.lp.consumed_items.get(iid).copied().unwrap_or(0.0);
+            let sellable_qty = if lp_consumed > 0.5 {
+                qty.min(rem_surplus)
+            } else {
+                qty
+            };
+            (sellable_qty > 0).then_some((
+                iid.clone(),
+                sellable_qty,
+                if rem_surplus > 0 {
+                    price * 100.0
+                } else {
+                    price
+                },
+            ))
+        })
+        .collect();
+    sale_candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+    for (iid, avail, _) in sale_candidates {
+        if missing == 0 {
+            break;
+        }
+        let price = item_sell_price_gp(catalog, &iid).max(1.0);
+        let max_bank = ledger.profile.owned_pool.bank_quantity(&iid);
+        // The LP also pays fixed upgrade costs outside activity columns.
+        let protected = campaign
+            .unlocks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !applied.contains(i))
+            .filter_map(|(_, u)| u.unlock.item_costs.get(&iid))
+            .fold(
+                purchase_inputs.get(&iid).copied().unwrap_or(0),
+                |n, cost| n.saturating_add(cost.ceil() as u64),
+            );
+        let sellable = avail.min(max_bank.saturating_sub(protected));
+        if sellable == 0 {
+            continue;
+        }
+        let take = ((missing as f64) / price).ceil().min(sellable as f64) as u64;
+        if take == 0 {
+            continue;
+        }
+        let gp_gain = (take as f64 * price).floor() as u64;
+        sold_items.insert(iid, take);
+        earned = earned.saturating_add(gp_gain);
+        missing = missing.saturating_sub(gp_gain);
+    }
+    if earned > 0 && missing == 0 {
+        let sold_copy = sold_items.clone();
+        if ledger
+            .apply_timed(
+                catalog,
+                TimedStep {
+                    activity_id: "sell:surplus".into(),
+                    skill_id: "MelvorBase:Shop".into(),
+                    label: "Sell newly produced surplus for GP".into(),
+                    inputs: sold_items,
+                    currencies_gained: BTreeMap::from([(GOLD.into(), earned)]),
+                    actions: 1,
+                    complete: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or(false)
+        {
+            for (iid, taken) in sold_copy {
+                if let Some(np) = newly_produced.get_mut(&iid) {
+                    *np = np.saturating_sub(taken);
+                }
+                if let Some(sa) = surplus_allowance.get_mut(&iid) {
+                    *sa = sa.saturating_sub(taken);
+                }
+            }
+        }
+    }
+}
+
+/// Procurement can equip different food and leave a prayer-enabled combat
+/// preset on the ledger. Respect the decision for this fight when merging.
+fn refresh_combat_order(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    excluded: &BTreeSet<String>,
+    order: &mut SkillLoadout,
+) {
+    let prayers_off = order.prayers.is_empty();
+    *order = sanitize_loadout_for_ledger(catalog, profile, COMBAT, excluded, Some(order));
+    if prayers_off {
+        order.prayers.clear();
+    }
+}
+
+fn prayer_orders_finished(campaign: &CampaignState, profile: &PlayerProfile) -> bool {
+    let Some(&target) = campaign.matrix.target_levels.get(PRAYER) else {
+        return false;
+    };
+    profile.skill_level(PRAYER)
+        >= target.max(
+            campaign
+                .overlay
+                .extra_skill_targets
+                .get(PRAYER)
+                .copied()
+                .unwrap_or(0),
+        )
+        && !campaign
+            .overlay
+            .extra_currency_costs
+            .contains_key(PRAYER_POINTS)
+        && campaign.lp.column_allocations.iter().all(|&(idx, _)| {
+            let col = &campaign.matrix.columns[idx];
+            matches!(col.action, ColumnAction::Combat { .. })
+                || !col
+                    .currency_net_per_unit
+                    .get(PRAYER_POINTS)
+                    .is_some_and(|n| *n < 0.)
+        })
+}
+
+/// The LP can allocate a second fight to replace bones converted into
+/// points. Procurement already paid for the first fight's actual order.
+/// Drop the replacement only if no level, sale, other item or currency
+/// order still needs it. Count even earlier orders conservatively.
+fn redundant_bone_fight(
+    campaign: &CampaignState,
+    profile: &PlayerProfile,
+    fight: &super::matrix::ActivityColumn,
+) -> bool {
+    if !prayer_orders_finished(campaign, profile)
+        || campaign
+            .matrix
+            .target_levels
+            .iter()
+            .chain(&campaign.overlay.extra_skill_targets)
+            .any(|(skill, &level)| {
+                profile.skill_level(skill) < level
+                    && fight.xp_per_unit.get(skill).is_some_and(|v| *v > 0.)
+            })
+    {
+        return false;
+    }
+    let mut replaces_burial = false;
+    let mut items = campaign.overlay.extra_item_costs.clone();
+    let mut currency = campaign.overlay.extra_currency_costs.clone();
+    for (id, &sold) in &campaign.lp.surplus_sales {
+        *items.entry(id.clone()).or_default() += sold.ceil();
+    }
+    for &(idx, amount) in &campaign.lp.column_allocations {
+        let other = &campaign.matrix.columns[idx];
+        if let ColumnAction::Bury { item_id } = &other.action
+            && other
+                .currency_net_per_unit
+                .get(PRAYER_POINTS)
+                .is_some_and(|n| *n > 0.)
+        {
+            replaces_burial |= fight.outputs_per_unit.get(item_id).is_some_and(|n| *n > 0.);
+            continue;
+        }
+        for (id, rate) in &other.inputs_per_unit {
+            *items.entry(id.clone()).or_default() += (rate * amount).max(0.).ceil();
+        }
+        for (id, rate) in &other.currency_net_per_unit {
+            if *rate < 0. {
+                *currency.entry(id.clone()).or_default() += (-rate * amount).ceil();
+            }
+        }
+    }
+    replaces_burial
+        && fight.outputs_per_unit.keys().all(|id| {
+            items
+                .get(id)
+                .is_none_or(|&n| n <= profile.owned_pool.bank_quantity(id) as f64)
+        })
+        && fight.currency_net_per_unit.iter().all(|(id, &rate)| {
+            rate <= 0.
+                || currency
+                    .get(id)
+                    .is_none_or(|&n| n <= profile.owned_pool.currency(id) as f64)
+        })
+}
+
 /// Replay any executable LP-allocated `ActivityKind::Instant` conversions
 /// (`ShopBuy`, `Openable`, `Bury`, `ItemUpgrade`) that currently have their
 /// required inputs/currencies available on the `Ledger` (F4).
+#[allow(clippy::too_many_arguments)]
 fn execute_ready_instants(
     catalog: &GameCatalog,
     campaign: &CampaignState,
     excluded_skills: &BTreeSet<String>,
     ledger: &mut Ledger,
     remaining_instants: &mut BTreeMap<usize, u64>,
+    applied: &BTreeSet<usize>,
+    allowance: &mut BTreeMap<String, u64>,
     newly_produced: &mut BTreeMap<String, u64>,
     rng: &mut Xoshiro256PlusPlus,
 ) {
@@ -2089,11 +2320,58 @@ fn execute_ready_instants(
                         affordable = affordable.min(have / (it.quantity as u64));
                     }
                 }
+                let mut gp = 0;
                 for cur in &shop.costs.currencies {
-                    if cur.quantity > 0 {
-                        let have =
-                            ledger.profile.owned_pool.currency(&cur.currency_id).max(0) as u64;
-                        affordable = affordable.min(have / (cur.quantity as u64));
+                    if cur.quantity <= 0 {
+                        continue;
+                    }
+                    if cur.currency_id == GOLD {
+                        gp = cur.quantity as u64;
+                    } else {
+                        affordable = affordable.min(
+                            ledger.profile.owned_pool.currency(&cur.currency_id).max(0) as u64
+                                / cur.quantity as u64,
+                        );
+                    }
+                }
+                // Stage the sale until we know the shop transaction succeeded.
+                let mut funded = None;
+                if gp > 0 {
+                    let cash = ledger.profile.owned_pool.currency(GOLD).max(0) as u64;
+                    let need = gp.saturating_mul(affordable);
+                    if need > cash
+                        && campaign.matrix.allow_sell_surplus
+                        && !newly_produced.is_empty()
+                    {
+                        let reserved = shop
+                            .costs
+                            .items
+                            .iter()
+                            .filter(|it| it.quantity > 0)
+                            .map(|it| {
+                                (
+                                    it.item_id.clone(),
+                                    affordable.saturating_mul(it.quantity as u64),
+                                )
+                            })
+                            .collect();
+                        let mut trial = (ledger.clone(), newly_produced.clone(), allowance.clone());
+                        sell_surplus_for_gp(
+                            catalog,
+                            campaign,
+                            applied,
+                            &reserved,
+                            &mut trial.0,
+                            &mut trial.1,
+                            &mut trial.2,
+                            need,
+                        );
+                        if trial.0.profile.owned_pool.currency(GOLD).max(0) as u64 >= need {
+                            funded = Some(trial);
+                        }
+                    }
+                    if funded.is_none() {
+                        affordable = affordable.min(cash / gp);
                     }
                 }
                 if affordable == 0 {
@@ -2139,7 +2417,11 @@ fn execute_ready_instants(
                     complete: true,
                     ..Default::default()
                 };
-                if ledger.apply_timed(catalog, step).unwrap_or(false) {
+                let buyer = funded.as_mut().map_or(&mut *ledger, |trial| &mut trial.0);
+                if buyer.apply_timed(catalog, step).unwrap_or(false) {
+                    if let Some(trial) = funded {
+                        (*ledger, *newly_produced, *allowance) = trial;
+                    }
                     debit_newly_produced(newly_produced, &inputs);
                     for (iid, qty) in outputs {
                         *newly_produced.entry(iid).or_default() += qty;
@@ -2229,6 +2511,14 @@ fn execute_ready_instants(
                     remaining_instants.insert(col_idx, 0);
                     continue;
                 };
+                if bury.currency_gain.currency_id == PRAYER_POINTS
+                    && prayer_orders_finished(campaign, &ledger.profile)
+                {
+                    // The live fight can already have paid for its own
+                    // points. Keep later drops available for recipes.
+                    remaining_instants.insert(col_idx, 0);
+                    continue;
+                }
                 let avail = ledger.profile.owned_pool.bank_quantity(item_id);
                 let per_bone =
                     crate::chain::bury_reward_per_item(catalog, &ledger.profile, item_id);
@@ -2778,6 +3068,43 @@ pub(super) fn access_phase(
     }
 }
 
+// A bait supplier can be unavailable even when the trap itself is in
+// stock. Report the funded setup that actually started the hunt.
+fn funded_hunt_label(
+    catalog: &GameCatalog,
+    target: &crate::skills::SkillActionTarget,
+    kit: &SkillLoadout,
+) -> Option<(String, String)> {
+    let crate::skills::SkillActionTarget::Hunting { animal_id } = target else {
+        return None;
+    };
+    let animal = catalog.hunting_animals.get(animal_id)?;
+    let name = crate::mastery::supplies::hunting_kit_name(catalog, kit);
+    Some((format!("{} · {name}", animal.display_name), name))
+}
+
+/// Long LP allocations must be executable as finite combat orders. Equal
+/// windows avoid a tiny last order getting rounded away, and let the next
+/// restock use the preceding fight's actual drops and skill progress.
+fn combat_order_windows(
+    columns: &[super::matrix::ActivityColumn],
+    allocations: Vec<(usize, f64)>,
+) -> Vec<(usize, f64)> {
+    allocations
+        .into_iter()
+        .flat_map(|(idx, hours)| {
+            let count = if matches!(columns[idx].action, ColumnAction::Combat { .. })
+                && hours.is_finite()
+            {
+                (hours / combat::MAX_DURATION_HOURS).ceil().max(1.) as usize
+            } else {
+                1
+            };
+            std::iter::repeat_n((idx, hours / count as f64), count)
+        })
+        .collect()
+}
+
 /// Replay one seeded full-campaign trial on the real `Ledger` + `PassiveLaneEngine`.
 #[allow(clippy::too_many_arguments)]
 fn run_campaign_trial(
@@ -2811,18 +3138,11 @@ fn run_campaign_trial(
         use_bank_stock: campaign.matrix.use_bank_stock,
     };
     let use_earned_stock = true; // Starting inventory was filtered by opening_profile.
-    let plans = Plans::for_guide(&guide_goal, token, excluded_skills);
+    let mut trial_probes = crate::chain::probes::ProbeBook::for_job(token)
+        .with_excluded_skills(excluded_skills.clone());
+    trial_probes.guild = policy.guild.clone();
+    let plans = Plans::for_job_with_probes(&guide_goal, trial_probes);
     let mut passive_lane = PassiveLaneEngine::from_lp(catalog, &campaign.matrix, &campaign.lp);
-
-    // Protect starting bank quantities from ever being liquidated by surplus sales.
-    let starting_bank_protected: BTreeMap<String, u64> = ledger
-        .profile
-        .owned_pool
-        .bank_quantities
-        .iter()
-        .filter(|&(_, &q)| q > 0)
-        .map(|(k, &q)| (k.clone(), q))
-        .collect();
 
     // Track LP-allocated `Instant` conversions (`ShopBuy`, `Openable`, `Bury`, `ItemUpgrade`) (F4).
     let mut remaining_instants: BTreeMap<usize, u64> = campaign
@@ -2854,7 +3174,7 @@ fn run_campaign_trial(
     let mut synergy_highlights: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut buffers: Vec<Buffer> = Vec::new();
-    let mut combat_setups: Vec<combat::CombatBlockCandidate> = Vec::new();
+    let mut combat_quotes = Vec::new();
 
     let plans = if campaign.access.is_empty() && campaign.training.is_empty() {
         plans
@@ -2949,105 +3269,6 @@ fn run_campaign_trial(
         ctx.plans
     };
 
-    // Helper: sell strictly surplus newly produced items if allowed and GP is needed.
-    // Never liquidate starting bank items AND never sell items reserved for downstream
-    // crafting/training steps (`campaign.lp.consumed_items`)!
-    let sell_surplus_for_gp = |ledger: &mut Ledger,
-                               newly_produced: &mut BTreeMap<String, u64>,
-                               surplus_allowance: &mut BTreeMap<String, u64>,
-                               need_gp: u64| {
-        if !campaign.matrix.allow_sell_surplus || need_gp == 0 {
-            return;
-        }
-        let have_gp = ledger.profile.owned_pool.currency(GOLD).max(0) as u64;
-        if have_gp >= need_gp {
-            return;
-        }
-        let mut missing = need_gp - have_gp;
-        let mut sold_items = BTreeMap::new();
-        let mut earned = 0u64;
-        let mut sale_candidates: Vec<(String, u64, f64)> = newly_produced
-            .iter()
-            .filter_map(|(iid, &qty)| {
-                if qty == 0
-                    || ledger.profile.locked_bank_items.contains(iid)
-                    || ledger.profile.keep_items.contains(iid)
-                {
-                    return None;
-                }
-                let price = item_sell_price_gp(catalog, iid);
-                if price <= 0.0 {
-                    return None;
-                }
-                let rem_surplus = surplus_allowance.get(iid).copied().unwrap_or(0);
-                let lp_consumed = campaign.lp.consumed_items.get(iid).copied().unwrap_or(0.0);
-                let sellable_qty = if lp_consumed > 0.5 {
-                    qty.min(rem_surplus)
-                } else {
-                    qty
-                };
-                (sellable_qty > 0).then_some((
-                    iid.clone(),
-                    sellable_qty,
-                    if rem_surplus > 0 {
-                        price * 100.0
-                    } else {
-                        price
-                    },
-                ))
-            })
-            .collect();
-        sale_candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
-        for (iid, avail, _) in sale_candidates {
-            if missing == 0 {
-                break;
-            }
-            let price = item_sell_price_gp(catalog, &iid).max(1.0);
-            let max_bank = ledger.profile.owned_pool.bank_quantity(&iid);
-            let protected = starting_bank_protected.get(&iid).copied().unwrap_or(0);
-            let sellable = avail.min(max_bank.saturating_sub(protected));
-            if sellable == 0 {
-                continue;
-            }
-            let take = ((missing as f64) / price).ceil().min(sellable as f64) as u64;
-            if take == 0 {
-                continue;
-            }
-            let gp_gain = (take as f64 * price).floor() as u64;
-            sold_items.insert(iid, take);
-            earned = earned.saturating_add(gp_gain);
-            missing = missing.saturating_sub(gp_gain);
-        }
-        if earned > 0 {
-            let sold_copy = sold_items.clone();
-            if ledger
-                .apply_timed(
-                    catalog,
-                    TimedStep {
-                        activity_id: "sell:surplus".into(),
-                        skill_id: "MelvorBase:Shop".into(),
-                        label: "Sell newly produced surplus for GP".into(),
-                        inputs: sold_items,
-                        currencies_gained: BTreeMap::from([(GOLD.into(), earned)]),
-                        actions: 1,
-                        complete: true,
-                        ..Default::default()
-                    },
-                )
-                .unwrap_or(false)
-            {
-                for (iid, taken) in sold_copy {
-                    if let Some(np) = newly_produced.get_mut(&iid) {
-                        *np = np.saturating_sub(taken);
-                    }
-                    if let Some(sa) = surplus_allowance.get_mut(&iid) {
-                        *sa = sa.saturating_sub(taken);
-                    }
-                }
-            }
-        }
-    };
-
     // Ordered unlock milestones: free claims & zero-cost equips first, then remaining
     // unlocks sorted by payback ratio (`net_hours / setup_hours`).
     let mut pending_unlocks: Vec<usize> = (0..campaign.unlocks.len()).collect();
@@ -3065,6 +3286,17 @@ fn run_campaign_trial(
 
     // Legally apply any unlocks whose prerequisites, costs, and prep succeed on `Ledger` (F2: zero force_all!).
     let mut applied_unlock_indices = BTreeSet::new();
+    let needs_sales = |applied: &BTreeSet<usize>, instants: &BTreeMap<usize, u64>| {
+        campaign.matrix.allow_sell_surplus
+            && (applied.len() < campaign.unlocks.len()
+                || instants.iter().any(|(&idx, &n)| {
+                    n > 0
+                        && matches!(
+                            campaign.matrix.columns[idx].action,
+                            ColumnAction::ShopBuy { .. }
+                        )
+                }))
+    };
     let mut training_cost = training_cost::TrainingCost::new(campaign);
     let apply_ready_unlocks = |training: &mut training_cost::TrainingCost,
                                ledger: &mut Ledger,
@@ -3130,7 +3362,16 @@ fn run_campaign_trial(
                     .unwrap_or(0.0)
                     .ceil() as u64;
                 if need_gp > 0 {
-                    sell_surplus_for_gp(&mut trial_ledger, &mut trial_np, &mut trial_sa, need_gp);
+                    sell_surplus_for_gp(
+                        catalog,
+                        campaign,
+                        applied,
+                        &BTreeMap::new(),
+                        &mut trial_ledger,
+                        &mut trial_np,
+                        &mut trial_sa,
+                        need_gp,
+                    );
                 }
                 let curr_ok = au.unlock.currency_costs.iter().all(|(cid, &q)| {
                     trial_ledger.profile.owned_pool.currency(cid).max(0) as f64 + 1e-6 >= q
@@ -3200,13 +3441,21 @@ fn run_campaign_trial(
             };
             let step = TimedStep {
                 activity_id: au.unlock.id.clone(),
-                skill_id: au
-                    .unlock
-                    .affected_skills
-                    .iter()
-                    .next()
-                    .cloned()
-                    .unwrap_or_else(|| "MelvorBase:Shop".into()),
+                // Beneficiaries are sorted alphabetically. Cooking may
+                // benefit from a pen even when the route excludes Cooking.
+                skill_id: match &au.unlock.effect {
+                    UnlockEffect::Ranching(_) => "MelvorBase:Ranching".into(),
+                    UnlockEffect::FarmingPlot { .. } => "MelvorBase:Farming".into(),
+                    UnlockEffect::MasteryGuild { skill_id, .. }
+                    | UnlockEffect::GearEquip { skill_id, .. } => skill_id.clone(),
+                    _ => au
+                        .unlock
+                        .affected_skills
+                        .iter()
+                        .find(|sid| !upgrades::excludes_training(catalog, excluded_skills, sid))
+                        .cloned()
+                        .unwrap_or_else(|| "MelvorBase:Shop".into()),
+                },
                 label: au.unlock.label.clone(),
                 active_hours: extra_hours,
                 actions: 1,
@@ -3292,6 +3541,8 @@ fn run_campaign_trial(
             excluded_skills,
             &mut ledger,
             &mut remaining_instants,
+            &applied_unlock_indices,
+            &mut remaining_surplus_allowance,
             &mut newly_produced,
             &mut rng,
         );
@@ -3312,14 +3563,15 @@ fn run_campaign_trial(
         &mut applied_unlock_indices,
         &mut rng,
     );
-    if !campaign.matrix.allow_sell_surplus || applied_unlock_indices.len() == campaign.unlocks.len()
-    {
+    if !needs_sales(&applied_unlock_indices, &remaining_instants) {
         passive_lane.retire_sales();
     }
 
     // 2. Execute causally ordered active steps interleaved with instant conversions & passive support!
-    let ordered_allocs =
-        order_active_allocations_with_catalog(catalog, &campaign.matrix, &campaign.lp);
+    let ordered_allocs = combat_order_windows(
+        &campaign.matrix.columns,
+        order_active_allocations_with_catalog(catalog, &campaign.matrix, &campaign.lp),
+    );
     // For each active step, compute the level its primary skill must reach before the next
     // step of that skill (so intermediate epoch transitions and final targets never stall
     // slightly short due to discrete intervals, RNG variance, or unpurchased future boosts).
@@ -3364,6 +3616,8 @@ fn run_campaign_trial(
                 excluded_skills,
                 &mut ledger,
                 &mut remaining_instants,
+                &applied_unlock_indices,
+                &mut remaining_surplus_allowance,
                 &mut newly_produced,
                 &mut rng,
             );
@@ -3384,13 +3638,16 @@ fn run_campaign_trial(
             &mut applied_unlock_indices,
             &mut rng,
         );
-        if !campaign.matrix.allow_sell_surplus
-            || applied_unlock_indices.len() == campaign.unlocks.len()
-        {
+        if !needs_sales(&applied_unlock_indices, &remaining_instants) {
             passive_lane.retire_sales();
         }
 
         let col = &campaign.matrix.columns[col_idx];
+        if matches!(col.action, ColumnAction::Combat { .. })
+            && redundant_bone_fight(campaign, &ledger.profile, col)
+        {
+            continue;
+        }
         let phase_start_step = ledger.steps.len();
         let phase_start_h = ledger.elapsed_hours;
         let levels_before: BTreeMap<String, u32> = catalog
@@ -3435,6 +3692,7 @@ fn run_campaign_trial(
         let opening = PassiveWindow::start(&ledger);
         let mut step_outputs: BTreeMap<String, u64> = BTreeMap::new();
         let mut step_ok = false;
+        let mut phase_label = col.label.clone();
 
         match &col.action {
             ColumnAction::Skill {
@@ -3734,11 +3992,17 @@ fn run_campaign_trial(
                             *req_qty > 0 && outputs.get(iid).copied().unwrap_or(0) > *req_qty
                         })
                         .collect();
+                    let hunt = funded_hunt_label(catalog, target, &effective_lo);
+                    if let Some((name, _)) = &hunt {
+                        phase_label.clone_from(name);
+                    }
                     let step = TimedStep {
                         activity_id: target.target_id().to_string(),
                         skill_id: out.skill_id.clone(),
-                        label: col.label.clone(),
-                        setup_key: if variant_label.is_empty() {
+                        label: phase_label.clone(),
+                        setup_key: if let Some((_, kit)) = &hunt {
+                            kit.clone()
+                        } else if variant_label.is_empty() {
                             col.synergy_tag.clone().unwrap_or_default()
                         } else {
                             variant_label.clone()
@@ -3828,8 +4092,12 @@ fn run_campaign_trial(
                                     let t_step = TimedStep {
                                         activity_id: target.target_id().to_string(),
                                         skill_id: top.skill_id.clone(),
-                                        label: format!("{} (reach level {req_lvl})", col.label),
-                                        setup_key: col.synergy_tag.clone().unwrap_or_default(),
+                                        label: format!("{phase_label} (reach level {req_lvl})"),
+                                        setup_key: hunt
+                                            .as_ref()
+                                            .map(|(_, kit)| kit.clone())
+                                            .or_else(|| col.synergy_tag.clone())
+                                            .unwrap_or_default(),
                                         active_hours: top.elapsed_hours,
                                         actions: top.actions_completed,
                                         sub_actions: top.sub_actions_performed,
@@ -3990,12 +4258,11 @@ fn run_campaign_trial(
                         token,
                     );
                 }
-                effective_combat_lo = sanitize_loadout_for_ledger(
+                refresh_combat_order(
                     catalog,
                     &ledger.profile,
-                    COMBAT,
                     excluded_skills,
-                    Some(&effective_combat_lo),
+                    &mut effective_combat_lo,
                 );
                 if !super::matrix::ensure_legal_combat_stance(
                     catalog,
@@ -4184,12 +4451,11 @@ fn run_campaign_trial(
                                 seed.wrapping_add(alloc_idx as u64 * 23 + 19),
                                 token,
                             );
-                            effective_combat_lo = sanitize_loadout_for_ledger(
+                            refresh_combat_order(
                                 catalog,
                                 &ledger.profile,
-                                COMBAT,
                                 excluded_skills,
-                                Some(&effective_combat_lo),
+                                &mut effective_combat_lo,
                             );
                             if !super::matrix::ensure_legal_combat_stance(
                                 catalog,
@@ -4297,6 +4563,7 @@ fn run_campaign_trial(
                                 label: col.label.clone(),
                                 active_hours: out.elapsed_hours,
                                 actions: out.total_kills,
+                                sub_actions: out.player_attacks_performed,
                                 inputs,
                                 outputs: out.items_looted,
                                 currencies_spent,
@@ -4362,7 +4629,10 @@ fn run_campaign_trial(
                         // before the single untouched validation trial.
                         let (cal_prof, cal_lo) =
                             make_food_calib_profile(&ledger.profile, &effective_combat_lo);
-                        let cal_hours = planned_hours.min(2.0);
+                        // A short pilot can stay above auto-eat for its entire
+                        // duration. Use the same window as Slayer for long
+                        // orders so one initial HP bar cannot hide hours of burn.
+                        let cal_hours = planned_hours.min(12.0);
                         let cal_cfg = CombatSimConfig {
                             observe_all_combat_guilds: false,
                             cancel_token: Some(token.clone()),
@@ -4412,12 +4682,11 @@ fn run_campaign_trial(
                                 seed.wrapping_add(alloc_idx as u64 * 23 + 19),
                                 token,
                             );
-                            effective_combat_lo = sanitize_loadout_for_ledger(
+                            refresh_combat_order(
                                 catalog,
                                 &ledger.profile,
-                                COMBAT,
                                 excluded_skills,
-                                Some(&effective_combat_lo),
+                                &mut effective_combat_lo,
                             );
                             if !super::matrix::ensure_legal_combat_stance(
                                 catalog,
@@ -4492,27 +4761,11 @@ fn run_campaign_trial(
                                     include_owned_alternatives: false,
                                     ..Default::default()
                                 };
-                                if let Ok(plan) = combat::plan_combat_block(
-                                    catalog,
-                                    &ledger.profile,
-                                    &block_req,
-                                    token,
-                                ) && let Some(cand) = plan.candidates.into_iter().next()
-                                {
-                                    if !cand.recommended_stock.items.is_empty() {
-                                        buffers.push(Buffer {
-                                            label: col.label.clone(),
-                                            mean: cand.mean_stock.items.clone(),
-                                            recommended: cand.recommended_stock.items.clone(),
-                                            covered: cand.validation.covered,
-                                            trials: cand.validation.trials,
-                                            extra_hours: 0.0,
-                                            mean_hours: 0.0,
-                                            prepared_hours: 0.0,
-                                        });
-                                    }
-                                    combat_setups.push(cand);
-                                }
+                                combat_quotes.push((
+                                    ledger.profile.clone(),
+                                    block_req,
+                                    col.label.clone(),
+                                ));
                             }
                             let mut inputs: BTreeMap<String, u64> = BTreeMap::new();
                             for (k, &v) in out
@@ -4539,6 +4792,7 @@ fn run_campaign_trial(
                                 label: col.label.clone(),
                                 active_hours: out.elapsed_hours,
                                 actions: out.kills,
+                                sub_actions: out.player_attacks_performed,
                                 inputs,
                                 outputs: out.items_looted,
                                 currencies_spent,
@@ -4659,7 +4913,7 @@ fn run_campaign_trial(
 
         macro_phases.push(GuidePhase {
             id: format!("phase-{}", macro_phases.len()),
-            title: col.label.clone(),
+            title: phase_label,
             summary: format!(
                 "{:.1}h active{}",
                 (phase_finish_h - phase_start_h).max(0.0),
@@ -4693,6 +4947,8 @@ fn run_campaign_trial(
             excluded_skills,
             &mut ledger,
             &mut remaining_instants,
+            &applied_unlock_indices,
+            &mut remaining_surplus_allowance,
             &mut newly_produced,
             &mut rng,
         );
@@ -4713,8 +4969,7 @@ fn run_campaign_trial(
         &mut applied_unlock_indices,
         &mut rng,
     );
-    if !campaign.matrix.allow_sell_surplus || applied_unlock_indices.len() == campaign.unlocks.len()
-    {
+    if !needs_sales(&applied_unlock_indices, &remaining_instants) {
         passive_lane.retire_sales();
     }
 
@@ -4769,6 +5024,8 @@ fn run_campaign_trial(
             excluded_skills,
             &mut ledger,
             &mut remaining_instants,
+            &applied_unlock_indices,
+            &mut remaining_surplus_allowance,
             &mut newly_produced,
             &mut rng,
         );
@@ -4789,8 +5046,7 @@ fn run_campaign_trial(
             &mut rng,
         );
     }
-    if !campaign.matrix.allow_sell_surplus || applied_unlock_indices.len() == campaign.unlocks.len()
-    {
+    if !needs_sales(&applied_unlock_indices, &remaining_instants) {
         passive_lane.retire_sales();
     }
 
@@ -4882,7 +5138,16 @@ fn run_campaign_trial(
     let all_steps_complete = ledger.steps.iter().all(|s| s.step.complete);
     let completed = all_targets_met && all_masteries_met && all_steps_complete;
     if !completed && campaign.lp.had_deficit {
-        warnings.extend(campaign.lp.deficits.iter().cloned());
+        // The per-epoch XP constraints are useful inside the search. The
+        // actual level shortfalls above already describe them to the player.
+        warnings.extend(
+            campaign
+                .lp
+                .deficits
+                .iter()
+                .filter(|s| !s.starts_with("Missing XP path for "))
+                .cloned(),
+        );
     }
 
     Ok(TrialOutput {
@@ -4901,9 +5166,58 @@ fn run_campaign_trial(
         check_ins: ledger.check_ins,
         wait_hours,
         warnings,
-        combat_setups,
+        combat_quotes,
         completed,
     })
+}
+
+fn active_chunk_hours(col: &super::matrix::ActivityColumn, skill: &str, remaining_xp: f64) -> f64 {
+    let xp_h = col.xp_per_unit.get(skill).copied().unwrap_or(1.).max(1.);
+    // Keep large orders within the acquisition simulator's action limit.
+    let limit = if col.inputs_per_unit.is_empty() {
+        65.
+    } else {
+        16.
+    };
+    (remaining_xp / xp_h * 1.15).clamp(1. / 3600., limit)
+}
+
+/// Shadow prices can be absent for traps and bait the LP never used. Price
+/// the entire next order before trying to unlock a distant supplier. Keep
+/// the previous order among ties and among kits needing a new unlock.
+fn rank_hunting_kits(
+    catalog: &GameCatalog,
+    columns: &[super::matrix::ActivityColumn],
+    candidates: &mut [usize],
+    remaining_xp: f64,
+    mut price: impl FnMut(BTreeMap<String, u64>) -> Option<f64>,
+) {
+    const HUNTING: &str = "MelvorBase:Hunting";
+    let mut rates = Vec::with_capacity(candidates.len());
+    for &idx in candidates.iter() {
+        let col = &columns[idx];
+        let ColumnAction::Skill { target, .. } = &col.action else {
+            return;
+        };
+        let hours = active_chunk_hours(col, HUNTING, remaining_xp);
+        let order = col
+            .inputs_per_unit
+            .iter()
+            .filter(|(id, rate)| {
+                **rate > 0.
+                    && !super::matrix::is_stripped_optional_toolbelt_input(catalog, target, id)
+            })
+            .map(|(id, rate)| (id.clone(), (rate * hours).ceil().max(1.) as u64))
+            .collect();
+        let rate = price(order).map_or(0., |supply| {
+            col.xp_per_unit[HUNTING] * hours / (hours + supply)
+        });
+        rates.push((idx, rate));
+    }
+    rates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (slot, (idx, _)) in candidates.iter_mut().zip(rates) {
+        *slot = idx;
+    }
 }
 
 /// Honestly finish any targeted skill still below its target level (and any targeted Mastery
@@ -5124,6 +5438,22 @@ fn complete_unfinished_targets(
                 let rem_xp =
                     (crate::skills::standard_xp_for_level(next_milestone) - cur_xp).max(1.0);
 
+                if sid == "MelvorBase:Hunting" && cands.len() > 1 {
+                    rank_hunting_kits(
+                        catalog,
+                        &campaign.matrix.columns,
+                        &mut cands,
+                        rem_xp,
+                        crate::mastery::supplies::price_guide_orders(
+                            catalog,
+                            &ledger.profile,
+                            runner.cache(),
+                            &opt_plans.probes,
+                            token,
+                        ),
+                    );
+                }
+
                 let mut made_progress = false;
                 let iter_start_step = ledger.steps.len();
                 let iter_start_h = ledger.elapsed_hours;
@@ -5142,15 +5472,7 @@ fn complete_unfinished_targets(
                         continue;
                     };
 
-                    let xp_h = col.xp_per_unit.get(&sid).copied().unwrap_or(1.0).max(1.0);
-                    // Keep input-consuming artisan chunks <= 16h so `apply_cached_chain` never hits
-                    // its internal action cap trying to source 80,000 items in a single batch!
-                    let max_chunk = if col.inputs_per_unit.is_empty() {
-                        65.0
-                    } else {
-                        16.0
-                    };
-                    let chunk_h = (rem_xp / xp_h * 1.15).clamp(1. / 3600., max_chunk);
+                    let chunk_h = active_chunk_hours(col, &sid, rem_xp);
                     // A failed candidate must not bank an ingredient, spend GP,
                     // consume a crop timer or leave an orphan preparation step.
                     let live_ledger = &mut *ledger;
@@ -5355,10 +5677,11 @@ fn complete_unfinished_targets(
                                             runner,
                                             req: &req,
                                             token,
-                                            plans: Plans::for_guide(
+                                            // Reuse the trial's frozen supplier estimates. The
+                                            // paid path and its inventory remain independent.
+                                            plans: Plans::for_job_with_probes(
                                                 &req.goal,
-                                                token,
-                                                excluded_skills,
+                                                opt_plans.probes.clone(),
                                             ),
                                         };
                                         let mut path = crate::planner::Path::new(&req);
@@ -5714,11 +6037,14 @@ fn complete_unfinished_targets(
                     for (k, &v) in &out.byproducts_produced {
                         *outputs.entry(k.clone()).or_default() += v;
                     }
+                    let (phase_label, setup_key) =
+                        funded_hunt_label(catalog, target, &effective_lo)
+                            .unwrap_or_else(|| (col.label.clone(), variant_label.clone()));
                     let step = TimedStep {
                         activity_id: target.target_id().to_string(),
                         skill_id: out.skill_id.clone(),
-                        label: col.label.clone(),
-                        setup_key: variant_label.clone(),
+                        label: phase_label.clone(),
+                        setup_key,
                         active_hours: out.elapsed_hours,
                         actions: out.actions_completed,
                         sub_actions: out.sub_actions_performed,
@@ -5771,7 +6097,7 @@ fn complete_unfinished_targets(
                         }
                         macro_phases.push(GuidePhase {
                             id: format!("phase-{}", macro_phases.len()),
-                            title: col.label.clone(),
+                            title: phase_label,
                             summary: format!("{:.1}h active", ledger.elapsed_hours - phase_start_h),
                             kind: "Training".into(),
                             start_hours: phase_start_h,
@@ -5969,6 +6295,7 @@ fn complete_unfinished_targets(
         let mut stale_chunks = 0usize;
         let mut failed_passive_supplies: BTreeSet<String> = BTreeSet::new();
         let mut gp_fund_failed = false;
+        let mut sustained_window = 0.0_f64;
         for chunk in 0..450usize {
             if token.is_cancelled() {
                 return Err(SimError::Cancelled);
@@ -5987,13 +6314,18 @@ fn complete_unfinished_targets(
             }
             let chunk_start_step = ledger.steps.len();
             let chunk_start_h = ledger.elapsed_hours;
-            let chunk_h = if max_rem_xp > 1_000_000.0 {
+            let initial_window: f64 = if max_rem_xp > 1_000_000.0 {
                 240.0
             } else if max_rem_xp > 250_000.0 {
                 72.0
             } else {
                 24.0
             };
+            // A small herd may still be productive after hundreds of
+            // ten-day windows. Increase only the funding horizon. The
+            // passive engine continues to stop at the XP goal and pay
+            // every tick, animal, feed item and replacement.
+            let chunk_h = initial_window.max(sustained_window);
             // Proactively replenish supplies for EACH unfinished passive lane independently
             // (so Farming seeds never crowd out Ranching feed/animals!), and ensure GP solvency
             // for Ranching auto-buy / Farming automation fees!
@@ -6041,10 +6373,8 @@ fn complete_unfinished_targets(
                             *newly_produced.entry(supply_id).or_default() += exec.output_quantity;
                         }
                         _ => {
-                            // If a Ranching feed crop (e.g., Pumpkin/SnapeGrass for Cow, Apple
-                            // for Sheep) cannot be sourced via active chain, grow it honestly
-                            // in Farming so Ranching trains high-XP animals instead of falling
-                            // back to Lv 5 Chicken for 60,000+ hours!
+                            // A required crop missing from the active supply
+                            // chain can still be paid for through Farming.
                             let farmed = grow_farming_item_honestly(
                                 runner,
                                 plans,
@@ -6067,8 +6397,12 @@ fn complete_unfinished_targets(
                 }
             }
             // Ensure GP is funded for Ranching auto-buy / Farming automation costs.
-            let deficit = passive_lane.fee_shortfall(catalog, ledger, chunk_h, token);
-            if deficit > 0 && !gp_fund_failed && !token.is_cancelled() {
+            let deficit = if gp_fund_failed || token.is_cancelled() {
+                0
+            } else {
+                passive_lane.fee_shortfall(catalog, ledger, chunk_h, token)
+            };
+            if deficit > 0 && !token.is_cancelled() {
                 let mut gp_req = ChainRequest::new(
                     ledger.profile.clone(),
                     ChainTarget::Currency {
@@ -6109,6 +6443,22 @@ fn complete_unfinished_targets(
                 .iter()
                 .map(|d| d.duration_hours)
                 .fold(0.0_f64, f64::max);
+            let only_ranching_left = passive_skills
+                .iter()
+                .filter(|(sid, level)| levels_before[sid] < *level)
+                .map(|(sid, _)| sid.as_str())
+                .eq(std::iter::once("MelvorBase:Ranching"));
+            sustained_window = if only_ranching_left
+                && ledger.profile.afk_schedule.is_continuous()
+                && gained_xp > 0.
+                && max_wall >= 0.99 * chunk_h
+            {
+                (max_wall * (max_rem_xp / gained_xp - 1.).max(0.))
+                    .min(2. * chunk_h)
+                    .min(2400.)
+            } else {
+                0.
+            };
             if gained_xp <= 0.0 && max_wall <= 1e-6 {
                 emit_support_phase_if_needed(
                     macro_phases,
@@ -6134,7 +6484,7 @@ fn complete_unfinished_targets(
             }
             passive_summary.extend(dirs.clone());
             let adv_h = max_wall;
-            ledger.elapsed_hours += adv_h;
+            ledger.advance_elapsed(catalog, ledger.elapsed_hours + adv_h);
             let mut skills_advanced = BTreeMap::new();
             let mut target_checkpoints = BTreeMap::new();
             for (sid, &before_lvl) in &levels_before {
@@ -6188,6 +6538,9 @@ fn complete_unfinished_targets(
     // ---- Phase E: Mastery Guild Rank Completion (leveraging Lv 99 stats + incidental progress!) ----
     if !mastery_targets.is_empty() && !token.is_cancelled() {
         let mut purchases = super::access::RankPurchases {
+            deep: policy.deep,
+            ingredient_policy: policy.ingredient_policy.clone(),
+            pilot_cap: policy.pilot_cap,
             remaining: if policy.skip_rank_setup {
                 Default::default()
             } else {
@@ -6278,7 +6631,17 @@ fn complete_unfinished_targets(
                         if token.is_cancelled() {
                             return Err(SimError::Cancelled);
                         }
-                        if ledger.profile.has_mastery_guild_rank(&sid, rank_id) {
+                        // Don't retry the failed goal from an unchanged
+                        // ledger. An earlier promotion can enable a new route.
+                        if ledger.profile.has_mastery_guild_rank(&sid, rank_id)
+                            || (rank_id == &target_rank_id
+                                && ledger.steps.len() == phase_start_step
+                                && ledger
+                                    .profile
+                                    .mastery_guild_ranks
+                                    .get(&sid)
+                                    .is_none_or(|ranks| ranks == &ranks_before))
+                        {
                             continue;
                         }
                         match crate::planner::run_mastery_on_ledger_seeded(
@@ -6618,6 +6981,8 @@ type ValidatedGuide = (
     GuideStrategy,
     Vec<combat::CombatBlockCandidate>,
     Vec<(String, f64)>,
+    usize,
+    usize,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -6636,12 +7001,10 @@ pub fn validate_campaign<FP>(
     on_progress: &mut FP,
 ) -> Result<ValidatedGuide, SimError>
 where
-    FP: FnMut(GuideProgressEvent),
+    FP: FnMut(GuideProgressEvent) + Send,
 {
     let num_trials = if !deep {
         1
-    } else if mastery_targets.len() >= 10 {
-        2
     } else if campaign.matrix.target_levels.len() <= 4 && mastery_targets.len() <= 4 {
         16
     } else if campaign.matrix.target_levels.len() >= 15 || mastery_targets.len() >= 5 {
@@ -6655,7 +7018,7 @@ where
         stage_index: 4,
         stage_total: 4,
         fraction: 0.72,
-        detail: format!("Running {num_trials} independent two-lane Ledger trials for {label}"),
+        detail: format!("Preparing route comparisons for {label}"),
         elapsed_ms: started.elapsed().as_millis() as u64,
     });
 
@@ -6696,6 +7059,52 @@ where
         }
         alternatives.push(direct);
     }
+    let progress = std::sync::Mutex::new((on_progress, 0usize, 0usize, 0usize, 0.72_f64));
+    let notify = |pilot: bool, done: usize, total: usize| {
+        let mut state = progress.lock().unwrap_or_else(|e| e.into_inner());
+        let done = if pilot {
+            if done < state.1 {
+                return;
+            }
+            state.1 = done;
+            done
+        } else {
+            // Workers can arrive out of order. Count under the callback
+            // lock and restart the local counter only for a cheaper fallback.
+            if done == 0 {
+                state.3 = 0;
+            } else {
+                state.2 += 1;
+                state.3 += 1;
+            }
+            state.3
+        };
+        let (stage, frac) = if pilot {
+            ("Comparing routes", 0.72 + 0.12 * done as f64 / total as f64)
+        } else {
+            (
+                "Validating selected route",
+                0.84 + 0.14 * done as f64 / total as f64,
+            )
+        };
+        let frac = state.4.max(frac);
+        state.4 = frac;
+        (state.0)(GuideProgressEvent {
+            stage: stage.into(),
+            stage_index: 4,
+            stage_total: 4,
+            fraction: frac,
+            detail: format!(
+                "{label} · {done}/{total} {} finished",
+                if pilot {
+                    "comparison runs"
+                } else {
+                    "validation runs"
+                }
+            ),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    };
     let (campaign, policy) = mastery::choose(
         runner,
         starting_profile,
@@ -6704,6 +7113,8 @@ where
         excluded_skills,
         mastery_targets,
         token,
+        deep,
+        |done, total| notify(true, done, total),
     )?;
     let selected = campaign;
     let cheaper = before_training
@@ -6711,10 +7122,11 @@ where
         .rev()
         .filter(|p| p.unlocks.len() < selected.unlocks.len());
     let (campaign, results) = replay_funded(campaign, cheaper, |plan| {
+        notify(false, 0, num_trials);
         (0..num_trials)
             .into_par_iter()
             .map(|i| {
-                run_campaign_trial(
+                let result = run_campaign_trial(
                     runner,
                     starting_profile,
                     plan,
@@ -6722,12 +7134,15 @@ where
                     mastery_targets,
                     &policy,
                     VALIDATE_SEED.wrapping_add(i as u64 * 997),
-                    i == 0,
+                    true,
                     token,
-                )
+                );
+                notify(false, 1, num_trials);
+                result
             })
             .collect()
     })?;
+    let (_, pilots, attempts, ..) = progress.into_inner().unwrap_or_else(|e| e.into_inner());
 
     let mut trials = Vec::with_capacity(num_trials);
     let mut failures = BTreeMap::<String, usize>::new();
@@ -6762,14 +7177,6 @@ where
     let completed = trials.iter().filter(|t| t.completed).count();
     // An errored holdout is still an attempted trial.
     let n = num_trials;
-
-    let mut combat_setups = Vec::new();
-    for t in &mut trials {
-        if !t.combat_setups.is_empty() {
-            combat_setups = std::mem::take(&mut t.combat_setups);
-            break;
-        }
-    }
 
     // Prefer completed trials for summary statistics (`mean_hours`, `p10`, `p90`) and
     // representative median timeline whenever any trial completed!
@@ -6820,6 +7227,44 @@ where
     let passive_hours = mean(|t| t.passive_hours);
     let wait_hours = mean(|t| t.wait_hours);
     let mut median = trials.swap_remove(pick_idx);
+    // The displayed kit and buffers belong to the same replay as the
+    // timeline. Price only the median's snapshots, never a different seed.
+    let mut combat_setups = Vec::new();
+    for (profile, req, label) in median.combat_quotes {
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled);
+        }
+        match combat::plan_combat_block(runner.catalog(), &profile, &req, token) {
+            Ok(plan) => {
+                if let Some(cand) = plan.candidates.into_iter().next() {
+                    if !cand.recommended_stock.items.is_empty() {
+                        median.buffers.push(Buffer {
+                            label,
+                            mean: cand.mean_stock.items.clone(),
+                            recommended: cand.recommended_stock.items.clone(),
+                            covered: cand.validation.covered,
+                            trials: cand.validation.trials,
+                            extra_hours: 0.,
+                            mean_hours: 0.,
+                            prepared_hours: 0.,
+                        });
+                    }
+                    combat_setups.push(cand);
+                }
+            }
+            Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+            Err(e) => median
+                .warnings
+                .push(format!("No combat supply estimate for {label} ({e})")),
+        }
+    }
+    if completed == 0 {
+        median
+            .warnings
+            .push("No replay completed all goals. Times describe partial progress only.".into());
+    } else if completed * 100 < n * 95 {
+        median.warnings.push(format!("Only {completed}/{n} replays completed. The ETA averages those finishes and falls below the 95% completion target."));
+    }
     if campaign.unlocks.len() < selected.unlocks.len() {
         median.warnings.push("An optional upgrade could not be funded reliably. All trials were rerun with the earlier setup.".into());
     }
@@ -6946,6 +7391,8 @@ where
         strategy,
         combat_setups,
         super::top_shadow_items(runner.catalog(), &campaign.lp),
+        pilots,
+        attempts,
     ))
 }
 
@@ -6960,6 +7407,128 @@ mod tests {
         EquipmentSlot, Item, ItemCapabilities, MagicSpell, SpellBook, WeaponCapability, WeaponType,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn combat_windows_preserve_total_time_column_order_and_short_fights() {
+        let cols = [
+            super::super::matrix::ActivityColumn {
+                action: ColumnAction::Combat {
+                    target: CombatTarget::Enemy("test:enemy".into()),
+                    loadout: None,
+                    stance_skill: "Defence".into(),
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        ];
+        let cap = combat::MAX_DURATION_HOURS;
+        let hours = 2. * cap + 0.001;
+        let windows = combat_order_windows(&cols, vec![(1, hours), (0, hours), (0, cap)]);
+        assert_eq!(windows[0], (1, hours));
+        assert_eq!(windows.len(), 5);
+        assert_eq!(windows[4], (0, cap));
+        assert!(
+            windows[1..4]
+                .iter()
+                .all(|&(i, h)| i == 0 && h > 0.01 && h <= cap)
+        );
+        assert!((windows[1..4].iter().map(|x| x.1).sum::<f64>() - hours).abs() < 1e-8);
+    }
+
+    #[test]
+    fn hunting_kit_order_includes_whole_traps_bait_and_unlock_fallbacks() {
+        const HUNT: &str = "MelvorBase:Hunting";
+        let kit = |xp, inputs: &[(&str, f64)]| super::super::matrix::ActivityColumn {
+            xp_per_unit: BTreeMap::from([(HUNT.to_owned(), xp)]),
+            inputs_per_unit: inputs.iter().map(|&(k, n)| (k.to_owned(), n)).collect(),
+            action: ColumnAction::Skill {
+                target: crate::skills::SkillActionTarget::Hunting {
+                    animal_id: "animal".into(),
+                },
+                loadout: SkillLoadout::default(),
+                variant_label: String::new(),
+            },
+            ..Default::default()
+        };
+        let columns = [
+            kit(500., &[("locked", 1.)]),
+            kit(200., &[("trap", 1.1), ("bait", 2.1)]),
+            kit(100., &[("trap", 1.1)]),
+            kit(80., &[]),
+            kit(75., &[("also_locked", 1.)]),
+        ];
+        let mut picks = [0, 1, 2, 3, 4];
+        rank_hunting_kits(
+            &GameCatalog::default(),
+            &columns,
+            &mut picks,
+            200.,
+            |order| {
+                if order.contains_key("bait") {
+                    assert_eq!(order["trap"], 2);
+                    assert_eq!(order["bait"], 3);
+                    Some(2.)
+                } else if order.contains_key("trap") {
+                    assert_eq!(order["trap"], 3);
+                    Some(0.1)
+                } else {
+                    order.is_empty().then_some(0.)
+                }
+            },
+        );
+        assert_eq!(picks, [2, 3, 1, 0, 4]);
+    }
+
+    #[test]
+    fn funding_a_trap_clears_stale_bait_and_trapless_mode() {
+        let catalog = GameCatalog::default();
+        let mut p = PlayerProfile::default();
+        let skill = "MelvorBase:Hunting";
+        let slot = |id| ConsumableSlotConfig::new(id, DepletionMode::SelfSustain);
+        let previous = SkillLoadout {
+            trapless_enabled: true,
+            bait: Some(slot("test:OldBait")),
+            ..Default::default()
+        };
+        p.skill_loadouts.insert(skill.into(), previous);
+        p.owned_pool.set_bank_quantity("test:OldBait", 3);
+        p.owned_pool.set_bank_quantity("test:Snare", 3);
+        let order = SkillLoadout {
+            trap: Some(slot("test:Snare")),
+            bait: Some(slot("test:Bait")),
+            ..Default::default()
+        };
+        let funded = |p: &PlayerProfile| {
+            sanitize_loadout_for_ledger(&catalog, p, skill, &BTreeSet::new(), Some(&order))
+        };
+        let bare = funded(&p);
+        assert!(!bare.trapless_enabled);
+        assert!(bare.bait.is_none());
+        assert_eq!(
+            crate::mastery::supplies::hunting_kit_name(&catalog, &bare),
+            "Snare"
+        );
+        p.owned_pool.set_bank_quantity("test:Bait", 1);
+        let stocked = funded(&p);
+        assert_eq!(
+            crate::mastery::supplies::hunting_kit_name(&catalog, &stocked),
+            "Snare · Bait"
+        );
+        assert_eq!(stocked.bait.unwrap().depletion_mode, DepletionMode::Deplete);
+    }
+
+    #[test]
+    fn funding_food_does_not_reenable_the_previous_fights_prayers() {
+        let mut p = PlayerProfile::default();
+        p.skill_loadouts
+            .entry(COMBAT.into())
+            .or_default()
+            .prayers
+            .insert("slot".into(), "old".into());
+        let mut order = SkillLoadout::default();
+        refresh_combat_order(&GameCatalog::default(), &p, &BTreeSet::new(), &mut order);
+        assert!(order.prayers.is_empty());
+    }
 
     #[test]
     fn unfunded_upgrade_replays_all_seeds_on_the_last_viable_setup() {
@@ -7344,6 +7913,81 @@ mod tests {
     }
 
     #[test]
+    fn repeatable_shop_funds_only_from_free_new_surplus() {
+        let Some(catalog) = super::super::game::real_catalog() else {
+            return;
+        };
+        let water = "MelvorBase:BucketofWater";
+        let bar = "MelvorBase:IronBar";
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity(bar, 100);
+        let mut campaign = CampaignState {
+            setup_budget: Default::default(),
+            access: vec![],
+            training: vec![],
+            profile: profile.clone(),
+            matrix: super::super::matrix::ActivityMatrix {
+                allow_sell_surplus: true,
+                columns: vec![super::super::matrix::ActivityColumn {
+                    action: ColumnAction::ShopBuy {
+                        purchase_id: water.into(),
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            overlay: Default::default(),
+            lp: Default::default(),
+            unlocks: vec![],
+            applied_ids: BTreeSet::new(),
+        };
+        // The original 100 bars were spent before a new batch was made.
+        profile.owned_pool.set_bank_quantity(bar, 2);
+        let mut ledger = Ledger::new(profile, AfkSchedule::Continuous);
+        let mut produced = BTreeMap::from([(bar.into(), 2)]);
+        let mut allowance = produced.clone();
+        let applied = BTreeSet::new();
+        sell_surplus_for_gp(
+            catalog,
+            &campaign,
+            &applied,
+            &produced.clone(),
+            &mut ledger,
+            &mut produced,
+            &mut allowance,
+            5,
+        );
+        assert!(
+            ledger.steps.is_empty(),
+            "do not sell the inputs of the purchase"
+        );
+        let mut remaining = BTreeMap::from([(0usize, 1u64)]);
+        for enabled in [false, true] {
+            campaign.matrix.allow_sell_surplus = enabled;
+            execute_ready_instants(
+                catalog,
+                &campaign,
+                &BTreeSet::new(),
+                &mut ledger,
+                &mut remaining,
+                &applied,
+                &mut allowance,
+                &mut produced,
+                &mut Xoshiro256PlusPlus::seed_from_u64(1),
+            );
+            assert_eq!(
+                ledger.profile.owned_pool.bank_quantity(water),
+                u64::from(enabled)
+            );
+            assert_eq!(remaining[&0], u64::from(!enabled));
+        }
+        assert_eq!(ledger.steps.len(), 2);
+        assert_eq!(ledger.profile.owned_pool.bank_quantity(bar), 1);
+        assert_eq!(produced[bar], 1);
+        assert_eq!(allowance[bar], 1);
+    }
+
+    #[test]
     fn c4_validate_bury_uses_item_burying_modifiers() {
         use mi2_data::{
             BuryCapability, ComponentModifier, Currency, MasteryGuildBonus,
@@ -7453,6 +8097,8 @@ mod tests {
             &BTreeSet::new(),
             &mut ledger,
             &mut remaining_instants,
+            &BTreeSet::new(),
+            &mut BTreeMap::new(),
             &mut newly_produced,
             &mut rng,
         );
@@ -7462,6 +8108,58 @@ mod tests {
             100,
             "4 bones at 20 * 1.25 = 25 PP each must grant 100 PP"
         );
+
+        // An earlier paid fight met the Prayer target and supplied the
+        // bones for a separate recipe. Neither bury nor replace them.
+        let mut campaign = campaign;
+        campaign.matrix.target_levels.insert(PRAYER.into(), 2);
+        campaign.matrix.columns[0]
+            .currency_net_per_unit
+            .insert(PRAYER_POINTS.into(), 25.);
+        campaign
+            .matrix
+            .columns
+            .push(super::super::matrix::ActivityColumn {
+                inputs_per_unit: BTreeMap::from([("test:Bones".into(), 2.)]),
+                ..Default::default()
+            });
+        campaign.lp.column_allocations = vec![(0, 4.), (1, 2.)];
+        let fight = super::super::matrix::ActivityColumn {
+            xp_per_unit: BTreeMap::from([("Defence".into(), 10.)]),
+            outputs_per_unit: BTreeMap::from([("test:Bones".into(), 1.)]),
+            currency_net_per_unit: BTreeMap::from([(GOLD.into(), 42.)]),
+            ..Default::default()
+        };
+        ledger.profile.owned_pool.set_bank_quantity("test:Bones", 4);
+        assert!(!redundant_bone_fight(&campaign, &ledger.profile, &fight));
+        ledger.profile.set_skill_level(PRAYER, 2);
+        remaining_instants.insert(0, 4);
+        execute_ready_instants(
+            &catalog,
+            &campaign,
+            &BTreeSet::new(),
+            &mut ledger,
+            &mut remaining_instants,
+            &BTreeSet::new(),
+            &mut BTreeMap::new(),
+            &mut newly_produced,
+            &mut rng,
+        );
+        assert_eq!(ledger.profile.owned_pool.bank_quantity("test:Bones"), 4);
+        assert_eq!(ledger.profile.owned_pool.currency(PRAYER_POINTS), 100);
+        assert_eq!(remaining_instants[&0], 0);
+        assert!(redundant_bone_fight(&campaign, &ledger.profile, &fight));
+        ledger.profile.owned_pool.set_bank_quantity("test:Bones", 3);
+        assert!(!redundant_bone_fight(&campaign, &ledger.profile, &fight));
+        ledger.profile.owned_pool.set_bank_quantity("test:Bones", 4);
+        campaign
+            .overlay
+            .extra_currency_costs
+            .insert(GOLD.into(), 1.);
+        assert!(!redundant_bone_fight(&campaign, &ledger.profile, &fight));
+        campaign.overlay.extra_currency_costs.clear();
+        campaign.matrix.target_levels.insert("Defence".into(), 2);
+        assert!(!redundant_bone_fight(&campaign, &ledger.profile, &fight));
     }
 
     #[test]
@@ -7760,7 +8458,7 @@ mod tests {
             false,
             &token,
         )
-        .expect("safe multi-hour combat must restock food across chunks instead of failing");
+        .expect("safe multi-hour combat must stock food before fighting");
         let combat_steps: Vec<_> = res
             .steps
             .iter()
@@ -7774,6 +8472,10 @@ mod tests {
         assert!(
             !combat_steps[0].step.setup_key.is_empty(),
             "combat step must record serialized loadout setup_key for AFK switch accounting"
+        );
+        assert!(
+            combat_steps[0].step.sub_actions > 0,
+            "the sustained combat step must report the player's attacks"
         );
         let combat_hours: f64 = combat_steps.iter().map(|s| s.step.active_hours).sum();
         assert!(

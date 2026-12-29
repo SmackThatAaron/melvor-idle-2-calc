@@ -292,6 +292,26 @@ struct OptionRate {
     slayer_kills: Option<u64>,
 }
 
+// A training window limits the next order, never the XP-rate ranking.
+// Short fights, Slayer assignments and final level stops stay exact.
+fn training_window(hours: f64) -> f64 {
+    if hours > 10. {
+        (hours * 0.5).clamp(5., 18.)
+    } else {
+        hours.min(5.)
+    }
+}
+
+impl OptionRate {
+    fn cost_with_supplies(&self, preparation: f64) -> f64 {
+        if self.slayer_kills.is_some() {
+            self.hours + preparation
+        } else {
+            self.hours * (1. + preparation / training_window(self.hours))
+        }
+    }
+}
+
 struct CombatProbe<'a> {
     catalog: &'a GameCatalog,
     excluded: &'a BTreeSet<String>,
@@ -352,7 +372,11 @@ impl CombatProbe<'_> {
         {
             return None;
         }
-        let hours = (gap * out.elapsed_hours / xp).clamp(0.01, 20.);
+        let hours = (gap * out.elapsed_hours / xp).max(0.01);
+        if !hours.is_finite() {
+            return None;
+        }
+        let hours = if slayer { hours.min(20.) } else { hours };
         let factor = hours / out.elapsed_hours;
         let food = (out.food_consumed as f64 * factor).ceil() as u64;
         let charges = ((out.prayer_points_consumed
@@ -394,6 +418,7 @@ impl CombatProbe<'_> {
 /// Keep even the short route's initial costs. A stocked dose can be needed for
 /// a passive effect or preserved during the first attack.
 fn calibration(
+    plans: &Plans,
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     opt: &OptionRate,
@@ -402,10 +427,17 @@ fn calibration(
     token: &SimJobToken,
 ) -> Result<Option<Stock>, SimError> {
     let slayer = matches!(opt.target, CombatTarget::SlayerMaster(_));
+    let paid_window = training_window(opt.hours);
+    // Long ordinary training is an adaptive duration order. Estimate
+    // supplies on a bounded set of short windows, then procure and
+    // replay every tick of the longer order against the real bank.
+    // Never extrapolate kills, XP, drops, deaths, or a guild counter.
     let window = if slayer {
         SLAYER_CHECK_HOURS
+    } else if opt.hours > 10. {
+        0.5
     } else {
-        opt.hours.min(5.)
+        paid_window
     };
     let stop = if let Some(kills) = opt.slayer_kills {
         CombatStopCondition::Kills(kills)
@@ -427,23 +459,27 @@ fn calibration(
         ..Default::default()
     };
     // Cover the upper demand tail, allowing for several successive orders.
-    let plan = match combat::plan_until(
+    let kit = match plans.fight_checks.measure(
         catalog,
         profile,
         &req,
-        token,
-        Some((sid, stop, &Default::default())),
+        sid,
+        &stop,
         if slayer { 8 } else { 1 },
-        |_, _| None,
+        &Default::default(),
+        token,
     ) {
-        Ok(p) => p,
+        Ok(kit) if kit.feasible => kit,
         Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-        Err(_) => return Ok(None),
-    };
-    let Some(kit) = plan.candidates.into_iter().find(|c| c.feasible) else {
-        return Ok(None);
+        _ => return Ok(None),
     };
     let mut stock = kit.recommended_stock.order();
+    if !slayer && paid_window > window {
+        let periods = (paid_window / window).ceil() as u64;
+        for q in stock.values_mut() {
+            *q = q.saturating_mul(periods);
+        }
+    }
     for (id, q) in &mut stock {
         // A joint 95% order is useful for ranking. Guide fights must also
         // survive a long tail on the unobserved validation seed.
@@ -471,6 +507,7 @@ fn calibration(
 fn prepare(
     runner: &SimRunner,
     plans: &Plans,
+    supply_probes: &crate::chain::probes::ProbeBook,
     goals: TrainingGoals<'_>,
     excluded: &BTreeSet<String>,
     ledger: &Ledger,
@@ -497,7 +534,7 @@ fn prepare(
         runner,
         req: &req,
         token,
-        plans: Plans::for_guide(&req.goal, token, excluded),
+        plans: Plans::for_job_with_probes(&req.goal, supply_probes.clone()),
     };
     let mut path = Path::new(&req);
     path.ledger = ledger.clone();
@@ -558,8 +595,8 @@ fn fight(
     };
     let stop = if let Some(kills) = opt.slayer_kills {
         CombatStopCondition::Kills(kills)
-    } else if opt.hours > 5. {
-        CombatStopCondition::DurationHours(5.)
+    } else if opt.hours > training_window(opt.hours) {
+        CombatStopCondition::DurationHours(training_window(opt.hours))
     } else {
         CombatStopCondition::TargetLevel {
             skill_id: sid.into(),
@@ -944,18 +981,27 @@ pub(super) fn train(
             picks.push(i);
         }
     }
+    // Identical orders within this milestone can share their resolved supply
+    // graphs. Each pilot and the paid fight still start with a private ledger,
+    // hazard list and draws from the caller's seed.
+    let supply_probes = plans
+        .probes
+        .with_fresh_caches(token)
+        .with_excluded_skills(excluded.clone());
     let mut best = None;
     for (idx, i) in picks.into_iter().enumerate() {
         if idx >= preferred && best.is_some() {
             break;
         }
         let Some(opt) = options.get(i) else { break };
-        let Some(order) = calibration(catalog, &base.profile, opt, sid, milestone, token)? else {
+        let Some(order) = calibration(plans, catalog, &base.profile, opt, sid, milestone, token)?
+        else {
             continue;
         };
         let pilot = match prepare(
             runner,
             plans,
+            &supply_probes,
             goals,
             excluded,
             &base,
@@ -968,7 +1014,7 @@ pub(super) fn train(
             Err(SimError::Cancelled) => return Err(SimError::Cancelled),
             Err(_) => continue,
         };
-        let hours = pilot.elapsed_hours + opt.hours;
+        let hours = opt.cost_with_supplies((pilot.elapsed_hours - base.elapsed_hours).max(0.));
         if best.as_ref().is_none_or(|(_, _, time)| hours < *time) {
             best = Some((i, order, hours));
         }
@@ -980,6 +1026,7 @@ pub(super) fn train(
     let mut paid = prepare(
         runner,
         plans,
+        &supply_probes,
         goals,
         excluded,
         &base,
@@ -997,6 +1044,23 @@ pub(super) fn train(
         *ledger = paid;
     }
     Ok(progress)
+}
+
+#[cfg(test)]
+#[test]
+fn long_training_prices_the_xp_gap_and_repeated_resupply() {
+    let rate = |hours| OptionRate {
+        target: CombatTarget::Enemy("enemy".into()),
+        label: String::new(),
+        loadout: Default::default(),
+        hours,
+        food: 0,
+        charges: 0,
+        slayer_kills: None,
+    };
+    assert!(rate(42.).cost_with_supplies(2.) < rate(80.).cost_with_supplies(0.));
+    assert_eq!(rate(108.).cost_with_supplies(1.), 114.);
+    assert_eq!(rate(2.).cost_with_supplies(1.), 3.);
 }
 
 #[cfg(test)]

@@ -11,6 +11,13 @@ use std::collections::BTreeMap;
 
 type Items = BTreeMap<String, u64>;
 
+#[derive(Clone, Copy)]
+pub(super) enum LootKind {
+    Food,
+    Rune,
+    Other,
+}
+
 /// Precomputed O(1) lookup for items referenced as spell or imbuement rune costs,
 /// avoiding O(spells + imbuements) linear scans on every encounter loot drop and
 /// required-item check.
@@ -248,14 +255,25 @@ pub(super) fn deposit_loot_items(
         if qty == 0 {
             continue;
         }
-        // Any item looted during the trial must never have its stock overwritten
-        // by a late per-enemy `quantity_override` on a subsequent Slayer kit switch.
-        if !session.initialized_override_items.contains(id) {
+        // Only the catalog classification is invariant. Current food, stock and
+        // Slayer loadouts are still resolved on every deposit. Register even
+        // ordinary loot before a later per-enemy override can replace it.
+        let kind = if let Some(&kind) = session.loot_kinds.get(id.as_str()) {
+            kind
+        } else {
             session.initialized_override_items.insert(id.clone());
-        }
-        let item = catalog.items.get(id);
-        let is_food = item.is_some_and(|i| i.capabilities.food.is_some());
-        if is_food {
+            let item = catalog.items.get(id);
+            let kind = if item.is_some_and(|i| i.capabilities.food.is_some()) {
+                LootKind::Food
+            } else if runes.is_reusable_with_item(item, id) {
+                LootKind::Rune
+            } else {
+                LootKind::Other
+            };
+            session.loot_kinds.insert(id.clone(), kind);
+            kind
+        };
+        if matches!(kind, LootKind::Food) {
             let current = session
                 .base_loadout
                 .food
@@ -276,7 +294,7 @@ pub(super) fn deposit_loot_items(
         // Per DLL `CombatLootComponent.ProvideDrops` -> `Inventory.AddQuantity` +
         // `MagicSpellsComponent.TryConsumeAttackRuneCosts`: looted runes immediately fund
         // subsequent casts in the same combat session.
-        if runes.is_reusable_with_item(item, id) {
+        if matches!(kind, LootKind::Rune) {
             let total = session.stock_of(id).saturating_add(qty);
             session.sync_pool_stock(id, total);
         }
@@ -494,8 +512,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn slayer_food_reward_requirement_respects_prior_food_drops() {
+    fn catalog_with_food() -> GameCatalog {
         let mut catalog = GameCatalog::default();
         catalog.items.insert(
             "food:B".into(),
@@ -548,6 +565,40 @@ mod tests {
                 ignore_completion: false,
             },
         );
+        catalog
+    }
+
+    #[test]
+    fn repeated_food_loot_tracks_loadout_changes_and_blocks_late_overrides() {
+        let catalog = catalog_with_food();
+        let runes = ReusableRunes::new(&catalog);
+        let mut session = CombatSessionState::new(
+            &catalog,
+            &PlayerProfile::default(),
+            &SkillLoadout::default(),
+            100,
+            &Default::default(),
+        );
+        let drops = BTreeMap::from([("food:B".into(), 2u64)]);
+        deposit_loot_items(&catalog, &runes, &mut session, &drops);
+        assert_eq!(session.stock_of("food:B"), 2);
+        assert!(!session.mask.food_active);
+
+        // A new Slayer kit equips this food after the first drop.
+        let mut slot = ConsumableSlotConfig::new("food:B", DepletionMode::Deplete);
+        slot.quantity_override = Some(99);
+        session.seed_override_stock_once(&slot);
+        assert_eq!(session.stock_of("food:B"), 2);
+        session.base_loadout.food = Some(slot);
+        deposit_loot_items(&catalog, &runes, &mut session, &drops);
+        assert_eq!(session.stock_of("food:B"), 4);
+        assert_eq!(session.auto_eat.food_remaining, 4);
+        assert!(session.mask.food_active);
+    }
+
+    #[test]
+    fn slayer_food_reward_requirement_respects_prior_food_drops() {
+        let mut catalog = catalog_with_food();
         catalog.enemies.insert(
             "enemy:Test".into(),
             mi2_data::Enemy {
@@ -827,6 +878,23 @@ mod tests {
         assert!(runes.is_reusable(&catalog, "test:ImbueRune"));
         assert!(!runes.is_reusable(&catalog, "test:PlainOre"));
         assert!(!runes.is_reusable(&catalog, "test:UnknownItem"));
+
+        let mut session = CombatSessionState::new(
+            &catalog,
+            &PlayerProfile::default(),
+            &SkillLoadout::default(),
+            100,
+            &Default::default(),
+        );
+        let drops = catalog.items.keys().map(|id| (id.clone(), 2u64)).collect();
+        for expected in [2, 4] {
+            deposit_loot_items(&catalog, &runes, &mut session, &drops);
+            for id in ["test:SpellRune", "test:ImbueRune", "test:TagRune"] {
+                assert_eq!(session.stock_of(id), expected);
+            }
+            assert_eq!(session.stock_of("test:PlainOre"), 0);
+            assert!(session.initialized_override_items.contains("test:PlainOre"));
+        }
 
         // Empty prior fast-path must leave sample untouched and return empty deducts.
         let mut prior = BTreeMap::new();

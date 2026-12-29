@@ -39,8 +39,9 @@ mod choices;
 mod contexts;
 mod marginal;
 mod openables;
+pub(crate) use openables::open_from_stock;
 mod order;
-pub(crate) use order::OrderProbe;
+pub(crate) use order::{HuntSamples, OrderProbe};
 pub(crate) mod probes;
 mod root_access;
 pub(crate) mod sales;
@@ -1159,7 +1160,7 @@ impl SharedNodeSkillCaches {
         target: &SkillActionTarget,
         cfg: &SkillSimConfig,
         effective_enforce_ingredients: bool,
-        displaced: &displacement::Displacement,
+        plan: &ResolvedDagPlan,
     ) -> Option<(
         std::sync::Arc<crate::skills::SharedInitialCache>,
         std::sync::Arc<crate::skills::hunting::SharedStats>,
@@ -1175,7 +1176,7 @@ impl SharedNodeSkillCaches {
             target,
             cfg,
             effective_enforce_ingredients,
-            displaced,
+            &plan.displaced,
         );
         if let Ok(guard) = self.entries.read()
             && let Some(bucket) = guard.1.get(&hash)
@@ -1207,7 +1208,9 @@ impl SharedNodeSkillCaches {
         if guard.0 >= MAX_SHARED_NODE_SKILL_CACHES {
             return None;
         }
-        let initial = std::sync::Arc::new(crate::skills::SharedInitialCache::default());
+        let initial = std::sync::Arc::new(crate::skills::SharedInitialCache::with_wood_rolls(
+            plan.wood_rolls.clone(),
+        ));
         let hunting = std::sync::Arc::new(crate::skills::hunting::SharedStats::default());
         guard.0 += 1;
         guard.1.entry(hash).or_default().push(SharedNodeSkillEntry {
@@ -1305,7 +1308,7 @@ fn run_cached_skill_trial(
                 target,
                 cfg,
                 effective_enforce,
-                &plan.displaced,
+                plan,
             )
         {
             return crate::skills::dispatch_skill_trial(
@@ -1338,7 +1341,9 @@ fn run_cached_skill_trial(
                 effective_enforce_ingredients: effective_enforce,
                 ignore_unlock_requirements: cfg.ignore_unlock_requirements,
                 skill_level_cap: cfg.skill_level_cap,
-                initial: Default::default(),
+                initial: crate::skills::SharedInitialCache::with_wood_rolls(
+                    plan.wood_rolls.clone(),
+                ),
                 hunting: Default::default(),
             });
             if entry.target == *target
@@ -1362,6 +1367,21 @@ fn run_cached_skill_trial(
                 );
             }
         }
+    }
+    // A changed ledger needs fresh stats. The random counts are keyed by
+    // the resulting tree parameters and stream, independent of the ledger.
+    if matches!(target, SkillActionTarget::Woodcutting { .. }) && plan.wood_rolls.is_some() {
+        let initial = crate::skills::SharedInitialCache::with_wood_rolls(plan.wood_rolls.clone());
+        return crate::skills::dispatch_skill_trial(
+            catalog,
+            &profile,
+            loadout,
+            target,
+            cfg,
+            rng,
+            None,
+            Some(&initial),
+        );
     }
     simulate_skill_trial(catalog, &profile, loadout, target, cfg, rng)
 }
@@ -1401,6 +1421,9 @@ pub(crate) struct ResolvedDagPlan {
     skill_caches: PlanSkillCaches,
     /// Optional cross-plan initial skill-stat cache scoped to one immutable base profile.
     pub(crate) shared_skill_caches: Option<std::sync::Arc<SharedNodeSkillCaches>>,
+    /// Present only while estimating provisional mastery supplies.
+    pub(crate) hunt_samples: Option<std::sync::Arc<HuntSamples>>,
+    wood_rolls: Option<std::sync::Arc<crate::skills::gathering::WoodRolls>>,
 }
 
 impl ResolvedDagPlan {
@@ -1432,6 +1455,7 @@ impl ResolvedDagPlan {
 }
 
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 struct UnitEstimate {
     // Standalone yield only. Never aggregate this across dependency edges.
     units_per_action: f64,
@@ -1481,6 +1505,9 @@ fn find_override_key<'a>(
     path_key: &'a str,
     item_id: &'a str,
 ) -> Option<&'a str> {
+    if req.node_overrides.is_empty() {
+        return None;
+    }
     if req.node_overrides.contains_key(path_key) {
         Some(path_key)
     } else if path_key
@@ -3417,6 +3444,7 @@ pub(crate) fn sanitize_profile_for_no_bank(
         }
     }
     out.owned_pool.bank_quantities.clear();
+    out.bank_placeholders.clear();
     out.owned_pool.consumable_quantities.clear();
 
     let mut reach_cache = ReachableSourceCache::default();
@@ -5063,14 +5091,16 @@ fn passive_quote_quantity(
     Some(ceil_finite(units).clamp(1, limit))
 }
 
-type RootSourceResolution = (
-    String,
-    bool,
-    CandidateSource,
-    SourceSelectionReason,
-    bool,
-    Option<String>,
-);
+type SourceSelection = (CandidateSource, SourceSelectionReason, bool, Option<String>);
+
+struct RootSourceResolution {
+    item: String,
+    currency: bool,
+    selection: SourceSelection,
+    // Automatic selection already priced this root for the same demand.
+    // Pins, forced activities and bank fallbacks still need a full quote.
+    estimate: Option<UnitEstimate>,
+}
 
 /// Returns the minimum lifecycle duration (in hours, capped at 168h) required to amortize
 /// Child-phase ramp-up (Ranching) or multi-regrow cycles (regrowing Farming crops) accurately.
@@ -5872,6 +5902,7 @@ fn estimate_source_unit_standalone(
 
 /// Memoized unconstrained optimal subtree summary for an item or currency.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 struct MemoUnitResult {
     source_id: String,
     estimate: UnitEstimate,
@@ -5895,6 +5926,15 @@ fn extend_unique_strs(vec: &mut Vec<String>, other: &[String]) {
     }
 }
 
+// Consume the completed child subtree. Its IDs are already allocated.
+fn merge_path_ids(dest: &mut Vec<String>, child: Vec<String>) {
+    for id in child {
+        if !dest.contains(&id) {
+            dest.push(id);
+        }
+    }
+}
+
 fn memo_compatible(
     entry: &MemoUnitResult,
     proper_anc_items: &[String],
@@ -5910,25 +5950,70 @@ fn memo_compatible(
             .any(|s| anc_sources.iter().any(|a| a == s))
 }
 
-type HuntKey = (Option<String>, Option<String>);
+// A trap can be paired with multiple baits. The exact same supplier on
+// this path can be constrained by an ancestor (e.g. its own hide), which
+// prevents reusing a general price. Keep these quotes local to one animal,
+// source, ancestor stack, and immutable request.
+type KitOrders = rustc_hash::FxHashMap<(String, u64, bool, usize), contexts::Subprice>;
+
 type FiniteSubKey = (u64, bool, u8);
 type FiniteMemoMap =
     rustc_hash::FxHashMap<String, rustc_hash::FxHashMap<FiniteSubKey, MemoUnitResult>>;
-type StandaloneSubKey = (String, Option<HuntKey>, Option<u64>);
 type StandaloneProbeRef = std::sync::Arc<StandaloneProbeResult>;
-type StandaloneMap = rustc_hash::FxHashMap<
-    String,
-    rustc_hash::FxHashMap<String, rustc_hash::FxHashMap<StandaloneSubKey, StandaloneProbeRef>>,
->;
+type StandaloneMap = rustc_hash::FxHashMap<ProbeKey<'static>, StandaloneProbeRef>;
 
-fn hunt_key(kit: &SkillLoadout) -> HuntKey {
-    (
-        kit.trap.as_ref().map(|s| s.item_id.clone()),
-        kit.bait.as_ref().map(|s| s.item_id.clone()),
-    )
+/// Borrow all IDs on the hot path. Only a cache miss needs owned strings.
+/// A trapless hunt is a real setup, distinct from using the profile as-is.
+#[derive(PartialEq, Eq, Hash)]
+struct ProbeKey<'a> {
+    item: std::borrow::Cow<'a, str>,
+    source: std::borrow::Cow<'a, str>,
+    override_key: std::borrow::Cow<'a, str>,
+    hunt: bool,
+    trap: Option<std::borrow::Cow<'a, str>>,
+    bait: Option<std::borrow::Cow<'a, str>>,
+    passive_quantity: Option<u64>,
 }
 
-type CandidatePrices = rustc_hash::FxHashMap<Option<String>, StandaloneMap>;
+impl<'a> ProbeKey<'a> {
+    fn new(
+        item: &'a str,
+        source: &'a str,
+        override_key: &'a str,
+        kit: Option<&'a SkillLoadout>,
+        passive_quantity: Option<u64>,
+    ) -> Self {
+        Self {
+            item: item.into(),
+            source: source.into(),
+            override_key: override_key.into(),
+            hunt: kit.is_some(),
+            trap: kit
+                .and_then(|k| k.trap.as_ref())
+                .map(|s| s.item_id.as_str().into()),
+            bait: kit
+                .and_then(|k| k.bait.as_ref())
+                .map(|s| s.item_id.as_str().into()),
+            passive_quantity,
+        }
+    }
+
+    fn owned(&self) -> ProbeKey<'static> {
+        ProbeKey {
+            item: self.item.to_string().into(),
+            source: self.source.to_string().into(),
+            override_key: self.override_key.to_string().into(),
+            hunt: self.hunt,
+            trap: self.trap.as_ref().map(|s| s.to_string().into()),
+            bait: self.bait.as_ref().map(|s| s.to_string().into()),
+            passive_quantity: self.passive_quantity,
+        }
+    }
+
+    fn find(&self, prices: &StandaloneMap) -> Option<StandaloneProbeRef> {
+        prices.get(self).cloned()
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct HuntingQuotesKey {
@@ -5949,12 +6034,17 @@ struct HuntingQuotesKey {
     avoided_sources: Vec<String>,
 }
 
+// Completed tiers are immutable. An order can share the whole table,
+// including the estimates, kit and cycle paths for every supply.
+type HuntingTier = rustc_hash::FxHashMap<String, (MemoUnitResult, u8)>;
+#[derive(Clone, Default)]
+struct HuntingTiers([Option<std::sync::Arc<HuntingTier>>; MAX_HUNTING_FINITE_DEPTH as usize]);
+
 #[derive(Clone)]
 struct CachedHuntingQuotes {
     requested: BTreeSet<String>,
     priced: BTreeSet<String>,
-    quotes_by_tier:
-        [rustc_hash::FxHashMap<String, (MemoUnitResult, u8)>; MAX_HUNTING_FINITE_DEPTH as usize],
+    quotes_by_tier: HuntingTiers,
 }
 
 type SteadyMemoKey = (HuntingQuotesKey, Vec<String>);
@@ -5962,7 +6052,7 @@ type SteadyMemoKey = (HuntingQuotesKey, Vec<String>);
 #[derive(Default)]
 pub(crate) struct SharedOrderPrices {
     choices: std::sync::RwLock<choices::Choices>,
-    candidate: std::sync::RwLock<CandidatePrices>,
+    candidate: std::sync::RwLock<StandaloneMap>,
     hunting_quotes: std::sync::RwLock<rustc_hash::FxHashMap<HuntingQuotesKey, CachedHuntingQuotes>>,
     /// Unconstrained depth-0 steady item/currency memos keyed by `(HuntingQuotesKey, sorted_hunting_priced)`.
     steady_items: std::sync::RwLock<
@@ -6030,6 +6120,7 @@ impl SharedOrderPrices {
                 g.items.clear();
                 g.currencies.clear();
                 g.hunts.clear();
+                g.hunt_floors.clear();
                 g.harvests.clear();
                 self.choices.clear_poison();
                 g
@@ -6037,7 +6128,7 @@ impl SharedOrderPrices {
         }
     }
 
-    fn write_candidate(&self) -> std::sync::RwLockWriteGuard<'_, CandidatePrices> {
+    fn write_candidate(&self) -> std::sync::RwLockWriteGuard<'_, StandaloneMap> {
         match self.candidate.write() {
             Ok(g) => g,
             Err(e) => {
@@ -6056,7 +6147,7 @@ impl SharedOrderPrices {
 #[derive(Default)]
 pub(crate) struct OrderPrices {
     choices: choices::Choices,
-    candidate: CandidatePrices,
+    candidate: StandaloneMap,
     shared: Option<std::sync::Arc<SharedOrderPrices>>,
 }
 
@@ -6064,7 +6155,7 @@ impl OrderPrices {
     pub(crate) fn with_shared(shared: std::sync::Arc<SharedOrderPrices>) -> Self {
         Self {
             choices: choices::Choices::default(),
-            candidate: CandidatePrices::default(),
+            candidate: StandaloneMap::default(),
             shared: Some(shared),
         }
     }
@@ -6073,7 +6164,7 @@ impl OrderPrices {
 /// Bottom-up memoized estimator for selecting the best unlocked non-cyclic source for `item_id`.
 struct DagOptimizer<'a> {
     choices: &'a mut choices::Choices,
-    order_prices: Option<&'a mut CandidatePrices>,
+    order_prices: Option<&'a mut StandaloneMap>,
     shared_prices: Option<&'a SharedOrderPrices>,
     probes: Option<probes::Scope<'a>>,
     quantity_sensitive: bool,
@@ -6121,6 +6212,8 @@ struct DagOptimizer<'a> {
 /// through a hunting consumable recursively while computing these quotes.
 #[derive(Default)]
 struct HuntingSupplies {
+    #[cfg(test)]
+    full_tier_search: bool,
     depth: u8,
     pricing_supplies: bool,
     requested: BTreeSet<String>,
@@ -6128,23 +6221,22 @@ struct HuntingSupplies {
     /// Tier `t` (`0..MAX_HUNTING_FINITE_DEPTH`) holds `(quote, pricing_depth)` priced at
     /// `depth = MAX_HUNTING_FINITE_DEPTH - t`, meaning tier 0 uses 0 nested trapped Hunting hops
     /// and tier 1 uses at most 1 nested trapped Hunting hop.
-    quotes_by_tier:
-        [rustc_hash::FxHashMap<String, (MemoUnitResult, u8)>; MAX_HUNTING_FINITE_DEPTH as usize],
+    quotes_by_tier: HuntingTiers,
     contexts: contexts::Contexts,
 }
 
-impl DagOptimizer<'_> {
-    fn hunting_tier_quote(&self, dep_id: &str) -> Option<(&MemoUnitResult, u8)> {
-        if self.hunting.depth >= MAX_HUNTING_FINITE_DEPTH {
-            return None;
-        }
-        let tier = (MAX_HUNTING_FINITE_DEPTH - 1 - self.hunting.depth) as usize;
-        self.hunting.quotes_by_tier[tier]
+impl HuntingTiers {
+    fn quote(&self, depth: u8, dep_id: &str) -> Option<(&MemoUnitResult, u8)> {
+        let tier = MAX_HUNTING_FINITE_DEPTH.checked_sub(1 + depth)?;
+        self.0[tier as usize]
+            .as_ref()?
             .get(dep_id)
             .map(|(q, d)| (q, *d))
     }
+}
 
-    fn shared_quotes_key(&self) -> Option<(&SharedOrderPrices, HuntingQuotesKey)> {
+impl<'a> DagOptimizer<'a> {
+    fn shared_quotes_key(&self) -> Option<(&'a SharedOrderPrices, HuntingQuotesKey)> {
         let shared = self.shared_prices?;
         if self.has_path_overrides || !self.req.node_overrides.is_empty() {
             return None;
@@ -6183,6 +6275,48 @@ impl DagOptimizer<'_> {
         ))
     }
 
+    fn shortcut_hunting_tiers(&self) -> bool {
+        #[cfg(test)]
+        if self.hunting.full_tier_search {
+            return false;
+        }
+        !self.optimistic_hunts
+            && self.req.objective == ObjectiveMetric::FastestTime
+            && self.req.node_overrides.is_empty()
+            && !self.req.preview_locked
+    }
+
+    /// A nested steady hunt can only draw from its bank or from a completed
+    /// lower tier. Even a preserved trap and a survey ending before the first
+    /// placement require a startup unit. Register all kit requests before this
+    /// check so the next pass can discover newly fundable supplies.
+    fn missing_hunt_supply<'k>(
+        &self,
+        animal: &mi2_data::HuntingAnimal,
+        kit: &'k SkillLoadout,
+    ) -> Option<&'k str> {
+        let trap = kit
+            .trap
+            .as_ref()
+            .filter(|_| !kit.trapless_enabled && animal.trap_type.is_some());
+        let bait = kit
+            .bait
+            .as_ref()
+            .filter(|b| animal.preferred_bait.as_deref() == Some(&b.item_id));
+        [trap, bait].into_iter().flatten().find_map(|slot| {
+            let id = slot.item_id.as_str();
+            (slot.enabled
+                && slot.depletion_mode == DepletionMode::SelfSustain
+                && self.req.profile.owned_pool.consumable_quantity(id) == 0
+                && self
+                    .hunting
+                    .quotes_by_tier
+                    .quote(self.hunting.depth, id)
+                    .is_none())
+            .then_some(id)
+        })
+    }
+
     fn price_hunting_supplies(&mut self, choices: &[(String, SkillLoadout)], allow_at_cap: bool) {
         let max_depth = if allow_at_cap {
             MAX_HUNTING_FINITE_DEPTH
@@ -6195,8 +6329,8 @@ impl DagOptimizer<'_> {
         let mut needs_pricing = false;
         for (_, kit) in choices {
             for slot in [&kit.trap, &kit.bait].into_iter().flatten() {
-                self.hunting.requested.insert(slot.item_id.clone());
                 if !self.hunting.priced.contains(&slot.item_id) {
+                    self.hunting.requested.insert(slot.item_id.clone());
                     needs_pricing = true;
                 }
             }
@@ -6208,58 +6342,21 @@ impl DagOptimizer<'_> {
         // Reuse identical hunting supply quote tables across repeated `resolve_order` calls
         // sharing the same immutable `SharedOrderPrices` profile (when no per-node overrides
         // alter the acquisition graph).
-        let shared_key = if let Some(shared) = self.shared_prices
-            && !self.has_path_overrides
-            && self.req.node_overrides.is_empty()
+        let shared_key = self.shared_quotes_key();
+        if let Some((shared, key)) = &shared_key
+            && let Ok(guard) = shared.hunting_quotes.read()
+            && let Some(cached) = guard.get(key)
         {
-            let key = HuntingQuotesKey {
-                objective: self.req.objective,
-                denominator: self.req.denominator,
-                time_price_bits: if self.time_price == 0.0 {
-                    0.0f64.to_bits()
-                } else {
-                    self.time_price.to_bits()
-                },
-                use_bank_for_submaterials: self.req.use_bank_for_submaterials,
-                self_supply_quantity: self.req.self_supply_quantity,
-                fund_gp: self.req.fund_gp,
-                no_bank_consumables: self.req.no_bank_consumables,
-                preview_locked: self.req.preview_locked,
-                price_shortfall: self.price_shortfall,
-                optimistic_hunts: self.optimistic_hunts,
-                target_skill_id: self.target_skill_id.clone(),
-                keep_byproducts: self.req.keep_byproducts.iter().cloned().collect(),
-                displace_global_buffs: self.req.displace_global_buffs,
-                excluded_skills: self
-                    .probes
-                    .as_ref()
-                    .map(|p| p.excluded_skills().iter().cloned().collect())
-                    .unwrap_or_default(),
-                avoided_sources: self
-                    .probes
-                    .as_ref()
-                    .map(|p| p.avoided_sources().iter().cloned().collect())
-                    .unwrap_or_default(),
-            };
-            if let Ok(guard) = shared.hunting_quotes.read()
-                && let Some(cached) = guard.get(&key)
-            {
-                if self.hunting.requested.is_subset(&cached.priced) {
-                    self.hunting
-                        .requested
-                        .extend(cached.requested.iter().cloned());
-                    self.hunting.priced = cached.priced.clone();
-                    self.hunting.quotes_by_tier = cached.quotes_by_tier.clone();
-                    return;
-                }
-                self.hunting
-                    .requested
-                    .extend(cached.requested.iter().cloned());
+            let covered = self.hunting.requested.is_subset(&cached.priced);
+            self.hunting
+                .requested
+                .extend(cached.requested.iter().cloned());
+            if covered {
+                self.hunting.priced = cached.priced.clone();
+                self.hunting.quotes_by_tier = cached.quotes_by_tier.clone();
+                return;
             }
-            Some((shared, key))
-        } else {
-            None
-        };
+        }
 
         // A partial solution must never poison the ordinary branch memo.
         let items = std::mem::take(&mut self.item_memo);
@@ -6273,10 +6370,14 @@ impl DagOptimizer<'_> {
         let prev_depth = self.hunting.depth;
         self.hunting.pricing_supplies = true;
 
-        'outer: for _outer in 0..4 {
+        'outer: for pass in 0..4 {
             let pass_ids: Vec<String> = self.hunting.requested.iter().cloned().collect();
             let prev_req_len = pass_ids.len();
-            self.hunting.quotes_by_tier = Default::default();
+            // Later passes add requests, never remove them. Tier zero can't
+            // depend on another kit price. Higher tiers can retain their old
+            // answers only while every lower tier is unchanged.
+            let prior = std::mem::take(&mut self.hunting.quotes_by_tier);
+            let mut reuse = pass > 0 && self.shortcut_hunting_tiers();
             for tier in 0..MAX_HUNTING_FINITE_DEPTH {
                 let tier_depth = MAX_HUNTING_FINITE_DEPTH - tier;
                 self.hunting.depth = tier_depth;
@@ -6289,11 +6390,20 @@ impl DagOptimizer<'_> {
                 for m in &mut self.nested_curr_memo {
                     m.clear();
                 }
-                let mut tier_quotes = if tier == 0 {
+                let mut tier_quotes = if reuse {
+                    prior.0[tier as usize]
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_default()
+                } else if tier == 0 {
                     Default::default()
                 } else {
-                    self.hunting.quotes_by_tier[(tier - 1) as usize].clone()
+                    self.hunting.quotes_by_tier.0[(tier - 1) as usize]
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_default()
                 };
+                let old_size = tier_quotes.len();
                 let mut cancelled = false;
                 for id in &pass_ids {
                     if self
@@ -6304,6 +6414,9 @@ impl DagOptimizer<'_> {
                     {
                         cancelled = true;
                         break;
+                    }
+                    if reuse && self.hunting.priced.contains(id) {
+                        continue;
                     }
                     let (estimate, used_items, used_sources, _, _) =
                         self.best_unit_for_item(id, None, &mut vec![], &mut vec![], None);
@@ -6347,7 +6460,11 @@ impl DagOptimizer<'_> {
                 if cancelled {
                     break 'outer;
                 }
-                self.hunting.quotes_by_tier[tier as usize] = tier_quotes;
+                // In reuse mode we only visited IDs absent from the old
+                // request set. A new viable supplier must grow the table.
+                reuse &= tier_quotes.len() == old_size;
+                self.hunting.quotes_by_tier.0[tier as usize] =
+                    Some(std::sync::Arc::new(tier_quotes));
             }
             self.hunting.priced = pass_ids.into_iter().collect();
             if self.hunting.requested.len() == prev_req_len {
@@ -6398,7 +6515,7 @@ impl<'a> DagOptimizer<'a> {
         probes: Option<&'a probes::ProbeBook>,
         target_skill_id: Option<String>,
         choices: &'a mut choices::Choices,
-        order_prices: Option<&'a mut CandidatePrices>,
+        order_prices: Option<&'a mut StandaloneMap>,
     ) -> Self {
         let has_path_overrides = req.node_overrides.keys().any(|k| k.contains('/'));
         Self {
@@ -6632,54 +6749,26 @@ impl<'a> DagOptimizer<'a> {
         let passive_quantity = finite_demand
             .filter(|_| self.price_shortfall)
             .and_then(|fd| passive_quote_quantity(self.catalog, &cand.kind, item_id, fd.units));
-        let hunt_k = setup.map(hunt_key);
-        let sub_k = (cache_ov_key.to_string(), hunt_k, passive_quantity);
-        let find_probe = |map: &StandaloneMap| -> Option<StandaloneProbeRef> {
-            map.get(item_id)
-                .and_then(|m| m.get(&cand.source_id))
-                .and_then(|sub| sub.get(&sub_k))
-                .map(std::sync::Arc::clone)
-        };
-        let insert_probe =
-            |map: &mut StandaloneMap, sub_k: StandaloneSubKey, val: StandaloneProbeRef| {
-                map.entry(item_id.to_string())
-                    .or_default()
-                    .entry(cand.source_id.clone())
-                    .or_default()
-                    .insert(sub_k, val);
-            };
-        let computed = if let Some(hit) = find_probe(&self.standalone_cache) {
+        let key = ProbeKey::new(
+            item_id,
+            &cand.source_id,
+            cache_ov_key,
+            setup,
+            passive_quantity,
+        );
+        // Orders always use the time objective. Their per-estimator table
+        // can serve as the local table for every resolution on that profile.
+        let local = self
+            .order_prices
+            .as_deref_mut()
+            .unwrap_or(&mut self.standalone_cache);
+        let computed = if let Some(hit) = key.find(local) {
             hit
         } else if let Some(hit) = self
-            .order_prices
-            .as_ref()
-            .and_then(|p| p.get(&self.target_skill_id))
-            .and_then(find_probe)
+            .shared_prices
+            .and_then(|s| s.candidate.read().ok().and_then(|g| key.find(&g)))
         {
-            insert_probe(
-                &mut self.standalone_cache,
-                sub_k,
-                std::sync::Arc::clone(&hit),
-            );
-            hit
-        } else if let Some(hit) = self.shared_prices.and_then(|s| {
-            s.candidate
-                .read()
-                .ok()
-                .and_then(|g| g.get(&self.target_skill_id).and_then(find_probe))
-        }) {
-            if let Some(local) = self.order_prices.as_mut() {
-                insert_probe(
-                    local.entry(self.target_skill_id.clone()).or_default(),
-                    sub_k.clone(),
-                    std::sync::Arc::clone(&hit),
-                );
-            }
-            insert_probe(
-                &mut self.standalone_cache,
-                sub_k,
-                std::sync::Arc::clone(&hit),
-            );
+            local.insert(key.owned(), std::sync::Arc::clone(&hit));
             hit
         } else {
             let loadout = setup.cloned().unwrap_or_else(|| {
@@ -6748,28 +6837,94 @@ impl<'a> DagOptimizer<'a> {
                     .and_then(probes::Scope::token)
                     .is_some_and(crate::runner::SimJobToken::is_cancelled)
             {
-                let mut g = shared.write_candidate();
-                insert_probe(
-                    g.entry(self.target_skill_id.clone()).or_default(),
-                    sub_k.clone(),
-                    std::sync::Arc::clone(&computed),
-                );
+                let stored = key.owned();
+                shared
+                    .write_candidate()
+                    .insert(stored, std::sync::Arc::clone(&computed));
             }
-            if let Some(local) = self.order_prices.as_mut() {
-                insert_probe(
-                    local.entry(self.target_skill_id.clone()).or_default(),
-                    sub_k.clone(),
-                    std::sync::Arc::clone(&computed),
-                );
-            }
-            insert_probe(
-                &mut self.standalone_cache,
-                sub_k,
-                std::sync::Arc::clone(&computed),
-            );
+            local.insert(key.owned(), std::sync::Arc::clone(&computed));
             computed
         };
         (computed, passive_quantity.is_some())
+    }
+
+    /// Price an unopened container optimistically. The hunt must take at
+    /// least this long even with free supplies and no cycle constraints.
+    /// Hunting probes are independent of demand, and rounding a variable
+    /// yield up to one whole action can only make a small order slower.
+    fn minimum_hunt_hours(&mut self, item: &str) -> f64 {
+        if let Some(&floor) = self.choices.hunt_floors.get(item) {
+            return floor;
+        }
+        if let Some(floor) = self
+            .shared_prices
+            .and_then(|s| s.choices.read().ok()?.hunt_floors.get(item).copied())
+        {
+            self.choices.hunt_floors.insert(item.to_owned(), floor);
+            return floor;
+        }
+        let candidates = self.candidates(item, false, None);
+        let mut floor = f64::INFINITY;
+        for candidate in candidates.iter() {
+            if matches!(candidate.kind, SourceKind::UseBankStock) {
+                continue;
+            }
+            let SourceKind::Gathering {
+                skill_id,
+                recipe_id,
+            } = &candidate.kind
+            else {
+                floor = 0.0;
+                break;
+            };
+            let Some(animal) = self
+                .catalog
+                .hunting_animals
+                .get(recipe_id)
+                .filter(|_| skill_id == "MelvorBase:Hunting")
+            else {
+                floor = 0.0;
+                break;
+            };
+            let kits = self.kits(animal);
+            if kits.is_empty() {
+                floor = 0.0;
+                break;
+            }
+            for (_, kit) in kits.iter() {
+                let (probe, _) = self.standalone_probe_for_candidate(
+                    item,
+                    candidate,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(kit),
+                    None,
+                );
+                floor = floor.min(probe.0.active_hours);
+            }
+        }
+        if !floor.is_finite() {
+            floor = 0.0;
+        }
+        if self
+            .probes
+            .as_ref()
+            .and_then(probes::Scope::token)
+            .is_some_and(|t| t.is_cancelled())
+        {
+            return 0.;
+        }
+        self.choices.hunt_floors.insert(item.to_owned(), floor);
+        if let Some(shared) = self.shared_prices {
+            shared
+                .write_choices()
+                .hunt_floors
+                .entry(item.to_owned())
+                .or_insert(floor);
+        }
+        floor
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6911,6 +7066,10 @@ impl<'a> DagOptimizer<'a> {
             if !self.optimistic_hunts {
                 self.price_hunting_supplies(&setups, finite_demand.is_some());
             }
+            let check_supply = self.hunting.pricing_supplies
+                && finite_demand.is_none()
+                && self.shortcut_hunting_tiers();
+            let mut kit_orders = KitOrders::default();
             for (_, kit) in setups.iter() {
                 let adjusted;
                 let kit = if ov.is_some() || self.req.no_bank_consumables {
@@ -6944,6 +7103,16 @@ impl<'a> DagOptimizer<'a> {
                 } else {
                     None
                 };
+                if check_supply && let Some(id) = self.missing_hunt_supply(animal, kit) {
+                    self.quantity_sensitive |= proper_anc_items_len == 0;
+                    if let Some(t) = self.hunting.contexts.tracking() {
+                        t.item(id);
+                    }
+                    external |= ancestor_items[..proper_anc_items_len]
+                        .iter()
+                        .any(|a| a == id);
+                    continue;
+                }
                 let mut entry = self.evaluate_with_setup(
                     item_id,
                     cand,
@@ -6954,6 +7123,7 @@ impl<'a> DagOptimizer<'a> {
                     Some(kit),
                     finite_demand,
                     local_bound,
+                    (setups.len() > 1).then_some(&mut kit_orders),
                 );
                 external |= entry.3;
                 qty_sens |= entry.4;
@@ -6968,6 +7138,19 @@ impl<'a> DagOptimizer<'a> {
                 entry.3 = external;
                 entry.4 = qty_sens;
                 entry
+            } else if check_supply && !setups.is_empty() {
+                // Every offered kit was missing an input. The default
+                // loadout cannot stand in for a funded kit.
+                (
+                    UnitEstimate {
+                        active_hours: 1e9,
+                        ..Default::default()
+                    },
+                    vec![item_id.to_owned()],
+                    vec![cand.source_id.clone()],
+                    external,
+                    qty_sens,
+                )
             } else {
                 self.evaluate_with_setup(
                     item_id,
@@ -6979,6 +7162,7 @@ impl<'a> DagOptimizer<'a> {
                     None,
                     finite_demand,
                     time_bound,
+                    None,
                 )
             };
             if track {
@@ -7003,6 +7187,7 @@ impl<'a> DagOptimizer<'a> {
             None,
             finite_demand,
             time_bound,
+            None,
         )
     }
 
@@ -7018,6 +7203,7 @@ impl<'a> DagOptimizer<'a> {
         setup: Option<&SkillLoadout>,
         finite_demand: Option<FiniteDemand>,
         time_bound: Option<f64>,
+        mut kit_orders: Option<&mut KitOrders>,
     ) -> (UnitEstimate, Vec<String>, Vec<String>, bool, bool) {
         let lookup_path = path_key.unwrap_or(item_id);
         let ov = find_override(self.req, lookup_path, item_id);
@@ -7193,8 +7379,8 @@ impl<'a> DagOptimizer<'a> {
                         self.req.displace_global_buffs,
                     )
                 {
-                    extend_unique_strs(&mut used_items, &w_items);
-                    extend_unique_strs(&mut used_sources, &w_sources);
+                    merge_path_ids(&mut used_items, w_items);
+                    merge_path_ids(&mut used_sources, w_sources);
                 }
             }
         }
@@ -7215,13 +7401,17 @@ impl<'a> DagOptimizer<'a> {
             if finite_demand.is_some() && dep.rate <= 0.0 && dep.min_required == 0 {
                 continue;
             }
-            let child_path = path_key.map(|pk| {
-                if consumable_input {
-                    format!("{pk}/consumable:{dep_id}")
-                } else {
-                    format!("{pk}/{dep_id}")
-                }
-            });
+            // Only node overrides inspect the path. Keep even a bare root
+            // override here, since a child may produce the root item too.
+            let child_path = path_key
+                .filter(|_| !self.req.node_overrides.is_empty())
+                .map(|pk| {
+                    if consumable_input {
+                        format!("{pk}/consumable:{dep_id}")
+                    } else {
+                        format!("{pk}/{dep_id}")
+                    }
+                });
             let child_lookup = child_path.as_deref().unwrap_or(dep_id);
             // Never value the sale as a withdrawal or pick a different
             // acquisition source whose own costs may include gold.
@@ -7269,8 +7459,8 @@ impl<'a> DagOptimizer<'a> {
                 ancestor_items.pop();
                 hit_external_cycle |= external;
                 sub_qty_sensitive |= sub_sens;
-                extend_unique_strs(&mut used_items, &items);
-                extend_unique_strs(&mut used_sources, &sources);
+                merge_path_ids(&mut used_items, items);
+                merge_path_ids(&mut used_sources, sources);
                 est.add_input(&value, add_qty);
                 if self.is_time_pruned(&est, time_bound) {
                     ancestor_sources.pop();
@@ -7360,8 +7550,8 @@ impl<'a> DagOptimizer<'a> {
                     if dep_hit_ext {
                         hit_external_cycle = true;
                     }
-                    extend_unique_strs(&mut used_items, &dep_items);
-                    extend_unique_strs(&mut used_sources, &dep_sources);
+                    merge_path_ids(&mut used_items, dep_items);
+                    merge_path_ids(&mut used_sources, dep_sources);
                     est.add_input(&dep_est, steady_qty);
                     if self.is_time_pruned(&est, time_bound) {
                         ancestor_sources.pop();
@@ -7414,12 +7604,35 @@ impl<'a> DagOptimizer<'a> {
                 } else {
                     shortfall_u64 as f64 / fd.units
                 };
+                // Opening a survey find can lead back to the very materials
+                // being priced through several layers of traps. Only prune
+                // when even the unencumbered hunt loses to a funded source.
+                if let Some(bound) = time_bound
+                    && matches!(cand.kind, SourceKind::Openable { .. })
+                    && self.req.node_overrides.is_empty()
+                    && !self.req.no_bank_consumables
+                    // The finite child cannot withdraw the same stock twice.
+                    // A depth/budget fallback may look at a steady unit instead.
+                    && self.finite_eval_budget > 0
+                    && ancestor_items.len() < MAX_FINITE_DEMAND_DEPTH
+                    && (child_fd.bank_drawn || available_stock(&self.req.profile, dep_id, false) == 0)
+                    && est.active_hours + add_qty * self.minimum_hunt_hours(dep_id) > bound + 1e-6
+                {
+                    ancestor_sources.pop();
+                    est.active_hours = 1e9;
+                    return (est, used_items, used_sources, hit_external_cycle, true);
+                }
                 if hunting_input
                     && self.hunting.depth >= MAX_HUNTING_FINITE_DEPTH
                     && !self.pinned_branch(dep_id, child_path.as_deref())
                 {
                     let quote = (self.hunting.depth == MAX_HUNTING_FINITE_DEPTH)
-                        .then(|| self.hunting.quotes_by_tier[0].get(dep_id).map(|(q, _)| q))
+                        .then(|| {
+                            self.hunting.quotes_by_tier.0[0]
+                                .as_ref()?
+                                .get(dep_id)
+                                .map(|(q, _)| q)
+                        })
                         .flatten();
                     if let Some(quote) = quote
                         && memo_compatible(quote, ancestor_items, ancestor_sources)
@@ -7451,21 +7664,48 @@ impl<'a> DagOptimizer<'a> {
                 if hunting_input {
                     self.hunting.depth = (prev_depth + 1).min(MAX_HUNTING_FINITE_DEPTH);
                 }
-                let (dep_est, dep_items, dep_sources, dep_hit_ext, dep_sens) = self
-                    .best_unit_for_item(
+                let mut lookup = |solver: &mut Self| {
+                    solver.best_unit_for_item(
                         dep_id,
                         child_path.as_deref(),
                         ancestor_items,
                         ancestor_sources,
                         Some(child_fd),
+                    )
+                };
+                let (dep_est, dep_items, dep_sources, dep_hit_ext, dep_sens) = if let Some(orders) =
+                    kit_orders.as_deref_mut()
+                    && self.finite_eval_budget > 0
+                    && !self.hunting.pricing_supplies
+                {
+                    let key = (
+                        dep_id.to_owned(),
+                        shortfall_u64,
+                        use_bank,
+                        self.hunting.priced.len(),
                     );
+                    if let Some(quote) = orders.get(&key) {
+                        quote.clone()
+                    } else {
+                        let quote = lookup(self);
+                        if quote.3
+                            && self.finite_eval_budget > 0
+                            && self.hunting.priced.len() == key.3
+                        {
+                            orders.insert(key, quote.clone());
+                        }
+                        quote
+                    }
+                } else {
+                    lookup(self)
+                };
                 self.hunting.depth = prev_depth;
                 if dep_hit_ext {
                     hit_external_cycle = true;
                 }
                 sub_qty_sensitive |= dep_sens;
-                extend_unique_strs(&mut used_items, &dep_items);
-                extend_unique_strs(&mut used_sources, &dep_sources);
+                merge_path_ids(&mut used_items, dep_items);
+                merge_path_ids(&mut used_sources, dep_sources);
                 est.add_input(&dep_est, add_qty);
                 if self.is_time_pruned(&est, time_bound) {
                     ancestor_sources.pop();
@@ -7483,6 +7723,23 @@ impl<'a> DagOptimizer<'a> {
                 continue;
             }
             let qty = steady_qty;
+            if let Some(bound) = time_bound
+                && matches!(cand.kind, SourceKind::Openable { .. })
+                && self.req.node_overrides.is_empty()
+                && !self.req.no_bank_consumables
+                && available_stock(&self.req.profile, dep_id, false) == 0
+                && est.active_hours + qty * self.minimum_hunt_hours(dep_id) > bound + 1e-6
+            {
+                ancestor_sources.pop();
+                est.active_hours = 1e9;
+                return (
+                    est,
+                    used_items,
+                    used_sources,
+                    hit_external_cycle,
+                    sub_qty_sensitive,
+                );
+            }
             if hunting_input {
                 self.quantity_sensitive |= proper_anc_items_len == 0;
                 let bank = self.estimate_bank_unit(dep_id, false, false, child_lookup, None);
@@ -7522,14 +7779,11 @@ impl<'a> DagOptimizer<'a> {
             // solution from the previous round. A different active ancestor
             // can invalidate a quote. Re-solve that one branch with its pins.
             let retry = if hunting_input {
-                let quote = (self.hunting.depth < MAX_HUNTING_FINITE_DEPTH)
-                    .then(|| {
-                        let tier = (MAX_HUNTING_FINITE_DEPTH - 1 - self.hunting.depth) as usize;
-                        self.hunting.quotes_by_tier[tier]
-                            .get(dep_id)
-                            .map(|(q, _)| q)
-                    })
-                    .flatten();
+                let quote = self
+                    .hunting
+                    .quotes_by_tier
+                    .quote(self.hunting.depth, dep_id)
+                    .map(|(q, _)| q);
                 // Pathless quotes cannot price a pin at or below this trap.
                 // Follow only that path past the normal search depth. Cycle
                 // guards still apply and its unpinned siblings stay bounded.
@@ -7585,8 +7839,8 @@ impl<'a> DagOptimizer<'a> {
                 hit_external_cycle = true;
             }
             sub_qty_sensitive |= dep_sens;
-            extend_unique_strs(&mut used_items, &dep_items);
-            extend_unique_strs(&mut used_sources, &dep_sources);
+            merge_path_ids(&mut used_items, dep_items);
+            merge_path_ids(&mut used_sources, dep_sources);
             est.add_input(&dep_est, qty);
             if self.is_time_pruned(&est, time_bound) {
                 ancestor_sources.pop();
@@ -7626,7 +7880,9 @@ impl<'a> DagOptimizer<'a> {
                 }
                 continue;
             }
-            let child_path = path_key.map(|pk| format!("{pk}/{cid}"));
+            let child_path = path_key
+                .filter(|_| !self.req.node_overrides.is_empty())
+                .map(|pk| format!("{pk}/{cid}"));
             let child_lookup = child_path.as_deref().unwrap_or(cid);
             if let Some(fd) = finite_demand {
                 let raw_total = (fd.units * dep.rate * batch_scale).max(dep.min_required as f64);
@@ -7683,8 +7939,8 @@ impl<'a> DagOptimizer<'a> {
                     if dep_hit_ext {
                         hit_external_cycle = true;
                     }
-                    extend_unique_strs(&mut used_items, &dep_items);
-                    extend_unique_strs(&mut used_sources, &dep_sources);
+                    merge_path_ids(&mut used_items, dep_items);
+                    merge_path_ids(&mut used_sources, dep_sources);
                     est.add_input(&dep_est, steady_qty);
                     if self.is_time_pruned(&est, time_bound) {
                         ancestor_sources.pop();
@@ -7717,8 +7973,8 @@ impl<'a> DagOptimizer<'a> {
                     hit_external_cycle = true;
                 }
                 sub_qty_sensitive |= dep_sens;
-                extend_unique_strs(&mut used_items, &dep_items);
-                extend_unique_strs(&mut used_sources, &dep_sources);
+                merge_path_ids(&mut used_items, dep_items);
+                merge_path_ids(&mut used_sources, dep_sources);
                 let add_qty = if price_order {
                     shortfall_u64 as f64 / fd.units
                 } else if steady_qty > 0.0 {
@@ -7777,8 +8033,8 @@ impl<'a> DagOptimizer<'a> {
                 hit_external_cycle = true;
             }
             sub_qty_sensitive |= dep_sens;
-            extend_unique_strs(&mut used_items, &dep_items);
-            extend_unique_strs(&mut used_sources, &dep_sources);
+            merge_path_ids(&mut used_items, dep_items);
+            merge_path_ids(&mut used_sources, dep_sources);
             est.add_input(&dep_est, qty);
             if self.is_time_pruned(&est, time_bound) {
                 ancestor_sources.pop();
@@ -8811,15 +9067,22 @@ impl<'a> DagOptimizer<'a> {
             }
         }
 
-        let bank_est = self.estimate_bank_unit(
-            item_id,
-            is_currency,
-            is_root,
-            path_key.unwrap_or(item_id),
-            finite_demand,
-        );
+        // The bank is only a fallback when no candidate scored. Pricing
+        // it for every viable node also valued unrelated openable contents.
+        let bank = best
+            .as_ref()
+            .is_none_or(|(_, score)| *score == -1e30)
+            .then(|| {
+                self.estimate_bank_unit(
+                    item_id,
+                    is_currency,
+                    is_root,
+                    path_key.unwrap_or(item_id),
+                    finite_demand,
+                )
+            });
         let (chosen_id, est, used_items, used_sources) = match best {
-            Some((entry, score)) if score != -1e30 || bank_est.active_hours > 0.0 => (
+            Some((entry, _)) if bank.as_ref().is_none_or(|b| b.active_hours > 0.0) => (
                 entry.source_id,
                 entry.estimate,
                 entry.used_items,
@@ -8830,7 +9093,7 @@ impl<'a> DagOptimizer<'a> {
                     && available_stock(&self.req.profile, item_id, is_currency) > 0;
                 (
                     "bank_stock".to_string(),
-                    bank_est,
+                    bank.expect("missing candidate requires a bank estimate"),
                     vec![item_id.to_string()],
                     vec!["bank_stock".to_string()],
                 )
@@ -8868,20 +9131,23 @@ impl<'a> DagOptimizer<'a> {
         node: &ResolvedDagNode,
         units: Option<f64>,
     ) -> StandaloneProbeRef {
-        let cache_ov_key = find_override_key(self.req, &node.node_path_key, &node.item_id)
-            .unwrap_or("")
-            .to_string();
+        let cache_ov_key =
+            find_override_key(self.req, &node.node_path_key, &node.item_id).unwrap_or("");
         let passive_quantity = units.and_then(|n| {
             passive_quote_quantity(self.catalog, &node.source_kind, &node.item_id, n)
         });
-        let hunt_k = node.auto_hunt.then(|| hunt_key(&node.loadout));
-        let sub_k = (cache_ov_key, hunt_k, passive_quantity);
+        let key = ProbeKey::new(
+            &node.item_id,
+            &node.source_id,
+            cache_ov_key,
+            node.auto_hunt.then_some(&node.loadout),
+            passive_quantity,
+        );
         if let Some(hit) = self
-            .standalone_cache
-            .get(&node.item_id)
-            .and_then(|m| m.get(&node.source_id))
-            .and_then(|sub| sub.get(&sub_k))
-            .map(std::sync::Arc::clone)
+            .order_prices
+            .as_deref()
+            .and_then(|m| key.find(m))
+            .or_else(|| key.find(&self.standalone_cache))
         {
             return hit;
         }
@@ -8924,12 +9190,10 @@ impl<'a> DagOptimizer<'a> {
             passive_quantity,
             self.probes.as_ref(),
         ));
+        // Explicit pins can require a node-specific probe. Do not publish
+        // those as general candidates on other orders.
         self.standalone_cache
-            .entry(node.item_id.clone())
-            .or_default()
-            .entry(node.source_id.clone())
-            .or_default()
-            .insert(sub_k, std::sync::Arc::clone(&computed));
+            .insert(key.owned(), std::sync::Arc::clone(&computed));
         computed
     }
 
@@ -9184,19 +9448,13 @@ fn infer_root_source_and_item(
                 return Err(format!("item `{item_id}` not found in live catalog"));
             }
             let path_key = item_id.clone();
-            let candidates = access::item_sources_for_chain(
-                catalog,
-                req,
-                item_id,
-                Some(path_key.as_str()),
-                optimizer.probes.as_ref(),
-            );
+            let candidates = optimizer.candidates(item_id, false, Some(&path_key));
             let mut anc_items = vec![item_id.clone()];
             let mut anc_sources = Vec::new();
             let ov = find_override(req, &path_key, item_id);
             let (root_fd, used_bank) = root_node_finite_demand(req, item_id, false, ov);
             optimizer.quantity_sensitive |= used_bank;
-            let (cand, reason, cycle_detected, cycle_note) = select_source_for_node(
+            let (selection, estimate) = select_source_for_node(
                 catalog,
                 req,
                 item_id,
@@ -9210,14 +9468,12 @@ fn infer_root_source_and_item(
                 &mut anc_items,
                 &mut anc_sources,
             );
-            Ok((
-                item_id.clone(),
-                false,
-                cand,
-                reason,
-                cycle_detected,
-                cycle_note,
-            ))
+            Ok(RootSourceResolution {
+                item: item_id.clone(),
+                currency: false,
+                selection,
+                estimate,
+            })
         }
         ChainTarget::Currency { currency_id } => {
             let Some(resolved_currency_id) = resolve_catalog_currency_id(catalog, currency_id)
@@ -9228,19 +9484,13 @@ fn infer_root_source_and_item(
             };
             let currency_id = resolved_currency_id.to_string();
             let currency_id = &currency_id;
-            let candidates = sales::currency_sources(
-                catalog,
-                req,
-                currency_id,
-                Some(currency_id),
-                optimizer.probes.as_ref(),
-            );
+            let candidates = optimizer.candidates(currency_id, true, Some(currency_id));
             let mut anc_items = vec![currency_id.clone()];
             let mut anc_sources = Vec::new();
             let ov = find_override(req, currency_id, currency_id);
             let (root_fd, used_bank) = root_node_finite_demand(req, currency_id, true, ov);
             optimizer.quantity_sensitive |= used_bank;
-            let (cand, reason, cycle_detected, cycle_note) = select_source_for_node(
+            let (selection, estimate) = select_source_for_node(
                 catalog,
                 req,
                 currency_id,
@@ -9254,14 +9504,12 @@ fn infer_root_source_and_item(
                 &mut anc_items,
                 &mut anc_sources,
             );
-            Ok((
-                currency_id.clone(),
-                true,
-                cand,
-                reason,
-                cycle_detected,
-                cycle_note,
-            ))
+            Ok(RootSourceResolution {
+                item: currency_id.clone(),
+                currency: true,
+                selection,
+                estimate,
+            })
         }
         ChainTarget::SkillAction(st) => {
             let (item_id, kind, source_id, label, requirements) =
@@ -9290,14 +9538,12 @@ fn infer_root_source_and_item(
                 expected_quantity_per_action: Some(1.0),
                 status,
             };
-            Ok((
-                item_id,
-                false,
-                cand,
-                SourceSelectionReason::TargetActivity,
-                false,
-                None,
-            ))
+            Ok(RootSourceResolution {
+                item: item_id,
+                currency: false,
+                selection: (cand, SourceSelectionReason::TargetActivity, false, None),
+                estimate: None,
+            })
         }
         ChainTarget::Passive(pt) => {
             let (item_id, kind, source_id, label) = passive_target_to_root_source(catalog, pt)?;
@@ -9309,14 +9555,12 @@ fn infer_root_source_and_item(
                 expected_quantity_per_action: Some(1.0),
                 status: root_access::passive(catalog, &req.profile, pt),
             };
-            Ok((
-                item_id,
-                false,
-                cand,
-                SourceSelectionReason::TargetActivity,
-                false,
-                None,
-            ))
+            Ok(RootSourceResolution {
+                item: item_id,
+                currency: false,
+                selection: (cand, SourceSelectionReason::TargetActivity, false, None),
+                estimate: None,
+            })
         }
         ChainTarget::Combat(ct) => {
             let (item_id, mut kind, source_id, label, skill_id) =
@@ -9330,14 +9574,12 @@ fn infer_root_source_and_item(
                 expected_quantity_per_action: Some(1.0),
                 status,
             };
-            Ok((
-                item_id,
-                false,
-                cand,
-                SourceSelectionReason::TargetActivity,
-                false,
-                None,
-            ))
+            Ok(RootSourceResolution {
+                item: item_id,
+                currency: false,
+                selection: (cand, SourceSelectionReason::TargetActivity, false, None),
+                estimate: None,
+            })
         }
     }
 }
@@ -9729,7 +9971,7 @@ fn select_source_for_node(
     finite_demand: Option<FiniteDemand>,
     ancestor_items: &mut Vec<String>,
     ancestor_sources: &mut Vec<String>,
-) -> (CandidateSource, SourceSelectionReason, bool, Option<String>) {
+) -> (SourceSelection, Option<UnitEstimate>) {
     let mut cycle_detected = false;
     let mut cycle_note: Option<String> = None;
 
@@ -9745,7 +9987,10 @@ fn select_source_for_node(
             ancestor_items,
             ancestor_sources,
         ) {
-            return (cand, SourceSelectionReason::ExplicitOverride, false, None);
+            return (
+                (cand, SourceSelectionReason::ExplicitOverride, false, None),
+                None,
+            );
         }
         cycle_detected = true;
         cycle_note = Some(format!(
@@ -9770,7 +10015,10 @@ fn select_source_for_node(
             ancestor_items,
             ancestor_sources,
         ) {
-            return (cand, SourceSelectionReason::PreferredSource, false, None);
+            return (
+                (cand, SourceSelectionReason::PreferredSource, false, None),
+                None,
+            );
         }
         cycle_detected = true;
         cycle_note = Some(format!(
@@ -9793,10 +10041,13 @@ fn select_source_for_node(
         if !is_root || conversion.is_some() {
             let chosen = conversion.unwrap_or_else(bank_stock_fallback);
             return (
-                chosen,
-                SourceSelectionReason::AutoOptimized,
-                cycle_detected,
-                cycle_note,
+                (
+                    chosen,
+                    SourceSelectionReason::AutoOptimized,
+                    cycle_detected,
+                    cycle_note,
+                ),
+                None,
             );
         }
     }
@@ -9855,7 +10106,10 @@ fn select_source_for_node(
         )
         && matches!(recipe.kind, SourceKind::Recipe { .. })
     {
-        return (recipe, SourceSelectionReason::AutoOptimized, false, None);
+        return (
+            (recipe, SourceSelectionReason::AutoOptimized, false, None),
+            None,
+        );
     }
     // A rejected route through a cyclic recipe says nothing about the
     // selected tree, which can use a viable gather, shop or other source.
@@ -9876,7 +10130,15 @@ fn select_source_for_node(
     } else {
         SourceSelectionReason::AutoOptimized
     };
-    (chosen, reason, cycle_detected, cycle_note)
+    let estimate = (is_root
+        && req.objective == ObjectiveMetric::FastestTime
+        && !cycle_detected
+        && optimizer.finite_eval_budget > 0
+        && !matches!(chosen.kind, SourceKind::UseBankStock)
+        && chosen.source_id == best_sid
+        && best_est.feasible())
+    .then_some(best_est);
+    ((chosen, reason, cycle_detected, cycle_note), estimate)
 }
 
 /// Resolves the recursive supply-chain DAG, breaking cycles and marking shared finite stocks.
@@ -9977,16 +10239,17 @@ fn price_order(
     } else {
         req
     };
-    debug_assert!(
-        pricing.is_none()
-            || (matches!(req.mode, CalcMode::TargetQuantity(_))
-                && matches!(
-                    req.target,
-                    ChainTarget::Item { .. } | ChainTarget::Currency { .. }
-                )
-                && req.node_overrides.is_empty()
-                && req.objective == ObjectiveMetric::FastestTime)
-    );
+    // Only these orders have target-independent time probes. Requests for
+    // XP or profit can change their target skill while resolving the root.
+    let pricing = pricing.filter(|_| {
+        matches!(req.mode, CalcMode::TargetQuantity(_))
+            && matches!(
+                req.target,
+                ChainTarget::Item { .. } | ChainTarget::Currency { .. }
+            )
+            && req.node_overrides.is_empty()
+            && req.objective == ObjectiveMetric::FastestTime
+    });
     if let CalcMode::TargetLevel { target_level, .. } = req.mode
         && !(1..=mi2_data::requirements::MAX_LIVE_SKILL_LEVEL).contains(&target_level)
     {
@@ -9995,17 +10258,49 @@ fn price_order(
             mi2_data::requirements::MAX_LIVE_SKILL_LEVEL,
         ));
     }
+    // A bounded Dinkelbach iteration estimates the opportunity cost of time
+    // spent on inputs. Use the same objective for both the finished order
+    // and its ingredients. Final trials account for shared stock and waits.
+    // Only the target-XP objective uses the target's share of XP. Guild
+    // requests minimize time. Keep their common sub-ingredients in one
+    // pricing table, even across roots trained by different skills.
+    let time_only = pricing.is_some();
+    let mut local = choices::Choices::default();
+    let (choices, order_prices, shared_prices) = match pricing {
+        Some(prices) => (
+            &mut prices.choices,
+            Some(&mut prices.candidate),
+            prices.shared.as_deref(),
+        ),
+        None => (&mut local, None, None),
+    };
+    let mut optimizer = DagOptimizer::new(
+        catalog,
+        req,
+        probes,
+        if time_only {
+            None
+        } else {
+            req.target_skill_id.clone()
+        },
+        choices,
+        order_prices,
+    );
+    optimizer.shared_prices = shared_prices;
     let mut inferred_target_skill = req.target_skill_id.clone();
     if inferred_target_skill.is_none() {
         inferred_target_skill = match &req.target {
             ChainTarget::Item { item_id } => {
-                let sources = access::item_sources_for_chain(
-                    catalog,
-                    req,
-                    item_id,
-                    Some(item_id.as_str()),
-                    None,
-                );
+                // Target-skill inference historically ignores probe exclusions.
+                // They can affect a Thieving kit's access to replacement tools.
+                let path = Some(item_id.as_str());
+                let sources = if probes.is_some()
+                    && access::has_thieving_kit(&req.profile, find_override(req, item_id, item_id))
+                {
+                    access::item_sources_for_chain(catalog, req, item_id, path, None).into()
+                } else {
+                    optimizer.candidates(item_id, false, path)
+                };
                 let pinned =
                     find_override(req, item_id, item_id).and_then(|ov| ov.source_id.as_deref());
                 pinned
@@ -10021,44 +10316,30 @@ fn price_order(
             ChainTarget::Combat(_) => Some("MelvorBase:Combat".to_string()),
             _ => None,
         };
+        if !time_only {
+            optimizer.target_skill_id.clone_from(&inferred_target_skill);
+        }
     }
 
-    // A bounded Dinkelbach iteration estimates the opportunity cost of time
-    // spent on inputs. Use the same objective for both the finished order
-    // and its ingredients. Final trials account for shared stock and waits.
-    let mut local = choices::Choices::default();
-    let (choices, order_prices, shared_prices) = match pricing {
-        Some(prices) => (
-            &mut prices.choices,
-            Some(&mut prices.candidate),
-            prices.shared.as_deref(),
-        ),
-        None => (&mut local, None, None),
-    };
-    let mut optimizer = DagOptimizer::new(
-        catalog,
-        req,
-        probes,
-        inferred_target_skill.clone(),
-        choices,
-        order_prices,
-    );
-    optimizer.shared_prices = shared_prices;
     let schedule = optimizer.schedule.clone();
 
     optimizer.price_shortfall = price_shortfall;
-    let (root_item_id, root_is_currency, root_cand, root_reason, root_cycle, root_cycle_note) =
-        match optimizer.price_time() {
-            Some(resolved) => resolved,
-            None => infer_root_source_and_item(catalog, req, &mut optimizer)?,
-        };
+    let RootSourceResolution {
+        item: root_item_id,
+        currency: root_is_currency,
+        selection: (root_cand, root_reason, root_cycle, root_cycle_note),
+        ..
+    } = match optimizer.price_time() {
+        Some(resolved) => resolved,
+        None => infer_root_source_and_item(catalog, req, &mut optimizer)?,
+    };
 
     let target_skill_id = req
         .target_skill_id
         .clone()
         .or_else(|| root_cand.skill_id.clone())
         .or(inferred_target_skill);
-    if optimizer.target_skill_id != target_skill_id {
+    if !time_only && optimizer.target_skill_id != target_skill_id {
         optimizer.target_skill_id = target_skill_id.clone();
         optimizer.clear_memo();
         optimizer.standalone_cache.clear();
@@ -10224,6 +10505,8 @@ fn price_order(
         supply_orders: Default::default(),
         skill_caches: PlanSkillCaches::default(),
         shared_skill_caches: None,
+        hunt_samples: None,
+        wood_rolls: probes.map(|book| book.guild.wood_rolls.clone()),
     };
     plan.hunt_sample = stock::hunt_sample(catalog, req, &plan);
     if req.use_bank_for_submaterials
@@ -10248,7 +10531,7 @@ fn expand_dag_node(
     item_id: String,
     is_currency: bool,
     is_self_sustain_consumable: bool,
-    preselected: Option<(CandidateSource, SourceSelectionReason, bool, Option<String>)>,
+    preselected: Option<SourceSelection>,
     finite_demand: Option<f64>,
     ancestor_items: &mut Vec<String>,
     ancestor_sources: &mut Vec<String>,
@@ -10405,25 +10688,11 @@ fn expand_dag_node(
             )
         }
     } else {
-        let candidates = if is_currency {
-            sales::currency_sources(
-                catalog,
-                req,
-                &item_id,
-                Some(&path_key),
-                optimizer.probes.as_ref(),
-            )
-        } else {
-            access::item_sources_for_chain(
-                catalog,
-                req,
-                &item_id,
-                Some(&path_key),
-                optimizer.probes.as_ref(),
-            )
-        };
+        // Reuse eligibility from pricing. Source selection still runs
+        // against this branch's ancestry, finite demand and overrides.
+        let candidates = optimizer.candidates(&item_id, is_currency, Some(&path_key));
         ancestor_items.push(item_id.clone());
-        let sel = select_source_for_node(
+        let (sel, _) = select_source_for_node(
             catalog,
             req,
             &item_id,
@@ -10837,7 +11106,10 @@ fn expand_dag_node(
             } else {
                 let min_next = (prev_hunt_depth + 1).min(MAX_HUNTING_FINITE_DEPTH);
                 if !pinned
-                    && let Some((quote, quote_depth)) = optimizer.hunting_tier_quote(&cons_item)
+                    && let Some((quote, quote_depth)) = optimizer
+                        .hunting
+                        .quotes_by_tier
+                        .quote(optimizer.hunting.depth, &cons_item)
                     && memo_compatible(quote, effective_anc, ancestor_sources)
                 {
                     quote_depth.max(min_next)
@@ -10921,6 +11193,7 @@ pub(crate) struct NodeTrialSample {
     qty_released: f64,
     pub(crate) input_demands: BTreeMap<usize, u64>,
     pub(crate) replay_ingredients: BTreeMap<String, u64>,
+    pub(crate) guaranteed_artisan_products: BTreeMap<String, u64>,
     pub(crate) replay_minimum_inputs: BTreeMap<String, u64>,
     /// Stock that had to be available, but was returned after a preservation roll.
     pub(crate) qty_returned_to_bank: u64,
@@ -12822,6 +13095,7 @@ fn execute_dag_node_demand(
                             && node_idx == plan.root_idx
                             && plan.hunt_sample.is_some()
                             && plan.order_probe.is_some()
+                            && !node.has_finite_event(&ledger.active)
                         {
                             need.min(QUOTE_LIMIT)
                         } else {
@@ -12865,17 +13139,28 @@ fn execute_dag_node_demand(
                             ignore_unlock_requirements: req.preview_locked,
                             evaluate_mastery_hints: eval_mastery_hints,
                             collect_stat_provenance: capture_stats && need == remaining,
+                            ..Default::default()
                         };
-                        let mut res = run_cached_skill_trial(
-                            catalog,
-                            plan,
-                            node_idx,
-                            ledger,
-                            &sim_loadout,
-                            &st,
-                            &cfg,
-                            rng,
-                        );
+                        let simulate = |rng: &mut Xoshiro256PlusPlus| {
+                            run_cached_skill_trial(
+                                catalog,
+                                plan,
+                                node_idx,
+                                ledger,
+                                &sim_loadout,
+                                &st,
+                                &cfg,
+                                rng,
+                            )
+                        };
+                        let mut res = if hunt.is_some()
+                            && sampled < need
+                            && let Some(cache) = &plan.hunt_samples
+                        {
+                            cache.run(catalog, ledger, &sim_loadout, &st, &cfg, rng, simulate)
+                        } else {
+                            simulate(rng)
+                        };
                         let projection = order::Projection {
                             catalog,
                             node,
@@ -12884,11 +13169,16 @@ fn execute_dag_node_demand(
                         let split = !by_duration
                             && sampled < need
                             && res.deaths == 0
-                            && if hunt.is_some_and(|(_, growing)| growing)
-                                && res.hunting_journal_xp_gained.values().any(|&xp| xp > 0.)
-                            {
-                                // Simulate journal unlocks in full. Only the capped
-                                // tail can use a constant catch rate.
+                            && if hunt.is_some_and(|(_, growing)| {
+                                node.has_finite_event(&ledger.active)
+                                    || (growing
+                                        && res
+                                            .hunting_journal_xp_gained
+                                            .values()
+                                            .any(|&xp| xp > 0.))
+                            }) {
+                                // Journal unlocks and finite events change the rate.
+                                // Only a stable tail can use a projected batch.
                                 res.stop_reason == crate::skills::StopReason::TargetItemReached
                             } else if by_traps {
                                 projection.project_traps(&mut res, need, sampled, &mut sim_loadout)
@@ -14766,6 +15056,13 @@ fn record_skill_outcome(
     }
     for (id, &quantity) in &res.ingredients_consumed {
         *out_sample.replay_ingredients.entry(id.clone()).or_default() += quantity;
+    }
+    for (id, &quantity) in &res.guaranteed_artisan_products {
+        let n = out_sample
+            .guaranteed_artisan_products
+            .entry(id.clone())
+            .or_default();
+        *n = n.saturating_add(quantity);
     }
     let counts_actions = node.counts_skill_actions(catalog);
     // A craft goal is not an inventory entry. Astral Offerings can still roll
@@ -16772,6 +17069,8 @@ fn run_stock_trial(
                 .copied()
                 .unwrap_or(res.passive_wall_hours);
             samples[node_idx].active_hours += res.active_overhead_hours;
+            samples[node_idx].duration_capped |=
+                dur_cap.is_some_and(|cap| samples[node_idx].passive_wall_hours + 1e-9 >= cap);
             samples[node_idx].passive_slots_allocated = slots_len;
             samples[node_idx].qty_produced += prod as f64;
             samples[node_idx].actions_completed +=
@@ -16894,6 +17193,8 @@ fn run_stock_trial(
                 rng,
             )
             .into_inventory();
+            samples[node_idx].duration_capped |= limit == u64::MAX
+                && res.stop_reason == crate::combat::CombatStopReason::DurationReached;
             for id in &node.self_sustain_items {
                 let peak = if id == "MelvorBase:PrayerPoints" {
                     res.required_prayer_points
@@ -17675,6 +17976,18 @@ pub(crate) fn aggregate_chain_trials(
             warnings.push(reason);
         }
     }
+    if matches!(req.mode, CalcMode::MaxFromStock) {
+        let capped = samples
+            .iter()
+            .filter(|sample| sample.node_samples.iter().any(|n| n.duration_capped))
+            .count();
+        if capped > 0 {
+            warnings.push(format!(
+                "Simulation time limit reached in {capped}/{} trials. Output is a lower bound. The remaining stock may support more actions.",
+                samples.len()
+            ));
+        }
+    }
     let incomplete_trials = samples.iter().filter(|s| s.incomplete).count();
     if !req.preview_locked && !root.requirement_status.is_unlocked() {
         warnings.push(format!(
@@ -18371,14 +18684,187 @@ mod tests {
         assert!((est.active_hours * 3600.0 - 2.0).abs() < 1e-6);
         assert!(
             opt.standalone_cache
-                .values()
-                .any(|m| m.contains_key("recipe:MelvorBase:Smithing:Test:bb_slow")),
+                .keys()
+                .any(|k| k.source == "recipe:MelvorBase:Smithing:Test:bb_slow"),
             "slower recipe should be standalone-priced"
         );
         assert!(
-            !opt.standalone_cache.contains_key("Test:DeepMat"),
+            !opt.standalone_cache
+                .keys()
+                .any(|k| k.item == "Test:DeepMat"),
             "slower recipe's dependency should be pruned before expansion"
         );
+
+        // A time-only order book can reuse the rates across requested XP
+        // targets. Each plan still reports the requested or inferred skill.
+        let mut prices = OrderPrices::default();
+        let mut probes = None;
+        for requested in [
+            None,
+            Some("MelvorBase:Crafting"),
+            Some("MelvorBase:Smithing"),
+        ] {
+            req.target_skill_id = requested.map(str::to_owned);
+            let fresh = resolve_order(&catalog, &req, None, None).unwrap();
+            let cached = resolve_order(&catalog, &req, None, Some(&mut prices)).unwrap();
+            assert_eq!(cached.nodes[cached.root_idx].source_id, winner);
+            assert_eq!(
+                cached.target_skill_id.as_deref(),
+                requested.or(Some("MelvorBase:Smithing"))
+            );
+            assert_eq!(cached.target_skill_id, fresh.target_skill_id);
+            assert_eq!(cached.est_unit_active_hours, fresh.est_unit_active_hours);
+            assert_eq!(cached.est_unit_passive_hours, fresh.est_unit_passive_hours);
+            assert!(!prices.candidate.is_empty());
+            assert_eq!(
+                *probes.get_or_insert(prices.candidate.len()),
+                prices.candidate.len()
+            );
+        }
+        req.objective = ObjectiveMetric::EffectiveTargetXpPerHr;
+        let mut separate = OrderPrices::default();
+        for requested in [
+            None,
+            Some("MelvorBase:Crafting"),
+            Some("MelvorBase:Smithing"),
+        ] {
+            req.target_skill_id = requested.map(str::to_owned);
+            let fresh = resolve_order(&catalog, &req, None, None).unwrap();
+            let with_book = resolve_order(&catalog, &req, None, Some(&mut separate)).unwrap();
+            assert_eq!(
+                with_book.nodes[with_book.root_idx].source_id,
+                fresh.nodes[fresh.root_idx].source_id
+            );
+            assert_eq!(with_book.target_skill_id, fresh.target_skill_id);
+            assert_eq!(with_book.est_unit_active_hours, fresh.est_unit_active_hours);
+            assert!(separate.candidate.is_empty());
+        }
+    }
+
+    #[test]
+    fn missing_hunting_inputs_skip_only_unfunded_tier_prices() {
+        let Some(catalog) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let mut saved = 0;
+        for (level, stock) in [(1, 0), (25, 0), (25, 3), (60, 0), (90, 1_000)] {
+            let mut p = PlayerProfile::default();
+            for skill in catalog.skills.keys() {
+                p.set_skill_progress(skill, level, crate::skills::standard_xp_for_level(level));
+            }
+            if level > 1 {
+                p.set_item_statistic("MelvorBase:CraftingItemGained", "MelvorBase:BasicSnare", 5.);
+            }
+            if stock > 0 {
+                for id in ["BasicSnare", "BasicNet", "Rope", "String", "Wool"] {
+                    p.owned_pool
+                        .set_bank_quantity(format!("MelvorBase:{id}"), stock);
+                }
+            }
+            for animal in ["WildCow", "BushlandRabbit", "ThornbackLizard", "WildElk"] {
+                let animal = &catalog.hunting_animals[&format!("MelvorBase:{animal}")];
+                let price = |shortcut: bool| {
+                    let mut req = ChainRequest::new(
+                        p.clone(),
+                        ChainTarget::Item {
+                            item_id: "MelvorBase:Leather".into(),
+                        },
+                    );
+                    req.objective = ObjectiveMetric::FastestTime;
+                    req.mode = CalcMode::TargetQuantity(500);
+                    req.use_bank_for_submaterials = true;
+                    let mut choices = choices::Choices::default();
+                    let mut opt = DagOptimizer::new(catalog, &req, None, None, &mut choices, None);
+                    opt.optimistic_hunts = false;
+                    opt.hunting.full_tier_search = !shortcut;
+                    let kits = opt.kits(animal);
+                    opt.price_hunting_supplies(&kits, false);
+                    (opt.hunting, opt.standalone_cache.len())
+                };
+                let (reference, full) = price(false);
+                let (actual, count) = price(true);
+                assert_eq!(
+                    actual.requested, reference.requested,
+                    "{} level {level}, {stock} banked",
+                    animal.id
+                );
+                assert_eq!(actual.priced, reference.priced);
+                assert_eq!(
+                    actual.quotes_by_tier.0, reference.quotes_by_tier.0,
+                    "{} at {level} with {stock} in stock",
+                    animal.id
+                );
+                saved += full.saturating_sub(count);
+            }
+        }
+        assert!(saved > 0, "expected fewer simulated kit probes");
+    }
+
+    #[test]
+    fn survey_shortcut_prices_only_the_missing_containers_and_preserves_the_winner() {
+        let Some(catalog) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let container = "MelvorBase:SmallSurveyFindings";
+        let target = "MelvorBase:Stick";
+        let mut p = PlayerProfile::default();
+        for skill in catalog.skills.keys() {
+            p.set_skill_progress(skill, 40, crate::skills::standard_xp_for_level(40));
+        }
+        p.set_item_statistic("MelvorBase:CraftingItemGained", "MelvorBase:BasicSnare", 5.);
+        let mut req = ChainRequest::new(
+            p,
+            ChainTarget::Item {
+                item_id: target.into(),
+            },
+        );
+        req.objective = ObjectiveMetric::FastestTime;
+        req.use_bank_for_submaterials = true;
+        req.mode = CalcMode::TargetQuantity(100);
+        for (stock, steady) in [(0, false), (6, false), (1_000, false), (0, true)] {
+            req.profile.owned_pool.set_bank_quantity(container, stock);
+            let price = |shortcut: bool| {
+                let mut choices = choices::Choices::default();
+                let mut opt = DagOptimizer::new(catalog, &req, None, None, &mut choices, None);
+                opt.optimistic_hunts = false;
+                if !shortcut {
+                    opt.choices.hunt_floors.insert(container.into(), 0.);
+                }
+                let candidates = opt.candidates(target, false, None);
+                let (id, estimate, items, sources, _, _) = opt.pick_best_candidate(
+                    target,
+                    false,
+                    &candidates,
+                    false,
+                    None,
+                    &mut vec![target.into()],
+                    &mut vec![],
+                    (!steady).then_some(FiniteDemand {
+                        units: 100.,
+                        bank_drawn: true,
+                    }),
+                );
+                assert!(estimate.feasible());
+                (
+                    (id, estimate.active_hours, estimate.net_gp, items, sources),
+                    opt.finite_eval_budget,
+                    opt.hunting.requested.len(),
+                )
+            };
+            let (expected, baseline, requested) = price(false);
+            let (actual, remaining, after) = price(true);
+            assert_eq!(actual, expected, "{stock} containers in stock");
+            if steady {
+                assert!(after < requested, "pruned the steady supply expansion");
+            } else if stock == 1_000 {
+                assert!(actual.0.starts_with("openable:"));
+            } else {
+                assert!(
+                    remaining > baseline,
+                    "did not skip the losing hunt with {stock} containers"
+                );
+            }
+        }
     }
 
     #[test]

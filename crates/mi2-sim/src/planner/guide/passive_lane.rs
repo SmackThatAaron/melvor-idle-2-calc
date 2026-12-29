@@ -3,7 +3,7 @@
 //!
 //! Runs in lockstep with the Active Lane clock:
 //! - Preserves existing planted plots and housed animals from the imported `.sav`.
-//! - Projects seed, compost, grain, feed, and treat consumption over each
+//! - Projects seed, compost, grain and mandatory feed consumption over each
 //!   upcoming active window so the Active Lane proactively replenishes passive
 //!   inputs before plots/enclosures can starve.
 //! - Credits real simulated harvests, byproducts, and Farming/Ranching XP into
@@ -1226,11 +1226,25 @@ impl PassiveLaneEngine {
                 .bank_quantity(id)
                 .max(profile.owned_pool.consumable_quantity(id))
         };
+        let capacities = count_passive_bucket_slots(catalog, profile);
+        // Only independent categories racing to the same XP goal need a
+        // timeline. A single family can span thousands of paid product ticks.
+        let shares_goal = capacities
+            .iter()
+            .filter(|(bucket, slots)| {
+                bucket.lane() == lane && **slots > 0. && self.templates.contains_key(*bucket)
+            })
+            .nth(1)
+            .is_some();
         let quote = |tpl: &PassiveTemplate, gap: f64| {
             let demand = PassiveDemand {
                 target: tpl.target.clone(),
                 duration_hours_cap: Some(window_hours),
                 assume_infinite_inputs: failed.is_some(),
+                // Quote feed at full demand. A treat may run out without
+                // invalidating the animal or forcing a new supply chain.
+                supplied_treats: (failed.is_some() && lane == PassiveLane::Ranching)
+                    .then(BTreeSet::new),
                 ..PassiveDemand::farming("", 0)
             };
             let mut plan = training_slots(catalog, profile, demand);
@@ -1245,7 +1259,11 @@ impl PassiveLaneEngine {
                 &plan,
                 &mut rng,
                 token,
-                Some(PassiveGoal::LevelingQuote(gap)),
+                Some(if shares_goal {
+                    PassiveGoal::LevelingQuote(gap)
+                } else {
+                    PassiveGoal::Experience(gap)
+                }),
                 start,
             )?;
             let xp = t.xp_by_skill.get(sid).copied().unwrap_or_default();
@@ -1271,7 +1289,7 @@ impl PassiveLaneEngine {
             ))
         };
         let mut winners = Vec::new();
-        for (bucket, slots) in count_passive_bucket_slots(catalog, profile) {
+        for (bucket, slots) in capacities {
             if bucket.lane() != lane || slots <= 0. {
                 continue;
             }
@@ -1600,6 +1618,151 @@ mod tests {
         ItemCapabilities, ItemQty, Skill,
     };
     use rand_core::SeedableRng;
+
+    #[test]
+    fn ranching_prices_pen_upgrades_and_pays_only_owned_treats() {
+        use super::super::{
+            game,
+            lp::solve_macro_lp,
+            matrix::build_activity_matrix,
+            unlocks::{UnlockEffect, discover_campaign_unlocks, screen_unlocks},
+        };
+        use crate::runner::SimRunner;
+        use mi2_data::profile::RanchingEnclosureAssignment;
+
+        let Some(catalog) = game::real_catalog() else {
+            return;
+        };
+        let mut p = PlayerProfile::default();
+        let sid = "MelvorBase:Ranching";
+        let gold = "MelvorBase:GoldPieces";
+        let land = "MelvorBase:Land1";
+        let cow = "MelvorBase:Cow";
+        p.set_skill_level(sid, 74);
+        p.set_item_statistic(
+            "MelvorBase:WoodcuttingItemGained",
+            "MelvorBase:NormalLog",
+            200.,
+        );
+        p.currency_statistics
+            .entry("MelvorBase:BankCurrencyFromSale".into())
+            .or_default()
+            .insert(gold.into(), 20_000.);
+        p.owned_pool.set_currency(gold, 1_000_000);
+        p.ranching.unlocked_lands.insert(land.into());
+        p.ranching.enclosures.insert(
+            land.into(),
+            RanchingEnclosureAssignment {
+                enclosure_id: "MelvorBase:CowSheepEnclosureI".into(),
+                auto_buy_animals: BTreeSet::from([cow.into()]),
+                ..Default::default()
+            },
+        );
+        p.owned_pool
+            .set_bank_quantity("MelvorBase:NormalLog", 5_000);
+        let token = SimJobToken::new();
+        let runner = SimRunner::new(catalog.clone().into(), p.clone());
+        let matrix = build_activity_matrix(
+            &runner,
+            &p,
+            &BTreeMap::from([(sid.to_owned(), 75)]),
+            &BTreeSet::new(),
+            true,
+            true,
+            false,
+            &token,
+        )
+        .unwrap();
+        let animal = &catalog.ranching_animals[cow];
+        assert!(animal.eats.is_empty() && !animal.treats.is_empty());
+        let is_cow = |target: &PassiveTarget| matches!(target, PassiveTarget::Ranching { animal_id, .. } if animal_id == cow);
+        let column = matrix
+            .columns
+            .iter()
+            .find(|c| matches!(&c.action, ColumnAction::Passive {target, ..} if is_cow(target)))
+            .unwrap();
+        assert!(column.xp_per_unit[sid] > 0.);
+        for treat in &animal.treats {
+            assert!(!column.inputs_per_unit.contains_key(&treat.item_id));
+        }
+        let overlay = Default::default();
+        let sol = solve_macro_lp(&matrix, &overlay, false).unwrap();
+        assert!(sol.total_xp_by_skill[sid] > 0.);
+        let candidates = discover_campaign_unlocks(
+            &runner,
+            &p,
+            &matrix,
+            &sol,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &token,
+            |_| {},
+        )
+        .unwrap();
+        let screened = screen_unlocks(catalog, &p, &matrix, &sol, &overlay, candidates, 20, &token);
+        assert!(screened.iter().any(|u| {
+            let UnlockEffect::Ranching(inv) = &u.unlock.effect else {
+                return false;
+            };
+            inv.keeps_animals()
+                && inv
+                    .enclosure(catalog, &p)
+                    .is_some_and(|enc| enc.animal_limit > 2)
+        }));
+        // A two-cow pen and a three-cow pen must not be priced as six cows.
+        let mut mixed = p.clone();
+        let second = "MelvorBase:Land2";
+        mixed.ranching.unlocked_lands.insert(second.into());
+        let mut pen = mixed.ranching.enclosures[land].clone();
+        pen.enclosure_id = "MelvorBase:CowSheepEnclosureII".into();
+        mixed.ranching.enclosures.insert(second.into(), pen);
+        let mixed_matrix = build_activity_matrix(
+            &runner,
+            &mixed,
+            &matrix.target_levels,
+            &BTreeSet::new(),
+            true,
+            true,
+            false,
+            &token,
+        )
+        .unwrap();
+        let mixed_cow = mixed_matrix
+            .columns
+            .iter()
+            .find(|c| c.id == column.id)
+            .unwrap();
+        let relative_rate = mixed_cow.xp_per_unit[sid] / column.xp_per_unit[sid];
+        assert!(
+            (1.15..1.35).contains(&relative_rate),
+            "per-pen XP ratio {relative_rate}"
+        );
+
+        let mut lane = PassiveLaneEngine::from_lp(catalog, &matrix, &sol);
+        for list in lane.templates.values_mut() {
+            list.retain(|t| is_cow(&t.target));
+        }
+        let treat = &animal.treats[0];
+        p.owned_pool
+            .set_bank_quantity(&treat.item_id, treat.quantity as u64);
+        let mut ledger = Ledger::new(p.clone(), p.afk_schedule.clone());
+        let orders = lane.leveling_orders(
+            catalog,
+            LevelingWindow::next(&ledger, 24.),
+            PassiveLane::Ranching,
+            Some(&BTreeSet::new()),
+            &token,
+        );
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].needs[&treat.item_id], treat.quantity as u64);
+        assert!(orders[0].events.is_empty());
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(1902);
+        let dirs = lane.finish_passive_chunk(catalog, &mut ledger, 0., 24., &mut rng, &token);
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs[0].expected_xp > 0.);
+        assert_eq!(ledger.profile.owned_pool.bank_quantity(&treat.item_id), 0);
+        assert!(ledger.profile.owned_pool.currency(gold) < 1_000_000);
+    }
 
     fn test_farming_catalog() -> (GameCatalog, PlayerProfile) {
         let mut catalog = GameCatalog::default();

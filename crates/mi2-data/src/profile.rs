@@ -592,9 +592,27 @@ pub struct FarmingPlotAssignment {
     pub auto_water: bool,
 }
 
+/// The mill uses a separate inventory. Inputs already transferred to it
+/// must not be charged to the player's bank a second time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SavedGrainMill {
+    #[serde(default)]
+    pub recipe_id: Option<String>,
+    #[serde(default)]
+    pub ticks_left: Option<u32>,
+    #[serde(default)]
+    pub hopper: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub ready: Option<(String, u64)>,
+}
+
 /// Player's Farming unlocks, planted global-buff plots, automation flags, and check-in lag settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FarmingProfileState {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bonus_ticks_left: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain_mill: Option<SavedGrainMill>,
     #[serde(default)]
     pub unlocked_plots: BTreeSet<String>,
     #[serde(default)]
@@ -614,6 +632,8 @@ pub struct FarmingProfileState {
 impl Default for FarmingProfileState {
     fn default() -> Self {
         Self {
+            bonus_ticks_left: BTreeMap::new(),
+            grain_mill: None,
             unlocked_plots: BTreeSet::new(),
             plot_assignments: BTreeMap::new(),
             manual_checkin_lag_hours: 0.0,
@@ -856,6 +876,18 @@ pub type OvergrowthStacks = BTreeMap<String, BTreeMap<String, u32>>;
 /// Complete player progression, unlocks, owned-item pool, per-skill loadouts, and schedule profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerProfile {
+    /// Current shared health. Missing in older calculator profiles and fresh characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_hp: Option<f64>,
+    /// Reserved stacks remain in the bank even at zero quantity.
+    #[serde(default)]
+    pub bank_placeholders: Shared<BTreeSet<String>>,
+    /// A survey reward was already obtained since the previous successful trap.
+    #[serde(default)]
+    pub hunting_survey_blocked: bool,
+    /// Imported Hunting setting. Explicit simulator kits remain pinned.
+    #[serde(default)]
+    pub hunting_auto_swap: bool,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
@@ -1043,6 +1075,10 @@ pub struct PlayerProfile {
 impl Default for PlayerProfile {
     fn default() -> Self {
         Self {
+            current_hp: None,
+            bank_placeholders: Default::default(),
+            hunting_survey_blocked: false,
+            hunting_auto_swap: false,
             schema_version: PROFILE_SCHEMA_VERSION,
             id: String::new(),
             name: String::new(),
@@ -1112,6 +1148,13 @@ impl Default for PlayerProfile {
 }
 
 impl PlayerProfile {
+    pub fn starting_hp(&self, max_hp: f64) -> f64 {
+        self.current_hp
+            .filter(|hp| hp.is_finite())
+            .unwrap_or(max_hp)
+            .clamp(0., max_hp.max(0.))
+    }
+
     /// Returns the player's level for `skill_id`, defaulting to `1` for uninitialized skills.
     pub fn skill_level(&self, skill_id: &str) -> u32 {
         self.skills.get(skill_id).map_or(1, |s| s.level)

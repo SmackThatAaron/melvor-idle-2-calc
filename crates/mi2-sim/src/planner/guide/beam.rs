@@ -94,6 +94,7 @@ pub struct BeamResult {
     pub before_training: Vec<CampaignState>,
     pub fewer_switches: Option<CampaignState>,
     pub evaluated_candidates: usize,
+    pub time_limited: bool,
 }
 
 fn beam_should_replace_column(
@@ -498,6 +499,7 @@ where
     };
     let mut before_training = Vec::new();
     let mut evaluated_candidates = 0usize;
+    let mut time_limited = false;
 
     let max_rounds = if max_upgrades == 0 {
         // Still allow mandatory unblocks (deficit fixes) + zero-cost owned gear equips!
@@ -517,6 +519,7 @@ where
         }
         let elapsed = started.elapsed().as_secs_f64();
         if elapsed > hard_cap_secs || (elapsed > time_cap_secs && !current.lp.had_deficit) {
+            time_limited = true;
             break;
         }
         let frac = 0.28 + 0.37 * ((round as f64) / (max_rounds as f64));
@@ -641,6 +644,7 @@ where
             if elapsed > hard_cap_secs
                 || (elapsed > time_cap_secs && !current.lp.had_deficit && best.is_some())
             {
+                time_limited = true;
                 break;
             }
             let idx_start = chunk_idx * chunk_sz;
@@ -778,6 +782,7 @@ where
         before_training,
         fewer_switches,
         evaluated_candidates,
+        time_limited,
     })
 }
 

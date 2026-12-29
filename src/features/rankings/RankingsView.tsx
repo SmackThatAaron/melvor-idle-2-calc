@@ -48,6 +48,7 @@ import {
 } from "../../lib/ipc";
 import {
   buildRankingsCacheKey,
+  rankingRoiProfile,
   formatCacheAge,
   getCachedOrPriorRankings,
   getCachedRankings,
@@ -544,6 +545,7 @@ export function RankingsView({
   const isScanningRef = useRef(false);
   const launchSeqRef = useRef(0);
   const cancelOrUnmountSeqRef = useRef(0);
+  const lastStreamRender = useRef(0);
   const rowMapRef = useRef<Map<string, SkillRankingRow>>(new Map());
   const eventBufferRef = useRef<Map<number, BufferedRankingEvent[]>>(new Map());
   const catalogRef = useRef(catalog);
@@ -579,23 +581,29 @@ export function RankingsView({
           rowMapRef.current.set(rankingRowKey(r), r);
           addedAny = true;
         }
-        const merged = Array.from(rowMapRef.current.values());
-        // If we are already displaying prior cached rows while updating, keep them intact
-        // until the complete replacement arrives so the table never flickers or blanks out.
-        if (!showingPriorRowsRef.current && (addedAny || merged.length > 0)) {
-          setRows(merged);
+        // Never copy an invisible prior-replacement batch. Render the first
+        // partial batch promptly, then cap redraws until the complete event.
+        const now = performance.now();
+        if (lastStreamRender.current && now - lastStreamRender.current < 100) return "batch";
+        lastStreamRender.current = now;
+        if (addedAny && !showingPriorRowsRef.current) {
+          setRows(Array.from(rowMapRef.current.values()));
         }
-        setBatchesReceived((n) => n + 1);
+        setBatchesReceived(ev.payload.batch_index + 1);
+        const total = ev.payload.total ?? 0;
+        const done = ev.payload.completed ?? rowMapRef.current.size;
         onSimProgressChangeRef.current?.({
           channel: "rankings",
           jobId: ev.payload.job_id,
-          trialsCompleted: merged.length,
-          trialsTotal: Math.max(merged.length + 16, 16),
-          fraction: 0.5,
+          trialsCompleted: done,
+          trialsTotal: total,
+          fraction: total ? Math.min(0.99, done / total) : 0,
           label: "Rankings",
         });
         return "batch";
       }
+      maxRetiredJobIdRef.current = Math.max(maxRetiredJobIdRef.current, ev.payload.job_id);
+      activeJobIdRef.current = null;
       if (ev.kind === "complete") {
         const finalMap = new Map<string, SkillRankingRow>();
         for (const r of ev.payload.rows) {
@@ -797,6 +805,7 @@ export function RankingsView({
         setRows(Array.from(nextMap.values()));
         setIsScanning(false);
         setWasCancelled(false);
+        lastStreamRender.current = 0;
         setBatchesReceived(0);
         setRankError(null);
         setCachedFromAtMs(hit.savedAtMs);
@@ -818,6 +827,7 @@ export function RankingsView({
       isScanningRef.current = true;
       setIsScanning(true);
       setWasCancelled(false);
+      lastStreamRender.current = 0;
       setBatchesReceived(0);
       setRankError(null);
       if (
@@ -884,7 +894,7 @@ export function RankingsView({
       pendingLaunchRef.current = true;
 
       try {
-        const started = await startSkillRankings(req);
+        const started = await startSkillRankings(opts?.forceRefresh ? { ...req, force_refresh: true } : req);
         inFlightLaunchRef.current = false;
 
         if (isMountedRef.current && queuedReqRef.current !== null) {
@@ -930,7 +940,10 @@ export function RankingsView({
         let sawBatch = false;
         for (const ev of buffered) {
           const outcome = applyRankingEvent(ev);
-          if (outcome === "terminal") reachedTerminal = true;
+          if (outcome === "terminal") {
+            reachedTerminal = true;
+            break;
+          }
           if (outcome === "batch") sawBatch = true;
         }
 
@@ -939,8 +952,8 @@ export function RankingsView({
             channel: "rankings",
             jobId: started.job_id,
             trialsCompleted: 0,
-            trialsTotal: 16,
-            fraction: 0.1,
+            trialsTotal: 0,
+            fraction: 0,
             label: "Rankings",
           });
         }
@@ -978,8 +991,11 @@ export function RankingsView({
 
   useEffect(() => {
     if (!listenersReady || !catalog) return;
+    // A fresh save timestamp or an AFK-only edit can replace the profile
+    // object while this exact continuous scan is still running.
+    if (isScanningRef.current && activeCacheKeyRef.current === requestKey) return;
     void launchRankings(rankingRequest);
-  }, [listenersReady, catalog, rankingRequest, launchRankings]);
+  }, [listenersReady, catalog, rankingRequest, requestKey, launchRankings]);
 
   // If background prewarming finishes the exact view we are currently scanning/viewing, adopt it immediately!
   useEffect(() => {
@@ -987,7 +1003,9 @@ export function RankingsView({
     const expectedKey = requestKey;
     return subscribeSimCache((bucket, key) => {
       if (bucket !== "rankings" || key !== expectedKey) return;
-      if (!isScanningRef.current) return;
+      // A force refresh can preempt this same key. A late background cache
+      // publication must not retire the independent foreground verification.
+      if (!isScanningRef.current || attachedToBackgroundKeyRef.current !== expectedKey) return;
       const hit = getCachedRankings(expectedKey);
       if (!hit) return;
       const wasScanning =
@@ -1023,6 +1041,7 @@ export function RankingsView({
       setRows(Array.from(nextMap.values()));
       setIsScanning(false);
       setWasCancelled(false);
+      lastStreamRender.current = 0;
       setBatchesReceived(0);
       setRankError(null);
       setCachedFromAtMs(hit.savedAtMs);
@@ -1090,6 +1109,7 @@ export function RankingsView({
     releaseForegroundSlot();
     setIsScanning(false);
     if (hadActiveScan) {
+      if (rowMapRef.current.size) setRows(Array.from(rowMapRef.current.values()));
       setWasCancelled(true);
     }
     onSimProgressChangeRef.current?.(null);
@@ -1291,12 +1311,14 @@ export function RankingsView({
       );
     });
 
-    const sorted = [...filtered].sort((a, b) =>
+    // TrainingMethods applies its own XP/level/time ordering.
+    if (isTraining) return filtered;
+    return filtered.sort((a, b) =>
       compareRankingRows(a, b, sortColumn, sortDirection, effectiveScheduleAware),
     );
-    return sorted;
   }, [
     rows,
+    isTraining,
     searchQuery,
     categoryFilter,
     sustainabilityFilter,
@@ -1417,6 +1439,12 @@ export function RankingsView({
   const displayedRows = useMemo(
     () => (visibleRows.length > visibleLimit ? visibleRows.slice(0, visibleLimit) : visibleRows),
     [visibleRows, visibleLimit],
+  );
+
+  const roiRow = topGpRow ?? visibleRows[0];
+  const roiProfile = useMemo(
+    () => rankingRoiProfile(profile, roiRow, effectiveScheduleAware),
+    [profile, effectiveScheduleAware, roiRow],
   );
 
   const handlePickRow = (row: QuotedMethod) => {
@@ -1759,8 +1787,8 @@ export function RankingsView({
           >
             <UpgradeRoiWidget
               catalog={catalog}
-              profile={profile}
-              target={priorRowsVisible ? null : (topGpRow?.target ?? visibleRows[0]?.target ?? null)}
+              profile={roiProfile}
+              target={priorRowsVisible ? null : (roiRow?.target ?? null)}
               objective={backendObjective}
               useBankStock={useBankStock}
               compact
@@ -2383,6 +2411,11 @@ export function RankingsView({
                               >
                                 <Lock className="h-2.5 w-2.5" aria-hidden="true" />
                                 {lockBadge}
+                              </span>
+                            )}
+                            {"Combat" in row.target && !row.calculator_settings && !isLocked && !row.lethal_oneshot_warning && (
+                              <span className="text-xs text-amber-300" title="Short combat sample. Open Combat Lab to check supplies and survival.">
+                                Preliminary estimate
                               </span>
                             )}
                             {row.lethal_oneshot_warning && (

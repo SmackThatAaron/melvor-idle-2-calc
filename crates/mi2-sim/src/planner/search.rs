@@ -170,7 +170,46 @@ fn cover_guild_level_gap(
     let (_, _, _, next_label, requirements) =
         crate::chain::skill_target_to_root_source(catalog, &next.target).map_err(invalid)?;
     let status = mi2_data::requirements::evaluate_requirements(&requirements, profile, catalog);
-    let Some(level) = reachable_level(&status, skill) else {
+    let mut level = reachable_level(&status, skill);
+    let mut safety_gate = false;
+    if let SkillActionTarget::Thieving { recipe_id } = &next.target
+        && let Some(recipe) = catalog.thieving_recipes.get(recipe_id)
+        && let Goal::Mastery {
+            min_thieving_success_chance,
+            ..
+        } = &ctx.req.goal
+    {
+        // A short rare-item order can unlock the next NPC before the
+        // player can safely survive it. Check the actual stealth level.
+        // The next paid order still has to obtain the proposed food.
+        let mut equipped = next.setup.clone();
+        if let Some(f) = &mut equipped.food {
+            f.depletion_mode = mi2_data::profile::DepletionMode::Infinite;
+        }
+        let advice = crate::thieving_advisor::evaluate_thieving_advisory(
+            catalog,
+            profile,
+            &equipped,
+            recipe,
+            min_thieving_success_chance.unwrap_or_default(),
+        );
+        let extra = if advice.lethal_oneshot_warning {
+            advice.levels_needed_for_100
+        } else {
+            advice.levels_needed_for_threshold
+        };
+        if extra > 0 {
+            let mut target = profile.skill_level(skill).saturating_add(extra);
+            if let StopCondition::TargetLevel { target_level, .. } = next.stop {
+                target = target.min(target_level);
+            }
+            if target <= mi2_data::requirements::MAX_LIVE_SKILL_LEVEL {
+                level = Some(level.unwrap_or_default().max(target));
+                safety_gate = true;
+            }
+        }
+    }
+    let Some(level) = level else {
         return Ok(());
     };
     let (_, _, _, previous_label, _) =
@@ -191,8 +230,9 @@ fn cover_guild_level_gap(
         actions: vec![Op::Skill(prior)],
     };
     ctx.advance(path, &action, seed)?;
+    let reason = if safety_gate { "is safe" } else { "unlocks" };
     path.conditions.insert(format!(
-        "If {} is below level {level}, continue {previous_label} until {next_label} unlocks. The estimate includes this extra training when needed.",
+        "If {} is below level {level}, continue {previous_label} until {next_label} {reason}. The estimate includes this extra training when needed.",
         short(skill)
     ));
     Ok(())
@@ -204,7 +244,34 @@ fn replay_op(ctx: &Context<'_>, path: &mut Path, op: &Op, seed: u64) -> Result<(
     if matches!(ctx.req.goal, Goal::Mastery { .. })
         && let Op::Skill(next) = op
     {
+        let after_ingredient = matches!(next.target, SkillActionTarget::Artisan { .. })
+            && (matches!(path.ops.last(), Some(Op::PrepareIngredient(_)))
+                || matches!(path.ops.last(), Some(Op::Skill(previous))
+                    if previous.target == next.target
+                        && matches!(previous.stop, StopCondition::TargetLevel { .. })
+                        && matches!(next.stop, StopCondition::TargetLevel { .. })));
         cover_guild_level_gap(ctx, path, next, seed.wrapping_add(0x627269646765))?;
+        // A rare drop can arrive many levels earlier than in the pilot.
+        // An unlocked target may now need much more food. Size a new order
+        // from the observed prefix only, before the paid RNG stream starts.
+        if path.bulk_prep.is_none()
+            && (after_ingredient
+                || matches!(
+                    next.target,
+                    SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
+                ))
+            && !next.done(ctx.catalog(), &path.ledger.profile)
+        {
+            let mut current = next.clone();
+            current.calibrate(ctx, &path.ledger.profile)?;
+            if !after_ingredient
+                && current.buffer.as_ref().map(|b| &b.recommended)
+                    != next.buffer.as_ref().map(|b| &b.recommended)
+            {
+                path.conditions.insert(format!("Check food before {}. Earlier drops may change your level and how much you need. The estimate includes resupply.",next.label));
+            }
+            return ctx.advance(path, &Op::Skill(current), seed);
+        }
     }
     if let Op::Task(task) = op {
         ctx.cover_guild_point_gap(path, task, seed.wrapping_add(0x6775696c64))?;
@@ -444,14 +511,11 @@ impl Context<'_> {
         }
         Ok(best)
     }
-    fn prepare_recipe(
+    fn recipe_inputs(
         &self,
-        prefix: &Path,
         source: &mi2_data::acquisition::CandidateSource,
-        target: &ChainTarget,
         count: u64,
-        seed: u64,
-    ) -> Result<Path> {
+    ) -> Result<Stock> {
         let costs = crate::chain::source_direct_costs(self.catalog(), &source.kind);
         let (mut inputs, _) = purchases::quantities(&costs.items, &costs.currencies)?;
         let yield_per_action = source.expected_quantity_per_action.unwrap_or(1.);
@@ -464,6 +528,18 @@ impl Context<'_> {
                 .checked_mul(actions)
                 .ok_or_else(|| invalid("Recipe input overflow"))?;
         }
+        Ok(inputs)
+    }
+
+    fn prepare_recipe(
+        &self,
+        prefix: &Path,
+        source: &mi2_data::acquisition::CandidateSource,
+        target: &ChainTarget,
+        count: u64,
+        seed: u64,
+    ) -> Result<Path> {
+        let inputs = self.recipe_inputs(source, count)?;
         if inputs
             .iter()
             .all(|(id, n)| self.balance(&prefix.ledger.profile, id) >= *n)
@@ -644,11 +720,22 @@ impl Context<'_> {
                         nearby(&cost.item_id, &options)
                     })
             });
-        // Open only the containers already paid for. The expected value
-        // is not a promise: preserve any partial payout and train the
-        // nearby gathering method for the actual residual quantity.
-        let mut count = count;
-        if try_gathering {
+        // An openable can win the quote on the expected yield of banked
+        // packs. If those rolls fall short, reprice only the remainder from
+        // the updated bank instead of committing to gathering more packs.
+        let gather_open = screen
+            && !profile.preferred_sources.contains_key(id)
+            && sources.iter().any(|s| {
+                s.status.is_unlocked()
+                    && matches!(s.kind, SourceKind::Gathering { .. })
+                    && !crate::chain::can_take_damage(&s.kind)
+            });
+        // A direct chain requests additional output. The unlock and
+        // recipe helpers instead compare the original order to the bank.
+        let mut remaining = count;
+        if try_gathering || gather_open {
+            // A fallback may roll the same container again.
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0x7061636b73);
             for s in sources.iter().filter(|s| s.status.is_unlocked()) {
                 let SourceKind::Openable { container_item_id } = &s.kind else {
                     continue;
@@ -656,51 +743,52 @@ impl Context<'_> {
                 let here = &p.ledger.profile;
                 let stock = self.balance(here, container_item_id);
                 if stock == 0
+                    || container_item_id == id
                     || here
                         .preferred_sources
                         .get(container_item_id)
                         .is_some_and(|pin| pin != "bank_stock")
+                    || (!try_gathering
+                        && !s.expected_quantity_per_action.is_some_and(|rate| {
+                            rate.is_finite() && stock as f64 * rate >= remaining as f64
+                        }))
                 {
                     continue;
                 }
-                let old = self.balance(here, id);
-                let mut trial = p.clone();
-                let prior = trial
-                    .ledger
-                    .profile
-                    .preferred_sources
-                    .insert(container_item_id.clone(), "bank_stock".into());
-                let opened = self.chain(
-                    &mut trial,
-                    target,
-                    &CalcMode::TargetQuantity(count),
-                    Some(&s.source_id),
-                    None,
-                    seed,
-                );
-                match opened {
-                    Ok(()) | Err(SimError::InvalidTarget(_)) => {}
-                    Err(e) => return Err(e),
-                }
-                if prior.is_none() {
-                    trial
-                        .ledger
-                        .profile
-                        .preferred_sources
-                        .remove(container_item_id);
-                }
-                if self.balance(&trial.ledger.profile, container_item_id) >= stock {
+                let Some(packs) = catalog
+                    .items
+                    .get(container_item_id)
+                    .and_then(|i| i.capabilities.openable.as_ref())
+                else {
+                    continue;
+                };
+                let (opened, outputs) = crate::chain::open_from_stock(
+                    packs, id, remaining, stock, self.token, &mut rng,
+                )
+                .ok_or(SimError::Cancelled)?;
+                if opened == 0 {
                     continue;
                 }
-                count = count
-                    .saturating_sub(self.balance(&trial.ledger.profile, id).saturating_sub(old));
-                *p = trial;
-                if count == 0 {
+                let made = outputs.get(id).copied().unwrap_or_default();
+                let step = TimedStep {
+                    activity_id: s.source_id.clone(),
+                    label: s.label.clone(),
+                    actions: opened,
+                    inputs: BTreeMap::from([(container_item_id.clone(), opened)]),
+                    outputs,
+                    complete: true,
+                    ..Default::default()
+                };
+                if !p.ledger.apply_timed(catalog, step)? {
+                    return Err(invalid(format!("Could not pay for {}", s.label)));
+                }
+                remaining = remaining.saturating_sub(made);
+                if remaining == 0 {
                     return Ok(());
                 }
             }
         }
-        let mode = CalcMode::TargetQuantity(count);
+        let mode = CalcMode::TargetQuantity(remaining);
         let profile = &p.ledger.profile;
         let mut locked = sources
             .into_iter()

@@ -454,8 +454,9 @@ impl SlayerTaskUpdate {
 
 /// Lifetime unlocks distinguish enemy kills, assignments and full clears.
 /// A projected Slayer trial uses the clears field for completed assignments.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CombatCompletion {
+    Health(f64),
     Bonus(crate::skills::BonusUpdate),
     Assignment(SlayerTaskUpdate),
     Kills(String, u64),
@@ -490,6 +491,7 @@ fn slayer_completions(
 impl SlayerTaskOutcome {
     pub(crate) fn completions(&self) -> Vec<CombatCompletion> {
         let mut events = slayer_completions(&self.master_id, self.tasks_completed, &self.per_enemy);
+        events.extend(self.final_hp.map(CombatCompletion::Health));
         events.extend(
             self.bonus_updates
                 .iter()
@@ -509,6 +511,7 @@ impl SlayerTaskOutcome {
 impl CombatTrialOutcome {
     pub(crate) fn completions(&self) -> Vec<CombatCompletion> {
         let mut events = self.kill_events();
+        events.extend(self.final_hp.map(CombatCompletion::Health));
         events.extend(
             self.bonus_updates
                 .iter()
@@ -581,6 +584,8 @@ impl CombatTrialOutcome {
 pub struct CombatTrialOutcome {
     pub target: CombatTarget,
     pub stop_reason: CombatStopReason,
+    #[serde(skip)]
+    pub final_hp: Option<f64>,
     #[serde(skip)]
     pub mastery_increments: BTreeMap<String, u64>,
     #[serde(skip)]
@@ -721,6 +726,8 @@ pub struct SlayerTaskOutcome {
     pub master_id: String,
     pub stop_reason: CombatStopReason,
     #[serde(skip)]
+    pub final_hp: Option<f64>,
+    #[serde(skip)]
     pub mastery_increments: BTreeMap<String, u64>,
     #[serde(skip)]
     pub bonus_updates: Vec<crate::skills::BonusUpdate>,
@@ -735,6 +742,8 @@ pub struct SlayerTaskOutcome {
     #[serde(default)]
     pub encounters_attempted: u64,
     pub total_kills: u64,
+    #[serde(default)]
+    pub effects_applied: BTreeMap<String, u64>,
     #[serde(skip)]
     pub player_attacks_performed: u64,
     pub kills_per_hr: f64,
@@ -1019,7 +1028,7 @@ fn simulate_from_start(
                     && session.mask.food_active;
                 let (survived, stalled) = if cache_eligible
                     && let Some(c) = cache
-                    && let Some(entry) = c.get_or_populate(
+                    && let Some(entry) = c.get_for_trial(
                         catalog,
                         &mut session,
                         enemy_id,
@@ -1036,6 +1045,7 @@ fn simulate_from_start(
                     let (loot_items, loot_currency) = if drawn.roll_loot_into(
                         catalog,
                         &enemy.drops,
+                        &mut session.bank,
                         &mut scratch_loot_items,
                         &mut scratch_loot_currency,
                         rng,
@@ -1268,7 +1278,7 @@ fn simulate_from_start(
                 let (survived, stalled) = if full_clear_needed
                     && cache_eligible
                     && let Some(c) = cache
-                    && let Some(entry) = c.get_or_populate(
+                    && let Some(entry) = c.get_for_trial(
                         catalog,
                         &mut session,
                         dungeon_id,
@@ -1285,6 +1295,7 @@ fn simulate_from_start(
                     let (loot_items, loot_currency) = if drawn.roll_loot_into(
                         catalog,
                         &dungeon.rewards,
+                        &mut session.bank,
                         &mut scratch_loot_items,
                         &mut scratch_loot_currency,
                         rng,
@@ -1461,6 +1472,9 @@ fn simulate_from_start(
     }
     out.restore_food_totals();
     finalize_combat_outcome(&mut out, &session, last_snap.as_ref(), catalog);
+    out.final_hp = session
+        .hp_initialized
+        .then_some(session.auto_eat.current_hp);
     out.bonus_updates = crate::skills::events::charges(
         profile,
         "MelvorBase:Combat",
@@ -1610,6 +1624,7 @@ pub(crate) fn project_slayer_outcome(sl: SlayerTaskOutcome) -> CombatTrialOutcom
     CombatTrialOutcome {
         target: CombatTarget::SlayerMaster(sl.master_id),
         stop_reason: sl.stop_reason,
+        final_hp: sl.final_hp,
         mastery_increments: sl.mastery_increments,
         bonus_updates: sl.bonus_updates,
         slayer_task_update: sl.slayer_task_update,
@@ -1676,6 +1691,7 @@ pub(crate) fn project_slayer_outcome(sl: SlayerTaskOutcome) -> CombatTrialOutcom
         finite_prayer_points_consumed: sl.finite_prayer_points_consumed,
         required_items: sl.required_items,
         items_looted: sl.items_looted,
+        effects_applied: sl.effects_applied,
         currency_looted: sl.currency_looted,
         xp_gained: sl.xp_gained,
         xp_per_hr,

@@ -1,3 +1,4 @@
+import { guideConditions } from "./planner";
 import type {
   GuidePhase,
   GuideStrategy,
@@ -11,6 +12,8 @@ import {
   standardXpForLevel,
   type CatalogIndexDto,
   type PlayerProfile,
+  type ConsumableSlotConfig,
+  type SkillLoadout,
 } from "./types";
 
 export type PhaseSyncStatus = "done" | "active" | "upcoming";
@@ -26,29 +29,37 @@ export interface GuideSyncState {
   allTargetsReached: boolean;
 }
 
-function hasItem(profile: PlayerProfile, itemId: string): boolean {
-  if (
-    profile.owned_pool.owned_items.includes(itemId) ||
-    (profile.owned_pool.bank_quantities[itemId] ?? 0) > 0 ||
-    (profile.owned_pool.consumable_quantities[itemId] ?? 0) > 0 ||
-    (profile.equipped_items[itemId] ?? 0) > 0 ||
-    (profile.equipped_toolbelt_items[itemId] ?? 0) > 0
-  ) {
-    return true;
+function usableSlot(profile: PlayerProfile, slot: ConsumableSlotConfig | null | undefined, itemId: string) {
+  if (!slot?.enabled || slot.item_id !== itemId) return false;
+  if (slot.quantity_override != null) return slot.quantity_override > 0;
+  return slot.depletion_mode !== "Deplete" || getEffectiveConsumableQty(profile.owned_pool, itemId) > 0;
+}
+
+function equipped(
+  profile: PlayerProfile,
+  loadout: SkillLoadout | undefined,
+  item: string,
+  slot?: string,
+): boolean {
+  if (!loadout) return false;
+  if (slot) {
+    if (loadout.equipment[slot] === item || loadout.toolbelt[slot] === item) return true;
+    if (slot === "food") return usableSlot(profile, loadout.food, item);
+    return usableSlot(profile, loadout.extra_consumables?.[slot], item) ||
+      usableSlot(profile, loadout.potion, item);
   }
-  return Object.values(profile.skill_loadouts).some(
-    (loadout) =>
-      Object.values(loadout.equipment).includes(itemId) ||
-      Object.values(loadout.toolbelt).includes(itemId) ||
-      loadout.food?.item_id === itemId ||
-      loadout.potion?.item_id === itemId ||
-      loadout.bait?.item_id === itemId ||
-      loadout.trap?.item_id === itemId ||
-      loadout.ammo?.item_id === itemId ||
-      Object.values(loadout.extra_consumables ?? {}).some(
-        (c) => c?.item_id === itemId,
-      ),
-  );
+  return Object.values(loadout.equipment).includes(item) ||
+    Object.values(loadout.toolbelt).includes(item) ||
+    [loadout.food, loadout.potion, loadout.bait, loadout.trap, loadout.ammo,
+      ...Object.values(loadout.extra_consumables ?? {})].some(cfg => usableSlot(profile, cfg, item));
+}
+
+function hasItem(profile: PlayerProfile, itemId: string): boolean {
+  return profile.owned_pool.owned_items.includes(itemId) ||
+    getEffectiveConsumableQty(profile.owned_pool, itemId) > 0 ||
+    (profile.equipped_items[itemId] ?? 0) > 0 ||
+    (profile.equipped_toolbelt_items[itemId] ?? 0) > 0 ||
+    Object.values(profile.skill_loadouts).some(loadout => equipped(profile, loadout, itemId));
 }
 
 /** Splits a pair of namespaced IDs (`ns:a:ns:b`) into `[ns:a, ns:b]`. */
@@ -191,6 +202,7 @@ function isUnlockSatisfied(
   u: UnlockMilestone,
   profile: PlayerProfile,
   enclosureUpgrades: ReadonlyMap<string, ReadonlySet<string>>,
+  combatSkills: ReadonlySet<string>,
   masteryRanks?: CatalogIndexDto["mastery_guild_ranks"],
 ): boolean {
   if (u.id.startsWith("shop:")) {
@@ -268,35 +280,43 @@ function isUnlockSatisfied(
   }
   if (u.id.startsWith("stance:")) {
     const stanceId = u.id.slice("stance:".length);
-    return Object.values(profile.skill_loadouts).some(
-      (loadout) => loadout.attack_stance === stanceId,
-    );
+    return profile.skill_loadouts["MelvorBase:Combat"]?.attack_stance === stanceId;
   }
-  if (u.check_items && u.check_items.length > 0) {
-    return u.check_items.every((itemId) => hasItem(profile, itemId));
+  if (u.id.startsWith("food:")) {
+    const pair = splitTwoNamespacedIds(u.id.slice(5));
+    return !!pair && usableSlot(profile, profile.skill_loadouts[pair[0]]?.food, pair[1]);
+  }
+  if (u.id.startsWith("trap:")) {
+    const pair = splitTwoNamespacedIds(u.id.slice(5));
+    const hunting = profile.skill_loadouts["MelvorBase:Hunting"];
+    return !!pair && !hunting?.trapless_enabled && usableSlot(profile, hunting?.trap, pair[1]);
   }
   if (u.id.startsWith("gear|")) {
-    const parts = u.id.split("|");
-    if (parts.length === 4) {
-      return hasItem(profile, parts[3]);
-    }
+    const [, skill, slot, item] = u.id.split("|");
+    return !!(skill && slot && item) && equipped(profile, profile.skill_loadouts[skill], item, slot);
   }
-  if (u.id.startsWith("equip:") || u.id.startsWith("food:") || u.id.startsWith("trap:")) {
-    // Fallback when `check_items` is absent: trailing namespaced item ID (`ns:item`).
+  if (/^(equip|acquire|set):/.test(u.id)) {
     const parts = u.id.split(":");
-    if (parts.length >= 3) {
-      const itemId = `${parts[parts.length - 2]}:${parts[parts.length - 1]}`;
-      return hasItem(profile, itemId);
+    const items = u.check_items?.length ? u.check_items : [parts.slice(-2).join(":")];
+    // Upgrade IDs carry the exact skill and slot. Set milestones and old
+    // single-item records only carry the list of affected skills.
+    if (parts[0] !== "set" && parts.length >= 6) {
+      const skill = parts.slice(1, 3).join(":");
+      const slot = parts[3] === "food" ? "food" : parts.slice(3, 5).join(":");
+      return items.every(item => equipped(profile, profile.skill_loadouts[skill], item, slot));
     }
+    return u.affected_skills.length > 0 && u.affected_skills.every(sid => {
+      const skill = combatSkills.has(sid) ? "MelvorBase:Combat" : sid;
+      return items.every(item => equipped(profile, profile.skill_loadouts[skill], item));
+    });
   }
-  return false;
+  return !!u.check_items?.length && u.check_items.every(item => hasItem(profile, item));
 }
 
 function isPhaseDone(
   phase: GuidePhase,
   profile: PlayerProfile,
-  enclosureUpgrades: ReadonlyMap<string, ReadonlySet<string>>,
-  masteryRanks?: CatalogIndexDto["mastery_guild_ranks"],
+  satisfied: (unlock: UnlockMilestone) => boolean,
 ): boolean {
   const checkpoints = Object.entries(phase.target_checkpoints);
   const advances = Object.entries(phase.skills_advanced);
@@ -307,16 +327,16 @@ function isPhaseDone(
     // Only the guild awards are required once they appear in the phase.
     const ranks = unlocks.filter((u) => u.id.startsWith("guild:"));
     if (ranks.length > 0) {
-      return ranks.every((u) =>
-        isUnlockSatisfied(u, profile, enclosureUpgrades, masteryRanks),
-      );
+      return ranks.every(satisfied);
     }
   }
-  if (unlocks.length > 0 && checkpoints.length === 0 && advances.length === 0) {
-    return unlocks.every((u) =>
-      isUnlockSatisfied(u, profile, enclosureUpgrades, masteryRanks),
-    );
-  }
+  const onlyUnlocks = checkpoints.length === 0 && advances.length === 0;
+  if (unlocks.length && onlyUnlocks) return unlocks.every(satisfied);
+  // Levels can outlast an interim kit but never prove a required purchase.
+  const required = phase.kind === "Unlock" || phase.kind === "Upgrade"
+    ? unlocks
+    : unlocks.filter(u => /^(shop|guild|quest|shortcut|ranch|farming_plot|astrology):/.test(u.id));
+  if (!required.every(satisfied)) return false;
   if (checkpoints.length > 0) {
     return checkpoints.every(
       ([sid, lvl]) => (profile.skills[sid]?.level ?? 1) >= lvl,
@@ -341,6 +361,7 @@ function evaluateActivePhaseProgress(
   phase: GuidePhase,
   steps: PlanStep[],
   profile: PlayerProfile,
+  baselineXp?: Record<string, number>,
 ): ActivePhaseProgress {
   const start = Math.max(0, phase.active_step_start);
   const end = Math.min(phase.active_step_end, steps.length);
@@ -354,9 +375,17 @@ function evaluateActivePhaseProgress(
   }
 
   const count = end - start;
+  // Anchor each skill at the planning snapshot, including XP earned before this phase.
   const cumXp: Record<string, number> = {};
+  if (baselineXp) {
+    for (let i = 0; i < start; ++i) {
+      for (const [sid, xp] of Object.entries(steps[i].xp_by_skill)) {
+        cumXp[sid] = (cumXp[sid] ?? baselineXp[sid] ?? 0) + xp;
+      }
+    }
+  }
   for (const [sid, [fromLvl]] of Object.entries(phase.skills_advanced)) {
-    cumXp[sid] = standardXpForLevel(fromLvl);
+    cumXp[sid] = Math.max(standardXpForLevel(fromLvl), cumXp[sid] ?? baselineXp?.[sid] ?? 0);
   }
 
   const rawFracs: (number | null)[] = new Array(count).fill(null);
@@ -367,6 +396,9 @@ function evaluateActivePhaseProgress(
     const span = Math.max(0, s.finish_hours - s.start_hours);
     stepHours[k] = span > 0 ? span : Math.max(0, s.active_hours);
 
+    if (baselineXp) {
+      for (const sid of Object.keys(s.xp_by_skill)) cumXp[sid] ??= baselineXp[sid] ?? 0;
+    }
     const trackedGains = Object.entries(s.xp_by_skill).filter(
       ([sid, xp]) => xp > 0 && Object.prototype.hasOwnProperty.call(cumXp, sid),
     );
@@ -395,7 +427,7 @@ function evaluateActivePhaseProgress(
       effectiveFracs[k] = rf;
       if (rf > 1e-6) seenLaterProgress = true;
     } else {
-      effectiveFracs[k] = seenLaterProgress ? 1 : 0;
+      effectiveFracs[k] = seenLaterProgress && stepHours[k] === 0 ? 1 : 0;
     }
   }
 
@@ -423,23 +455,24 @@ function evaluateActivePhaseProgress(
     selectedOffset = lastTimed;
   }
 
-  let totalStepHours = 0;
-  let completedStepHours = 0;
-  for (let k = 0; k < count; k++) {
-    totalStepHours += stepHours[k];
-    completedStepHours += stepHours[k] * effectiveFracs[k];
+  // Credit overlapping spans only once. A completed one-hour active task
+  // can account for at most one hour of a concurrent two-hour grow.
+  const spans = stepHours.map((hours, k) => {
+    const from = steps[start + k].start_hours;
+    return { from, to: from + hours * effectiveFracs[k] };
+  }).sort((a, b) => a.from - b.from);
+  let credited = 0;
+  let through = 0;
+  for (const { from, to } of spans) {
+    credited += Math.max(0, to - Math.max(from, through));
+    through = Math.max(through, to);
   }
-
-  const remainingRatio =
-    totalStepHours > 0
-      ? Math.max(0, Math.min(1, 1 - completedStepHours / totalStepHours))
-      : 1;
 
   return {
     stepIndex: start + selectedOffset,
     step: steps[start + selectedOffset],
     stepProgress: effectiveFracs[selectedOffset],
-    remainingHours: phase.duration_hours * remainingRatio,
+    remainingHours: Math.max(0, phase.duration_hours - credited),
   };
 }
 
@@ -455,7 +488,7 @@ export function syncGuideWithProfile(
   pinnedRecord: PinnedGuideRecord | null,
   masteryTargets: Record<string, string> = {},
   catalog?: Partial<
-    Pick<CatalogIndexDto, "ranching_enclosures" | "mastery_guild_ranks">
+    Pick<CatalogIndexDto, "ranching_enclosures" | "mastery_guild_ranks" | "fingerprint" | "skills">
   > | null,
 ): GuideSyncState {
   const phaseStatus: Record<string, PhaseSyncStatus> = {};
@@ -476,9 +509,10 @@ export function syncGuideWithProfile(
     (hasLevelTargets || hasMasteryTargets) && levelsMet && masteriesMet;
 
   const enclosureUpgrades = buildEnclosureUpgradeGraph(strategy, catalog);
-  const rawDone = strategy.macro_phases.map((p) =>
-    isPhaseDone(p, profile, enclosureUpgrades, masteryRanks),
-  );
+  const combatSkills = new Set(catalog?.skills?.filter(s => s.is_combat).map(s => s.id));
+  const satisfied = (u: UnlockMilestone) =>
+    isUnlockSatisfied(u, profile, enclosureUpgrades, combatSkills, masteryRanks);
+  const rawDone = strategy.macro_phases.map(p => isPhaseDone(p, profile, satisfied));
   let seenLaterDone = allTargetsReached;
   const effectiveDone = new Array<boolean>(rawDone.length).fill(false);
   for (let i = rawDone.length - 1; i >= 0; i--) {
@@ -487,8 +521,22 @@ export function syncGuideWithProfile(
       Object.keys(ph.target_checkpoints).length === 0 &&
       Object.keys(ph.skills_advanced).length === 0 &&
       ph.unlocks_gained.length === 0;
-    const done =
-      allTargetsReached || rawDone[i] || (isCheckpointFree && seenLaterDone);
+    // Later XP or an unrelated purchase cannot prove a timed gather. For
+    // checkpoint-free preparation, confirm the required output is available.
+    let prepReady = false;
+    if (isCheckpointFree && ph.kind === "Prepare") {
+      const outputs: Record<string, number> = {};
+      for (const step of strategy.route.steps.slice(ph.active_step_start, ph.active_step_end)) {
+        for (const [id, qty] of Object.entries(step.outputs)) {
+          if (qty > 0) outputs[id] = (outputs[id] ?? 0) + qty;
+        }
+      }
+      const entries = Object.entries(outputs);
+      prepReady = entries.length > 0 && entries.every(([id, qty]) =>
+        getEffectiveConsumableQty(profile.owned_pool, id) >= qty + (pinnedRecord?.baselineBank[id] ?? 0));
+    }
+    const done = allTargetsReached || rawDone[i] || prepReady ||
+      (isCheckpointFree && ph.duration_hours <= 0 && seenLaterDone);
     effectiveDone[i] = done;
     if (done) seenLaterDone = true;
   }
@@ -506,6 +554,9 @@ export function syncGuideWithProfile(
         phase,
         strategy.route.steps,
         profile,
+        pinnedRecord?.baselineXp ?? (strategy.is_preview
+          ? Object.fromEntries(Object.entries(profile.skills).map(([sid, skill]) => [sid, skill.xp]))
+          : undefined),
       );
       remainingHours += activeProgress.remainingHours;
     } else {
@@ -659,9 +710,24 @@ export function syncGuideWithProfile(
     liveNextAction = strategy.what_to_do_next ?? null;
   }
 
+  if (liveNextAction && activeProgress?.step && activeProgress.stepProgress > 0) {
+    const done = activeProgress.stepProgress;
+    const card = liveNextAction;
+    card.active_actions = Math.ceil(card.active_actions * (1 - done) - 1e-9);
+    card.next_interaction_hours = Math.max(0, card.next_interaction_hours - card.active_hours * done);
+    card.active_hours *= 1 - done;
+    // Keep planned material requirements explicit. XP progress does not
+    // establish that a random or conditional output has been delivered.
+  }
+
   // Detect meaningful drift relative to the baseline snapshot when the guide was pinned.
   const driftReasons: string[] = [];
   if (pinnedRecord && !allTargetsReached) {
+    if (!pinnedRecord.conditions || !pinnedRecord.baselineXp) {
+      driftReasons.push("This older guide has no exact starting XP or simulation settings. Recalculate to update its estimates.");
+    } else if (guideConditions(profile, catalog?.fingerprint) !== pinnedRecord.conditions) {
+      driftReasons.push("The game data, simulator, schedule, loadout or supply settings changed. Recalculate before following the remaining steps.");
+    }
     const plannedFinalLevels: Record<string, number> = {};
     for (const [sid, lvl] of Object.entries(strategy.route.final_levels)) {
       plannedFinalLevels[sid] = Math.max(plannedFinalLevels[sid] ?? 0, lvl);

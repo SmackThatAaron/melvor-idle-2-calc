@@ -1746,3 +1746,212 @@ fn bare_danger_and_unrelated_hazards_are_not_attributed_to_food() {
 
 #[path = "combat_audit/planner_window.rs"]
 mod planner_window;
+
+#[test]
+fn lab_refuses_locked_or_empty_slayer_assignments() {
+    use mi2_data::requirements::{Requirement, RequirementKind};
+    use mi2_sim::runner::SimError;
+    let mut catalog = fixed_hit_catalog(26);
+    one_enemy_master(&mut catalog);
+    catalog
+        .slayer_masters
+        .get_mut("test:Master")
+        .unwrap()
+        .unlock_requirements
+        .push(Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Slayer".into(),
+                level: 10,
+            },
+        });
+    catalog
+        .combat_areas
+        .get_mut("test:Area")
+        .unwrap()
+        .enemies
+        .clear();
+    let runner = SimRunner::new(Arc::new(catalog), PlayerProfile::default());
+    let mut req = CombatLabRequest {
+        target: CombatTarget::SlayerMaster("test:Master".into()),
+        trials: 2,
+        ..Default::default()
+    };
+    for (level, reason) in [(1, "locked"), (10, "eligible")] {
+        req.profile.set_skill_level("MelvorBase:Slayer", level);
+        assert!(
+            matches!(runner.run_combat_lab(&req,&SimJobToken::new()),Err(SimError::InvalidTarget(msg)) if msg.contains(reason))
+        );
+    }
+}
+
+#[test]
+fn lab_slayer_reports_depleted_food_and_respects_short_windows() {
+    let mut catalog = fixed_hit_catalog(26);
+    one_enemy_master(&mut catalog);
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Hitpoints", 20, 0.);
+    profile.owned_pool.set_bank_quantity("test:Food", 2);
+    let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+    let req = CombatLabRequest {
+        profile,
+        target: CombatTarget::SlayerMaster("test:Master".into()),
+        duration_hours: 0.025,
+        trials: 4,
+        loadout_override: Some(SkillLoadout {
+            food: Some(ConsumableSlotConfig::new(
+                "test:Food",
+                DepletionMode::Deplete,
+            )),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let r = runner.run_combat_lab(&req, &SimJobToken::new()).unwrap();
+    assert_eq!(r.window.duration_hours, 0.025);
+    assert_eq!(r.window.average_food_consumed, 2.);
+    assert_eq!(r.window.food_depleted_trials, 4);
+    assert_eq!(r.food_exhaustion_death_rate, 1.);
+}
+
+#[test]
+fn combat_begins_at_imported_hp_and_carries_the_remaining_health() {
+    let c = fixed_hit_catalog(26);
+    let mut p = PlayerProfile::default();
+    p.set_skill_progress("MelvorBase:Hitpoints", 20, 0.);
+    let run = |p: &PlayerProfile| {
+        simulate_combat_trial_with_config(
+            &c,
+            p,
+            &Default::default(),
+            &CombatTarget::Enemy("test:Attacker".into()),
+            CombatStopCondition::DurationHours(5. / 3600.),
+            None,
+            &CombatSimConfig {
+                stop_on_death: true,
+                ..Default::default()
+            },
+            &mut Xoshiro256PlusPlus::seed_from_u64(7),
+        )
+    };
+    let control = run(&p);
+    let final_hp = control.final_hp.unwrap();
+    assert!(final_hp > 0. && final_hp < 200.);
+    p.current_hp = Some(199.);
+    assert_eq!(run(&p).final_hp, Some(final_hp - 1.));
+    p.current_hp = Some(25.);
+    assert_eq!(run(&p).deaths, 1);
+    p.current_hp = Some(300.);
+    assert_eq!(run(&p).final_hp, Some(final_hp));
+}
+
+#[test]
+fn combat_accepts_only_banked_drops_in_drop_order_without_changing_rolls() {
+    let mut c = fixed_hit_catalog(0);
+    let enemy = c.enemies.get_mut("test:Attacker").unwrap();
+    enemy.levels.insert("MelvorBase:Hitpoints".into(), 1);
+    for id in ["test:Z", "test:A"] {
+        enemy.drops.fixed_items.push(mi2_data::ItemRange {
+            item_id: id.into(),
+            min_quantity: 1,
+            max_quantity: 1,
+        });
+    }
+    let mut p = PlayerProfile::default();
+    p.set_skill_level("MelvorBase:Attack", 60);
+    p.set_skill_level("MelvorBase:Strength", 60);
+    let run = |p: &PlayerProfile| {
+        simulate_combat_trial_with_config(
+            &c,
+            p,
+            &Default::default(),
+            &CombatTarget::Enemy("test:Attacker".into()),
+            CombatStopCondition::Kills(5),
+            None,
+            &CombatSimConfig::default(),
+            &mut Xoshiro256PlusPlus::seed_from_u64(12),
+        )
+    };
+    let ctrl = run(&p);
+    assert_eq!(ctrl.items_looted.len(), 2);
+    for i in 0..99 {
+        p.owned_pool.set_bank_quantity(format!("filler{i}"), 1);
+    }
+    let one = run(&p);
+    assert_eq!(one.items_looted, BTreeMap::from([("test:Z".into(), 5)]));
+    assert_eq!(one.elapsed_ticks, ctrl.elapsed_ticks);
+    p.owned_pool.set_bank_quantity("test:A", 1);
+    assert_eq!(run(&p).items_looted, BTreeMap::from([("test:A".into(), 5)]));
+    p.owned_pool.set_bank_quantity("test:A", 0);
+    p.owned_pool.set_bank_quantity("filler99", 1);
+    let full = run(&p);
+    assert!(full.items_looted.is_empty());
+    assert_eq!(full.xp_gained, ctrl.xp_gained);
+}
+
+#[test]
+fn afk_lab_finishes_a_saved_task_but_only_switches_with_auto_slayer() {
+    let mut c = fixed_hit_catalog(1);
+    one_enemy_master(&mut c);
+    let old = "test:Attacker";
+    let next = "test:Next";
+    let master = "test:Master";
+    let enemy = c.enemies.get_mut(old).unwrap();
+    enemy.levels.insert("MelvorBase:Hitpoints".into(), 1);
+    let mut second = enemy.clone();
+    second.id = next.into();
+    c.enemies.insert(next.into(), second);
+    c.combat_areas
+        .get_mut("test:Area")
+        .unwrap()
+        .enemies
+        .push(next.into());
+    let mut profile = PlayerProfile {
+        afk_schedule: AfkSchedule::SingleWindow {
+            hours: 0.2,
+            offline_cap_hours: None,
+        },
+        ..Default::default()
+    };
+    for skill in ["Hitpoints", "Attack", "Defence", "Strength", "Slayer"] {
+        profile.set_skill_level(format!("MelvorBase:{skill}"), 99);
+    }
+    let runner = SimRunner::new(Arc::new(c), profile.clone());
+    let run = |auto_slayer| {
+        let mut p = profile.clone();
+        p.slayer_preferences.masters.insert(
+            master.into(),
+            mi2_data::profile::SlayerMasterConfig {
+                auto_slayer,
+                resume_current_task: true,
+                current_task_enemy: Some(old.into()),
+                current_task_progress: 14,
+                current_task_length: 15,
+                // A block can apply after assignment. The next roll is forced
+                // to a different target without relying on random seeds.
+                blocked_enemies: [old.into()].into(),
+                ..Default::default()
+            },
+        );
+        runner
+            .run_combat_lab(
+                &CombatLabRequest {
+                    profile: p,
+                    target: CombatTarget::SlayerMaster(master.into()),
+                    duration_hours: 0.2,
+                    trials: 10,
+                    seed: 1234567,
+                    ..Default::default()
+                },
+                &SimJobToken::new(),
+            )
+            .unwrap()
+    };
+    let off = run(false);
+    let on = run(true);
+    assert!(off.slayer_blocked_enemies.contains(old));
+    assert_eq!(off.slayer_per_enemy[old].tasks_completed, 1.);
+    assert!(off.slayer_per_enemy.get(next).is_none_or(|e| e.kills == 0.));
+    assert!(on.slayer_per_enemy[next].kills > 0.);
+    assert!(on.slayer_coins_per_hr > off.slayer_coins_per_hr);
+}

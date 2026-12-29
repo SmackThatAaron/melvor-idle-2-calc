@@ -629,7 +629,7 @@ pub(crate) fn simulate_agility(
     rng: &mut Xoshiro256PlusPlus,
     shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
-    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let mut rt = SimRuntime::with_initial(catalog, profile, loadout, target, cfg, shared);
     let Some(course) = catalog.agility_courses.get(course_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());

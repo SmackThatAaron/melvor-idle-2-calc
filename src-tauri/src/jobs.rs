@@ -61,6 +61,8 @@ pub struct CancelSimDto {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RankingRequest {
+    #[serde(default)]
+    pub force_refresh: bool,
     pub profile: PlayerProfile,
     #[serde(default)]
     pub skill_id: Option<String>,
@@ -76,6 +78,25 @@ pub struct RankingRequest {
     pub optimize_owned_gear: bool,
     #[serde(default = "default_true_opt")]
     pub include_craft_ups: bool,
+}
+
+impl RankingRequest {
+    pub(crate) fn runner(
+        &mut self,
+        catalog: Arc<GameCatalog>,
+        cache: Arc<MicroBracketCache>,
+    ) -> SimRunner {
+        if !self.schedule_aware && self.objective != ObjectiveMetric::BestAfkSchedule {
+            // Passive gear optimization also reads the profile's schedule directly.
+            self.profile.afk_schedule = mi2_data::profile::AfkSchedule::Continuous;
+            self.profile.offline_cap_hours = None;
+        }
+        if self.force_refresh {
+            SimRunner::new(catalog, self.profile.clone())
+        } else {
+            SimRunner::with_shared_cache(catalog, cache, self.profile.clone())
+        }
+    }
 }
 
 fn default_true_opt() -> bool {
@@ -141,14 +162,16 @@ pub struct PlannerPreviewPayload {
 pub struct RankingsBatchPayload {
     pub job_id: u64,
     pub batch_index: usize,
+    pub completed: usize,
+    pub total: usize,
     pub rows: Vec<SkillRankingRow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RankingsCompletePayload {
+pub struct RankingsCompletePayload<T = Vec<SkillRankingRow>> {
     pub job_id: u64,
     pub total_rows: usize,
-    pub rows: Vec<SkillRankingRow>,
+    pub rows: T,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -189,6 +212,14 @@ impl SimIpcEvent {
 
 pub trait SimEventSink: Send + Sync + 'static {
     fn emit(&self, event: SimIpcEvent);
+
+    fn emit_rankings_complete(&self, job_id: u64, rows: &[SkillRankingRow]) {
+        self.emit(SimIpcEvent::RankingsComplete(RankingsCompletePayload {
+            job_id,
+            total_rows: rows.len(),
+            rows: rows.to_vec(),
+        }));
+    }
 }
 
 /// Production Tauri v2 event sink forwarding streaming simulation payloads to the WebView.
@@ -203,6 +234,19 @@ impl TauriEventSink {
 }
 
 impl SimEventSink for TauriEventSink {
+    // Tauri serializes synchronously. Borrow the authoritative rows instead of
+    // deep-cloning every loadout, craft-up option and supply chain for IPC.
+    fn emit_rankings_complete(&self, job_id: u64, rows: &[SkillRankingRow]) {
+        let _ = self.app.emit(
+            EVENT_RANKINGS_COMPLETE,
+            RankingsCompletePayload {
+                job_id,
+                total_rows: rows.len(),
+                rows,
+            },
+        );
+    }
+
     fn emit(&self, event: SimIpcEvent) {
         let _ = match event {
             SimIpcEvent::SimStage1(p) => self.app.emit(EVENT_SIM_STAGE1, p),
@@ -281,6 +325,10 @@ impl ChannelControl {
         sink: &dyn SimEventSink,
         event: SimIpcEvent,
     ) -> bool {
+        self.with_current(token, || sink.emit(event))
+    }
+
+    fn with_current(&self, token: &SimJobToken, emit: impl FnOnce()) -> bool {
         if token.is_cancelled() {
             return false;
         }
@@ -288,7 +336,7 @@ impl ChannelControl {
         if token.is_cancelled() {
             return false;
         }
-        sink.emit(event);
+        emit();
         true
     }
 }
@@ -423,16 +471,7 @@ impl JobCoordinator {
         token: &SimJobToken,
         emit: F,
     ) -> bool {
-        if token.is_cancelled() {
-            return false;
-        }
-        let ctrl = self.channel_ctrl(channel);
-        let _guard = ctrl.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if token.is_cancelled() {
-            return false;
-        }
-        emit();
-        true
+        self.channel_ctrl(channel).with_current(token, emit)
     }
 
     pub fn next_token(&self, channel: SimChannel) -> SimJobToken {
@@ -617,7 +656,7 @@ impl JobCoordinator {
         &self,
         catalog: Arc<GameCatalog>,
         cache: Arc<MicroBracketCache>,
-        req: RankingRequest,
+        mut req: RankingRequest,
         sink: Arc<dyn SimEventSink>,
         token: SimJobToken,
     ) -> Result<StartedJob<Vec<SkillRankingRow>>, String> {
@@ -637,8 +676,9 @@ impl JobCoordinator {
             let panic_token = token.clone();
             let panic_sink = Arc::clone(&sink);
             let outcome = catch_unwind(AssertUnwindSafe(move || {
-                let runner =
-                    SimRunner::with_shared_cache(Arc::clone(&catalog), cache, req.profile.clone());
+                let runner = req.runner(Arc::clone(&catalog), cache);
+                let completed = AtomicUsize::new(0);
+                let total = AtomicUsize::new(0);
                 let batch_counter = Arc::new(AtomicUsize::new(0));
                 let cb_batch_counter = Arc::clone(&batch_counter);
                 let cb_catalog = Arc::clone(&catalog);
@@ -646,7 +686,7 @@ impl JobCoordinator {
                 let cb_token = token.clone();
                 let cb_sink = Arc::clone(&sink);
 
-                let result = runner.rank_skill_methods_with_config(
+                let result = runner.rank_skill_methods_with_progress(
                     &req.profile,
                     req.skill_id.as_deref(),
                     req.objective,
@@ -660,8 +700,9 @@ impl JobCoordinator {
                         steady_state_hours: 24.0,
                         trials: 48,
                     },
+                    true,
                     &token,
-                    move |mut batch| {
+                    |mut batch| {
                         if cb_token.is_cancelled() {
                             return;
                         }
@@ -673,25 +714,24 @@ impl JobCoordinator {
                             SimIpcEvent::RankingsBatch(RankingsBatchPayload {
                                 job_id,
                                 batch_index,
+                                completed: completed.load(Ordering::Relaxed),
+                                total: total.load(Ordering::Relaxed),
                                 rows: batch,
                             }),
                         );
+                    },
+                    |done, count, _| {
+                        total.store(count, Ordering::Relaxed);
+                        completed.fetch_max(done, Ordering::Relaxed);
                     },
                 );
 
                 match result {
                     Ok(mut rows) => {
                         rewrite_ranking_icons(&catalog, &mut rows);
-                        let total_rows = rows.len();
-                        let emitted = ctrl.emit_if_current(
-                            &token,
-                            sink.as_ref(),
-                            SimIpcEvent::RankingsComplete(RankingsCompletePayload {
-                                job_id,
-                                total_rows,
-                                rows: rows.clone(),
-                            }),
-                        );
+                        let emitted = ctrl.with_current(&token, || {
+                            sink.emit_rankings_complete(job_id, &rows);
+                        });
                         if emitted {
                             JobOutcome::Completed(rows)
                         } else {

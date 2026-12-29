@@ -66,6 +66,10 @@ pub(crate) fn hash_profile_bucket(p: &PlayerProfile, h: &mut FxHasher) {
         bal_acc = bal_acc.wrapping_add(kh.finish().rotate_left(19));
     }
     bal_acc.hash(h);
+    p.current_hp.map(f64::to_bits).hash(h);
+    p.bank_placeholders.hash(h);
+    p.hunting_survey_blocked.hash(h);
+    p.hunting_auto_swap.hash(h);
     p.woodcutting_overgrowth.hash(h);
     p.skill_loadouts.len().hash(h);
     p.shop_purchases.len().hash(h);
@@ -73,6 +77,8 @@ pub(crate) fn hash_profile_bucket(p: &PlayerProfile, h: &mut FxHasher) {
     p.item_statistics.len().hash(h);
     p.discovered_items.len().hash(h);
     p.farming.plot_assignments.len().hash(h);
+    p.farming.bonus_ticks_left.hash(h);
+    p.farming.grain_mill.hash(h);
     p.ranching.enclosures.len().hash(h);
     p.mastery_guild_task_progress.len().hash(h);
     std::mem::discriminant(&p.afk_schedule).hash(h);
@@ -224,6 +230,9 @@ impl ProbeBook {
 #[derive(Default)]
 struct GateInputs {
     items: BTreeSet<String>,
+    /// Prior quantities of unlimited supply packs are irrelevant to a
+    /// frozen probe unless the purchase grants a bonus or opens a gate.
+    inert_purchases: BTreeSet<String>,
     species: BTreeSet<String>,
     item_counters: BTreeSet<String>,
     equipped: BTreeSet<String>,
@@ -826,9 +835,22 @@ impl GateInputs {
                 gates.passive_items.insert(id.clone());
             }
         }
+        for (id, pack) in &catalog.shop_purchases {
+            if pack.default_buy_limit <= 0 && pack.provides.bonuses.is_none() {
+                gates.inert_purchases.insert(id.clone());
+            }
+        }
+        for distraction in catalog.thieving_distractions.values() {
+            if let Some(id) = &distraction.linked_shop_purchase {
+                gates.inert_purchases.remove(id);
+            }
+        }
         catalog.visit_requirements(|group| {
             for req in group {
                 match &req.kind {
+                    RequirementKind::ShopPurchase { purchase_id, .. } => {
+                        gates.inert_purchases.remove(purchase_id);
+                    }
                     RequirementKind::HuntingMaxLevelAnimals { .. } => gates.journal = true,
                     RequirementKind::HuntingUniqueRareSpeciesFound { .. } => gates.rares = true,
                     RequirementKind::HuntingUniqueCollectablesFound { .. } => {
@@ -874,12 +896,20 @@ impl GateInputs {
         gates
     }
 
+    fn retain_shop_history(&self, key: &mut PlayerProfile) {
+        if !self.unknown_gates {
+            key.shop_purchases
+                .retain(|id, _| !self.inert_purchases.contains(id));
+        }
+    }
+
     // The reduced profile is used only for comparison. The original is
     // always passed to the simulator. Keep unrecognized IDs conservatively.
     fn retain_inputs(&self, catalog: &GameCatalog, profile: &mut PlayerProfile) {
         if self.unknown_gates {
             return;
         }
+        self.retain_shop_history(profile);
         if !self.journal {
             profile
                 .hunting_journal
@@ -1353,6 +1383,17 @@ impl ProbeBook {
         }
     }
 
+    /// Only normalize the comparison key. Bills still record each pack and
+    /// the simulator always sees the actual profile and available funds.
+    pub(crate) fn retain_shop_history(&self, catalog: &GameCatalog, key: &mut PlayerProfile) {
+        if !key.shop_purchases.is_empty() {
+            self.shared
+                .gates
+                .get_or_init(|| GateInputs::from_catalog(catalog))
+                .retain_shop_history(key);
+        }
+    }
+
     pub(super) fn scope<'a>(
         &'a self,
         catalog: &'a GameCatalog,
@@ -1366,6 +1407,17 @@ impl ProbeBook {
             passive: OnceLock::new(),
         }
     }
+}
+
+/// Output-only items still occupy slots. Their balances can be collapsed
+/// to one, but adding or removing a stack can change bank admission.
+fn retain_bank_slots(profile: &mut PlayerProfile, full_balance: impl Fn(&str) -> bool) {
+    profile.owned_pool.bank_quantities.retain(|id, amount| {
+        if !full_balance(id) {
+            *amount = (*amount).min(1);
+        }
+        *amount > 0
+    });
 }
 
 /// There is no XP stop or level-up in a frozen price probe. Preserve levels,
@@ -1510,10 +1562,12 @@ fn frozen_inputs(catalog: &GameCatalog, req: &ChainRequest, gates: &GateInputs) 
             }
         }
     }
-    profile
-        .owned_pool
-        .bank_quantities
-        .retain(|k, _| used.contains(k));
+    // An imported auto-swap can consume compatible traps other than the
+    // selected one. Those are inputs, even for fixed-loadout quotes.
+    if profile.hunting_auto_swap {
+        used.extend(catalog.hunting_trap_order.iter().cloned());
+    }
+    retain_bank_slots(&mut profile, |id| used.contains(id));
     profile
         .owned_pool
         .consumable_quantities
@@ -1582,10 +1636,9 @@ fn frozen_passive_inputs(
             || gates.toolbelt_gate_skills.contains(id)
             || (gates.combat_loadout_gate && id == "MelvorBase:Combat")
     });
-    profile
-        .owned_pool
-        .bank_quantities
-        .retain(|k, _| keep_items.contains(k) || !catalog.items.contains_key(k));
+    retain_bank_slots(&mut profile, |id| {
+        keep_items.contains(id) || !catalog.items.contains_key(id)
+    });
     profile
         .owned_pool
         .consumable_quantities
@@ -2134,6 +2187,22 @@ mod tests {
                 item_id: "Horn".into(),
             },
         )
+    }
+
+    #[test]
+    fn frozen_inputs_keep_slots_and_auto_swap_stock() {
+        let mut catalog = GameCatalog::default();
+        catalog.hunting_trap_order.push("trap".into());
+        let mut req = request();
+        req.profile.hunting_auto_swap = true;
+        req.profile.owned_pool.set_bank_quantity("trap", 8);
+        let gates = GateInputs::from_catalog(&catalog);
+        let first = frozen_inputs(&catalog, &req, &gates);
+        assert_eq!(first.owned_pool.bank_quantity("trap"), 8);
+        req.profile.owned_pool.set_bank_quantity("Log", 20);
+        assert_eq!(first, frozen_inputs(&catalog, &req, &gates));
+        req.profile.owned_pool.set_bank_quantity("Log", 0);
+        assert_ne!(first, frozen_inputs(&catalog, &req, &gates));
     }
 
     #[test]

@@ -157,6 +157,9 @@ pub struct QuestPlanSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_rewards: Option<String>,
     pub skill_prep_hours: f64,
+    /// One or more mandatory prerequisites or objectives lack a usable quote.
+    #[serde(default)]
+    pub timing_incomplete: bool,
     pub execution_hours: f64,
     pub total_estimated_hours: f64,
     pub ready_to_start: bool,
@@ -694,12 +697,26 @@ fn find_best_skill_xp_method(
         }
         if let ChainTarget::SkillAction(ref sa) = target {
             let loadout = sa.default_loadout(catalog, profile);
-            let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51A7_9901);
-            let res = simulate_skill_trial(catalog, profile, &loadout, sa, &sim_cfg, &mut rng);
-            let h = res.elapsed_hours.max(1e-6);
-            let xp_hr = res.xp_gained.get(skill_id).copied().unwrap_or(0.0) / h;
-            if res.deaths == 0 && xp_hr > 1e-3 && best.as_ref().is_none_or(|b| xp_hr > b.xp_per_hr)
-            {
+            // Compare candidates over the same draws. Any observed death
+            // disqualifies the quote, even if the other trials were fast.
+            let mut hours = 0.;
+            let mut xp = 0.;
+            let mut safe = true;
+            for i in 0..3 {
+                if token.is_cancelled() {
+                    return None;
+                }
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51A7_9901 + i * 997);
+                let res = simulate_skill_trial(catalog, profile, &loadout, sa, &sim_cfg, &mut rng);
+                if res.deaths > 0 {
+                    safe = false;
+                    break;
+                }
+                hours += res.elapsed_hours;
+                xp += res.xp_gained.get(skill_id).copied().unwrap_or(0.);
+            }
+            let xp_hr = xp / hours.max(1e-6);
+            if safe && xp_hr > 1e-3 && best.as_ref().is_none_or(|b| xp_hr > b.xp_per_hr) {
                 best = Some(BestSkillXpMethod {
                     display_name,
                     icon,
@@ -1932,7 +1949,8 @@ pub fn plan_quest_progression(
             let mut seen_thiev: BTreeSet<String> = BTreeSet::new();
             let mut remaining_bank: BTreeMap<String, u64> = BTreeMap::new();
             let mut execution_hours = 0.0_f64;
-            let mut incomplete_timing = false;
+            let mut incomplete_timing = !is_completed && skill_requirements.iter().any(|s|
+                s.is_required && !s.is_met && s.estimated_hours <= 0.);
 
             for (sidx, st) in q.steps.iter().enumerate() {
                 let step_done = is_completed || sidx < current_step_index;
@@ -3009,7 +3027,7 @@ pub fn plan_quest_progression(
             // Fast-path tips
             let mut fast_path_tips: Vec<String> = Vec::new();
             if incomplete_timing {
-                fast_path_tips.push("Timing is incomplete. Check objectives marked ETA unavailable before starting.".to_string());
+                fast_path_tips.push("Timing is incomplete. Check requirements and objectives marked ETA unavailable before starting.".to_string());
             }
             if !unmet_prereqs.is_empty() {
                 fast_path_tips.push(format!(
@@ -3100,6 +3118,7 @@ pub fn plan_quest_progression(
                 reward_currencies,
                 custom_rewards: q.rewards.custom_rewards.clone(),
                 skill_prep_hours,
+                timing_incomplete: incomplete_timing,
                 execution_hours,
                 total_estimated_hours,
                 ready_to_start,

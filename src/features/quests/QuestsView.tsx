@@ -552,7 +552,7 @@ export function QuestsView({
                   <div className="flex items-center justify-between text-[11px] text-slate-400">
                     <span className="inline-flex items-center gap-1">
                       <Clock className="h-3 w-3" />
-                      {formatHours(q.total_estimated_hours)}
+                      {q.timing_incomplete ? "ETA incomplete" : formatHours(q.total_estimated_hours)}
                     </span>
                     <div className="flex items-center gap-1.5">
                       {q.combat_advisories.some((c) => c.lethal_oneshot_warning) && (
@@ -629,7 +629,9 @@ export function QuestsView({
                           Skill Prep
                         </div>
                         <div className="font-mono text-sm font-semibold text-amber-300">
-                          {formatHours(selectedQuest.skill_prep_hours)}
+                          {selectedQuest.skill_requirements.some((r) => r.is_required && !r.is_met && r.estimated_hours <= 0)
+                            ? "ETA incomplete"
+                            : formatHours(selectedQuest.skill_prep_hours)}
                         </div>
                       </div>
                       <div className="rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2">
@@ -767,11 +769,14 @@ export function QuestsView({
                                   : `Lv ${sr.current_level} → ${sr.required_level}`}
                               </span>
                             </div>
+                            {!sr.is_met && !sr.best_method_name && (
+                              <div className="text-[11px] text-amber-300">ETA unavailable</div>
+                            )}
                             {!sr.is_met && sr.best_method_name && (
                               <div className="truncate text-[11px] text-slate-300">
-                                Fastest: {sr.best_method_name} (
+                                Current rate · {sr.best_method_name} (
                                 {formatCompact(sr.best_method_xp_per_hr)} XP/hr ·{" "}
-                                {formatHours(sr.estimated_hours)})
+                                {formatHours(sr.estimated_hours)} before supply prep)
                               </div>
                             )}
                           </div>

@@ -1081,28 +1081,77 @@ pub fn has_impossible_level(reqs: &[Requirement]) -> bool {
             .any(|group| !group.is_empty() && group.into_iter().all(is_impossible_level_req))
 }
 
-/// Test availability without formatting a locked badge for the common
-/// single-rank gate. All other groups use the diagnostic evaluator, including
-/// its handling of mixed AND/OR requirements and unknown conditions.
+/// Test availability without building a list of reasons for locked entries.
 pub fn requirements_met(
     reqs: &[Requirement],
     profile: &PlayerProfile,
     catalog: &GameCatalog,
 ) -> bool {
-    match reqs {
-        [] => true,
-        [
-            Requirement {
-                kind: RequirementKind::MasteryGuildRank { skill_id, rank_id },
-                ..
-            },
-        ] => is_mastery_rank_met(
-            profile,
-            catalog.acquisition_index.lookup(),
+    requirements_met_with_lookup(reqs, profile, catalog.acquisition_index.lookup())
+}
+
+pub(crate) fn requirements_met_with_lookup(
+    reqs: &[Requirement],
+    profile: &PlayerProfile,
+    lookup: &RequirementLookup,
+) -> bool {
+    // Each IsOr joins its predecessor. A one-entry slice is an AND
+    // condition. The first flag cannot reach across the group boundary.
+    reqs.chunk_by(|_, next| next.is_or).all(|group| {
+        group
+            .iter()
+            .any(|req| requirement_met(req, profile, lookup))
+    })
+}
+
+fn requirement_met(req: &Requirement, profile: &PlayerProfile, lookup: &RequirementLookup) -> bool {
+    match &req.kind {
+        RequirementKind::Level { skill_id, level } => profile.skill_level(skill_id) >= *level,
+        RequirementKind::ShopPurchase {
+            purchase_id,
+            amount,
+        } => profile.shop_purchase_count(purchase_id) >= *amount,
+        RequirementKind::MasteryGuildRank { skill_id, rank_id } => {
+            is_mastery_rank_met(profile, lookup, skill_id, rank_id)
+        }
+        RequirementKind::QuestComplete { quest_id } => profile.has_completed_quest(quest_id),
+        // Most prospective recipes are outside the active step. Leave
+        // the task and goal checks for an active step to the full evaluator.
+        RequirementKind::QuestStepActive { quest_id, step, .. }
+        | RequirementKind::QuestTaskGoalActive { quest_id, step, .. }
+            if profile.active_quest_steps.get(quest_id) != Some(step) =>
+        {
+            false
+        }
+        RequirementKind::ItemStatistic {
+            statistic_id,
+            item_id,
+            value,
+        } => profile.item_statistic(statistic_id, item_id) >= *value,
+        RequirementKind::EnemyStatistic {
+            statistic_id,
+            enemy_id,
+            value,
+        } => profile.enemy_statistic(statistic_id, enemy_id) >= *value,
+        RequirementKind::DungeonStatistic {
+            statistic_id,
+            dungeon_id,
+            value,
+        } => profile.dungeon_statistic(statistic_id, dungeon_id) >= *value,
+        RequirementKind::SlayerMasterStatistic {
+            statistic_id,
+            master_id,
+            value,
+        } => profile.slayer_master_statistic(statistic_id, master_id) >= *value,
+        RequirementKind::ToolbeltItemEquipped {
             skill_id,
-            rank_id,
-        ),
-        _ => evaluate_requirements(reqs, profile, catalog).is_unlocked(),
+            item_id,
+            quantity,
+        } => profile.toolbelt_equipped_quantity(skill_id, item_id) >= *quantity,
+        RequirementKind::EquipmentItemEquipped { item_id, quantity } => {
+            profile.equipped_item_quantity(item_id) >= *quantity
+        }
+        _ => eval_single(req, profile, lookup).is_none(),
     }
 }
 
@@ -2058,4 +2107,110 @@ fn is_mastery_rank_met(
                 owned_skill == req_skill && owned_pct.is_finite() && *owned_pct >= *req_pct
             })
     })
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_groups_match_diagnostics_for_all_boundaries_and_outcomes() {
+        let profile = PlayerProfile::default();
+        let catalog = GameCatalog::default();
+        // Include a leading IsOr, adjacent groups, and all-singleton groups.
+        for len in 0..=5 {
+            for flags in 0..(1 << len) {
+                for locked in 0..(1 << len) {
+                    let reqs: Vec<_> = (0..len)
+                        .map(|i| Requirement {
+                            is_or: flags & (1 << i) != 0,
+                            kind: RequirementKind::Level {
+                                skill_id: "skill".into(),
+                                level: if locked & (1 << i) == 0 { 1 } else { 2 },
+                            },
+                        })
+                        .collect();
+                    assert_eq!(
+                        requirements_met(&reqs, &profile, &catalog),
+                        evaluate_requirements(&reqs, &profile, &catalog).is_unlocked(),
+                        "{reqs:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn history_and_unlock_checks_match_diagnostics_as_progress_changes() {
+        use RequirementKind::*;
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity("shrimp", 100);
+        let mut lookup = RequirementLookup::default();
+        for (rank, threshold) in [("first", 10.), ("next", 20.)] {
+            lookup
+                .mastery_rank_thresholds
+                .insert(rank.into(), ("skill".into(), threshold));
+        }
+        let check = |profile: &PlayerProfile, kind, expected| {
+            let reqs = [Requirement { is_or: false, kind }];
+            assert_eq!(
+                requirements_met_with_lookup(&reqs, profile, &lookup),
+                expected
+            );
+            assert_eq!(
+                evaluate_requirements_with_lookup(&reqs, profile, &lookup).is_unlocked(),
+                expected
+            );
+        };
+        let cooked = ItemStatistic {
+            statistic_id: "cooked".into(),
+            item_id: "shrimp".into(),
+            value: 10.,
+        };
+        check(&profile, cooked.clone(), false);
+        profile.set_item_statistic("cooked", "shrimp", 10.);
+        check(&profile, cooked, true);
+
+        let rank = MasteryGuildRank {
+            skill_id: "skill".into(),
+            rank_id: "first".into(),
+        };
+        check(&profile, rank.clone(), false);
+        profile.unlock_mastery_guild_rank("skill", "next");
+        check(&profile, rank, true);
+
+        let shop = ShopPurchase {
+            purchase_id: "shop".into(),
+            amount: 2,
+        };
+        profile.set_shop_purchase("shop", 1);
+        check(&profile, shop.clone(), false);
+        profile.set_shop_purchase("shop", 2);
+        check(&profile, shop, true);
+
+        let step = QuestStepActive {
+            quest_id: "quest".into(),
+            step: 1,
+            task: Some(0),
+            goal_id_incomplete: None,
+        };
+        check(&profile, step.clone(), false);
+        profile.active_quest_steps.insert("quest".into(), 1);
+        check(&profile, step.clone(), true);
+        let progress = profile
+            .active_quest_step_progress
+            .entry("quest".into())
+            .or_default();
+        progress.step = 1;
+        progress.tasks.entry(0).or_default().is_complete = true;
+        check(&profile, step, false);
+        check(
+            &profile,
+            Unknown {
+                raw_type: "future".into(),
+                data: serde_json::Value::Null,
+            },
+            false,
+        );
+    }
 }

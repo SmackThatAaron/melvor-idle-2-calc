@@ -304,6 +304,13 @@ export interface FarmingPlotAssignment {
 }
 
 export interface FarmingProfileState {
+  bonus_ticks_left?: Record<string, number>;
+  grain_mill?: {
+    recipe_id?: string | null;
+    ticks_left?: number | null;
+    hopper: Record<string, number>;
+    ready?: [string, number] | null;
+  };
   unlocked_plots: string[];
   plot_assignments: Record<string, FarmingPlotAssignment>;
   manual_checkin_lag_hours: number;
@@ -390,6 +397,9 @@ export interface ActiveQuestStepProgress {
 }
 
 export interface PlayerProfile {
+  current_hp?: number | null;
+  hunting_auto_swap?: boolean;
+  hunting_survey_blocked?: boolean;
   schema_version: number;
   id: string;
   name: string;
@@ -445,6 +455,7 @@ export interface PlayerProfile {
   preferred_sources: Record<string, string>;
   keep_items?: string[];
   locked_bank_items?: string[];
+  bank_placeholders?: string[];
   is_demo: boolean;
   owned_pool: OwnedPool;
   skill_loadouts: Record<string, SkillLoadout>;
@@ -1239,6 +1250,8 @@ export interface CombatLabReport {
   net_gp_per_hr_dist: DistributionSummary;
   final_stats: AggregatedStats;
   slayer_per_enemy: Record<string, SlayerEnemyBreakdown>;
+  slayer_blocked_enemies?: string[];
+  slayer_available_enemies?: string[];
   slayer_effective_block_cost?: number | null;
   slayer_effective_reroll_cost?: number | null;
   slayer_effective_extension_cost?: number | null;
@@ -1262,6 +1275,7 @@ export interface CombatLabWindowSummary {
 }
 
 export interface RankingRequest {
+  force_refresh?: boolean;
   profile: PlayerProfile;
   skill_id?: string | null;
   objective?: ObjectiveMetric;
@@ -1377,6 +1391,8 @@ export interface SimErrorPayload {
 export interface RankingsBatchPayload {
   job_id: number;
   batch_index: number;
+  completed?: number;
+  total?: number;
   rows: SkillRankingRow[];
 }
 
@@ -1601,6 +1617,7 @@ export interface QuestStepPlan {
 }
 
 export interface QuestPlanSummary {
+  timing_incomplete?: boolean;
   quest_id: string;
   display_name: string;
   category_id: string;

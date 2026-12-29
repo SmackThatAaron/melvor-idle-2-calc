@@ -263,7 +263,8 @@ pub struct AppState {
     paths: AppPaths,
     sync_mutex: Mutex<()>,
     profile_mutex: Mutex<()>,
-    sim_cache_mutex: Mutex<()>,
+    // Startup can read independent JSON buckets together. Writes and cache clears stay exclusive.
+    sim_cache_lock: RwLock<()>,
     synced_state: RwLock<SyncedCatalogState>,
     settings: RwLock<AppSettings>,
     jobs: Arc<JobCoordinator>,
@@ -285,7 +286,7 @@ impl AppState {
             paths,
             sync_mutex: Mutex::new(()),
             profile_mutex: Mutex::new(()),
-            sim_cache_mutex: Mutex::new(()),
+            sim_cache_lock: RwLock::new(()),
             synced_state: RwLock::new(SyncedCatalogState {
                 catalog: None,
                 sync_status: initial_status,
@@ -754,7 +755,7 @@ impl AppState {
         on_preview: FV,
     ) -> Result<PlannerReport, String>
     where
-        FP: FnMut(mi2_sim::planner::guide::GuideProgressEvent),
+        FP: FnMut(mi2_sim::planner::guide::GuideProgressEvent) + Send,
         FV: FnMut(&PlannerReport),
     {
         let (catalog, cache) = self.require_catalog()?;
@@ -987,12 +988,12 @@ impl AppState {
 
     pub fn prewarm_skill_rankings_with_token(
         &self,
-        req: RankingRequest,
+        mut req: RankingRequest,
         token: SimJobToken,
         on_progress: impl Fn(usize, usize, &str) + Sync,
     ) -> Result<Vec<SkillRankingRow>, String> {
         let (catalog, cache) = self.require_catalog()?;
-        let runner = SimRunner::with_shared_cache(Arc::clone(&catalog), cache, req.profile.clone());
+        let runner = req.runner(Arc::clone(&catalog), cache);
         let mut rows = runner
             .rank_skill_methods_with_progress(
                 &req.profile,
@@ -1051,8 +1052,8 @@ impl AppState {
     pub fn load_sim_cache_bucket_core(&self, bucket: &str) -> Result<Option<String>, String> {
         let path = self.sim_cache_bucket_path(bucket)?;
         let _guard = self
-            .sim_cache_mutex
-            .lock()
+            .sim_cache_lock
+            .read()
             .unwrap_or_else(|e| e.into_inner());
         Self::validate_sim_cache_dir(&self.paths.sim_cache_dir(), bucket)?;
         match fs::symlink_metadata(&path) {
@@ -1075,8 +1076,8 @@ impl AppState {
     pub fn save_sim_cache_bucket_core(&self, bucket: &str, payload: &str) -> Result<(), String> {
         let path = self.sim_cache_bucket_path(bucket)?;
         let _guard = self
-            .sim_cache_mutex
-            .lock()
+            .sim_cache_lock
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let dir = self.paths.sim_cache_dir();
         Self::validate_sim_cache_dir(&dir, bucket)?;
@@ -1103,8 +1104,8 @@ impl AppState {
     pub fn delete_sim_cache_bucket_core(&self, bucket: &str) -> Result<(), String> {
         let path = self.sim_cache_bucket_path(bucket)?;
         let _guard = self
-            .sim_cache_mutex
-            .lock()
+            .sim_cache_lock
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         Self::validate_sim_cache_dir(&self.paths.sim_cache_dir(), bucket)?;
         match fs::symlink_metadata(&path) {
@@ -1127,8 +1128,8 @@ impl AppState {
     pub fn clear_native_sim_cache_core(&self) {
         let _ = self.jobs.cancel(SimChannel::All);
         let _guard = self
-            .sim_cache_mutex
-            .lock()
+            .sim_cache_lock
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         if let Some((_, cache)) = self.catalog_snapshot() {
             cache.clear_all_persisted();
@@ -1139,8 +1140,8 @@ impl AppState {
     pub fn clear_native_sim_cache_for_profile_core(&self, profile_id: &str) {
         let _ = self.jobs.cancel(SimChannel::All);
         let _guard = self
-            .sim_cache_mutex
-            .lock()
+            .sim_cache_lock
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         if let Some((_, cache)) = self.catalog_snapshot() {
             cache.clear_profile(profile_id);
@@ -1578,14 +1579,34 @@ pub async fn plan_mastery_rush(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn prewarm_mastery_rush(
+    app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
     req: MasteryRushRequest,
 ) -> Result<MasteryRushReport, String> {
-    let token = state.jobs().bump_next_token(SimChannel::Prewarm);
+    use tauri::Emitter;
+    let channel = SimChannel::Prewarm;
+    let token = state.jobs().bump_next_token(channel);
     let st = Arc::clone(state.inner());
+    let emit_token = token.clone();
+    let throttle = ProgressThrottle::new(100);
     run_blocking(move || {
-        st.bg_pool
-            .install(|| st.plan_mastery_rush_with_token(req, token, |_, _, _| {}))
+        st.bg_pool.install(|| {
+            st.jobs().wait_emit_barrier(channel);
+            st.plan_mastery_rush_with_token(req, token, |done, total, name| {
+                if !emit_token.is_cancelled() && throttle.should_emit(done, total) {
+                    st.jobs().emit_with_barrier(channel, &emit_token, || {
+                        let _ = app.emit(
+                            crate::jobs::EVENT_PREWARM_PROGRESS,
+                            crate::jobs::PrewarmProgressPayload {
+                                done,
+                                total,
+                                current_name: name.to_owned(),
+                            },
+                        );
+                    });
+                }
+            })
+        })
     })
     .await
 }

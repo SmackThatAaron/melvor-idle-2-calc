@@ -37,6 +37,7 @@ import {
   formatCacheAge,
   getCachedOrPriorChainReport,
   setCachedChainReport,
+  withRoiLoadout,
 } from "../../lib/simCache";
 import { acquireForegroundSim, type ForegroundReleaseFn } from "../../lib/simScheduler";
 import {
@@ -126,6 +127,7 @@ export interface CalculatorViewProps {
   denominator: RateDenominator;
   previewLocked: boolean;
   trialDepth: TrialDepth;
+  automaticDepth?: boolean;
   selectedTarget: ChainTarget | null;
   activeSkillId?: string | null;
   onSelectSkillId?: (skillId: string | null) => void;
@@ -176,6 +178,7 @@ export function CalculatorView({
   previewLocked: defaultPreviewLocked,
   rankingSelection,
   trialDepth,
+  automaticDepth,
   selectedTarget,
   activeSkillId = null,
   onSelectSkillId,
@@ -397,10 +400,12 @@ export function CalculatorView({
   const activeJobIdRef = useRef<number | null>(null);
   const activeLaunchTargetKeyRef = useRef<string | null>(currentTargetKey);
   const activeLaunchReqRef = useRef<ChainRequest | null>(null);
+  const activeLaunchCacheKeyRef = useRef<string | null>(null);
+  const settleTimer = useRef<number | null>(null);
   const maxRetiredJobIdRef = useRef(0);
   const pendingLaunchRef = useRef(false);
   const inFlightLaunchRef = useRef(false);
-  const queuedReqRef = useRef<{ req: ChainRequest; forceRefresh: boolean } | null>(null);
+  const queuedReqRef = useRef<{ req: ChainRequest; forceRefresh: boolean; cacheKey: string } | null>(null);
   const catalogRef = useRef(catalog);
   catalogRef.current = catalog;
   const cancelOrUnmountSeqRef = useRef(0);
@@ -467,6 +472,7 @@ export function CalculatorView({
       request: ChainRequest | null,
     ): "terminal" | "progress" | "stage1" => {
       if (ev.kind === "stage1") {
+        setCachedFromAtMs(null);
         setReportBundle({
           targetKey,
           request,
@@ -489,13 +495,17 @@ export function CalculatorView({
         onSimProgressChangeRef.current?.(nextProg);
         return "progress";
       }
+      // A new patch or profile may have rendered since this launch. Never
+      // fingerprint an old result against the currently displayed catalog.
+      const cacheKey = activeLaunchCacheKeyRef.current;
+      maxRetiredJobIdRef.current = Math.max(maxRetiredJobIdRef.current, ev.payload.job_id);
+      activeJobIdRef.current = null;
+      activeLaunchReqRef.current = null;
+      activeLaunchCacheKeyRef.current = null;
       if (ev.kind === "complete") {
         isRunningRef.current = false;
         releaseForegroundSlot();
-        if (request) {
-          const cacheKey = buildChainCacheKey(request, catalogRef.current);
-          setCachedChainReport(cacheKey, request.profile.id, ev.payload.report);
-        }
+        if (request && cacheKey) setCachedChainReport(cacheKey, request.profile.id, ev.payload.report);
         setReportBundle({
           targetKey,
           request,
@@ -617,6 +627,7 @@ export function CalculatorView({
         ? settings.fund_gp
         : mode === "AfkSchedule" || (typeof mode === "object" &&
           ("TargetQuantity" in mode || "TargetLevel" in mode || "TargetXp" in mode)),
+      ...(selfSupply && mode !== "MaxFromStock" && { no_bank_consumables: true }),
       self_supply_quantity: selfSupply && typeof mode === "object" &&
         ("TargetQuantity" in mode || "TargetLevel" in mode),
       mode,
@@ -649,21 +660,38 @@ export function CalculatorView({
     trialDepth,
   ]);
 
+  const roiProfile = useMemo(() => {
+    const source = chainRequest?.profile ?? profile;
+    const schedule = chainRequest?.afk_schedule ?? source.afk_schedule;
+    const base = source.afk_schedule === schedule ? source : { ...source, afk_schedule: schedule };
+    if (!chainRequest) return base;
+    const root = visibleBundle?.request === chainRequest && !visibleBundle.isPrior ? visibleBundle.report.root : null;
+    const rootKey = root?.node_path_key ?? rankingSelection?.nodeKey;
+    const loadout = rootKey ? chainRequest.node_overrides?.[rootKey]?.loadout : null;
+    const skill = root?.skill_id ?? rankingSelection?.skillId;
+    return skill && loadout ? withRoiLoadout(base, chainRequest.target, skill, loadout) : base;
+  }, [chainRequest, profile, visibleBundle, rankingSelection]);
+
   const options = useMemo<PlanOptions | null>(() => selectedTarget && ({
     target: selectedTarget, mode, progressionMode, objective, selfSupply, nodeOverrides, keepByproducts
   }), [selectedTarget, mode, progressionMode, objective, selfSupply, nodeOverrides, keepByproducts]);
   useEffect(() => {
     if (!rankingSelection && rememberPlan && options && catalog && !isLocalPreview) writePlan(profile.id, {
       ...options, loadoutFingerprint, view: subTab, baseline:pinnedBaseline, fingerprint:catalog.fingerprint?.melvor_base_md5 ?? "",
-      denominator, previewLocked, trialDepth,
+      denominator, previewLocked, trialDepth, automaticDepth,
     });
-  }, [rankingSelection, rememberPlan, options, catalog, loadoutFingerprint, profile.id, pinnedBaseline, denominator, previewLocked, isLocalPreview, trialDepth, subTab]);
+  }, [rankingSelection, rememberPlan, options, catalog, loadoutFingerprint, profile.id, pinnedBaseline, denominator, previewLocked, isLocalPreview, trialDepth, automaticDepth, subTab]);
 
   const reportMatchesRequest = Boolean(
     chainRequest !== null && visibleBundle?.request === chainRequest && !visibleBundle.isPrior,
   );
 
+  const canPinReport = reportMatchesRequest && !isStage1Preview;
+
   const stopLocalSimState = useCallback(() => {
+    if (settleTimer.current !== null) window.clearTimeout(settleTimer.current);
+    settleTimer.current = null;
+    activeLaunchCacheKeyRef.current = null;
     launchSeqRef.current += 1;
     cancelOrUnmountSeqRef.current += 1;
     queuedReqRef.current = null;
@@ -685,10 +713,14 @@ export function CalculatorView({
   }, [releaseForegroundSlot]);
 
   const launchChainSim = useCallback(
-    async (req: ChainRequest, opts?: { forceRefresh?: boolean }) => {
+    async (req: ChainRequest, opts?: { forceRefresh?: boolean; cacheKey?: string }) => {
       const reqTargetKey = chainTargetKey(req.target);
       const forceRefresh = Boolean(opts?.forceRefresh);
-      const cacheKey = buildChainCacheKey(req, catalogRef.current);
+      if (forceRefresh && settleTimer.current !== null) {
+        window.clearTimeout(settleTimer.current);
+        settleTimer.current = null;
+      }
+      const cacheKey = opts?.cacheKey ?? buildChainCacheKey(req, catalogRef.current);
       const lookup = getCachedOrPriorChainReport(cacheKey, req.profile.id);
       if (!forceRefresh && lookup && !lookup.isPrior) {
         const hit = lookup.entry;
@@ -722,7 +754,7 @@ export function CalculatorView({
       // so rapid edits never acquire backend begin_next_token() out-of-order.
       if (inFlightLaunchRef.current) {
         launchSeqRef.current += 1;
-        queuedReqRef.current = { req, forceRefresh };
+        queuedReqRef.current = { req, forceRefresh, cacheKey };
         activeLaunchTargetKeyRef.current = reqTargetKey;
         activeLaunchReqRef.current = req;
         isRunningRef.current = true;
@@ -748,6 +780,7 @@ export function CalculatorView({
       activeJobIdRef.current = null;
       activeLaunchTargetKeyRef.current = reqTargetKey;
       activeLaunchReqRef.current = req;
+      activeLaunchCacheKeyRef.current = cacheKey;
       pendingLaunchRef.current = true;
       eventBufferRef.current.clear();
       isRunningRef.current = true;
@@ -769,7 +802,7 @@ export function CalculatorView({
           eventBufferRef.current.clear();
           const queued = queuedReqRef.current;
           queuedReqRef.current = null;
-          void launchChainSim(queued.req, { forceRefresh: queued.forceRefresh });
+          void launchChainSim(queued.req, { forceRefresh: queued.forceRefresh, cacheKey: queued.cacheKey });
           return;
         }
 
@@ -800,7 +833,10 @@ export function CalculatorView({
         let sawProgress = false;
         for (const ev of buffered) {
           const outcome = applySimEvent(ev, reqTargetKey, req);
-          if (outcome === "terminal") reachedTerminal = true;
+          if (outcome === "terminal") {
+            reachedTerminal = true;
+            break;
+          }
           if (outcome === "progress") sawProgress = true;
         }
 
@@ -819,7 +855,7 @@ export function CalculatorView({
         if (isMountedRef.current && queuedReqRef.current !== null) {
           const queued = queuedReqRef.current;
           queuedReqRef.current = null;
-          void launchChainSim(queued.req, { forceRefresh: queued.forceRefresh });
+          void launchChainSim(queued.req, { forceRefresh: queued.forceRefresh, cacheKey: queued.cacheKey });
           return;
         }
         const cancelledOrUnmounted =
@@ -846,6 +882,7 @@ export function CalculatorView({
 
   const catalogMd5 = catalog?.fingerprint?.melvor_base_md5 ?? null;
 
+  const lastLaunchKey = useRef<string | null>(null);
   // Automatically simulate once Tauri listeners are bound and whenever chainRequest or catalog content changes
   useEffect(() => {
     if (!chainRequest) {
@@ -859,7 +896,24 @@ export function CalculatorView({
       return;
     }
     if (!listenersReady) return;
-    void launchChainSim(chainRequest);
+    const key = chainTargetKey(chainRequest.target);
+    // First opens and cache hits stay instant. Collapse bursts of edits to
+    // the same method before starting another paid chain search.
+    const cacheKey = buildChainCacheKey(chainRequest, catalogRef.current);
+    if (lastLaunchKey.current !== key ||
+        getCachedOrPriorChainReport(cacheKey, chainRequest.profile.id)?.isPrior === false) {
+      lastLaunchKey.current = key;
+      void launchChainSim(chainRequest, { cacheKey });
+      return;
+    }
+    settleTimer.current = window.setTimeout(() => {
+      settleTimer.current = null;
+      void launchChainSim(chainRequest, { cacheKey });
+    }, 140);
+    return () => {
+      if (settleTimer.current !== null) window.clearTimeout(settleTimer.current);
+      settleTimer.current = null;
+    };
   }, [
     listenersReady,
     chainRequest,
@@ -1591,7 +1645,7 @@ export function CalculatorView({
   );
 
   const pin = () => {
-    if (report && options && reportMatchesRequest) setPinnedBaseline({label:targetMeta.label, report, options});
+    if (report && options && canPinReport) setPinnedBaseline({label:targetMeta.label, report, options});
   };
   const restore = (prev: PlanOptions) => {
     onSelectSkillId?.(null);
@@ -1649,10 +1703,30 @@ export function CalculatorView({
           activeSkillId={activeSkillId ?? (companion ? currentSkill : null)}
           onSelectSkillId={onSelectSkillId}
           selectedTarget={selectedTarget}
-          onSelectTarget={(nextTarget, locked) => {
+          useBankStock={!chainRequest?.no_bank_consumables}
+          onSelectTarget={(nextTarget, locked, row) => {
             setLockedPreview(locked && !defaultPreviewLocked ? nextTarget : null);
             setAutoEquipBanner(null);
-            onSelectTarget(nextTarget);
+            if (row) {
+              const quote = rankingSelectionFor(row, {
+                mode: "SteadyState", objective: "EffectiveTargetXpPerHr", denominator: "WallClockMax",
+                progression_mode: "Dynamic", afk_schedule: "Continuous", steady_state_hours: 24,
+                preview_locked: previewLocked || !!locked, fund_gp: false,
+                no_bank_consumables: chainRequest?.no_bank_consumables,
+              });
+              setMode(quote.settings.mode);
+              setObjective(quote.settings.objective);
+              setProgressionMode(quote.settings.progression_mode);
+              setSelfSupply(false);
+              setOverrideBundle({
+                targetKey: chainTargetKey(nextTarget),
+                nodeOverrides: rankedGear(nextTarget, row.skill_id, row.loadout_node_key, row.recommended_loadout),
+                keepByproducts: [],
+              });
+              selectTarget(nextTarget, quote);
+            } else {
+              onSelectTarget(nextTarget);
+            }
           }}
           mode={mode}
           onChangeMode={handleChangeMode}
@@ -1787,7 +1861,7 @@ export function CalculatorView({
 
             {companion ? <div className="chain-actions">
               <button disabled={!report} onClick={()=>setHistogramOpen(true)}>Outcomes</button>
-              <button className="forge-btn" disabled={!reportMatchesRequest} onClick={pin}><Pin size={14}/>{pinnedBaseline ? "Replace baseline" : "Pin baseline"}</button>
+              <button className="forge-btn" disabled={!canPinReport} onClick={pin}><Pin size={14}/>{pinnedBaseline ? "Replace baseline" : "Pin baseline"}</button>
             </div> : <div className="flex items-center gap-1.5 pb-1.5 text-[11px] text-[var(--mi2-text-muted)]">
               <GameIcon
                 iconUrl={targetMeta.iconUrl}
@@ -1875,7 +1949,8 @@ export function CalculatorView({
               <div role="tabpanel" aria-labelledby="calc-subtab-roi">
                 <UpgradeRoiWidget
                   catalog={catalog}
-                  profile={profile}
+                  profile={roiProfile}
+                  useBankStock={!chainRequest?.no_bank_consumables}
                   target={selectedTarget}
                   objective={objective}
                 />
@@ -1890,7 +1965,8 @@ export function CalculatorView({
       return (
         <UpgradeRoiWidget
           catalog={catalog}
-          profile={profile}
+          profile={roiProfile}
+          useBankStock={!chainRequest?.no_bank_consumables}
           target={selectedTarget}
           objective={objective}
         />
@@ -2039,10 +2115,10 @@ export function CalculatorView({
     return (
       <div className="p-3">
         <PinBaselineBar
-          currentReport={reportMatchesRequest ? report : null}
+          currentReport={canPinReport ? report : null}
           pinnedBaseline={pinnedBaseline}
           onPinBaseline={() => {
-            if (!reportMatchesRequest || !report) return;
+            if (!canPinReport || !report) return;
             setPinnedBaseline({
               label: targetMeta.label,
               report,
@@ -2078,7 +2154,7 @@ export function CalculatorView({
           {mode === "MaxFromStock" ? " · Full stock only, no gathering" :
             typeof mode === "object" && "TargetQuantity" in mode ? <>
               {matchesQuote ? " · Representative sample" : " · Batch"} of {formatNumber(mode.TargetQuantity)}
-              {selfSupply ? " · Self-supply" : " · Bank first, gather missing inputs"}
+              {chainRequest?.no_bank_consumables ? " · Self-supply" : " · Bank first, gather missing inputs"}
               {" · "}<button className="underline" onClick={() => handleChangeMode("MaxFromStock")}>Use full stock only</button>
             </> : mode === "SteadyState" && <>
               {" · "}{settings?.steady_state_hours}h rate setting{chainRequest?.use_bank_for_submaterials && " · Bank first"}{chainRequest?.no_bank_consumables && " · No bank"}
@@ -2352,6 +2428,11 @@ export function CalculatorView({
         </div>
       )}
 
+      {reportMatchesRequest && isStage1Preview && !isRunning && (
+        <div role="status" className="text-xs text-amber-300">
+          Preview only. Run the simulation again to finish and pin a baseline.
+        </div>
+      )}
       {!companion && visibleBundle && !reportMatchesRequest && (
         <div role="status" className="text-xs text-amber-300">
           Previous simulation · Results may be out of date
@@ -2490,10 +2571,10 @@ export function CalculatorView({
         <>
           {!companion && !effectiveWidgetLayout.widgets.some((w) => w.id === "baseline") && (
             <PinBaselineBar
-              currentReport={reportMatchesRequest ? report : null}
+              currentReport={canPinReport ? report : null}
               pinnedBaseline={pinnedBaseline}
               onPinBaseline={() => {
-                if (!reportMatchesRequest || !report) return;
+                if (!canPinReport || !report) return;
                 setPinnedBaseline({
                   label: targetMeta.label,
                   report,
@@ -2554,7 +2635,7 @@ export function CalculatorView({
                 setObjective(quote.settings.objective);
                 setProgressionMode(quote.settings.progression_mode);
                 userTouchedProgressionRef.current = false;
-                setSelfSupply(false);
+                setSelfSupply(!trainingBank && !quote.settings.no_bank_consumables);
                 setShowOptions(false);
                 setSubTab("tree");
                 selectTarget(row.target, quote);
@@ -2562,7 +2643,7 @@ export function CalculatorView({
               }
               handleChangeMode(skillLevel >= MAX_LIVE_SKILL_LEVEL ? "SteadyState" : {TargetLevel:{skill_id:skillId,target_level:levelGoal}});
               handleChangeObjective("EffectiveTargetXpPerHr");
-              setSelfSupply(!activeSkill?.is_combat && !trainingBank);
+              setSelfSupply(!trainingBank);
               selectRecipe(row.target);
             },
           }}/>}
@@ -2574,7 +2655,7 @@ export function CalculatorView({
         }}>Resume plan · {describeChainTarget(lastPlan.target,catalog).label} →</button>}
       </> : companion ? <>
         {selectedTarget && <section className="stone chain-section" data-testid="calc-widget-chain">
-          {pinnedBaseline && <PlanComparison baseline={pinnedBaseline} report={reportMatchesRequest ? report : null}
+          {pinnedBaseline && <PlanComparison baseline={pinnedBaseline} report={canPinReport ? report : null}
             onRestore={restore} onClear={()=>setPinnedBaseline(null)}/>}
           {renderWidget("chain")}
         </section>}

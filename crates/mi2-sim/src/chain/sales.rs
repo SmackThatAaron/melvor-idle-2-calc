@@ -40,12 +40,7 @@ pub(super) fn currency_sources(
             || item.sells_for.quantity <= 0
             || req.profile.locked_bank_items.contains(item_id)
             || should_keep_byproduct(req, None, item_id)
-            || !evaluate_requirements_with_lookup(
-                &requirements,
-                &req.profile,
-                catalog.acquisition_index.lookup(),
-            )
-            .is_unlocked()
+            || !mi2_data::requirements::requirements_met(&requirements, &req.profile, catalog)
         {
             return;
         }

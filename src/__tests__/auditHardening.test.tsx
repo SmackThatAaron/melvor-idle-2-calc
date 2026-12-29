@@ -749,6 +749,8 @@ describe("W4 frontend audit hardening regressions", () => {
         },
       },
     };
+    expect(syncGuideWithProfile(strategy, {}, withExtraTablet, null, {}, catalog).completedPhases).toBe(0);
+    withExtraTablet.owned_pool.consumable_quantities["MelvorBase:SummoningTablet"] = 1;
     const synced = syncGuideWithProfile(strategy, {}, withExtraTablet, null, {}, catalog);
     expect(synced.phaseStatus["phase-tablet"]).toBe("done");
     expect(synced.completedPhases).toBe(1);
@@ -1151,7 +1153,7 @@ describe("W4 frontend audit hardening regressions", () => {
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("import_local_save", {
         path: "/saves/hero_a.sav",
-        save_to_profiles: true,
+        save_to_profiles: false,
       });
     });
 
@@ -1169,6 +1171,7 @@ describe("W4 frontend audit hardening regressions", () => {
       await Promise.resolve();
     });
 
+    expect(mockInvoke).not.toHaveBeenCalledWith("save_profile", expect.anything());
     expect(screen.getByLabelText("Profile Name")).toHaveValue("Hero A Manual Edit");
     expect(screen.queryByText(/Auto-loaded latest save/)).toBeNull();
   });
@@ -1356,7 +1359,7 @@ describe("W4 frontend audit hardening regressions", () => {
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("import_local_save", {
         path: "/saves/hero_a.sav",
-        save_to_profiles: true,
+        save_to_profiles: false,
       });
     });
 
@@ -1660,7 +1663,7 @@ describe("W4 frontend audit hardening regressions", () => {
       return Promise.resolve(null);
     });
 
-    const { unmount } = render(
+    const { unmount, rerender } = render(
       <SourceDropdown
         node={node}
         chainRequest={chainRequest}
@@ -1721,6 +1724,14 @@ describe("W4 frontend audit hardening regressions", () => {
     // Close completed dropdown before testing close-while-in-flight path.
     fireEvent.click(trigger);
     expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    // Closing leaves a completed comparison hot. Changing the request retires it.
+    fireEvent.click(trigger);
+    expect(previewCall).toBe(1);
+    expect(hasActiveForegroundSim()).toBe(false);
+    fireEvent.click(trigger);
+    rerender(<SourceDropdown node={node} chainRequest={{ ...chainRequest, seed: 7 }}
+      catalog={catalog} previewLocked={false} onSelectSource={vi.fn()} onSavePreferredSource={vi.fn()} />);
 
     // 2. Close-while-in-flight path: open -> in-flight -> close -> cancels "alternatives" & releases slot.
     onPause.mockClear();
@@ -1859,7 +1870,7 @@ describe("W4 frontend audit hardening regressions", () => {
         loadout_override: null,
         duration_hours: 1,
         trials: 250,
-        progression_mode: "FrozenSnapshot",
+        progression_mode: "Dynamic",
         fighting_slayer_task: false,
         slayer_master_id: null,
         time_weather: profile.time_weather,
@@ -2155,7 +2166,7 @@ describe("W4 frontend audit hardening regressions", () => {
       catalog,
     );
     localStorage.setItem(
-      "mi2.simCache.v51.planner",
+      "mi2.simCache.v52.planner",
       JSON.stringify([{ key: cacheKey, profileId: profile.id, savedAtMs: Date.now(), value: null }]),
     );
     expect(lookupPlanner(cacheKey, profile)).toBeNull();
@@ -2364,7 +2375,7 @@ describe("W4 frontend audit hardening regressions", () => {
     );
     clearSimCache();
     stubMemoryLocalStorage({
-      "mi2.simCache.v51.rankings": JSON.stringify([
+      "mi2.simCache.v52.rankings": JSON.stringify([
         { key: `${rankKey}:obj`, profileId: profile.id, savedAtMs: Date.now(), value: {} },
         {
           key: `${rankKey}:nulltarget`,
@@ -2404,10 +2415,10 @@ describe("W4 frontend audit hardening regressions", () => {
           ],
         },
       ]),
-      "mi2.simCache.v51.chain": JSON.stringify([
+      "mi2.simCache.v52.chain": JSON.stringify([
         { key: chainKey, profileId: profile.id, savedAtMs: Date.now(), value: { bad: true } },
       ]),
-      "mi2.simCache.v51.combat": JSON.stringify([
+      "mi2.simCache.v52.combat": JSON.stringify([
         { key: combatKey, profileId: profile.id, savedAtMs: Date.now(), value: null },
       ]),
     });
@@ -2442,10 +2453,10 @@ describe("W4 frontend audit hardening regressions", () => {
     const validRankKey = `${rankKey}:valid`;
     clearSimCache();
     stubMemoryLocalStorage({
-      "mi2.simCache.v51.combat": JSON.stringify([
+      "mi2.simCache.v52.combat": JSON.stringify([
         { key: combatKey, profileId: profile.id, savedAtMs: 123, value: validCombatReport },
       ]),
-      "mi2.simCache.v51.rankings": JSON.stringify([
+      "mi2.simCache.v52.rankings": JSON.stringify([
         { key: validRankKey, profileId: profile.id, savedAtMs: 123, value: [validRankingRow] },
       ]),
     });
@@ -2455,7 +2466,7 @@ describe("W4 frontend audit hardening regressions", () => {
     // Clear and re-seed corrupt rankings so RankingsView must launch a clean scan instead of wedging
     clearSimCache();
     stubMemoryLocalStorage({
-      "mi2.simCache.v51.rankings": JSON.stringify([
+      "mi2.simCache.v52.rankings": JSON.stringify([
         { key: rankKey, profileId: profile.id, savedAtMs: Date.now(), value: {} },
       ]),
     });
@@ -2793,7 +2804,7 @@ describe("W4 frontend audit hardening regressions", () => {
     const now = Date.now();
     clearSimCache();
     stubMemoryLocalStorage({
-      "mi2.simCache.v51.rankings": JSON.stringify([
+      "mi2.simCache.v52.rankings": JSON.stringify([
         {
           key: "r-bad",
           profileId,
@@ -2810,7 +2821,7 @@ describe("W4 frontend audit hardening regressions", () => {
         },
         { key: "r-ok", profileId, savedAtMs: now, value: validRank },
       ]),
-      "mi2.simCache.v51.chain": JSON.stringify([
+      "mi2.simCache.v52.chain": JSON.stringify([
         {
           key: "c-bad",
           profileId,
@@ -2819,7 +2830,7 @@ describe("W4 frontend audit hardening regressions", () => {
         },
         { key: "c-ok", profileId, savedAtMs: now, value: validChain },
       ]),
-      "mi2.simCache.v51.combat": JSON.stringify([
+      "mi2.simCache.v52.combat": JSON.stringify([
         {
           key: "cb-bad",
           profileId,
@@ -2828,7 +2839,7 @@ describe("W4 frontend audit hardening regressions", () => {
         },
         { key: "cb-ok", profileId, savedAtMs: now, value: validCombat },
       ]),
-      "mi2.simCache.v51.afk": JSON.stringify([
+      "mi2.simCache.v52.afk": JSON.stringify([
         {
           key: "a-bad",
           profileId,
@@ -2837,7 +2848,7 @@ describe("W4 frontend audit hardening regressions", () => {
         },
         { key: "a-ok", profileId, savedAtMs: now, value: validAfk },
       ]),
-      "mi2.simCache.v51.planner": JSON.stringify([
+      "mi2.simCache.v52.planner": JSON.stringify([
         {
           key: "p-bad",
           profileId,

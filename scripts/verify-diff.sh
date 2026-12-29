@@ -3,16 +3,20 @@ set -euo pipefail
 
 FAST=0
 FUZZ=0
+PRICING=0
 FULL_CATALOG=0
 COVERAGE=0
 for arg in "$@"; do
   case "$arg" in
     --fast) FAST=1 ;;
     --fuzz) FUZZ=1 ;;
+    --pricing) PRICING=1 ;;
     --full-catalog) FULL_CATALOG=1 ;;
     --coverage) COVERAGE=1 ;;
     -h|--help)
-      echo "Usage: $0 [--fast] [--fuzz] [--full-catalog] [--coverage]"
+      echo "Usage: $0 [--fast] [--fuzz] [--full-catalog] [--coverage] | --pricing [--fuzz]"
+      echo "  --pricing runs the ingredient checks alone. Add --fuzz for 10,000 cases per model."
+      echo "  Set MI2_PRICE_ALL=1 with MI2_BASE_JSON to compare all catalog ingredients."
       exit 0
       ;;
     *)
@@ -21,6 +25,24 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+# Keep the short pricing run independent of save imports and desktop jobs.
+# Include the simulators and guide consumers that can change a supplier bill.
+pricing_tests=(
+  mastery::supplies:: chain::order:: price_books_only_overlap
+  fastest_time_branch_and_bound missing_hunting_inputs survey_shortcut
+  bounded_match_preserves evaluate_passive_batches_bounded
+  fixed_crafts_match long_fixed_actions cached_tree_orders demand_checks_keep
+  funding_a_trap hunting_kit_order funding_food_does c4_validate_bury
+  combat_windows_preserve parallel_safety_checks a_recipe_history_gate_can
+)
+
+if [[ "$PRICING" -eq 1 ]]; then
+  if [[ "$FUZZ" -eq 1 ]]; then
+    export PROPTEST_CASES="${PROPTEST_CASES:-10000}"
+  fi
+  exec cargo test --offline --locked --profile prof -p mi2-sim --lib -- --nocapture "${pricing_tests[@]}"
+fi
 
 if [[ "$COVERAGE" -eq 1 ]]; then
   exec "$(dirname "$0")/coverage-report.sh"
@@ -33,6 +55,8 @@ if [[ "$FULL_CATALOG" -eq 1 ]]; then
   MI2_BASE_JSON="$(cargo run --offline --release -p mi2-pck --example dump_catalog -- "$TMP_CAT")"
   export MI2_BASE_JSON
   echo "Extracted catalog: $MI2_BASE_JSON"
+  echo "==> Comparing all ingredient prices against independent supplier searches"
+  MI2_PRICE_ALL=1 cargo test --offline --release -p mi2-sim --lib mastery::supplies::checks -- --nocapture
   for TEST in cycle_diagnostics agility_regressions planner_shop next_step catalog_sweep catalog_funded owned_shop herblore_guild mastery_passive passive_phase_and_terminal_costs thieving_astrology; do
     echo "==> [full-catalog] mi2-sim --test $TEST -- --ignored"
     cargo test --offline --release -p mi2-sim --test "$TEST" -- --ignored
@@ -71,6 +95,13 @@ fi
 
 echo "==> verify-stat-selection parity check"
 cargo test --offline --release -p mi2-sim --features verify-stat-selection --test combat_and_slayer_tests
+
+if [[ "$FAST" -eq 1 || "$FUZZ" -eq 1 ]]; then
+  echo "==> Ingredient pricing models and supplier regressions"
+  cases=256
+  if [[ "$FUZZ" -eq 1 ]]; then cases=10000; fi
+  PROPTEST_CASES="${PROPTEST_CASES:-$cases}" cargo test --offline --release -p mi2-sim --lib -- "${pricing_tests[@]}"
+fi
 
 if [[ "$FAST" -eq 0 ]]; then
   echo "==> Full Rust workspace tests (release)"

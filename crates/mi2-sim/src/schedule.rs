@@ -1340,6 +1340,8 @@ fn simulate_single_block(
             for (trial, ((res, res_u_opt), change)) in
                 trial_results.into_iter().zip(&mut changes).enumerate()
             {
+                change.final_hp = res.final_hp;
+                change.final_hunting_survey_blocked = res.final_hunting_survey_blocked;
                 change.bonuses =
                     crate::skills::events::after_skill(&ledgers.trial(trial).profile, &res);
                 completed += res.actions_completed as f64;
@@ -1351,6 +1353,11 @@ fn simulate_single_block(
                     StopReason::IngredientsDepleted | StopReason::MissingRequiredInput => {
                         *stall_reason_counts
                             .entry("Inputs exhausted mid-block".to_string())
+                            .or_insert(0) += 1;
+                    }
+                    StopReason::BankFull => {
+                        *stall_reason_counts
+                            .entry("Bank full mid-block".to_string())
                             .or_insert(0) += 1;
                     }
                     StopReason::RequiredConsumableDepleted => {
@@ -1566,6 +1573,7 @@ fn simulate_single_block(
 
             for ((draw, res_u_opt), change) in combat_results.into_iter().zip(&mut changes) {
                 let res = &draw.result;
+                change.final_hp = res.final_hp;
                 change.bonuses.clone_from(&res.bonus_updates);
                 change.slayer_task.clone_from(&res.slayer_task_update);
                 let trial_inherent_lethal = res.inherent_lethal_oneshot_warning

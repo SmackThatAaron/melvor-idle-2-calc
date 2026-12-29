@@ -721,6 +721,22 @@ fn build_skill_loadout_variants(
     variants
 }
 
+/// A reusable hourly rate cannot assume a permanent stock of treats.
+/// The finite guide replay spends owned treats at their actual cooldowns.
+/// Normal feed, repairs and animal purchases are still priced here.
+pub(super) fn passive_rate_demand(target: PassiveTarget) -> PassiveDemand {
+    // A one-pen sample always picks the largest eligible enclosure. Use
+    // the whole family so the per-slot average includes smaller pens too.
+    let slot_override = (!matches!(target, PassiveTarget::Ranching { .. })).then_some(1);
+    PassiveDemand {
+        target,
+        duration_hours_cap: Some(1.),
+        slot_override,
+        use_treats: false,
+        ..PassiveDemand::farming("", 0)
+    }
+}
+
 /// Build the full multi-skill `ActivityMatrix` for `profile` and `targets`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_activity_matrix(
@@ -1140,12 +1156,7 @@ pub fn build_activity_matrix_for_skills(
                     PassiveTarget::GrainMill { .. } => PassiveLane::GrainMill,
                     PassiveTarget::Ranching { .. } => PassiveLane::Ranching,
                 };
-                let demand = PassiveDemand {
-                    target: ptarget.clone(),
-                    duration_hours_cap: Some(1.0),
-                    slot_override: Some(1),
-                    ..PassiveDemand::farming("", 0)
-                };
+                let demand = passive_rate_demand(ptarget.clone());
                 let mut plan = training_slots(catalog, &projected, demand);
                 if let PassiveTarget::Ranching { ref animal_id, .. } = ptarget
                     && let Some(alloc) = plan.allocations.first_mut()

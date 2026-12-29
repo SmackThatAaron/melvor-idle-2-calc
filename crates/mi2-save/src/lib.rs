@@ -381,6 +381,7 @@ fn map_decoded_save_to_profile(
     }
 
     // 2. Bank inventory & OwnedPool
+    profile.bank_placeholders = decoded.bank_placeholders.clone().into();
     profile.locked_bank_items = decoded
         .locked_bank_items
         .iter()
@@ -734,6 +735,9 @@ fn map_decoded_save_to_profile(
             DepletionMode::Deplete,
         ));
     }
+    profile.current_hp = decoded.current_hp.map(f64::from);
+    profile.hunting_survey_blocked = decoded.hunting_survey_blocked;
+    profile.hunting_auto_swap = decoded.hunting_auto_swap;
     if let Some(sel_animal) = &decoded.hunting_selected_animal
         && (!validate || catalog.hunting_animals.contains_key(sel_animal))
     {
@@ -972,6 +976,17 @@ fn map_decoded_save_to_profile(
     }
 
     // 14. Farming Plots
+    let mut mill = decoded.grain_mill.clone();
+    if validate {
+        mill.hopper.retain(|id, _| catalog.items.contains_key(id));
+        mill.ready = mill.ready.filter(|(id, _)| catalog.items.contains_key(id));
+        mill.recipe_id = mill
+            .recipe_id
+            .filter(|id| catalog.grain_mill_recipes.contains_key(id));
+    }
+    if mill != Default::default() {
+        profile.farming.grain_mill = Some(mill);
+    }
     for (plot_id, plot) in &decoded.farming_plots {
         if !plot.unlocked {
             continue;
@@ -1001,6 +1016,15 @@ fn map_decoded_save_to_profile(
             .as_ref()
             .filter(|id| !validate || catalog.items.contains_key(*id))
             .cloned();
+        if plot.providing_bonuses
+            && recipe_id.is_some()
+            && let Some(ticks) = decoded.farming_bonus_ticks.get(plot_id)
+        {
+            profile
+                .farming
+                .bonus_ticks_left
+                .insert(plot_id.clone(), *ticks);
+        }
         profile.farming.plot_assignments.insert(
             plot_id.clone(),
             FarmingPlotAssignment {

@@ -422,7 +422,7 @@ export function GlobalHeader({
   const nonDefaultSettingCount =
     (previewLocked ? 1 : 0) +
     (denominator !== "WallClockMax" ? 1 : 0) +
-    (trialDepth !== 10000 ? 1 : 0) +
+    (trialDepth !== (activeTab === "combat" ? 10000 : 2000) ? 1 : 0) +
     (isPinnedEnv ? 1 : 0);
 
   const closedByAny = { closedby: "any" } as Record<string, string>;
@@ -530,7 +530,7 @@ export function GlobalHeader({
                     : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
                 }`}
               >
-                2,000 Fast
+                {activeTab === "combat" ? "250 Fast" : "2,000 Fast"}
               </button>
               <button
                 type="button"
@@ -543,9 +543,13 @@ export function GlobalHeader({
                 }`}
               >
                 <Sparkles className="h-3 w-3" aria-hidden="true" />
-                10,000 Deep
+                {activeTab === "combat" ? "1,000 Deep" : "10,000 Deep"}
               </button>
             </div>
+            <p className="text-[11px] text-[var(--mi2-text-muted)]">
+              New profiles start with Fast for chains and Deep for Combat Lab.
+              Choosing a preset saves it for both. Deep reduces sampling noise.
+            </p>
           </div>
 
           {/* Day & Weather */}
@@ -961,7 +965,7 @@ export function GlobalHeader({
               onCancelSim={onCancelSim}
             />
 
-            {/* Active Background Prewarm Live Progress Meter / Refresh All Sims button */}
+            {/* Active Background Prewarm Live Progress Meter / Refresh estimates button */}
             <GlobalPrewarmStatusControl
               prewarmStatusOverride={prewarmStatus}
               catalogPresent={Boolean(catalog)}
@@ -980,9 +984,9 @@ export function GlobalHeader({
                 Active Time
               </span>
             )}
-            {trialDepth === 2000 && (
+            {activeTab === "calculator" && (
               <span className="hidden rounded-md border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--mi2-text-muted)] lg:inline-flex">
-                2k Fast
+                {trialDepth === 2000 ? "2k Fast" : "10k Deep"}
               </span>
             )}
 
@@ -1468,11 +1472,13 @@ function GlobalSimProgressIndicator({
   const simProgress = simProgressOverride !== undefined ? simProgressOverride : storeProgress;
   if (!simProgress) return null;
 
+  const progressText = simProgress.trialsTotal > 0
+    ? `${Math.round(simProgress.fraction * 100)}% (${formatNumber(simProgress.trialsCompleted)}/${formatNumber(simProgress.trialsTotal)})`
+    : "working…";
   if (variant === "companion") {
     return (
       <div role="status" className="job-line">
-        {simProgress.label} {Math.round(simProgress.fraction * 100)}% (
-        {formatNumber(simProgress.trialsCompleted)}/{formatNumber(simProgress.trialsTotal)})
+        {simProgress.label} {progressText}
         <button aria-label="Cancel active simulation" onClick={onCancelSim}>
           <XCircle size={16} />
         </button>
@@ -1486,8 +1492,7 @@ function GlobalSimProgressIndicator({
         className="inline-flex items-center gap-2 rounded-lg border border-[var(--mi2-sky)]/35 bg-[var(--mi2-sky)]/10 px-2.5 py-1 text-[11px] text-[#9ec5fc] tabular-nums"
       >
         <span>
-          {simProgress.label} {Math.round(simProgress.fraction * 100)}% (
-          {formatNumber(simProgress.trialsCompleted)}/{formatNumber(simProgress.trialsTotal)})
+          {simProgress.label} {progressText}
         </span>
         <button
           type="button"
@@ -1506,7 +1511,7 @@ function GlobalSimProgressIndicator({
       className="inline-flex items-center gap-2 rounded-md border border-[var(--mi2-sky)]/40 bg-[var(--mi2-sky)]/10 px-2.5 py-1 text-[11px] text-[#9ec5fc] tabular-nums"
     >
       <span>
-        {simProgress.label} {Math.round(simProgress.fraction * 100)}%
+        {simProgress.label} {progressText}
       </span>
       <button
         type="button"
@@ -1532,7 +1537,7 @@ function CompanionRefreshButton({
     prewarmStatusOverride !== undefined ? prewarmStatusOverride : storeStatus;
   return (
     <button className="forge-btn" disabled={prewarmStatus?.running} onClick={onRefresh}>
-      Refresh all simulations
+      Refresh background estimates
     </button>
   );
 }
@@ -1627,11 +1632,11 @@ function GlobalPrewarmStatusControl({
       <button
         type="button"
         onClick={onRefreshAllSims}
-        title="Recalculate and cache all Money Guides, Combat Leveling, and Upgrades ROI for your current character"
+        title="Refresh money, combat, mastery, quest, top upgrades and recent individual routes. Run all-skills guides in the planner."
         className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text-muted)] transition hover:border-emerald-500/45 hover:text-emerald-200"
       >
         <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-        <span className="hidden md:inline">Refresh All Sims</span>
+        <span className="hidden md:inline">Refresh estimates</span>
       </button>
     );
   }

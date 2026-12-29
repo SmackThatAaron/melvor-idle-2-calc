@@ -311,6 +311,8 @@ struct ReportEntry {
 #[derive(Clone, Default)]
 pub(crate) struct Projections {
     pricing: Arc<Mutex<VecDeque<LivePrices>>>,
+    pub(super) hunt_samples: Arc<crate::chain::HuntSamples>,
+    pub(crate) wood_rolls: Arc<crate::skills::gathering::WoodRolls>,
     snapshots: Arc<RwLock<SnapshotMap>>,
     reports: Arc<Mutex<VecDeque<ReportEntry>>>,
     pub(crate) planner_cache: Arc<crate::planner::ledger::SharedPlannerCaches>,
@@ -371,6 +373,7 @@ impl Projections {
 
     pub(super) fn orders(
         &self,
+        catalog: &GameCatalog,
         profile: &PlayerProfile,
         use_bank: bool,
         probes: &ProbeBook,
@@ -378,15 +381,13 @@ impl Projections {
         if !self.excluded.is_empty() || probes.is_cancelled() {
             return Arc::default();
         }
-        // Frozen supply procurement never reads mastery guild task progress or
-        // fractional XP within the current skill/journal/technique level.
+        // Skill and technique levels are frozen. Hunting orders still train
+        // the journal, so keep XP within its current level in the key.
         let mut normalized = profile.clone();
         normalized.mastery_guild_task_progress.clear();
+        probes.retain_shop_history(catalog, &mut normalized);
         for s in normalized.skills.values_mut() {
             s.xp = 0.0;
-        }
-        for s in normalized.hunting_journal.values_mut() {
-            s.journal_xp = 0.0;
         }
         for s in normalized.agility_techniques.values_mut() {
             s.xp = 0.0;
@@ -615,17 +616,18 @@ mod tests {
 
     #[test]
     fn price_books_only_overlap_for_the_same_live_supplier_state() {
+        let c = GameCatalog::default();
         let probes = ProbeBook::default();
         let mut profile = PlayerProfile::default();
-        let prices = probes.guild.orders(&profile, true, &probes);
+        let prices = probes.guild.orders(&c, &profile, true, &probes);
         let weak = Arc::downgrade(&prices);
         assert!(Arc::ptr_eq(
             &prices,
-            &probes.clone().guild.orders(&profile, true, &probes)
+            &probes.clone().guild.orders(&c, &profile, true, &probes)
         ));
         assert!(!Arc::ptr_eq(
             &prices,
-            &probes.guild.orders(&profile, false, &probes)
+            &probes.guild.orders(&c, &profile, false, &probes)
         ));
         for mode in 0..3 {
             let mut changed = probes.clone();
@@ -636,13 +638,13 @@ mod tests {
             };
             assert!(!Arc::ptr_eq(
                 &prices,
-                &changed.guild.orders(&profile, true, &changed)
+                &changed.guild.orders(&c, &profile, true, &changed)
             ));
         }
         profile.owned_pool.set_bank_quantity("MelvorBase:Coal", 1);
         assert!(!Arc::ptr_eq(
             &prices,
-            &probes.guild.orders(&profile, true, &probes)
+            &probes.guild.orders(&c, &profile, true, &probes)
         ));
         let original_ptr = Arc::as_ptr(&prices);
         drop(prices);
@@ -650,18 +652,18 @@ mod tests {
         assert!(weak.upgrade().is_some());
         let reused = probes
             .guild
-            .orders(&PlayerProfile::default(), true, &probes);
+            .orders(&c, &PlayerProfile::default(), true, &probes);
         assert_eq!(Arc::as_ptr(&reused), original_ptr);
         drop(reused);
         // ...and evicts & releases it once capacity (`ORDERS_RETENTION_LIMIT`) is exceeded.
         for qty in 2..=(ORDERS_RETENTION_LIMIT as u64 + 4) {
             let mut p = PlayerProfile::default();
             p.owned_pool.set_bank_quantity("MelvorBase:Coal", qty);
-            let _ = probes.guild.orders(&p, true, &probes);
+            let _ = probes.guild.orders(&c, &p, true, &probes);
         }
         assert!(weak.upgrade().is_none());
         // Dropping the owning `Projections` releases all retained books as well.
-        let last = probes.guild.orders(&profile, true, &probes);
+        let last = probes.guild.orders(&c, &profile, true, &probes);
         let last_weak = Arc::downgrade(&last);
         drop(last);
         drop(probes);

@@ -54,6 +54,7 @@ fn extend_limit(limit: &mut Stop, next: &Stop) -> Result<()> {
 // fixed-seed order calculations only. Every route validation runs fresh.
 struct Quote {
     seq: u64,
+    minimum: combat::CombatSupplyVector,
     profile: PlayerProfile,
     req: combat::CombatBlockRequest,
     stop: Stop,
@@ -127,6 +128,100 @@ fn hash_fight_check(
     req.fighting_slayer_task.hash(&mut h);
     crate::chain::probes::hash_profile_bucket(profile, &mut h);
     h.finish()
+}
+
+impl Checks {
+    /// Share only fixed-seed supply sizing within one catalog and planning job.
+    /// The paid encounter still consumes its own trial stream. A larger minimum
+    /// can change the selected order even if the old stock would cover it.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::planner) fn measure(
+        &self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        req: &combat::CombatBlockRequest,
+        skill: &str,
+        stop: &Stop,
+        planned_blocks: usize,
+        minimum: &combat::CombatSupplyVector,
+        token: &SimJobToken,
+    ) -> Result<CombatBlockCandidate> {
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled);
+        }
+        let store = &self.0;
+        let hash = hash_fight_check(planned_blocks, skill, stop, req, profile);
+        let previous = store.read().ok().and_then(|guard| {
+            guard.buckets.get(&hash).and_then(|bucket| {
+                bucket
+                    .iter()
+                    .rev()
+                    .find(|q| {
+                        q.blocks == planned_blocks
+                            && q.skill == skill
+                            && q.stop == *stop
+                            && q.req == *req
+                            && q.profile == *profile
+                            && q.minimum == *minimum
+                    })
+                    .map(|q| q.candidate.clone())
+            })
+        });
+        let choice = if let Some(previous) = previous {
+            previous
+        } else {
+            let block = combat::plan_until(
+                catalog,
+                profile,
+                req,
+                token,
+                Some((skill, stop.clone(), minimum)),
+                planned_blocks,
+                |_, _| None,
+            )?;
+            let measured = block
+                .candidates
+                .into_iter()
+                .next()
+                .ok_or_else(|| invalid("No available combat setup"))?;
+            let mut st = match store.write() {
+                Ok(g) => g,
+                Err(e) => {
+                    let mut g = e.into_inner();
+                    g.buckets.clear();
+                    g.fifo.clear();
+                    g.next_seq = 0;
+                    store.clear_poison();
+                    g
+                }
+            };
+            while st.fifo.len() >= FIGHT_CHECKS_LIMIT {
+                if let Some((old_hash, old_seq)) = st.fifo.pop_front()
+                    && let Some(bucket) = st.buckets.get_mut(&old_hash)
+                {
+                    bucket.retain(|q| q.seq != old_seq);
+                    if bucket.is_empty() {
+                        st.buckets.remove(&old_hash);
+                    }
+                }
+            }
+            let seq = st.next_seq;
+            st.next_seq = st.next_seq.wrapping_add(1);
+            st.fifo.push_back((hash, seq));
+            st.buckets.entry(hash).or_default().push(Quote {
+                seq,
+                profile: profile.clone(),
+                req: req.clone(),
+                stop: stop.clone(),
+                minimum: minimum.clone(),
+                skill: skill.to_owned(),
+                blocks: planned_blocks,
+                candidate: measured.clone(),
+            });
+            measured
+        };
+        Ok(choice)
+    }
 }
 
 impl Task {
@@ -596,76 +691,16 @@ impl Task {
         // Give the order statistic at least one observation per tail
         // interval where the per-job trial cap permits it.
         req.trials = req.trials.max(planned_blocks.saturating_mul(20)).min(256);
-        let store = &ctx.plans.fight_checks.0;
-        let hash = hash_fight_check(planned_blocks, &self.skill, &stop, &req, profile);
-        let previous = store.read().ok().and_then(|guard| {
-            guard.buckets.get(&hash).and_then(|bucket| {
-                bucket
-                    .iter()
-                    .rev()
-                    .find(|q| {
-                        q.blocks == planned_blocks
-                            && q.skill == self.skill
-                            && q.stop == stop
-                            && q.req == req
-                            && q.profile == *profile
-                            && q.candidate.recommended_stock.covers(minimum)
-                    })
-                    .map(|q| q.candidate.clone())
-            })
-        });
-        let mut choice = if let Some(previous) = previous {
-            previous
-        } else {
-            let block = combat::plan_until(
-                ctx.catalog(),
-                profile,
-                &req,
-                ctx.token,
-                Some((&self.skill, stop.clone(), minimum)),
-                planned_blocks,
-                |_, _| None,
-            )?;
-            let measured = block
-                .candidates
-                .into_iter()
-                .next()
-                .ok_or_else(|| invalid(format!("{} has no available setup", self.label)))?;
-            let mut st = match store.write() {
-                Ok(g) => g,
-                Err(e) => {
-                    let mut g = e.into_inner();
-                    g.buckets.clear();
-                    g.fifo.clear();
-                    g.next_seq = 0;
-                    store.clear_poison();
-                    g
-                }
-            };
-            while st.fifo.len() >= FIGHT_CHECKS_LIMIT {
-                if let Some((old_hash, old_seq)) = st.fifo.pop_front()
-                    && let Some(bucket) = st.buckets.get_mut(&old_hash)
-                {
-                    bucket.retain(|q| q.seq != old_seq);
-                    if bucket.is_empty() {
-                        st.buckets.remove(&old_hash);
-                    }
-                }
-            }
-            let seq = st.next_seq;
-            st.next_seq = st.next_seq.wrapping_add(1);
-            st.fifo.push_back((hash, seq));
-            st.buckets.entry(hash).or_default().push(Quote {
-                seq,
-                profile: profile.clone(),
-                req: req.clone(),
-                stop,
-                skill: self.skill.clone(),
-                blocks: planned_blocks,
-                candidate: measured.clone(),
-            });
-            measured
-        };
+        let mut choice = ctx.plans.fight_checks.measure(
+            ctx.catalog(),
+            profile,
+            &req,
+            &self.skill,
+            &stop,
+            planned_blocks,
+            minimum,
+            ctx.token,
+        )?;
         if !choice.feasible {
             ctx.reject_fight(profile, &req);
             return Err(invalid(format!(

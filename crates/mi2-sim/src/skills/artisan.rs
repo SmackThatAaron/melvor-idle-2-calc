@@ -1,15 +1,13 @@
 use mi2_data::GameCatalog;
-use mi2_data::profile::{
-    ActiveAstrologyBonusEvent, ActiveRareBonusEvent, PlayerProfile, SkillLoadout,
-};
+use mi2_data::profile::{PlayerProfile, SkillLoadout};
 use mi2_data::requirements::{RequirementKind, evaluate_requirements};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::skills::{
-    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopCondition, StopReason,
-    TriggerEvent, accumulate, next_double, next_inclusive_i64, roll_chance, roll_weighted,
+    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, TriggerEvent,
+    accumulate, next_double, next_inclusive_i64, roll_chance, roll_weighted,
 };
 
 #[derive(Default)]
@@ -17,9 +15,51 @@ struct CostBuffer {
     paid: u64,
     preserved: u64,
     peak_at_paid: Option<u64>,
+    payable: Option<u64>,
 }
 
 impl CostBuffer {
+    fn can_buffer(rt: &SimRuntime<'_>) -> bool {
+        !rt.needs_live_totals()
+            && (!rt.enforce_ingredients
+                || (rt.capacity.is_none()
+                    && !rt.has_triggers()
+                    && rt.active_rare_bonus_event.is_none()))
+    }
+
+    /// A constant recipe has a fixed number of affordable payments. A
+    /// preserved craft still needs the full bundle but uses no payment.
+    /// Recompute on the next step after flushing for a modifier change.
+    #[inline]
+    fn can_start(
+        &mut self,
+        rt: &SimRuntime<'_>,
+        buffered: bool,
+        items: &[(String, u64)],
+        currencies: &[(String, u64)],
+    ) -> bool {
+        if !rt.enforce_ingredients {
+            return true;
+        }
+        if !buffered {
+            return rt.can_afford_costs(items, currencies);
+        }
+        let payable = self.payable.get_or_insert_with(|| {
+            // compute_modified_costs merges repeated IDs and clamps each cost to at least one.
+            items
+                .iter()
+                .map(|(id, qty)| rt.item_balance(id) / qty)
+                .chain(
+                    currencies
+                        .iter()
+                        .map(|(id, qty)| rt.currency_balance(id) / qty),
+                )
+                .min()
+                .unwrap_or(u64::MAX)
+        });
+        self.paid < *payable
+    }
+
     #[inline]
     fn record_peak(&mut self) {
         self.peak_at_paid = Some(self.paid);
@@ -43,6 +83,7 @@ impl CostBuffer {
         currency_costs: &[(String, u64)],
     ) {
         if self.paid == 0 && self.preserved == 0 && self.peak_at_paid.is_none() {
+            self.payable = None;
             return;
         }
         rt.flush_cost_buffer(
@@ -110,6 +151,74 @@ struct ArtisanCache {
     xp_per_craft: f64,
 }
 
+impl ArtisanCache {
+    /// Settle whole crafts only while their costs, work and rewards are
+    /// constant. The normal step loop handles partial crafts and deadlines.
+    fn fixed_batch(
+        &self,
+        rt: &mut SimRuntime<'_>,
+        costs: &mut CostBuffer,
+        output: &mut u64,
+        tracks_output: bool,
+        nominal_steps: u64,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> bool {
+        use super::{Counter, ProgressionMode, StopCondition};
+        let product = &self.products[0];
+        let steps = self.steps as u64;
+        let mut count = u64::MAX;
+        if let Some(affordable) = costs.payable {
+            count = count.min(affordable - costs.paid);
+        }
+        let quantity = product.quantity;
+        let tracked = if tracks_output { quantity } else { 0 };
+        match &rt.cfg.stop_condition {
+            StopCondition::DurationHours(_) | StopCondition::UntilRequiredDepleted => {}
+            StopCondition::TargetLevel { .. }
+                if rt.cfg.progression_mode == ProgressionMode::Dynamic => {}
+            StopCondition::Actions(n) => count = count.min(n - rt.actions_completed),
+            StopCondition::TargetItemQty { quantity, .. } if tracked > 0 => {
+                count = count.min((quantity - rt.stop_target_produced).div_ceil(tracked));
+            }
+            StopCondition::MasteryTasks(_) => {
+                let Some(goals) = &rt.counter_goals else {
+                    return false;
+                };
+                for &(counter, n) in goals {
+                    let gain = match counter {
+                        Counter::Actions | Counter::Successes => 1,
+                        Counter::Steps => nominal_steps,
+                        Counter::TargetQuantity => tracked,
+                        _ => return false,
+                    };
+                    let left = n.saturating_sub(counter.read(rt));
+                    if left > 0 && gain > 0 {
+                        count = count.min(left.div_ceil(gain));
+                    }
+                }
+            }
+            _ => return false,
+        }
+        let count = rt.complete_fixed_actions(count, steps, self.interval_ticks, self.xp_per_craft);
+        if count == 0 {
+            return rt.stop_reason.is_some();
+        }
+        rt.completed_artisan_steps += count * nominal_steps;
+        if steps > 1 {
+            // The penultimate step required the last bundle before payment.
+            costs.peak_at_paid = Some(costs.paid + count - 1);
+        }
+        costs.paid += count;
+        *output += count * quantity;
+        rt.stop_target_produced += count * tracked;
+        for _ in 0..count {
+            // Artisan products consume a draw even at 100% chance.
+            let _ = next_double(rng);
+        }
+        true
+    }
+}
+
 fn build_artisan_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::ArtisanRecipe) -> ArtisanCache {
     let mut ctx = rt.base_modifier_context().with_recipe(&recipe.id);
     if let Some(cat) = &recipe.category {
@@ -172,6 +281,144 @@ fn build_artisan_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::ArtisanRecipe) ->
         preservation_chance,
         doubling_chance,
         xp_per_craft,
+    }
+}
+
+#[test]
+fn fixed_crafts_match_each_step_and_consume_the_same_draws() {
+    use super::{ProgressionMode, StopCondition};
+    use crate::runner::SimJobToken;
+    use mi2_data::{ArtisanRecipe, ChanceItemQty, CostBundle, ItemQty, MasteryGuildTask};
+    use rand_core::SeedableRng;
+
+    let target = SkillActionTarget::Artisan {
+        skill_id: "MelvorBase:Crafting".into(),
+        recipe_id: "thread".into(),
+        alternative_reward_mode_id: None,
+    };
+    let mut c = GameCatalog::default();
+    for (id, kind) in [
+        ("steps", "ArtisanCompleteStep"),
+        ("items", "ActionGainItem"),
+    ] {
+        c.mastery_guild_tasks.insert(id.into(), MasteryGuildTask {
+            id: id.into(), skill_id: Some("MelvorBase:Crafting".into()), category: "test".into(),
+            custom_description: None, condition_goal: None, has_trigger_goal: false, linked_task: None,
+            goal: Some(serde_json::json!({
+                "Type": format!("MelvorBase:{kind}"), "Data": {"Item": "thread", "MaxProgress": 200}
+            })),
+        });
+    }
+    for steps in [1, 3, 8, 67] {
+        c.artisan_recipes.insert(
+            "thread".into(),
+            ArtisanRecipe {
+                id: "thread".into(),
+                skill_id: "MelvorBase:Crafting".into(),
+                display_name: "Thread".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 7.3,
+                base_interval: 1000.,
+                steps,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "flax".into(),
+                        quantity: 2,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "thread".into(),
+                    quantity: 3,
+                    chance: 1.,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        // Even the greatest possible NextDouble is <= this probability.
+        // This forces ordinary stepping with the very same stream of rewards.
+        let mut reference = c.clone();
+        reference
+            .artisan_recipes
+            .get_mut("thread")
+            .unwrap()
+            .products[0]
+            .chance = 1.0_f64.next_down();
+        for seed in 0..6 {
+            let mut p = PlayerProfile::default();
+            p.owned_pool
+                .set_bank_quantity("flax", if seed == 2 { 43 } else { 501 });
+            for stop in [
+                StopCondition::DurationHours(64.5 / 3600.),
+                StopCondition::Actions(65),
+                StopCondition::UntilRequiredDepleted,
+                StopCondition::TargetItemQty {
+                    item_id: "thread".into(),
+                    quantity: 193,
+                },
+                StopCondition::TargetLevel {
+                    skill_id: None,
+                    target_level: 6,
+                },
+                StopCondition::MasteryTasks(BTreeMap::from([
+                    ("steps".into(), 148),
+                    ("items".into(), 193),
+                ])),
+            ] {
+                let token = SimJobToken::new();
+                if seed == 0 {
+                    token.cancel();
+                }
+                let cfg = SkillSimConfig {
+                    stop_condition: stop,
+                    cancel_token: (seed % 3 != 1).then_some(token),
+                    max_duration_hours: 1100.5 / 3600.,
+                    progression_mode: if seed % 2 == 0 {
+                        ProgressionMode::FrozenSnapshot
+                    } else {
+                        ProgressionMode::Dynamic
+                    },
+                    enforce_ingredient_stock: seed != 4,
+                    ..Default::default()
+                };
+                let run = |catalog| {
+                    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+                    let out = simulate_artisan(
+                        catalog,
+                        &p,
+                        &SkillLoadout::default(),
+                        &target,
+                        "MelvorBase:Crafting",
+                        "thread",
+                        None,
+                        &cfg,
+                        &mut rng,
+                        None,
+                    );
+                    (out, rng)
+                };
+                let actual = run(&c);
+                assert_eq!(
+                    actual,
+                    run(&reference),
+                    "{steps} steps, seed {seed}, {:?}",
+                    cfg.stop_condition
+                );
+                if seed == 0 {
+                    assert_eq!(actual.0.stop_reason, StopReason::Cancelled);
+                } else if steps == 1
+                    && seed == 1
+                    && matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+                {
+                    assert_eq!(actual.0.actions_completed, 148);
+                }
+            }
+        }
     }
 }
 
@@ -293,7 +540,7 @@ pub(crate) fn simulate_artisan(
     rng: &mut Xoshiro256PlusPlus,
     shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
-    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let mut rt = SimRuntime::with_initial(catalog, profile, loadout, target, cfg, shared);
     let Some(recipe) = catalog.artisan_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
@@ -350,11 +597,14 @@ pub(crate) fn simulate_artisan(
         None => std::sync::Arc::new(build_artisan_cache(&rt, recipe)),
     };
     rt.clear_stats_dirty();
-    let fast_costs =
-        !rt.enforce_ingredients && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_));
+    if alternative_reward_mode_id.is_none() {
+        rt.check_output_bound(cache.products.len());
+    }
+    let fast_costs = CostBuffer::can_buffer(&rt);
     let mut stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
-    let mut fast_products = !rt.has_triggers()
-        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+    let mut fast_products = rt.capacity.is_none()
+        && !rt.has_triggers()
+        && !rt.needs_live_totals()
         && stop_mask.is_some();
     let mut cost_buf = CostBuffer::default();
     let mut buffered_products = vec![
@@ -368,9 +618,35 @@ pub(crate) fn simulate_artisan(
     let mut health = cache.steps;
     let mut need_reset = false;
     let mut check_access_before_next_step = false;
+    // A craft can gain extra units from its setup or from a lucky roll.
+    // Only the former can fund a sibling in a projected order. Count spans
+    // of identical rewards so this adds no work to the per-step loop.
+    let mut guaranteed = BTreeMap::new();
+    let mut settled = 0;
+    let mut settle_yields = |cache: &ArtisanCache, completed: u64| {
+        if alternative_reward_mode_id.is_some()
+            || !matches!(
+                cfg.stop_condition,
+                super::StopCondition::TargetItemQty { .. }
+            )
+            || completed <= settled
+        {
+            return;
+        }
+        // Products roll with <= against the top 53 bits of the stream.
+        let max_roll = 1.0_f64.next_down();
+        let double = cache.doubling_chance.is_finite() && cache.doubling_chance >= max_roll;
+        let units = (completed - settled).saturating_mul(1 + u64::from(double));
+        for product in cache.products.iter().filter(|p| p.chance >= max_roll) {
+            let n = guaranteed.entry(product.item_id.clone()).or_insert(0u64);
+            *n = n.saturating_add(units.saturating_mul(product.quantity));
+        }
+        settled = completed;
+    };
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
+            settle_yields(&cache, rt.actions_completed);
             cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
             if !buffered_products.is_empty() {
                 flush_buffered_products(
@@ -388,8 +664,9 @@ pub(crate) fn simulate_artisan(
             cache = std::sync::Arc::new(build_artisan_cache(&rt, recipe));
             rt.clear_stats_dirty();
             stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
-            fast_products = !rt.has_triggers()
-                && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+            fast_products = rt.capacity.is_none()
+                && !rt.has_triggers()
+                && !rt.needs_live_totals()
                 && stop_mask.is_some();
             buffered_products.resize(
                 if fast_products {
@@ -414,12 +691,34 @@ pub(crate) fn simulate_artisan(
             need_reset = false;
         }
 
-        if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
+        if !cost_buf.can_start(&rt, fast_costs, &cache.item_costs, &cache.currency_costs) {
             rt.stop_reason = Some(StopReason::IngredientsDepleted);
             break;
         }
 
-        if !rt.advance_ticks(cache.interval_ticks) {
+        if fast_costs
+            && fast_products
+            && health == cache.steps
+            && rt.active_rare_bonus_event.is_none()
+            && alternative_reward_mode_id.is_none()
+            && cache.skip_step_chance == 0.
+            && cache.preservation_chance == 0.
+            && cache.doubling_chance == 0.
+            && matches!(cache.products.as_slice(), [p] if p.chance >= 1.)
+            && cache.fixed_batch(
+                &mut rt,
+                &mut cost_buf,
+                &mut buffered_products[0],
+                stop_mask == Some(1),
+                recipe.steps.max(0) as u64,
+                rng,
+            )
+        {
+            need_reset = true;
+            continue;
+        }
+
+        if !rt.advance_ticks_for_action(cache.interval_ticks) {
             break;
         }
         rt.sub_actions_performed += 1;
@@ -486,6 +785,9 @@ pub(crate) fn simulate_artisan(
             // primary product, and XP stats are read, while retaining the step's original cost
             // transaction.
             let step_cost_cache = if rt.is_stats_dirty() {
+                // This step has already advanced the counter. Its rewards
+                // use the new setup, while its costs use the previous one.
+                settle_yields(&cache, rt.actions_completed - 1);
                 cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
                 if !buffered_products.is_empty() {
                     flush_buffered_products(
@@ -499,8 +801,9 @@ pub(crate) fn simulate_artisan(
                 rt.clear_stats_dirty();
                 check_access_before_next_step = true;
                 stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
-                fast_products = !rt.has_triggers()
-                    && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+                fast_products = rt.capacity.is_none()
+                    && !rt.has_triggers()
+                    && !rt.needs_live_totals()
                     && stop_mask.is_some();
                 buffered_products.resize(
                     if fast_products {
@@ -599,6 +902,7 @@ pub(crate) fn simulate_artisan(
             }
             access.record_after(&mut rt);
         }
+        rt.flush_deferred_rare_tick();
     }
 
     cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
@@ -610,6 +914,7 @@ pub(crate) fn simulate_artisan(
         );
     }
 
+    settle_yields(&cache, rt.actions_completed);
     if rt.is_stats_dirty() {
         cache = std::sync::Arc::new(build_artisan_cache(&rt, recipe));
     }
@@ -617,7 +922,9 @@ pub(crate) fn simulate_artisan(
         Ok(c) => c.stats,
         Err(c) => c.stats.clone(),
     };
-    rt.finish(final_stats)
+    let mut result = rt.finish(final_stats);
+    result.guaranteed_artisan_products = guaranteed;
+    result
 }
 
 // ==================== Cooking (docs/formula-spec.md §5.5) ====================
@@ -725,19 +1032,20 @@ pub(crate) struct CookingReplay(Vec<CookingRow>);
 struct CookingRow {
     level: u32,
     setup: SkillLoadout,
-    astrology: Option<ActiveAstrologyBonusEvent>,
-    rare: Option<ActiveRareBonusEvent>,
+    astrology: Option<String>,
+    rare: Option<String>,
     rates: Rc<CookingCache>,
 }
 
 impl CookingReplay {
     fn get(&mut self, rt: &SimRuntime<'_>, recipe: &mi2_data::CookingRecipe) -> Rc<CookingCache> {
         let level = rt.working_profile.skill_level("MelvorBase:Cooking");
+        let (astrology, rare) = rt.active_bonus_ids();
         if let Some(row) = self.0.iter().find(|r| {
             r.level == level
                 && r.setup == rt.working_loadout
-                && r.astrology == rt.active_astrology_bonus_event
-                && r.rare == rt.active_rare_bonus_event
+                && r.astrology.as_deref() == astrology
+                && r.rare.as_deref() == rare
         }) {
             #[cfg(feature = "verify-stat-selection")]
             assert!(
@@ -751,8 +1059,8 @@ impl CookingReplay {
             self.0.push(CookingRow {
                 level,
                 setup: rt.working_loadout.clone(),
-                astrology: rt.active_astrology_bonus_event.clone(),
-                rare: rt.active_rare_bonus_event.clone(),
+                astrology: astrology.map(str::to_owned),
+                rare: rare.map(str::to_owned),
                 rates: Rc::clone(&rates),
             });
         }
@@ -772,7 +1080,7 @@ pub(crate) fn simulate_cooking(
     mut replay: Option<&mut CookingReplay>,
     shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
-    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let mut rt = SimRuntime::with_initial(catalog, profile, loadout, target, cfg, shared);
     let Some(recipe) = catalog.cooking_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
@@ -808,11 +1116,12 @@ pub(crate) fn simulate_cooking(
         None => rates(&rt),
     };
     rt.clear_stats_dirty();
-    let fast_costs =
-        !rt.enforce_ingredients && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_));
+    rt.check_output_bound(cache.products.len());
+    let fast_costs = CostBuffer::can_buffer(&rt);
     let mut stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
-    let mut fast_products = !rt.has_triggers()
-        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+    let mut fast_products = rt.capacity.is_none()
+        && !rt.has_triggers()
+        && !rt.needs_live_totals()
         && stop_mask.is_some();
     let mut cost_buf = CostBuffer::default();
     let mut buffered_products = vec![
@@ -841,8 +1150,9 @@ pub(crate) fn simulate_cooking(
             cache = rates(&rt);
             rt.clear_stats_dirty();
             stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
-            fast_products = !rt.has_triggers()
-                && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+            fast_products = rt.capacity.is_none()
+                && !rt.has_triggers()
+                && !rt.needs_live_totals()
                 && stop_mask.is_some();
             buffered_products.resize(
                 if fast_products {
@@ -854,13 +1164,18 @@ pub(crate) fn simulate_cooking(
             );
         }
 
-        if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
+        if !cost_buf.can_start(&rt, fast_costs, &cache.item_costs, &cache.currency_costs) {
             rt.stop_reason = Some(StopReason::IngredientsDepleted);
             break;
         }
 
-        if !rt.advance_ticks(cache.interval_ticks) {
+        if !rt.advance_ticks_for_action(cache.interval_ticks) {
             break;
+        }
+        // Aurora changes interval, XP and doubling, never product IDs or costs.
+        if rt.is_stats_dirty() {
+            cache = rates(&rt);
+            rt.clear_stats_dirty();
         }
         rt.sub_actions_performed += 1;
         rt.actions_completed += 1;
@@ -940,6 +1255,7 @@ pub(crate) fn simulate_cooking(
             );
         }
         access.record_after(&mut rt);
+        rt.flush_deferred_rare_tick();
     }
 
     cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
@@ -1096,7 +1412,7 @@ pub(crate) fn simulate_herblore(
     rng: &mut Xoshiro256PlusPlus,
     shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
-    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let mut rt = SimRuntime::with_initial(catalog, profile, loadout, target, cfg, shared);
     let Some(recipe) = catalog.herblore_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
@@ -1115,11 +1431,12 @@ pub(crate) fn simulate_herblore(
         None => std::sync::Arc::new(build_herblore_cache(&rt, recipe)),
     };
     rt.clear_stats_dirty();
-    let fast_costs =
-        !rt.enforce_ingredients && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_));
+    rt.check_output_bound(cache.products.len());
+    let fast_costs = CostBuffer::can_buffer(&rt);
     let mut stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
-    let mut fast_products = !rt.has_triggers()
-        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+    let mut fast_products = rt.capacity.is_none()
+        && !rt.has_triggers()
+        && !rt.needs_live_totals()
         && stop_mask.is_some();
     let mut cost_buf = CostBuffer::default();
     let mut buffered_products = vec![
@@ -1151,8 +1468,9 @@ pub(crate) fn simulate_herblore(
             cache = std::sync::Arc::new(build_herblore_cache(&rt, recipe));
             rt.clear_stats_dirty();
             stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
-            fast_products = !rt.has_triggers()
-                && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+            fast_products = rt.capacity.is_none()
+                && !rt.has_triggers()
+                && !rt.needs_live_totals()
                 && stop_mask.is_some();
             buffered_products.resize(
                 if fast_products {
@@ -1164,7 +1482,7 @@ pub(crate) fn simulate_herblore(
             );
         }
 
-        if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
+        if !cost_buf.can_start(&rt, fast_costs, &cache.item_costs, &cache.currency_costs) {
             rt.stop_reason = Some(StopReason::IngredientsDepleted);
             break;
         }
@@ -1176,8 +1494,13 @@ pub(crate) fn simulate_herblore(
             HerblorePhase::Bottling => cache.bottling_ticks,
         };
 
-        if !rt.advance_ticks(step_ticks) {
+        if !rt.advance_ticks_for_action(step_ticks) {
             break;
+        }
+        // Aurora changes interval, XP and doubling, never product IDs or costs.
+        if rt.is_stats_dirty() {
+            cache = std::sync::Arc::new(build_herblore_cache(&rt, recipe));
+            rt.clear_stats_dirty();
         }
         rt.sub_actions_performed += 1;
 
@@ -1328,6 +1651,7 @@ pub(crate) fn simulate_herblore(
                 }
             }
         }
+        rt.flush_deferred_rare_tick();
     }
 
     cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
@@ -1486,7 +1810,7 @@ pub(crate) fn simulate_firemaking(
     rng: &mut Xoshiro256PlusPlus,
     shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
-    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let mut rt = SimRuntime::with_initial(catalog, profile, loadout, target, cfg, shared);
     let Some(recipe) = catalog.firemaking_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
@@ -1505,11 +1829,12 @@ pub(crate) fn simulate_firemaking(
         None => std::sync::Arc::new(build_firemaking_cache(&rt, recipe)),
     };
     rt.clear_stats_dirty();
-    let fast_costs =
-        !rt.enforce_ingredients && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_));
+    rt.check_output_bound(cache.product_chances.len() + catalog.firemaking_events.len());
+    let fast_costs = CostBuffer::can_buffer(&rt);
     let mut stop_mask = compute_stop_mask(&cache.product_chances, rt.stop_target_item.as_deref());
-    let mut fast_products = !rt.has_triggers()
-        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+    let mut fast_products = rt.capacity.is_none()
+        && !rt.has_triggers()
+        && !rt.needs_live_totals()
         && stop_mask.is_some();
     let mut cost_buf = CostBuffer::default();
     let mut buffered_products = vec![
@@ -1538,8 +1863,9 @@ pub(crate) fn simulate_firemaking(
             cache = std::sync::Arc::new(build_firemaking_cache(&rt, recipe));
             rt.clear_stats_dirty();
             stop_mask = compute_stop_mask(&cache.product_chances, rt.stop_target_item.as_deref());
-            fast_products = !rt.has_triggers()
-                && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+            fast_products = rt.capacity.is_none()
+                && !rt.has_triggers()
+                && !rt.needs_live_totals()
                 && stop_mask.is_some();
             buffered_products.resize(
                 if fast_products {
@@ -1551,13 +1877,18 @@ pub(crate) fn simulate_firemaking(
             );
         }
 
-        if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
+        if !cost_buf.can_start(&rt, fast_costs, &cache.item_costs, &cache.currency_costs) {
             rt.stop_reason = Some(StopReason::IngredientsDepleted);
             break;
         }
 
-        if !rt.advance_ticks(cache.interval_ticks) {
+        if !rt.advance_ticks_for_action(cache.interval_ticks) {
             break;
+        }
+        // Aurora changes interval, XP and doubling, never product IDs or costs.
+        if rt.is_stats_dirty() {
+            cache = std::sync::Arc::new(build_firemaking_cache(&rt, recipe));
+            rt.clear_stats_dirty();
         }
         rt.sub_actions_performed += 1;
         rt.actions_completed += 1;
@@ -1666,6 +1997,7 @@ pub(crate) fn simulate_firemaking(
             );
         }
         access.record_after(&mut rt);
+        rt.flush_deferred_rare_tick();
     }
 
     cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);

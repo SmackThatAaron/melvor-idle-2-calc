@@ -453,6 +453,33 @@ pub(super) fn explain(
     )
 }
 
+// Draw complete check-ins, since a short window can end before a boss or
+// assignment finishes. Always try at least two independent stocked draws.
+// Longer repeating schedules use four evenly spaced phases, including the
+// first and last. Keep the pilot bounded and leave finite safety to validation.
+fn screening_windows(profile: &PlayerProfile) -> Vec<f64> {
+    let cap = crate::schedule::effective_offline_cap_hours(&profile.afk_schedule, profile);
+    let mut windows: Vec<_> = profile
+        .afk_schedule
+        .block_hours()
+        .into_iter()
+        .filter(|h| h.is_finite() && *h > 0.)
+        .map(|h| {
+            cap.map_or(h, |limit| h.min(limit))
+                .clamp(1. / (crate::stats::TICKS_PER_SECOND * 3600.), 720.)
+        })
+        .collect();
+    if windows.is_empty() {
+        windows.push(1.);
+    }
+    match windows.len() {
+        1 => vec![windows[0]; (4. / windows[0]).ceil().clamp(2., 4.) as usize],
+        2 if windows[0] + windows[1] < 4. => windows.repeat(2),
+        2..=4 => windows,
+        n => (0..4).map(|i| windows[i * (n - 1) / 3]).collect(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn measure(
     catalog: &GameCatalog,
@@ -464,20 +491,15 @@ pub(super) fn measure(
     cache: Option<&MicroBracketCache>,
     token: &SimJobToken,
 ) -> Result<Option<ActivityRate>, SimError> {
-    let hours = profile
-        .afk_schedule
-        .block_hours()
-        .into_iter()
-        .find(|h| h.is_finite() && *h > 0.0)
-        .unwrap_or(1.0)
-        .clamp(0.05, 720.0);
+    let windows = screening_windows(profile);
+    let longest = windows.iter().copied().fold(0., f64::max);
     let cfg = CombatSimConfig {
         fresh_slayer_tasks: true,
         mastery_skill_id: Some(skill_id.into()),
         cancel_token: Some(token.clone()),
         progression_mode: ProgressionMode::FrozenSnapshot,
         stop_on_death: true,
-        max_duration_hours: hours + 1.,
+        max_duration_hours: longest + 1.,
         time_weather: Some(profile.time_weather.clone()),
         populate_bracket_cache: false,
         collect_stat_provenance: false,
@@ -553,9 +575,8 @@ pub(super) fn measure(
     if rate.encounters.iter().any(|e| e.lethal) {
         return Ok(Some(rate));
     }
-    let trials = (4.0 / hours).ceil().clamp(1.0, 4.0) as usize;
     let mut elapsed = 0.;
-    for _ in 0..trials {
+    for hours in windows {
         if token.is_cancelled() {
             return Err(SimError::Cancelled);
         }
@@ -665,6 +686,28 @@ pub(super) fn measure(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pilots_cap_every_window_and_sample_multiple_phases() {
+        use mi2_data::profile::AfkSchedule;
+        let mut p = PlayerProfile {
+            afk_schedule: AfkSchedule::SingleWindow {
+                hours: 24.,
+                offline_cap_hours: Some(1.),
+            },
+            ..Default::default()
+        };
+        assert_eq!(screening_windows(&p), vec![1.; 4]);
+        p.afk_schedule = AfkSchedule::SingleWindow {
+            hours: 6.,
+            offline_cap_hours: None,
+        };
+        assert_eq!(screening_windows(&p), vec![6.; 2]);
+        p.afk_schedule = AfkSchedule::Repeating(vec![0.25, 3., 6.]);
+        assert_eq!(screening_windows(&p), vec![0.25, 3., 6.]);
+        p.afk_schedule = AfkSchedule::Repeating(vec![0.25, 1., 1.5, 2., 3., 4., 6.]);
+        assert_eq!(screening_windows(&p), vec![0.25, 1.5, 3., 6.]);
+    }
 
     #[test]
     fn slayer_quotes_check_the_whole_assignment_pool_before_the_pilot() {

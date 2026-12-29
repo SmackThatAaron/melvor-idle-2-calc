@@ -1,5 +1,7 @@
+import { getActiveBackgroundSimKey } from "./simScheduler";
 import {
   canonicalSettings,
+  GUIDE_MODEL,
   type PlannerRequest,
   type PlannerReport,
   type PlannerSettings,
@@ -17,6 +19,7 @@ import type {
   CatalogIndexDto,
   ChainRequest,
   ChainSimulationReport,
+  ChainTarget,
   CombatLabReport,
   CombatLabRequest,
   MasteryRushReport,
@@ -27,6 +30,7 @@ import type {
   SeedFinderReport,
   SeedFinderRequest,
   SkillRankingRow,
+  SkillLoadout,
   ThievingSafetyAdvisory,
   UpgradeRoiReport,
   UpgradeRoiRequest,
@@ -40,7 +44,7 @@ function isTauriDesktop(): boolean {
 }
 
 // Reports from earlier engines cannot be used as provisional results either.
-const CACHE_VERSION = 51;
+const CACHE_VERSION = 52;
 const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
 const DISK_BUCKET_PREFIX = `v${CACHE_VERSION}_`;
 
@@ -130,6 +134,9 @@ function serializeBucketEntries(entries: Iterable<CachedEntry<unknown>>): string
 
 // Serialized per-bucket disk write queues so rapid cache updates never race or overlap.
 const DISK_WRITE_DEBOUNCE_MS = 150;
+// Group adjacent mastery/route updates but never slide a checkpoint forward
+// indefinitely while new results keep arriving.
+const BACKGROUND_CHECKPOINT_MS = 1500;
 const diskWriteChains = new Map<CacheBucketName, Promise<void>>();
 type DiskBucketPendingOp = "write" | "delete" | "delete_then_write";
 // Coalesced pending disk ops: serialize lazily on flush so burst updates skip redundant JSON.stringify work.
@@ -298,7 +305,7 @@ function plannerReqSig(req: PlannerRequest, catalog: CatalogIndexDto): string {
     deep: req.deep,
     schema:
       "Guide" in req.goal
-        ? 15
+        ? GUIDE_MODEL
         : "Next" in req.goal
           ? 14
           : "Mastery" in req.goal
@@ -324,6 +331,48 @@ function plannerProjectionOpts(req: PlannerRequest): FingerprintProjectionOption
   };
 }
 
+// Match RankingRequest::runner even when a passive optimizer reads the
+// schedule directly. Do not project away either field for AFK comparisons.
+export function continuousProfile(profile: PlayerProfile): PlayerProfile {
+  return profile.afk_schedule === "Continuous" && profile.offline_cap_hours == null
+    ? profile
+    : { ...profile, afk_schedule: "Continuous", offline_cap_hours: null };
+}
+
+/** Run an upgrade comparison under the same loadout and schedule as its row. */
+export function rankingRoiProfile(
+  profile: PlayerProfile,
+  row: SkillRankingRow | undefined,
+  scheduleAware = false,
+): PlayerProfile {
+  const base = !scheduleAware
+    ? continuousProfile(profile)
+    : profile.afk_schedule !== "Continuous" ? profile : {
+        ...profile,
+        afk_schedule: { SingleWindow: { hours: 24, offline_cap_hours: profile.offline_cap_hours } },
+      };
+  if (!row?.recommended_loadout) return base;
+  return withRoiLoadout(base, row.target, row.skill_id, row.recommended_loadout);
+}
+
+export function withRoiLoadout(
+  profile: PlayerProfile, target: ChainTarget, skillId: string, loadout: SkillLoadout,
+): PlayerProfile {
+  const combat = "Combat" in target ? target.Combat : null;
+  const skill = combat ? "MelvorBase:Combat" : skillId;
+  const enemy = combat && ("Enemy" in combat ? combat.Enemy
+    : "EnemyInArea" in combat ? combat.EnemyInArea.enemy_id : null);
+  const prefs = profile.slayer_preferences;
+  // An enemy-specific saved kit overrides the skill default in the native simulator.
+  return {
+    ...profile,
+    skill_loadouts: { ...profile.skill_loadouts, [skill]: loadout },
+    ...(enemy && prefs.enemy_loadouts[enemy] && {
+      slayer_preferences: { ...prefs, enemy_loadouts: { ...prefs.enemy_loadouts, [enemy]: loadout } },
+    }),
+  };
+}
+
 export interface PrewarmKeyPlan {
   buildRankingsCacheKey(req: RankingRequest): string;
   buildMasteryRushCacheKey(req: MasteryRushRequest): string;
@@ -342,12 +391,16 @@ export function createPrewarmKeyPlan(
   catalog: CatalogIndexDto,
 ): PrewarmKeyPlan {
   const fpPlan = createFingerprintPlan(profile, catalog, CACHE_VERSION);
+  const continuous = continuousProfile(profile);
+  let ratePlan = continuous === profile ? fpPlan : null;
   return {
     buildRankingsCacheKey(req: RankingRequest): string {
-      const pf = fpPlan.fingerprint({
+      const scheduled = Boolean(req.schedule_aware || req.objective === "BestAfkSchedule");
+      const plan = scheduled ? fpPlan : (ratePlan ??= createFingerprintPlan(continuous, catalog, CACHE_VERSION));
+      const pf = plan.fingerprint({
         projectOutputStock: true,
         taskScope: null,
-        scheduleSensitive: Boolean(req.schedule_aware || req.objective === "BestAfkSchedule"),
+        scheduleSensitive: scheduled,
       });
       return `rk:${pf}:${rankingsReqSig(req)}`;
     },
@@ -387,10 +440,11 @@ export function buildRankingsCacheKey(
   req: RankingRequest,
   catalog: CatalogIndexDto | null,
 ): string {
-  const pf = buildProfileCatalogFingerprintInternal(req.profile, catalog, CACHE_VERSION, {
+  const scheduled = Boolean(req.schedule_aware || req.objective === "BestAfkSchedule");
+  const pf = buildProfileCatalogFingerprintInternal(scheduled ? req.profile : continuousProfile(req.profile), catalog, CACHE_VERSION, {
     projectOutputStock: true,
     taskScope: null,
-    scheduleSensitive: Boolean(req.schedule_aware || req.objective === "BestAfkSchedule"),
+    scheduleSensitive: scheduled,
   });
   return `rk:${pf}:${rankingsReqSig(req)}`;
 }
@@ -955,11 +1009,13 @@ function scheduleDiskBucketWrite(bucket: CacheBucketName, op: "write" | "delete"
   if (diskWriteChains.has(bucket) || diskWriteSuspendDepth > 0) {
     return;
   }
+  const background = getActiveBackgroundSimKey() !== null;
+  if (background && diskWriteTimers.has(bucket)) return;
   cancelDiskWriteTimer(bucket);
   const timer = setTimeout(() => {
     diskWriteTimers.delete(bucket);
     startDiskBucketFlush(bucket);
-  }, DISK_WRITE_DEBOUNCE_MS);
+  }, background ? BACKGROUND_CHECKPOINT_MS : DISK_WRITE_DEBOUNCE_MS);
   diskWriteTimers.set(bucket, timer);
 }
 

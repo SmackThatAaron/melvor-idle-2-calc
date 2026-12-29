@@ -1138,7 +1138,7 @@ pub(crate) fn run_slayer_with_debits(
                 && session.mask.food_active;
             let cached_drawn: Option<EncounterSample> = if cache_eligible
                 && let Some(c) = cache
-                && let Some(entry) = c.get_or_populate(
+                && let Some(entry) = c.get_for_trial(
                     catalog,
                     &mut session,
                     &assigned_enemy_id,
@@ -1154,6 +1154,7 @@ pub(crate) fn run_slayer_with_debits(
                 let use_scratch_loot = drawn.roll_loot_into(
                     catalog,
                     &enemy.drops,
+                    &mut session.bank,
                     &mut scratch_loot_items,
                     &mut scratch_loot_currency,
                     rng,
@@ -1271,6 +1272,7 @@ pub(crate) fn run_slayer_with_debits(
                         .saturating_add(drawn.prayer_points_consumed);
                 }
 
+                crate::stock::add(&mut out.effects_applied, &drawn.effects_applied);
                 out.encounters_attempted += 1;
                 out.player_attacks_performed += drawn.player_attacks_performed;
                 out.elapsed_ticks += drawn.elapsed_ticks;
@@ -1848,6 +1850,9 @@ pub(crate) fn run_slayer_with_debits(
         out.elapsed_ticks,
         session.active_astrology_bonus_event.as_ref(),
     );
+    out.final_hp = session
+        .hp_initialized
+        .then_some(session.auto_eat.current_hp);
     out.milestones = session.milestones;
     if let Some(mut tracker) = session.guild {
         out.mastery_risk = tracker.risk.take();
@@ -1986,6 +1991,7 @@ fn record_slayer_encounter_accounting(
             .saturating_add(sample.prayer_points_consumed);
     }
 
+    crate::stock::add(&mut out.effects_applied, &sample.effects_applied);
     out.encounters_attempted += 1;
     out.player_attacks_performed += sample.player_attacks_performed;
     out.elapsed_ticks += sample.elapsed_ticks;

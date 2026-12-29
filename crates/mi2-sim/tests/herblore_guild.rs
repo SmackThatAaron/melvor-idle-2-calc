@@ -44,6 +44,8 @@ fn banked_potions_do_not_replace_brewing_history() {
             min_thieving_success_chance: None,
         };
         let report = plan_mastery_rush(&c, &req, None, &SimJobToken::new()).unwrap();
+        // Both direct tasks and tasks with a payable lower-tier brew are
+        // Ready. Only a direct task can name a single action to start.
         let mut counts = [[0; 2]; 2];
         for row in report.all_tasks {
             let Some(goal) = &c.mastery_guild_tasks[&row.task_id].goal else {
@@ -54,13 +56,13 @@ fn banked_potions_do_not_replace_brewing_history() {
                 Some("MelvorBase:HerbloreBrewPotionCategory") => 1,
                 _ => continue,
             };
-            match row.status {
-                MasteryTaskStatus::Ready => {
-                    assert!(row.progress_per_hour > 0.0 && row.progress_per_hour.is_finite());
-                    counts[i][0] += 1;
-                }
-                MasteryTaskStatus::Locked => counts[i][1] += 1,
-                _ => panic!("{}", row.task_id),
+            assert_eq!(row.status, MasteryTaskStatus::Ready, "{}", row.task_id);
+            assert!(row.progress_per_hour > 0.0 && row.progress_per_hour.is_finite());
+            if row.best_activity_target.is_some() {
+                counts[i][0] += 1;
+            } else {
+                assert!(row.detail.contains(" to unlock "), "{}", row.detail);
+                counts[i][1] += 1;
             }
         }
         counts
@@ -106,8 +108,14 @@ fn planner_brews_only_missing_history_before_the_matching_guild_task() {
         .entry("MelvorBase:FarmingRecipeHarvested".into())
         .or_default()
         .insert("MelvorBase:PenrilHerb".into(), 1.);
-    for recipe in c.herblore_recipes.values() {
-        for cost in &recipe.ingredients.items {
+    // Provision only these three recipes. Stocking the entire catalog of
+    // reagents fills the starter bank and blocks the first new potion stack.
+    for recipe in [
+        lower,
+        "MelvorBase:WoodcuttingPotionP2A",
+        "MelvorBase:FishingPotionP1A",
+    ] {
+        for cost in &c.herblore_recipes[recipe].ingredients.items {
             p.owned_pool.set_bank_quantity(&cost.item_id, 100_000);
         }
     }

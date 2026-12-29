@@ -331,6 +331,7 @@ describe("AUD-IPC-08: savePinnedGuide compaction, quota safety, and clearProfile
     const record = savePinnedGuide(profile.id, settings, makeGuideReport(), profile);
     expect(record).not.toBeNull();
     expect(record?.report.guide?.fastest?.total_hours).toBe(10);
+    expect(record?.sessionOnly).toBe(true);
     expect(storageData.has("mi2.activeGuide.v1." + profile.id)).toBe(false);
     expect(loadPinnedGuide(profile.id)).toBeNull();
   });

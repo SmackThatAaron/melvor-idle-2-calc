@@ -1763,6 +1763,9 @@ pub struct GameCatalog {
     /// matching DLL `RanchingPassiveComponent.ActiveLand` iteration order.
     #[serde(default)]
     pub ranching_land_order: Vec<String>,
+    /// Hunting compatibility lists follow the item registry, not ID sorting.
+    #[serde(default)]
+    pub hunting_trap_order: Vec<String>,
     pub ranching_enclosures: BTreeMap<String, RanchingEnclosure>,
     pub ranching_enclosure_upgrades: BTreeMap<String, RanchingEnclosureUpgrade>,
     pub ranching_animals: BTreeMap<String, RanchingAnimal>,
@@ -2976,6 +2979,9 @@ pub fn load_catalog_from_str(
                 quantity: 0,
             });
 
+        if caps.hunting_trap.is_some() {
+            catalog.hunting_trap_order.push(id.clone());
+        }
         catalog.items.insert(
             id.clone(),
             Item {

@@ -452,29 +452,42 @@ fn passive_afk_ranking_only_credits_xp_for_its_target_skill() {
     profile.farming.unlocked_plots.insert(PLOT.into());
     let runner = SimRunner::new(Arc::new(catalog), profile.clone());
 
-    let rows = runner
-        .rank_skill_methods_with_config(
-            &profile,
-            Some(FARMING),
-            ObjectiveMetric::BestAfkSchedule,
-            RankingSimOptions {
-                use_bank_stock: false,
-                optimize_owned_gear: false,
-                include_craft_ups: false,
-                dynamic_leveling: false,
-                steady_state_hours: 1.0,
-                trials: 4,
-                ..Default::default()
-            },
-            &SimJobToken::new(),
-            |_| {},
-        )
-        .unwrap();
+    let rank = |profile: &PlayerProfile| {
+        runner
+            .rank_skill_methods_with_config(
+                profile,
+                Some(FARMING),
+                ObjectiveMetric::BestAfkSchedule,
+                RankingSimOptions {
+                    use_bank_stock: false,
+                    optimize_owned_gear: false,
+                    include_craft_ups: false,
+                    dynamic_leveling: false,
+                    steady_state_hours: 1.0,
+                    trials: 4,
+                    ..Default::default()
+                },
+                &SimJobToken::new(),
+                |_| {},
+            )
+            .unwrap()
+    };
+    let rows = rank(&profile);
     let row = &rows[0];
     assert!(row.total_combined_xp_per_hr > 0.0);
     assert_eq!(row.effective_target_xp_per_hr, 0.0);
     assert_eq!(row.afk_xp_per_day, Some(0.0));
     assert_eq!(row.afk_net_gp_per_day, Some(row.true_net_gp_per_hr * 24.0));
+
+    // Reuse the same runner. An explicit check-in cannot share the cached
+    // continuous result even when both comparisons cover exactly 24 hours.
+    profile.afk_schedule = mi2_data::profile::AfkSchedule::SingleWindow {
+        hours: 24.,
+        offline_cap_hours: None,
+    };
+    let scheduled = rank(&profile);
+    assert_ne!(scheduled[0].afk_net_gp_per_day, row.afk_net_gp_per_day);
+    assert_eq!(scheduled[0].afk_xp_per_day, Some(0.0));
 }
 
 #[path = "ranking_regressions/afk.rs"]

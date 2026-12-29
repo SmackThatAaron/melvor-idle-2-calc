@@ -96,8 +96,22 @@ export function loadProfile(profileId: string): Promise<PlayerProfile> {
   return invoke<PlayerProfile>("load_profile", { profile_id: profileId }).then(normalizeLiveSkillLevels);
 }
 
-export function saveProfile(profile: PlayerProfile): Promise<ProfileSummary> {
-  return invoke<ProfileSummary>("save_profile", { profile });
+// Keep user edits ordered after any automatic save already in flight. Tauri's
+// mutex protects the file itself, but concurrently spawned tasks can race.
+const pendingSaves = new Map<string, Promise<ProfileSummary>>();
+export function saveProfile(profile: PlayerProfile, stillCurrent?: () => boolean): Promise<ProfileSummary> {
+  const write = async () => {
+    if (stillCurrent && !stillCurrent()) throw new Error("Superseded save");
+    return invoke<ProfileSummary>("save_profile", { profile });
+  };
+  const previous = pendingSaves.get(profile.id);
+  const pending = previous ? previous.then(write, write) : write();
+  pendingSaves.set(profile.id, pending);
+  const release = () => {
+    if (pendingSaves.get(profile.id) === pending) pendingSaves.delete(profile.id);
+  };
+  void pending.then(release, release);
+  return pending;
 }
 
 export function cloneProfile(

@@ -16,6 +16,8 @@ use std::sync::Arc;
 mod danger;
 #[path = "hunting_ranking/projection.rs"]
 mod projection;
+#[path = "hunting_ranking/trap_transitions.rs"]
+mod trap_transitions;
 
 fn fixture() -> (GameCatalog, PlayerProfile) {
     let mut catalog = GameCatalog::default();

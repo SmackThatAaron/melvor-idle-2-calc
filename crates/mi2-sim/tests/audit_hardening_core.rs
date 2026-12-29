@@ -5706,9 +5706,16 @@ fn perf_wave2_cost_buffer_mastery_hints_and_combat_buff_memo_parity() {
     };
     // 50s = 12 complete crafts (48s) + 2 unfinished steps of craft #13.
     let dur_hours = 50.0 / 3600.0;
+    // A full bank with a stack for the reward keeps the per-step payment
+    // path active without rejecting any output.
+    let mut full_bank = artisan_prof.clone();
+    full_bank.owned_pool.set_bank_quantity("test:Bar", 1);
+    full_bank
+        .bank_placeholders
+        .extend((0..98).map(|i| format!("test:Filler{i}")));
     let unbuffered = simulate_skill_trial(
         &artisan_cat,
-        &artisan_prof,
+        &full_bank,
         &artisan_lo,
         &artisan_target,
         &SkillSimConfig {
@@ -5762,6 +5769,45 @@ fn perf_wave2_cost_buffer_mastery_hints_and_combat_buff_memo_parity() {
         buffered.preservation_procs > 0,
         "test must trigger preservation procs"
     );
+
+    // Compare whole trials, including the next random draw, when either
+    // resource runs short or a level change alters the next payment.
+    for (ore, gold) in [(3, 100), (4, 10), (17, 200), (200, 43), (200, 200)] {
+        full_bank.owned_pool.set_bank_quantity("test:Ore", ore);
+        full_bank
+            .owned_pool
+            .set_currency("MelvorBase:GoldPieces", gold);
+        for seed in 0..16 {
+            for stop in [
+                StopCondition::UntilRequiredDepleted,
+                StopCondition::DurationHours(dur_hours),
+            ] {
+                let run = |ignore_bank_capacity| {
+                    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+                    let outcome = simulate_skill_trial(
+                        &artisan_cat,
+                        &full_bank,
+                        &artisan_lo,
+                        &artisan_target,
+                        &SkillSimConfig {
+                            stop_condition: stop.clone(),
+                            progression_mode: ProgressionMode::Dynamic,
+                            enforce_ingredient_stock: true,
+                            ignore_bank_capacity,
+                            ..Default::default()
+                        },
+                        &mut rng,
+                    );
+                    (outcome, rng)
+                };
+                assert_eq!(
+                    run(false),
+                    run(true),
+                    "ore {ore}, gold {gold}, seed {seed}, {stop:?}"
+                );
+            }
+        }
+    }
 
     // 2. evaluate_mastery_hints: false must still enforce StopCondition::MasteryTasks exactly.
     artisan_cat.mastery_guild_tasks.insert(

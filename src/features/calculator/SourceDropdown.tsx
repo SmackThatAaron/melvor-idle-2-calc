@@ -164,7 +164,7 @@ export function SourceDropdown({
     if (wasLoading) {
       void cancelSim("alternatives").catch(() => {});
     }
-  }, [node.node_path_key, chainRequest, releaseForegroundSlot]);
+  }, [node.node_path_key, node.source_id, chainRequest, catalog, releaseForegroundSlot]);
 
   // Reset transient state cleanly when closed & keep portaled panel viewport-aware
   useEffect(() => {
@@ -173,7 +173,6 @@ export function SourceDropdown({
       previewSeqRef.current += 1;
       loadingRef.current = false;
       releaseForegroundSlot();
-      setAlternatives(null);
       setLoading(false);
       setError(null);
       setFilterText("");
@@ -283,7 +282,7 @@ export function SourceDropdown({
       setOpen(false);
     } else {
       setOpen(true);
-      void loadAlternatives();
+      if (alternatives === null) void loadAlternatives();
     }
   };
 

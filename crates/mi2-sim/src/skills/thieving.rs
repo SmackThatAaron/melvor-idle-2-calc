@@ -734,7 +734,7 @@ fn grant_pickpocket_rewards(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn simulate_thieving(
+pub(crate) fn simulate_thieving<const DEMAND_ONLY: bool>(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     loadout: &SkillLoadout,
@@ -744,7 +744,7 @@ pub(crate) fn simulate_thieving(
     rng: &mut Xoshiro256PlusPlus,
     shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
-    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let mut rt = SimRuntime::with_initial(catalog, profile, loadout, target, cfg, shared);
     let Some(recipe) = catalog.thieving_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
@@ -879,6 +879,8 @@ pub(crate) fn simulate_thieving(
     let mut current_stage: i64 = 1;
     let mut stunned = false;
 
+    let initial_rng = rng.clone();
+    let mut skipped_loot = false;
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
             if !can_thieve(&mut rt) {
@@ -902,8 +904,51 @@ pub(crate) fn simulate_thieving(
             continue;
         }
 
-        if !rt.advance_ticks(cache.interval_ticks) {
+        // For independent demand checks, once every attempt succeeds and
+        // no reward can affect stock, health, or stats, loot is unobserved.
+        // Recheck at every level. If risk ever returns, replay the original
+        // stream in full before using a single further random outcome.
+        if DEMAND_ONLY {
+            let guaranteed = cache.success_chance == 1.
+                && cache.max_stages == 1
+                && current_stage == 1
+                && !rt.has_triggers()
+                && rt.active_rare_bonus_event.is_none()
+                && rt.capacity.is_none()
+                && required_access_consumers.is_empty();
+            if guaranteed {
+                if rt.complete_fixed_actions(
+                    u64::MAX,
+                    1,
+                    cache.interval_ticks,
+                    cache.xp_per_completion,
+                ) > 0
+                {
+                    skipped_loot = true;
+                    continue;
+                }
+                if rt.stop_reason.is_some() {
+                    break;
+                }
+            } else if skipped_loot {
+                *rng = initial_rng;
+                return simulate_thieving::<false>(
+                    catalog, profile, loadout, target, recipe_id, cfg, rng, shared,
+                );
+            }
+        }
+
+        if !rt.advance_ticks_for_action(cache.interval_ticks) {
             break;
+        }
+        if rt.is_stats_dirty() {
+            let c = build_thieving_cache(&rt, recipe);
+            let sa = build_same_area_caches(&rt, recipe, c.same_area_pickpocket_chance);
+            local_cache = Some((c, sa));
+            let pair = local_cache.as_ref().unwrap();
+            cache = &pair.0;
+            same_area_caches = &pair.1;
+            rt.clear_stats_dirty();
         }
         rt.sub_actions_performed += 1;
 
@@ -989,6 +1034,7 @@ pub(crate) fn simulate_thieving(
             }
         }
 
+        rt.flush_deferred_rare_tick();
         if died_and_stop {
             break;
         }
@@ -1010,6 +1056,84 @@ mod tests {
         OpenableCapability, StatKey, ThievingRecipe, ToolbeltCapability, WeightedItemDrop,
     };
     use rand_core::SeedableRng;
+
+    #[test]
+    fn demand_checks_keep_damage_and_exact_level_and_time_boundaries() {
+        let mut catalog = GameCatalog::default();
+        let target = SkillActionTarget::Thieving {
+            recipe_id: "market".into(),
+        };
+        let p = PlayerProfile::default();
+        let mut skipped = false;
+        let mut saw_failure = false;
+        for (stages, perception, damage) in [(1, 1., 0), (1, 8., 1), (1, 20., 250), (3, 4., 1)] {
+            catalog.thieving_recipes.insert(
+                "market".into(),
+                ThievingRecipe {
+                    id: "market".into(),
+                    display_name: "Market".into(),
+                    icon: String::new(),
+                    category: "test".into(),
+                    recipe_type: None,
+                    base_experience: 5.7,
+                    base_interval: 1000.,
+                    stages,
+                    perception,
+                    damage,
+                    base_currency_loot_chance: 0.8,
+                    currency_reward: Some(CurrencyRange {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        min_quantity: 1,
+                        max_quantity: 40,
+                    }),
+                    base_common_loot_chance: 0.,
+                    common_drop_table: vec![],
+                    base_rare_loot_chance: 0.,
+                    rare_drop_table: vec![],
+                    completion_drop_table: vec![],
+                    heist_bonuses: vec![],
+                    requirements: vec![],
+                    access_requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+            for seconds in [64.5, 2000.] {
+                let group = crate::skills::SkillTrials::new(
+                    &catalog,
+                    &p,
+                    SkillLoadout::default(),
+                    &target,
+                    SkillSimConfig {
+                        cancel_token: Some(crate::runner::SimJobToken::new()),
+                        stop_condition: StopCondition::TargetLevel {
+                            skill_id: None,
+                            target_level: 14,
+                        },
+                        max_duration_hours: seconds / 3600.,
+                        evaluate_mastery_hints: false,
+                        ignore_bank_capacity: true,
+                        ..Default::default()
+                    },
+                );
+                for seed in 0..32 {
+                    let mut full = group.run(&mut Xoshiro256PlusPlus::seed_from_u64(seed));
+                    let mut demand = group.measure_demand(seed);
+                    if stages > 1 || perception > 14. {
+                        assert_eq!(demand, full);
+                    }
+                    saw_failure |= full.failures > 0;
+                    skipped |= full.currency_gained != demand.currency_gained;
+                    full.currency_gained.clear();
+                    demand.currency_gained.clear();
+                    assert_eq!(
+                        demand, full,
+                        "{stages} stages, {perception} perception, seed {seed}"
+                    );
+                }
+            }
+        }
+        assert!(saw_failure && skipped);
+    }
 
     #[test]
     fn analytical_thieving_matches_long_horizon_sim_with_all_drop_sources() {
@@ -1265,7 +1389,7 @@ mod tests {
         let target = SkillActionTarget::Thieving {
             recipe_id: main.id.clone(),
         };
-        let res = simulate_thieving(
+        let res = simulate_thieving::<false>(
             &catalog, &profile, &loadout, &target, &main.id, &cfg, &mut rng, None,
         );
         let h = res.elapsed_hours;

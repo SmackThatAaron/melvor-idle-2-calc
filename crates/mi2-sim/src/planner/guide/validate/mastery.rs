@@ -7,7 +7,10 @@ use mi2_data::acquisition::SourceKind;
 pub(super) struct Policy {
     pub(super) order: Vec<String>,
     pub(super) overlap: bool,
+    pub(super) deep: bool,
     pub(super) skip_rank_setup: bool,
+    pub(super) ingredient_policy: crate::planner::mastery::IngredientPolicy,
+    pub(super) pilot_cap: Option<f64>,
     pub(super) guild: crate::mastery::projections::Projections,
 }
 
@@ -217,6 +220,7 @@ pub(super) fn direct_candidate(
 #[derive(Default)]
 struct Score {
     goals: usize,
+    failures: usize,
     hours: BTreeMap<u64, f64>,
     switches: u64,
 }
@@ -266,6 +270,30 @@ impl Score {
     }
 }
 
+/// Tie-break against the fastest option with equal completion, never
+/// against a succession of progressively slower switch-saving options.
+fn winner(scores: &[Score]) -> usize {
+    let anchor = (0..scores.len())
+        .min_by(|&a, &b| {
+            let key = |s: &Score| (std::cmp::Reverse((s.hours.len(), s.goals)), s.failures);
+            key(&scores[a]).cmp(&key(&scores[b])).then_with(|| {
+                scores[a]
+                    .hours
+                    .values()
+                    .sum::<f64>()
+                    .total_cmp(&scores[b].hours.values().sum::<f64>())
+            })
+        })
+        .expect("at least the baseline policy");
+    (0..scores.len())
+        .filter(|&i| {
+            scores[i].failures == scores[anchor].failures && scores[i].beats(&scores[anchor])
+        })
+        .min_by_key(|&i| scores[i].switches)
+        .unwrap_or(anchor)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn choose<'a>(
     runner: &SimRunner,
     profile: &PlayerProfile,
@@ -274,6 +302,8 @@ pub(super) fn choose<'a>(
     excluded: &BTreeSet<String>,
     targets: &BTreeMap<String, String>,
     token: &SimJobToken,
+    deep: bool,
+    progress: impl Fn(usize, usize) + Sync,
 ) -> Result<(&'a CampaignState, Policy), SimError> {
     let catalog = runner.catalog();
     let mut order: Vec<_> = targets
@@ -312,7 +342,10 @@ pub(super) fn choose<'a>(
                         Policy {
                             order: order.clone(),
                             overlap: parallel,
+                            deep,
                             skip_rank_setup,
+                            ingredient_policy: Default::default(),
+                            pilot_cap: None,
                             guild: guild.clone(),
                         },
                     ));
@@ -323,70 +356,127 @@ pub(super) fn choose<'a>(
     if cases.len() == 1 {
         return Ok(cases.remove(0));
     }
-    let pilots = if size <= 2 && targets.len() >= 2 {
+    // Quick setup comparisons use one common seed for each policy,
+    // independent of the final replay. Keep the paired switch test for
+    // ordering choices and all deep searches.
+    let pilots = if !deep
+        && targets.len() == 1
+        && campaign.matrix.target_levels.is_empty()
+        && cases.len() == 2
+    {
+        1
+    } else if size <= 2 && targets.len() >= 2 {
         5
     } else if size <= 4 {
         3
     } else {
         1
     };
-    let scores: Vec<_> = cases
-        .par_iter()
-        .map(|(plan, policy)| {
-            // Rank-only alternatives can each involve a long, mostly serial
-            // paid path. Share the bounded Rayon pool across seeds as well as
-            // alternatives and reduce the small score records in seed order.
-            let trials = (1..=pilots)
-                .into_par_iter()
-                .map(|i| {
-                    let seed = VALIDATE_SEED.wrapping_sub(997 * i);
-                    let t = match run_campaign_trial(
-                        runner, profile, plan, excluded, targets, policy, seed, false, token,
-                    ) {
-                        Ok(t) => t,
-                        Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-                        Err(_) => return Ok(None),
-                    };
-                    let goals = targets
-                        .iter()
-                        .filter(|(sid, rid)| {
-                            t.final_mastery_ranks
-                                .get(*sid)
-                                .is_some_and(|rs| rs.contains(rid))
-                        })
-                        .count()
-                        + plan
-                            .matrix
-                            .target_levels
-                            .iter()
-                            .filter(|(sid, lvl)| {
-                                t.final_levels.get(*sid).is_some_and(|v| v >= *lvl)
-                            })
-                            .count();
-                    Ok(Some((
-                        goals,
-                        t.completed
-                            .then_some((seed, t.total_hours, t.manual_switches)),
-                    )))
-                })
-                .collect::<Result<Vec<_>, SimError>>()?;
-            let mut score = Score::default();
-            for (goals, finished) in trials.into_iter().flatten() {
-                score.goals += goals;
-                if let Some((seed, hours, switches)) = finished {
-                    score.hours.insert(seed, hours);
-                    score.switches += switches;
-                }
-            }
-            Ok(score)
-        })
-        .collect::<Result<_, SimError>>()?;
-    let mut best = 0;
-    for i in 1..scores.len() {
-        if scores[i].beats(&scores[best]) {
-            best = i;
-        }
+    // A recipe relationship in the catalog need not appear on the funded
+    // route. Only challenge a checkpoint actually reached by a setup pilot.
+    use crate::planner::mastery::IngredientPolicy;
+    let checkpoint = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if size == 1
+        && cases.len() == 2
+        && campaign.matrix.target_levels.is_empty()
+        && cases[1].1.skip_rank_setup
+    {
+        cases[0].1.ingredient_policy = IngredientPolicy::Observe(checkpoint.clone());
     }
+    let total = cases.len() * pilots;
+    progress(0, total);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let measure = |(plan, policy): &(&CampaignState, Policy),
+                   total: usize|
+     -> Result<Score, SimError> {
+        // Rank-only alternatives can each involve a long, mostly serial
+        // paid path. Share the bounded Rayon pool across seeds as well as
+        // alternatives and reduce the small score records in seed order.
+        let trials = (1..=pilots)
+            .into_par_iter()
+            .map(|i| {
+                let seed = VALIDATE_SEED.wrapping_sub(997 * i as u64);
+                let outcome = run_campaign_trial(
+                    runner, profile, plan, excluded, targets, policy, seed, false, token,
+                );
+                progress(
+                    done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+                    total,
+                );
+                let t = match outcome {
+                    Ok(t) => t,
+                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                    Err(_) => return Ok(None),
+                };
+                let goals = targets
+                    .iter()
+                    .filter(|(sid, rid)| {
+                        t.final_mastery_ranks
+                            .get(*sid)
+                            .is_some_and(|rs| rs.contains(rid))
+                    })
+                    .count()
+                    + plan
+                        .matrix
+                        .target_levels
+                        .iter()
+                        .filter(|(sid, lvl)| t.final_levels.get(*sid).is_some_and(|v| v >= *lvl))
+                        .count();
+                Ok(Some((
+                    goals,
+                    t.completed
+                        .then_some((seed, t.total_hours, t.manual_switches)),
+                )))
+            })
+            .collect::<Result<Vec<_>, SimError>>()?;
+        let mut score = Score {
+            failures: trials.iter().filter(|x| x.is_none()).count(),
+            ..Score::default()
+        };
+        for (goals, finished) in trials.into_iter().flatten() {
+            score.goals += goals;
+            if let Some((seed, hours, switches)) = finished {
+                score.hours.insert(seed, hours);
+                score.switches += switches;
+            }
+        }
+        Ok(score)
+    };
+    // On a single paired combat pilot there is no statistical switch
+    // tie-break. Once setup has finished, its paid time is an upper
+    // bound for the plain route. Never apply this to a holdout.
+    let mut scores: Vec<_> = if pilots == 1
+        && cases.len() == 2
+        && !deep
+        && size == 1
+        && targets
+            .keys()
+            .any(|id| catalog.skills.get(id).is_some_and(|s| s.is_combat))
+    {
+        let first = measure(&cases[0], total)?;
+        let mut challenger = cases[1].clone();
+        challenger.1.pilot_cap = first
+            .hours
+            .values()
+            .copied()
+            .next()
+            .filter(|h| h.is_finite());
+        vec![first, measure(&challenger, total)?]
+    } else {
+        cases
+            .par_iter()
+            .map(|case| measure(case, total))
+            .collect::<Result<_, SimError>>()?
+    };
+    cases[0].1.ingredient_policy = IngredientPolicy::Direct;
+    if checkpoint.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut challenger = cases[0].clone();
+        challenger.1.ingredient_policy = IngredientPolicy::Reprice;
+        progress(total, total + pilots);
+        scores.push(measure(&challenger, total + pilots)?);
+        cases.push(challenger);
+    }
+    let best = winner(&scores);
     Ok(cases.swap_remove(best))
 }
 
@@ -396,9 +486,40 @@ mod tests {
     use crate::planner::guide::game;
 
     #[test]
+    fn switch_tolerance_does_not_compound_across_policies() {
+        let score = |hours: [f64; 3], switches| Score {
+            goals: 3,
+            failures: 0,
+            hours: hours
+                .into_iter()
+                .enumerate()
+                .map(|(i, h)| (i as u64, h))
+                .collect(),
+            switches,
+        };
+        let scores = [
+            score([100.; 3], 9),
+            score([100., 104., 108.], 6),
+            score([108.; 3], 3),
+        ];
+        assert_eq!(winner(&scores), 1);
+        assert_eq!(
+            winner(&[
+                Score {
+                    failures: 3,
+                    ..Default::default()
+                },
+                Score::default()
+            ]),
+            1
+        );
+    }
+
+    #[test]
     fn switch_savings_require_matched_pilots_and_a_small_uncertain_time_gap() {
         let score = |hours: [(u64, f64); 3], switches| Score {
             goals: 3,
+            failures: 0,
             hours: hours.into(),
             switches,
         };
@@ -463,6 +584,8 @@ mod tests {
             &BTreeSet::new(),
             &targets,
             &token,
+            false,
+            |_, _| {},
         )
         .unwrap();
         let trial = |policy: &Policy| {

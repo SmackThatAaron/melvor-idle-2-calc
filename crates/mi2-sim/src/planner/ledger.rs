@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use mi2_data::GameCatalog;
@@ -382,6 +383,7 @@ pub(in crate::planner) struct SupportChoiceKey {
     pub(in crate::planner) target_rank_id: Option<String>,
     pub(in crate::planner) total_rush_hours_bits: u64,
     pub(in crate::planner) rush_points_gained: i64,
+    pub(in crate::planner) future_level: Option<u32>,
     pub(in crate::planner) blocked_inputs: BTreeSet<Vec<String>>,
     pub(in crate::planner) ranching_animals: BTreeSet<String>,
     pub(in crate::planner) excluded_skills: BTreeSet<String>,
@@ -415,6 +417,7 @@ impl SupportChoiceKey {
         self.target_rank_id.hash(&mut h);
         self.total_rush_hours_bits.hash(&mut h);
         self.rush_points_gained.hash(&mut h);
+        self.future_level.hash(&mut h);
         self.blocked_inputs.hash(&mut h);
         self.ranching_animals.hash(&mut h);
         self.excluded_skills.hash(&mut h);
@@ -532,16 +535,61 @@ impl PlanCacheKey {
     }
 }
 
+/// Parallel comparisons can reach the very same supplier order together.
+/// Only share successful fixed-seed safety probes for that exact request.
+/// Never wait for another Rayon worker. If it is still busy on the second
+/// pass, run the missing seed locally. The earliest rejection always wins.
+#[derive(Default)]
+struct SafetyProbes {
+    started: AtomicU8,
+    passed: AtomicU8,
+}
+
+impl SafetyProbes {
+    fn first_failure<T, E>(
+        &self,
+        mut probe: impl FnMut(u64) -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
+        let mut failed = None;
+        let mut end = 4;
+        for revisit in [false, true] {
+            for i in 0..end {
+                let bit = 1 << i;
+                if (!revisit && self.started.fetch_or(bit, Ordering::Relaxed) & bit != 0)
+                    || self.passed.load(Ordering::Relaxed) & bit != 0
+                {
+                    continue;
+                }
+                if let Some(outcome) = probe(i)? {
+                    failed = Some(outcome);
+                    end = i;
+                    break;
+                }
+                self.passed.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
+        Ok(failed)
+    }
+}
+
+#[derive(Default)]
+struct SupplyPlan {
+    initial: SafetyProbes,
+    resolved: OnceLock<Result<Arc<ResolvedDagPlan>, String>>,
+}
+
 /// Request-scoped bounded caches shared across pilot & holdout trials via `Projections`.
 pub(crate) struct SharedPlannerCaches {
+    fight_checks: super::mastery::fight::Checks,
     calibrations: BoundedCache<CalibKey, CalibValue>,
     support_choices: BoundedCache<SupportChoiceKey, Option<super::Op>>,
-    plans: BoundedCache<PlanCacheKey, Result<Arc<ResolvedDagPlan>, String>>,
+    plans: BoundedCache<PlanCacheKey, Arc<SupplyPlan>>,
 }
 
 impl Default for SharedPlannerCaches {
     fn default() -> Self {
         Self {
+            fight_checks: Default::default(),
             calibrations: BoundedCache::new(256),
             support_choices: BoundedCache::new(64),
             plans: BoundedCache::new(512),
@@ -577,11 +625,23 @@ impl SharedPlannerCaches {
         &self,
         key: PlanCacheKey,
         token: &SimJobToken,
-        compute: impl FnOnce() -> Result<Result<Arc<ResolvedDagPlan>, String>, SimError>,
+        compute: impl FnOnce(&SafetyProbes) -> Result<Result<Arc<ResolvedDagPlan>, String>, SimError>,
     ) -> Result<Result<Arc<ResolvedDagPlan>, String>, SimError> {
         let hash = key.hash_key();
-        self.plans
-            .get_or_compute(hash, key, token, || SimError::Cancelled, compute)
+        let work = self.plans.get_or_compute(
+            hash,
+            key,
+            token,
+            || SimError::Cancelled,
+            || Ok(Arc::default()),
+        )?;
+        if let Some(plan) = work.resolved.get() {
+            return Ok(plan.clone());
+        }
+        // Keep all expensive work outside get_or_init. A cancelled worker
+        // must never publish a failure for the next request.
+        let plan = compute(&work.initial)?;
+        Ok(work.resolved.get_or_init(|| plan).clone())
     }
 }
 
@@ -624,6 +684,8 @@ pub(super) type CalibValue = Result<Option<super::Buffer>, CalibErr>;
 pub(super) struct Plans {
     pub(super) probes: ProbeBook,
     pub(super) fight_checks: super::mastery::fight::Checks,
+    pub(super) pilot_cap: Option<f64>,
+    pub(super) ingredient_policy: crate::planner::mastery::IngredientPolicy,
     // Only inspected after all candidates and their validation trials finish.
     hazards: Mutex<BTreeSet<String>>,
     // Unsafe pilot branches are reported separately from paid replay deaths.
@@ -638,6 +700,7 @@ pub(super) struct Plans {
 impl Plans {
     pub(super) fn for_job_with_probes(goal: &super::Goal, probes: ProbeBook) -> Self {
         Self {
+            fight_checks: probes.guild.planner_cache.fight_checks.clone(),
             probes,
             ..Self::for_goal(goal)
         }
@@ -790,6 +853,7 @@ impl Plans {
         catalog: &GameCatalog,
         req: &ChainRequest,
         cache: Option<&MicroBracketCache>,
+        initial: &SafetyProbes,
     ) -> Result<ResolvedDagPlan, String> {
         let mut retry = None;
         for _ in 0..4 {
@@ -810,7 +874,10 @@ impl Plans {
                 return Ok(plan);
             }
             let mut avoided = plans.probes.avoided_sources.clone();
-            for i in 0..4u64 {
+            // A retry excludes different sources and needs its own screen.
+            let fresh = SafetyProbes::default();
+            let checks = if retry.is_none() { initial } else { &fresh };
+            let failure = checks.first_failure(|i| -> Result<_, String> {
                 if plans.probes.is_cancelled() {
                     return Err("Cancelled".into());
                 }
@@ -823,9 +890,12 @@ impl Plans {
                     false,
                     PassiveStartSchedule::default(),
                 );
-                if !draw.died && !draw.lethal_oneshot_warning {
-                    continue;
+                if plans.probes.is_cancelled() {
+                    return Err("Cancelled".into());
                 }
+                Ok((draw.died || draw.lethal_oneshot_warning).then_some(draw))
+            })?;
+            if let Some(draw) = failure {
                 for (node, sample) in plan.nodes.iter().zip(&draw.node_samples) {
                     if sample.died || sample.lethal_oneshot_warning {
                         if node.selection_reason
@@ -840,7 +910,6 @@ impl Plans {
                             .insert(node.source_label.clone());
                     }
                 }
-                break;
             }
             if avoided == plans.probes.avoided_sources {
                 return Ok(plan);
@@ -860,8 +929,8 @@ impl Plans {
         if cancelled() {
             return Err(SimError::Cancelled);
         }
-        let compute_plan = || -> Result<Arc<ResolvedDagPlan>, String> {
-            let mut plan = self.resolve_supplies(catalog, req, cache)?;
+        let compute_plan = |initial: &SafetyProbes| -> Result<Arc<ResolvedDagPlan>, String> {
+            let mut plan = self.resolve_supplies(catalog, req, cache, initial)?;
             plan.observe_mastery = self.observe_mastery;
             // A combat drop as an ingredient has no independently checked
             // block or stock order. Only a validated Op::Block may recommend
@@ -895,18 +964,18 @@ impl Plans {
                 screen_supplies: self.screen_supplies,
                 observe_mastery: self.observe_mastery,
             };
-            let res = self
-                .probes
-                .guild
-                .planner_cache
-                .get_or_compute_plan(key, token, || {
-                    let out = compute_plan();
-                    if token.is_cancelled() {
-                        Err(SimError::Cancelled)
-                    } else {
-                        Ok(out)
-                    }
-                })?;
+            let res =
+                self.probes
+                    .guild
+                    .planner_cache
+                    .get_or_compute_plan(key, token, |initial| {
+                        let out = compute_plan(initial);
+                        if token.is_cancelled() {
+                            Err(SimError::Cancelled)
+                        } else {
+                            Ok(out)
+                        }
+                    })?;
             return res.map_err(SimError::InvalidTarget);
         }
         // Fallback for unit tests using `Plans::default()` without a job token.
@@ -914,7 +983,7 @@ impl Plans {
         if let Some(cached) = cell.get() {
             return cached.clone().map_err(SimError::InvalidTarget);
         }
-        let computed = compute_plan();
+        let computed = compute_plan(&SafetyProbes::default());
         if cancelled() {
             return Err(SimError::Cancelled);
         }
@@ -940,10 +1009,29 @@ impl Ledger {
         )
     }
 
+    /// Passive timers follow the committed wall clock, including waits and
+    /// work in another skill. A concurrent lane only advances the uncovered
+    /// tail. Never age a newly credited plot for time before its completion.
+    pub(super) fn advance_elapsed(&mut self, catalog: &GameCatalog, end: f64) {
+        if end > self.elapsed_hours {
+            crate::passive::age_farming_bonuses(
+                catalog,
+                &mut self.profile,
+                self.elapsed_hours,
+                end,
+            );
+            self.elapsed_hours = end;
+        }
+    }
+
     /// A larger food order can move the fight back into a short block.
     /// If prep moved to a different check-in, the original order is safe
     /// only at the next occurrence of the window it was tested against.
-    pub(super) fn align_combat_window(&mut self, hours: f64) -> Result<f64, SimError> {
+    pub(super) fn align_combat_window(
+        &mut self,
+        catalog: &GameCatalog,
+        hours: f64,
+    ) -> Result<f64, SimError> {
         if self.schedule.is_continuous() {
             return Ok(0.);
         }
@@ -959,7 +1047,7 @@ impl Ledger {
                     return Ok(0.);
                 }
                 let wait = start - self.elapsed_hours;
-                self.elapsed_hours = start;
+                self.advance_elapsed(catalog, start);
                 self.next_interaction_hours = start;
                 return Ok(wait);
             }
@@ -1078,10 +1166,8 @@ impl Ledger {
         }) {
             return Ok(false);
         }
+        self.advance_elapsed(catalog, finish);
         self.credit_completion(catalog, report, &mut pending.entry)?;
-        // The independent action may outlast the crop. Neither completion
-        // may move the other lane's clock backward.
-        self.elapsed_hours = self.elapsed_hours.max(finish);
         self.next_interaction_hours = self
             .next_interaction_hours
             .max(self.steps[report].next_interaction_hours);
@@ -1169,6 +1255,9 @@ impl Ledger {
         res: crate::passive::PassiveTrialOutcome,
     ) {
         crate::mastery::register_pen_updates(catalog, &mut self.profile, &res);
+        if let Some(mill) = res.successor_mill {
+            self.profile.farming.grain_mill = Some(mill);
+        }
         for (animal, minutes) in res.ranching_animal_minutes_alive {
             let entry = self
                 .profile
@@ -1574,7 +1663,6 @@ impl Ledger {
         let mut result = ReplayResult::default();
         let mut pending: BTreeSet<_> = (0..queued.len()).collect();
         let mut active_until = working.elapsed_hours;
-        let mut committed_elapsed = working.elapsed_hours;
         let mut time = active_until;
         let mut running = Vec::<(usize, usize)>::new();
         let mut failed = BTreeSet::new();
@@ -1591,12 +1679,11 @@ impl Ledger {
             check_cancel(token)?;
             for index in (0..running.len()).rev() {
                 let (node, report) = running[index];
-                let step = &mut working.steps[report];
-                if step.finish_hours <= time + TIME_EPSILON {
+                let finish = working.steps[report].finish_hours;
+                if finish <= time + TIME_EPSILON {
+                    working.advance_elapsed(catalog, finish);
                     working.credit_completion(catalog, report, &mut queued[node])?;
-                    let step = &working.steps[report];
-                    completed_at[node] = step.finish_hours;
-                    committed_elapsed = committed_elapsed.max(step.finish_hours);
+                    completed_at[node] = finish;
                     result.completed.insert(node);
                     running.remove(index);
                 }
@@ -1831,7 +1918,7 @@ impl Ledger {
                 {
                     let mut opening = working.clone();
                     opening.harvest = HarvestCapture::Off;
-                    opening.elapsed_hours = time;
+                    opening.advance_elapsed(catalog, time);
                     opening.next_interaction_hours = clock.interaction(time).0;
                     opening.check_ins = opening.check_in_indices.count();
                     working.harvest =
@@ -1851,8 +1938,7 @@ impl Ledger {
             time = next_event;
         }
 
-        working.elapsed_hours = committed_elapsed;
-        working.next_interaction_hours = clock.interaction(committed_elapsed).0;
+        working.next_interaction_hours = clock.interaction(working.elapsed_hours).0;
         working.check_ins = working.check_in_indices.count();
         check_cancel(token)?;
         Ok((working, result))
@@ -2218,6 +2304,10 @@ pub(super) fn credit_tasks(catalog: &GameCatalog, profile: &mut PlayerProfile, e
 fn credit_combat(profile: &mut PlayerProfile, completions: Vec<CombatCompletion>) {
     for event in completions {
         let (stats, stat, id, amount) = match event {
+            CombatCompletion::Health(hp) => {
+                profile.current_hp = Some(hp);
+                continue;
+            }
             CombatCompletion::Bonus(event) => {
                 event.apply(profile);
                 continue;
@@ -2703,6 +2793,7 @@ mod tests {
                 area_id: "area".into(),
             },
             kills: 1,
+            final_hp: Some(117.),
             ..Default::default()
         };
         assert!(
@@ -2716,6 +2807,7 @@ mod tests {
                 )
                 .unwrap()
         );
+        assert_eq!(ledger.profile.current_hp, None);
         assert_eq!(ledger.profile.enemy_statistic(kills, "golbin"), 0.);
         ledger.profile.owned_pool.set_bank_quantity("food", 2);
         assert!(
@@ -2729,7 +2821,9 @@ mod tests {
                 )
                 .unwrap()
         );
+        assert_eq!(ledger.profile.current_hp, Some(117.));
         let dungeon = CombatTrialOutcome {
+            final_hp: Some(98.),
             target: CombatTarget::Dungeon("cave".into()),
             kills: 8,
             dungeon_clears: 2,
@@ -2747,6 +2841,7 @@ mod tests {
                 )
                 .unwrap()
         );
+        assert_eq!(ledger.profile.current_hp, Some(98.));
         assert_eq!(ledger.profile.dungeon_statistic(clears, "cave"), 2.);
         assert_eq!(ledger.profile.enemy_statistic(kills, "golbin"), 7.);
         assert_eq!(ledger.profile.enemy_statistic(kills, "boss"), 2.);
@@ -2871,6 +2966,77 @@ mod tests {
         optional.hazards.lock().unwrap().insert("dangerous".into());
         assert_eq!(plans.take_hazards(), BTreeSet::from(["dangerous".into()]));
         assert!(plans.take_hazards().is_empty());
+    }
+
+    fn with_flower(schedule: AfkSchedule) -> (GameCatalog, Ledger) {
+        let mut catalog = GameCatalog::default();
+        add_test_crop(&mut catalog, "Flower", 1., "Flower", 1, None);
+        let recipe = catalog.farming_recipes.get_mut("Flower").unwrap();
+        recipe.grown_interval = 48. * 3_600_000.;
+        recipe.bonuses_when_grown = Some(Default::default());
+        let mut profile = PlayerProfile::default();
+        profile.farming.plot_assignments.insert(
+            "bed".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                recipe_id: Some("Flower".into()),
+                providing_bonuses: true,
+                is_growing: Some(false),
+                ..Default::default()
+            },
+        );
+        profile
+            .farming
+            .bonus_ticks_left
+            .insert("bed".into(), 5 * 216_000 + 60);
+        (catalog, Ledger::new(profile, schedule))
+    }
+
+    #[test]
+    fn combat_check_in_wait_ages_flowers_only_during_uncapped_time() {
+        let (catalog, mut ledger) = with_flower(AfkSchedule::Repeating(vec![1., 4., 2.]));
+        ledger.profile.offline_cap_hours = Some(2.);
+        ledger
+            .apply_timed(&catalog, operation("Mine", 0.25, 0.))
+            .unwrap();
+        // The next 1h window starts at 7h. Only 1 + 2 + 2h have simulated.
+        assert_eq!(ledger.align_combat_window(&catalog, 1.).unwrap(), 6.75);
+        assert_eq!(ledger.profile.farming.bonus_ticks_left["bed"], 60);
+        ledger
+            .apply_timed(&catalog, operation("Combat", 1. / 3600., 0.))
+            .unwrap();
+        assert!(!ledger.profile.farming.plot_assignments["bed"].providing_bonuses);
+        assert!(
+            ledger.profile.farming.plot_assignments["bed"]
+                .recipe_id
+                .is_none()
+        );
+        assert!(ledger.profile.farming.bonus_ticks_left.is_empty());
+    }
+
+    #[test]
+    fn split_planting_and_independent_work_age_other_flowers_only_once() {
+        let (catalog, mut ledger) = with_flower(AfkSchedule::Continuous);
+        let mut crop = operation("Grow", 0., 5.);
+        crop.skill_id = "MelvorBase:Farming".into();
+        ledger.record_planting();
+        ledger
+            .apply_passives(
+                &catalog,
+                vec![(crop, BTreeSet::from(["allotment".into()]))],
+                false,
+            )
+            .unwrap();
+        let (mut opening, pending) = ledger.take_planting().unwrap();
+        opening
+            .apply_timed(&catalog, operation("Mine", 2., 0.))
+            .unwrap();
+        assert!(opening.finish_planting(&catalog, pending).unwrap());
+        assert_eq!(opening.elapsed_hours, 5.);
+        assert_eq!(opening.profile.farming.bonus_ticks_left["bed"], 60);
+        assert_eq!(
+            opening.profile.farming.bonus_ticks_left,
+            ledger.profile.farming.bonus_ticks_left
+        );
     }
 
     #[test]
@@ -4331,6 +4497,44 @@ mod tests {
         assert!(
             plans.entry(&req).get().is_none(),
             "cancelled Plans::get must not poison the shared OnceLock cell"
+        );
+    }
+
+    #[test]
+    fn parallel_safety_checks_keep_every_seed_and_the_first_failure() {
+        // Model a worker that took the first and third seeds and has
+        // finished only the first one. Another worker must check both
+        // outstanding seeds and fill the gap without waiting.
+        let checks = SafetyProbes::default();
+        checks.started.store(0b0101, Ordering::Relaxed);
+        checks.passed.store(0b0001, Ordering::Relaxed);
+        let mut tried = Vec::new();
+        let bad = checks
+            .first_failure(|seed| {
+                tried.push(seed);
+                Ok::<_, ()>((seed >= 2).then_some(seed))
+            })
+            .unwrap();
+        assert_eq!(bad, Some(2));
+        assert_eq!(tried, [1, 3, 2]);
+        assert_eq!(checks.passed.load(Ordering::Relaxed), 0b0011);
+
+        // A cancelled probe and a failed probe are never passes.
+        assert_eq!(
+            checks.first_failure::<(), _>(|_| Err("cancelled")),
+            Err("cancelled")
+        );
+        tried.clear();
+        let result = checks.first_failure(|seed| {
+            tried.push(seed);
+            Ok::<_, ()>(None::<()>)
+        });
+        assert_eq!(result, Ok(None));
+        assert_eq!(tried, [2, 3]);
+        assert_eq!(checks.passed.load(Ordering::Relaxed), 0b1111);
+        assert_eq!(
+            checks.first_failure::<(), ()>(|_| panic!("repeated completed seed")),
+            Ok(None)
         );
     }
 

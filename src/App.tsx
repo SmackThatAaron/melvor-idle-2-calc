@@ -143,6 +143,16 @@ function updateReturn() {
   return null;
 }
 
+const depthPreferenceKey = (id: string) => `mi2.trialDepth.v1.${id}`;
+
+function savedDepth(profileId: string, plan: ReturnType<typeof readPlan>): TrialDepth | null {
+  try {
+    const raw = localStorage.getItem(depthPreferenceKey(profileId));
+    if (raw === "2000" || raw === "10000") return Number(raw) as TrialDepth;
+  } catch { /* The saved plan may still supply a previous preference. */ }
+  return plan && !plan.automaticDepth ? plan.trialDepth : null;
+}
+
 export function App() {
   const [resume] = useState(updateReturn);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(resume?.tab ?? "calculator");
@@ -178,7 +188,10 @@ export function App() {
 
   const [denominator, setDenominator] = useState<RateDenominator>("WallClockMax");
   const [previewLocked, setPreviewLocked] = useState(false);
-  const [trialDepth, setTrialDepth] = useState<TrialDepth>(10000);
+  // Automatic chain previews use the fast preset, while Combat Lab keeps
+  // its deeper safety sample until the user explicitly selects a preset.
+  const [selectedDepth, setSelectedDepth] = useState<TrialDepth | null>(null);
+  const trialDepth = selectedDepth ?? (activeTab === "combat" ? 10000 : 2000);
   const [simCancelGeneration, setSimCancelGeneration] = useState(0);
   const [whatsNewModal, setWhatsNewModal] = useState<{
     open: boolean;
@@ -290,6 +303,7 @@ export function App() {
   const prewarmPausedSeqRef = useRef<number | null>(null);
   const prewarmCancelPromiseRef = useRef<Promise<void> | null>(null);
   const prewarmForceNextRef = useRef(false);
+  const prewarmRefreshRef = useRef<{ profileId: string; keys: Set<string> } | null>(null);
   const startupAutoReimportedRef = useRef(false);
   const startupAutoReimportInFlightRef = useRef(false);
   const createDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -350,48 +364,60 @@ export function App() {
     async (
       baseProfile: PlayerProfile,
       targetCatalog: CatalogIndexDto | null,
-      opts?: { deferProfileCommit?: boolean },
+      opts?: { deferProfileCommit?: boolean; onError?: (message: string) => void },
     ): Promise<SaveImportDto | null> => {
       const startSeq = profileLoadSeqRef.current;
+      const startRevision = profileRevisionRef.current;
+      const current = () => isMountedRef.current &&
+        startSeq === profileLoadSeqRef.current &&
+        startRevision === profileRevisionRef.current &&
+        !isProfileDirtyRef.current;
       try {
         const saves = await discoverLocalSaves();
-        if (!isMountedRef.current || !Array.isArray(saves) || saves.length === 0) {
-          return null;
-        }
-        if (startSeq !== profileLoadSeqRef.current || isProfileDirtyRef.current) {
-          return null;
-        }
-        const preferred =
-          (baseProfile.source_save_path
-            ? saves.find((s) => s.path === baseProfile.source_save_path)
-            : undefined) ??
+        if (!current() || !Array.isArray(saves) || !saves.length) return null;
+        // Discovery puts primary saves in most-recent-first order. A path can be
+        // reused by another hero, so prefer the UUID even after a rename.
+        const preferred = baseProfile.id === "default" ? saves[0] :
           saves.find((s) => s.header?.uuid && `save_${s.header.uuid}` === baseProfile.id) ??
-          (baseProfile.id === "default" ? saves[0] : undefined);
-        if (!preferred) return null;
+          saves.find((s) => !s.header?.uuid && s.path === baseProfile.source_save_path);
+        if (!preferred) {
+          if (saves.some((s) => s.path === baseProfile.source_save_path)) {
+            throw new Error("The character in this save slot has changed. Your profile was preserved.");
+          }
+          return null;
+        }
 
-        const imported = await importLocalSave(preferred.path, true);
-        if (!isMountedRef.current || !imported?.profile) return null;
-
+        // Decode without persisting. The user can edit, save or switch profiles
+        // while Tauri reads the file. Also check identity after decoding since
+        // the file can change between discovery and import.
+        const imported = await importLocalSave(preferred.path, false);
+        if (!current()) return null;
+        if (!imported?.profile ||
+          (baseProfile.id !== "default" && imported.profile.id !== baseProfile.id) ||
+          (preferred.header?.uuid && imported.profile.id !== `save_${preferred.header.uuid}`)) {
+          throw new Error("The imported save does not match the selected character.");
+        }
         const mergedProfile = targetCatalog
           ? mergeMissingCatalogSkills(imported.profile, targetCatalog)
           : imported.profile;
+        await saveProfile(mergedProfile, current);
+        if (!current()) return null;
+        await refreshProfileList();
+        if (!current()) return null;
         if (!opts?.deferProfileCommit) {
-          if (
-            !isMountedRef.current ||
-            startSeq !== profileLoadSeqRef.current ||
-            isProfileDirtyRef.current
-          ) {
-            return null;
-          }
           profileLoadSeqRef.current += 1;
           profileRevisionRef.current += 1;
           activeProfileRef.current = mergedProfile;
           setActiveProfile(mergedProfile);
           setDirtyState(false);
         }
-        await refreshProfileList();
         return { ...imported, profile: mergedProfile };
-      } catch {
+      } catch (err) {
+        if (current()) {
+          const message = `Could not refresh the local save. ${err instanceof Error ? err.message : String(err)}`;
+          if (opts?.onError) opts.onError(message);
+          else setStatusNotice({ kind: "error", text: message });
+        }
         return null;
       }
     },
@@ -642,10 +668,8 @@ export function App() {
     setCalculatorMode(plan?.mode ?? (companion ? { TargetQuantity: 100 } : "SteadyState"));
     setCalculatorObjective(plan?.objective ?? "TrueNetGpPerHr");
     setDenominator(plan?.denominator ?? "WallClockMax");
-    if (plan) {
-      setPreviewLocked(plan.previewLocked);
-      setTrialDepth(plan.trialDepth);
-    }
+    if (plan) setPreviewLocked(plan.previewLocked);
+    setSelectedDepth(savedDepth(activeProfile.id, plan));
   }, [initialProfileReady, catalog, activeProfile.id, profileFingerprint, selectedCalculatorTarget, companion, restoredProfile]);
 
   // Synchronize Create/Clone native <dialog> & reset state cleanly on close.
@@ -739,12 +763,13 @@ export function App() {
 
           const syncProfileSeq = profileLoadSeqRef.current;
           const skippedDirtyReimport = isProfileDirtyRef.current;
+          let importError = "";
           const refreshedSave = skippedDirtyReimport
             ? null
             : await reimportLatestLocalSave(
                 activeProfileRef.current,
                 freshCatalog ?? catalogRef.current,
-                { deferProfileCommit: true },
+                { deferProfileCommit: true, onError: (message) => { importError = message; } },
               );
           if (!isMountedRef.current) return;
 
@@ -787,7 +812,7 @@ export function App() {
             }
           }
 
-          setStatusNotice({
+          setStatusNotice(importError ? { kind: "error", text: importError } : {
             kind: "info",
             text: committedSave
               ? dataChanged
@@ -889,6 +914,7 @@ export function App() {
       try {
         localStorage.removeItem(`mi2.plan.v1.${profileId}`);
         localStorage.removeItem(`mi2.training.skill.${profileId}`);
+        localStorage.removeItem(depthPreferenceKey(profileId));
       } catch {
         /* Storage is optional. */
       }
@@ -970,7 +996,7 @@ export function App() {
         setCalculatorObjective("TrueNetGpPerHr");
         setDenominator("WallClockMax");
         setPreviewLocked(false);
-        setTrialDepth(10000);
+        setSelectedDepth(null);
         setCalculatorRevision((r) => r + 1);
         setProfileResetGen((g) => g + 1);
         if (listError || loadError) {
@@ -1146,6 +1172,17 @@ export function App() {
 
   const runBackgroundPrewarm = useCallback(
     (targetProfile: PlayerProfile, targetCatalog: CatalogIndexDto, forceRefresh = false) => {
+      const interrupted = prewarmRefreshRef.current;
+      if (interrupted && interrupted.profileId !== targetProfile.id) {
+        prewarmRefreshRef.current = null;
+        prewarmForceNextRef.current = false;
+        forceRefresh = false;
+      }
+      if (forceRefresh && !prewarmRefreshRef.current) {
+        prewarmRefreshRef.current = { profileId: targetProfile.id, keys: new Set() };
+      }
+      const refresh = prewarmRefreshRef.current;
+      forceRefresh = !!refresh;
       // Never compete with an active foreground user simulation — defer and resume once it finishes!
       if (hasActiveForegroundSim()) {
         prewarmPausedByForegroundRef.current = true;
@@ -1186,6 +1223,7 @@ export function App() {
           catalog: targetCatalog,
           previewLocked,
           forceRefresh,
+          refreshedKeys: refresh?.keys,
           priority: {
             activeTab: activeTabRef.current,
             activeSkillId: activeSkillIdRef.current,
@@ -1204,17 +1242,25 @@ export function App() {
         })
           .then((res) => {
             if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
-            if (forceRefresh && res.populated > 0) {
+            if (refresh) {
+              const failed = res.failed.length;
+              const summary = `Refreshed ${refresh.keys.size} background estimates for "${targetProfile.name}".`;
               setStatusNotice({
-                kind: "info",
-                text: `All simulations refreshed and cached for "${targetProfile.name}".`,
+                kind: failed ? "error" : "info",
+                text: failed
+                  ? `${summary} ${failed} failed, including ${res.failed[0]}. Older results may remain.`
+                  : summary,
               });
             }
           })
-          .catch(() => {})
+          .catch((err) => {
+            if (!isMountedRef.current || seq !== prewarmSeqRef.current || !refresh) return;
+            setStatusNotice({ kind: "error", text: `Could not refresh estimates. ${String(err)}` });
+          })
           .finally(() => {
             if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
             prewarmRunningRef.current = false;
+            prewarmRefreshRef.current = null;
             if (prewarmActiveSeqRef.current === seq) {
               prewarmActiveSeqRef.current = null;
             }
@@ -1241,6 +1287,7 @@ export function App() {
       onPause: () => {
         if (!prewarmRunningRef.current) return;
         const pausedSeq = prewarmActiveSeqRef.current;
+        if (prewarmRefreshRef.current) prewarmForceNextRef.current = true;
         prewarmSeqRef.current += 1;
         prewarmRunningRef.current = false;
         prewarmActiveSeqRef.current = null;
@@ -1299,6 +1346,7 @@ export function App() {
     if (!catalog) return;
     const prof = activeProfileRef.current;
     // Keep prior cached items visible while recomputing fresh results to replace them.
+    prewarmRefreshRef.current = null;
     runBackgroundPrewarm(prof, catalog, true);
   }, [catalog, runBackgroundPrewarm]);
 
@@ -1309,6 +1357,7 @@ export function App() {
     prewarmPausedByForegroundRef.current = false;
     prewarmPausedSeqRef.current = null;
     prewarmForceNextRef.current = false;
+    prewarmRefreshRef.current = null;
     setGlobalPrewarmStatus(null);
     void requestCancelPrewarm("prewarm");
   }, [requestCancelPrewarm]);
@@ -1364,6 +1413,7 @@ export function App() {
     prewarmPausedByForegroundRef.current = false;
     prewarmPausedSeqRef.current = null;
     prewarmForceNextRef.current = false;
+    prewarmRefreshRef.current = null;
     setGlobalPrewarmStatus(null);
     setGlobalSimProgress(null);
     setSimCancelGeneration((g) => g + 1);
@@ -1736,7 +1786,11 @@ export function App() {
             } else setPreviewLocked((v) => !v);
           }}
           trialDepth={trialDepth}
-          onChangeTrialDepth={setTrialDepth}
+          onChangeTrialDepth={(depth) => {
+            setSelectedDepth(depth);
+            try { localStorage.setItem(depthPreferenceKey(activeProfile.id), String(depth)); }
+            catch { /* Keep the selected depth for this session. */ }
+          }}
           onCancelSim={handleCancelSim}
           onRefreshAllSims={handleRefreshAllSims}
           onCancelPrewarm={handleCancelPrewarm}
@@ -1831,6 +1885,7 @@ export function App() {
               denominator={denominator}
               previewLocked={previewLocked}
               trialDepth={trialDepth}
+              automaticDepth={selectedDepth === null}
               selectedTarget={selectedCalculatorTarget}
               activeSkillId={activeSkillId}
               onSelectSkillId={setActiveSkillId}
@@ -2213,7 +2268,10 @@ function FooterPrewarmPill({
       onClick={onCancel}
       title={prewarmStatus.currentLabel + " · Stop background calculations"}
     >
-      Calculating guides · {prewarmStatus.overallPercent}% <X size={13} />
+      {prewarmStatus.currentLabel} · {prewarmStatus.overallPercent}%
+      {prewarmStatus.stepTotal > 0
+        ? ` (${prewarmStatus.stepDone}/${prewarmStatus.stepTotal})`
+        : ` · ${prewarmStatus.currentItemName}`} <X size={13} />
     </button>
   );
 }

@@ -4517,14 +4517,6 @@ fn active_goal_rate(
     a: &ActivityRate,
     remaining: f64,
 ) -> Option<f64> {
-    let animal_filter = goal_str(goal, "Animal");
-    let loc_filter = goal_str(goal, "Location");
-    let target_type_filter = goal_str(goal, "TargetType");
-    let potion_group_filter = goal_str(goal, "PotionGroup");
-    let potency_filter = goal_str(goal, "Potency");
-    let enemy_filter = goal_str(goal, "Enemy");
-    let item_filter = goal_str(goal, "Item");
-
     if !matches_recipe_goal(
         goal,
         &a.target_id,
@@ -4534,32 +4526,32 @@ fn active_goal_rate(
     ) {
         return None;
     }
-    if let Some(af) = animal_filter
+    if let Some(af) = goal_str(goal, "Animal")
         && a.target_id != af
     {
         return None;
     }
-    if let Some(ef) = enemy_filter
+    if let Some(ef) = goal_str(goal, "Enemy")
         && a.target_id != ef
     {
         return None;
     }
-    if let Some(lf) = loc_filter
+    if let Some(lf) = goal_str(goal, "Location")
         && a.location_id.as_deref() != Some(lf)
     {
         return None;
     }
-    if let Some(ttf) = target_type_filter
+    if let Some(ttf) = goal_str(goal, "TargetType")
         && a.thieving_target_type.as_deref() != Some(ttf)
     {
         return None;
     }
-    if let Some(pgf) = potion_group_filter
+    if let Some(pgf) = goal_str(goal, "PotionGroup")
         && a.potion_group.as_deref() != Some(pgf)
     {
         return None;
     }
-    if let Some(pf) = potency_filter
+    if let Some(pf) = goal_str(goal, "Potency")
         && a.potency_id.as_deref() != Some(pf)
     {
         return None;
@@ -4601,6 +4593,7 @@ fn active_goal_rate(
         | "MelvorBase:ArtisanSkipStep" => a.instant_or_skip_per_hr,
         "MelvorBase:ActionGainItemValue" => {
             let currency = goal_str(goal, "Currency");
+            let item_filter = goal_str(goal, "Item");
             let base = a
                 .items_per_hr
                 .iter()
@@ -4620,7 +4613,7 @@ fn active_goal_rate(
         "MelvorBase:ArtisanPreserveItem"
         | "MelvorBase:PreserveHerbloreItem"
         | "MelvorBase:PreserveCookingItem" => {
-            if let Some(iid) = item_filter {
+            if let Some(iid) = goal_str(goal, "Item") {
                 a.preserved_per_hr.get(iid).copied().unwrap_or_default()
             } else {
                 a.preservation_per_hr
@@ -4660,7 +4653,35 @@ fn match_task_to_best_activity<'a>(
         rates,
         prices,
         f64::INFINITY,
+        &mut None,
     )
+}
+
+struct ActivityQuote<'a> {
+    activity: &'a ActivityRate,
+    hours: f64,
+    bill: Box<supplies::Bill>,
+}
+
+fn price_activity(
+    prices: &mut supplies::Estimator<'_>,
+    activity: &ActivityRate,
+    active: f64,
+    bound: f64,
+) -> supplies::QuoteOutcome {
+    if active > bound {
+        return supplies::QuoteOutcome::BudgetExceeded;
+    }
+    let budget = (bound - active).max(0.);
+    match finite_consumables::blended(activity, active) {
+        finite_consumables::Query::Unreachable => supplies::QuoteOutcome::Impossible,
+        finite_consumables::Query::Value(bl) => {
+            prices.quote_bounded_outcome(&bl.inputs, active, budget)
+        }
+        finite_consumables::Query::NoProjection => {
+            prices.quote_bounded_outcome(&activity.inputs, active, budget)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4673,6 +4694,7 @@ fn match_task_to_best_activity_with_ceiling<'a>(
     rates: &'a [ActivityRate],
     prices: &mut supplies::Estimator<'_>,
     ceiling: f64,
+    winning_quote: &mut Option<ActivityQuote<'a>>,
 ) -> (
     f64,
     Option<&'a ActivityRate>,
@@ -4739,57 +4761,21 @@ fn match_task_to_best_activity_with_ceiling<'a>(
                 f64::INFINITY
             }
         };
-        let is_currency_id = |id: &str| {
-            catalog.currencies.contains_key(id)
-                || id == "MelvorBase:GoldPieces"
-                || id == "MelvorBase:GP"
-        };
-        let sources_for = |id: &str| {
-            if is_currency_id(id) {
-                let cid = crate::chain::resolve_catalog_currency_id(catalog, id)
-                    .unwrap_or("MelvorBase:GoldPieces");
-                catalog
-                    .acquisition_index
-                    .sources_for_currency(cid, profile, false)
-            } else {
-                catalog
-                    .acquisition_index
-                    .sources_for_item(id, profile, false)
-            }
-        };
         let mut initial_bound_h = chain_bound(ceiling, n_valid.min(10));
-        // Seed a fast feasible upper bound before the first incumbent lands (when
-        // `n_valid <= 200` or Ranching) so slow passive/Cooking losers at the front
-        // of `valid` abort in <1ms without altering evaluation order or tie-breaks.
+        // Get an early upper bound. Fold this quote at its original
+        // position so that consecutive GP tie-breaks keep their order.
+        let mut seed = None;
         if n_valid > 2
             && remaining_progress > 0.0
             && (skill_id == "MelvorBase:Ranching" || n_valid <= 1000)
         {
-            let is_direct_seed = |cand: &ActivityRate| -> bool {
-                cand.inputs.per_hour.keys().all(|item_id| {
-                    let sources = sources_for(item_id);
-                    sources.iter().any(|s| {
-                        s.status.is_unlocked()
-                            && matches!(
-                                &s.kind,
-                                mi2_data::acquisition::SourceKind::Gathering { skill_id: sk, .. }
-                                    if sk != "MelvorBase:Hunting"
-                            )
-                    }) && !sources.iter().any(|s| {
-                        matches!(s.kind, mi2_data::acquisition::SourceKind::Passive { .. })
-                    })
-                })
+            let is_direct_seed = |cand: &ActivityRate| {
+                cand.inputs
+                    .per_hour
+                    .keys()
+                    .all(|id| prices.seed_input(id).direct)
             };
-            let is_passive_or_cooking_input = |item_id: &str| -> bool {
-                sources_for(item_id).iter().any(|s| {
-                    matches!(s.kind, mi2_data::acquisition::SourceKind::Passive { .. })
-                        || matches!(
-                            &s.kind,
-                            mi2_data::acquisition::SourceKind::Recipe { skill_id: sk, .. }
-                                if sk == "MelvorBase:Cooking"
-                        )
-                })
-            };
+            let is_passive_or_cooking_input = |id: &str| prices.seed_input(id).passive_or_cooking;
             let is_cheap_seed = |cand: &ActivityRate| -> bool {
                 cand.inputs
                     .per_hour
@@ -4822,23 +4808,15 @@ fn match_task_to_best_activity_with_ceiling<'a>(
                         pa.total_cmp(&pb).then_with(|| ha.total_cmp(&hb))
                     })
                 });
-            if let Some(&(seed_cand, seed_raw)) = seed_opt {
-                let seed_active = remaining_progress / seed_raw;
-                if seed_active <= initial_bound_h {
-                    let seed_budget = (initial_bound_h - seed_active).max(0.0);
-                    let seed_bill = match finite_consumables::blended(seed_cand, seed_active) {
-                        finite_consumables::Query::Unreachable => None,
-                        finite_consumables::Query::Value(bl) => {
-                            prices.quote_bounded(&bl.inputs, seed_active, seed_budget)
-                        }
-                        finite_consumables::Query::NoProjection => {
-                            prices.quote_bounded(&seed_cand.inputs, seed_active, seed_budget)
-                        }
-                    };
-                    if let Some(b) = seed_bill {
+            if let Some(&(cand, raw)) = seed_opt {
+                let active = remaining_progress / raw;
+                if active <= initial_bound_h {
+                    let outcome = price_activity(prices, cand, active, initial_bound_h);
+                    if let supplies::QuoteOutcome::Found(bill) = &outcome {
                         initial_bound_h =
-                            initial_bound_h.min(chain_bound(seed_active + b.hours, n_valid));
+                            initial_bound_h.min(chain_bound(active + bill.hours, n_valid));
                     }
+                    seed = Some((cand, raw, outcome));
                 }
             }
         }
@@ -4902,142 +4880,65 @@ fn match_task_to_best_activity_with_ceiling<'a>(
                 initial_bound_h
             }
         };
-        if n_valid > 8 {
-            let mut pos = 0usize;
-            'chunks: while pos < n_valid {
-                if best.is_some_and(|(_, rate)| valid[pos].1 < rate * 0.995) {
-                    break;
-                }
-                // Stay sequential while no finite bound exists yet so we never launch
-                // 8 unbounded passive quotes in parallel before the first tight bound lands.
-                let step = if bound_for_step(best, 8).is_finite() {
-                    8
-                } else {
-                    1
-                };
-                let chunk_end = (pos + step).min(n_valid);
-                let chunk = &valid[pos..chunk_end];
-                let base_best = best;
-                let quoted: Vec<supplies::QuoteOutcome> = if chunk.len() == 1 {
-                    let (cand, raw) = chunk[0];
-                    let active = remaining_progress / raw;
-                    let elem_bound = bound_for_step(base_best, 1);
-                    let outcome = if elem_bound.is_finite() && active > elem_bound {
-                        supplies::QuoteOutcome::BudgetExceeded
-                    } else {
-                        let max_supply_h = if elem_bound.is_finite() {
-                            (elem_bound - active).max(0.0)
-                        } else {
-                            f64::INFINITY
-                        };
-                        match finite_consumables::blended(cand, active) {
-                            finite_consumables::Query::Unreachable => {
-                                supplies::QuoteOutcome::Impossible
-                            }
-                            finite_consumables::Query::Value(bl) => {
-                                prices.quote_bounded_outcome(&bl.inputs, active, max_supply_h)
-                            }
-                            finite_consumables::Query::NoProjection => {
-                                prices.quote_bounded_outcome(&cand.inputs, active, max_supply_h)
-                            }
-                        }
-                    };
-                    vec![outcome]
-                } else {
-                    chunk
-                        .par_iter()
-                        .enumerate()
-                        .map_init(
-                            || prices.fork_shared(),
-                            |local, (offset, &(cand, raw))| {
-                                let active = remaining_progress / raw;
-                                let elem_bound = bound_for_step(base_best, offset + 1);
-                                if elem_bound.is_finite() && active > elem_bound {
-                                    return supplies::QuoteOutcome::BudgetExceeded;
-                                }
-                                let max_supply_h = if elem_bound.is_finite() {
-                                    (elem_bound - active).max(0.0)
-                                } else {
-                                    f64::INFINITY
-                                };
-                                match finite_consumables::blended(cand, active) {
-                                    finite_consumables::Query::Unreachable => {
-                                        supplies::QuoteOutcome::Impossible
-                                    }
-                                    finite_consumables::Query::Value(bl) => local
-                                        .quote_bounded_outcome(&bl.inputs, active, max_supply_h),
-                                    finite_consumables::Query::NoProjection => local
-                                        .quote_bounded_outcome(&cand.inputs, active, max_supply_h),
-                                }
-                            },
-                        )
-                        .collect()
-                };
-                for (&(cand, raw), outcome) in chunk.iter().zip(quoted) {
-                    if best.is_some_and(|(_, rate)| raw < rate * 0.995) {
-                        break 'chunks;
-                    }
-                    let active = remaining_progress / raw;
-                    let elem_bound = bound_for_step(best, 1);
-                    if elem_bound.is_finite() && active > elem_bound {
-                        if ceiling.is_finite() && best.is_none() {
-                            pruned_by_ceiling = true;
-                        }
-                        continue;
-                    }
-                    let bill = match outcome {
-                        supplies::QuoteOutcome::Found(b) => b,
-                        supplies::QuoteOutcome::BudgetExceeded => {
-                            if ceiling.is_finite() && best.is_none() {
-                                pruned_by_ceiling = true;
-                            }
-                            continue;
-                        }
-                        supplies::QuoteOutcome::Impossible => continue,
-                    };
-                    update_best(&mut best, &mut winning_raw, cand, raw, active, &bill);
-                }
-                pos = chunk_end;
+        let mut pos = 0;
+        'chunks: while pos < n_valid {
+            if best.is_some_and(|(_, rate)| valid[pos].1 < rate * 0.995) {
+                break;
             }
-        } else {
-            for (cand, raw) in valid {
-                let active = remaining_progress / raw;
+            // Land an incumbent before speculating on other candidates.
+            // Thereafter each worker has a bound for its own tie-break step.
+            let parallel = n_valid > 8 && best.is_some() && bound_for_step(best, 8).is_finite();
+            let end = (pos + if parallel { 8 } else { 1 }).min(n_valid);
+            let chunk = &valid[pos..end];
+            let seed_slot = seed.as_ref().and_then(|&(act, raw, _)| {
+                chunk
+                    .iter()
+                    .position(|&(a, r)| std::ptr::eq(a, act) && raw == r)
+            });
+            let evaluate = |local: &mut supplies::Estimator<'_>, offset: usize| {
+                if seed_slot == Some(offset) {
+                    return None;
+                }
+                let (cand, raw) = chunk[offset];
+                Some(price_activity(
+                    local,
+                    cand,
+                    remaining_progress / raw,
+                    bound_for_step(best, offset + 1),
+                ))
+            };
+            let quotes: Vec<_> = if chunk.len() == 1 {
+                vec![evaluate(prices, 0)]
+            } else {
+                (0..chunk.len())
+                    .into_par_iter()
+                    .map_init(|| prices.fork_shared(), evaluate)
+                    .collect()
+            };
+            for (&(cand, raw), quote) in chunk.iter().zip(quotes) {
                 if best.is_some_and(|(_, rate)| raw < rate * 0.995) {
-                    break;
+                    break 'chunks;
                 }
-                let elem_bound = bound_for_step(best, 1);
-                if elem_bound.is_finite() && active > elem_bound {
-                    if ceiling.is_finite() && best.is_none() {
-                        pruned_by_ceiling = true;
-                    }
-                    continue;
-                }
-                let max_supply_h = if elem_bound.is_finite() {
-                    (elem_bound - active).max(0.0)
-                } else {
-                    f64::INFINITY
-                };
-                let outcome = match finite_consumables::blended(cand, active) {
-                    finite_consumables::Query::Unreachable => supplies::QuoteOutcome::Impossible,
-                    finite_consumables::Query::Value(bl) => {
-                        prices.quote_bounded_outcome(&bl.inputs, active, max_supply_h)
-                    }
-                    finite_consumables::Query::NoProjection => {
-                        prices.quote_bounded_outcome(&cand.inputs, active, max_supply_h)
-                    }
-                };
-                let bill = match outcome {
-                    supplies::QuoteOutcome::Found(b) => b,
-                    supplies::QuoteOutcome::BudgetExceeded => {
-                        if ceiling.is_finite() && best.is_none() {
-                            pruned_by_ceiling = true;
+                let active = remaining_progress / raw;
+                let outcome = quote.unwrap_or_else(|| seed.take().expect("reserved seed quote").2);
+                match outcome {
+                    supplies::QuoteOutcome::Found(bill) if active <= bound_for_step(best, 1) => {
+                        update_best(&mut best, &mut winning_raw, cand, raw, active, &bill);
+                        if best.is_some_and(|(chosen, _)| std::ptr::eq(chosen, cand)) {
+                            *winning_quote = Some(ActivityQuote {
+                                activity: cand,
+                                hours: active,
+                                bill,
+                            });
                         }
-                        continue;
                     }
-                    supplies::QuoteOutcome::Impossible => continue,
-                };
-                update_best(&mut best, &mut winning_raw, cand, raw, active, &bill);
+                    supplies::QuoteOutcome::Found(_) | supplies::QuoteOutcome::BudgetExceeded => {
+                        pruned_by_ceiling |= ceiling.is_finite() && best.is_none();
+                    }
+                    supplies::QuoteOutcome::Impossible => {}
+                }
             }
+            pos = end;
         }
         match best {
             Some((act, _)) => PickOutcome::Found(act, winning_raw),
@@ -6454,7 +6355,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
     let mut priced_profile: Option<PlayerProfile> = None;
     let mut orders = probes
         .guild
-        .orders(&working_profile, req.use_bank_stock, probes);
+        .orders(catalog, &working_profile, req.use_bank_stock, probes);
     let mut stage_hunts = std::sync::Arc::new(hunts::StageBatches::default());
     let score_tasks_with_orders = |eval_profile: &PlayerProfile,
                                    ranching: &crate::passive::RanchContinuation,
@@ -6658,6 +6559,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                             )
                         })
                 };
+                let mut winning_quote = None;
                 let (raw_rate, mut best_act, mut status, mut lock_reason, mut detail) =
                     match &special {
                         Some(Ok(q)) => (0., None, MasteryTaskStatus::Ready, None, q.label.clone()),
@@ -6681,6 +6583,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                             } else {
                                 ceiling
                             },
+                            &mut winning_quote,
                         ),
                     };
 
@@ -6718,6 +6621,14 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                     };
                     let mut quote = if unsafe_finite {
                         None
+                    } else if batch.is_none()
+                        && let Some(q) = winning_quote
+                        && std::ptr::eq(q.activity, act)
+                        && q.hours == active_hours
+                    {
+                        // A measured hunt replaces its pilot. Other winners
+                        // already paid this exact order during selection.
+                        Some(*q.bill)
                     } else {
                         match (&batch, &blended) {
                             (Some(b), _) => prices.quote(&b.inputs, b.hours),
@@ -6921,7 +6832,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                 if priced_profile.is_some() {
                     orders = probes
                         .guild
-                        .orders(eval_profile, req.use_bank_stock, probes);
+                        .orders(catalog, eval_profile, req.use_bank_stock, probes);
                     stage_hunts = std::sync::Arc::new(hunts::StageBatches::default());
                 }
                 priced_profile = Some(eval_profile.clone());
@@ -7327,7 +7238,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                     let bridge_orders =
                         probes
                             .guild
-                            .orders(&working_profile, req.use_bank_stock, probes);
+                            .orders(catalog, &working_profile, req.use_bank_stock, probes);
                     let make_estimator = || {
                         supplies::Estimator::new(
                             catalog,
@@ -7351,7 +7262,10 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                         if !bridge::can_try(catalog, future, recipes, &rates) {
                             return Ok(None);
                         }
-                        let tail_orders = probes.guild.orders(future, req.use_bank_stock, probes);
+                        let tail_orders =
+                            probes
+                                .guild
+                                .orders(catalog, future, req.use_bank_stock, probes);
                         let tail_hunts = std::sync::Arc::new(hunts::StageBatches::default());
                         let scored = score_tasks_with_orders(
                             future,
@@ -7646,6 +7560,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                     // A supply purchase can unlock a method or change its bonuses
                     // before the next milestone in this same group.
                     refresh_rates |= current.supply_bill.passive_result.is_some()
+                        || !current.supply_bill.supplier_charges.is_empty()
                         || current
                             .supply_bill
                             .training
@@ -7692,6 +7607,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                 )
                 .with_probes(probes)
                 .with_orders(&probes.guild.orders(
+                    catalog,
                     &working_profile,
                     req.use_bank_stock,
                     probes,
@@ -7731,6 +7647,12 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                     if bridge_h.is_finite() && bridge_h > 0.0 && bridge_h <= 200.0 {
                         supply_bill.active_hours = (bridge_h - supply_bill.hours).max(0.);
                         supply_bill.actions = xp_act.actions_per_hr * supply_bill.active_hours;
+                        if let Some(step) = supply_bill.direct_ingredient(skill_id)
+                            && let Some(&rate) = xp_act.inputs.per_hour.get(&step.item_id)
+                            && rate > 0.
+                        {
+                            supply_bill.bridge_xp_per_input = xp_act.xp_per_hr / rate;
+                        }
                         supply_bill.setup = xp_act.action_setup.clone();
                         if xp_act.journal_xp_per_hr > 0. {
                             supply_bill.journal = Some((

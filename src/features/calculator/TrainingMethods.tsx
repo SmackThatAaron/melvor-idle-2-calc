@@ -243,16 +243,14 @@ export function TrainingMethods({
             />
             Show locked items
           </label>
-          {!skill.is_combat && (
-            <select
-              aria-label="Training supplies"
-              value={bank ? "bank" : "self"}
-              onChange={(e) => onChangeBank(e.target.value === "bank")}
-            >
-              <option value="bank">Use bank</option>
-              <option value="self">Self-supply</option>
-            </select>
-          )}
+          <select
+            aria-label="Training supplies"
+            value={bank ? "bank" : "self"}
+            onChange={(e) => onChangeBank(e.target.value === "bank")}
+          >
+            <option value="bank">Use bank</option>
+            <option value="self">Self-supply</option>
+          </select>
           <button className="forge-btn" onClick={onMastery}>
             Mastery
           </button>
@@ -337,6 +335,9 @@ export function TrainingMethods({
                           {row.display_name}
                           {area && <small>{area}</small>}
                           {row.auto_selected_badge && <small>{row.auto_selected_badge}</small>}
+                          {"Combat" in row.target && !row.calculator_settings && !locked && !row.lethal_oneshot_warning && (
+                            <small>Preliminary combat estimate</small>
+                          )}
                           {row.blocked_reason && <small className="loss">{row.blocked_reason}</small>}
                           {row.stock_warning && <small className="loss">{row.stock_warning}</small>}
                           {locked && (

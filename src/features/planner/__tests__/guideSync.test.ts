@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { syncGuideWithProfile } from "../../../lib/guideSync";
-import type { GuideStrategy, PinnedGuideRecord } from "../../../lib/planner";
-import { createDefaultProfile } from "../../../lib/types";
+import { guideConditions, type GuideStrategy, type PinnedGuideRecord } from "../../../lib/planner";
+import { createDefaultProfile, createEmptySkillLoadout } from "../../../lib/types";
 
 function makeStrategy(): GuideStrategy {
   return {
@@ -185,6 +185,8 @@ describe("guideSync", () => {
         warnings: [],
         combat: [],
       },
+      conditions: guideConditions(profile),
+      baselineXp: { "MelvorBase:Mining": 0 },
       baselineLevels: {
         "MelvorBase:Mining": 1,
         "MelvorBase:Woodcutting": 1,
@@ -338,8 +340,16 @@ describe("guideSync", () => {
       animals: [],
       auto_buy_animals: [],
     };
-    profile.equipped_toolbelt_items["MelvorBase:DragonPickaxe"] = 1;
+    profile.owned_pool.bank_quantities["MelvorBase:DragonPickaxe"] = 1;
     profile.owned_pool.bank_quantities["MelvorBase:MinerGloves"] = 1;
+    const inBank = syncGuideWithProfile(strategy, { "MelvorBase:Mining": 50 }, profile, null);
+    expect(inBank.phaseStatus["p-equip"]).not.toBe("done");
+    expect(inBank.phaseStatus["p-set"]).not.toBe("done");
+    profile.skill_loadouts["MelvorBase:Mining"] = {
+      ...createEmptySkillLoadout(),
+      toolbelt: { "MelvorBase:MiningTool": "MelvorBase:DragonPickaxe" },
+      equipment: { Head: "MelvorBase:MinerHat", Hands: "MelvorBase:MinerGloves" },
+    };
     profile.owned_pool.consumable_quantities["MelvorBase:CookedShark"] = 50;
     profile.owned_pool.consumable_quantities["MelvorBase:BoxTrap"] = 10;
     profile.skill_loadouts["MelvorBase:Hunting"] = {
@@ -350,6 +360,7 @@ describe("guideSync", () => {
       rune_depletion_mode: "Deplete",
       prayer_depletion_mode: "Deplete",
       trapless_enabled: true,
+      trap: { item_id: "MelvorBase:BoxTrap", enabled: true, depletion_mode: "Deplete" },
     };
     profile.skill_loadouts["MelvorBase:Combat"] = {
       equipment: {},
@@ -357,13 +368,25 @@ describe("guideSync", () => {
       extra_consumables: {},
       prayers: {},
       attack_stance: "MelvorBase:Aggressive",
+      food: { item_id: "MelvorBase:CookedShark", enabled: false, quantity_override: 0, depletion_mode: "Deplete" },
       rune_depletion_mode: "Deplete",
       prayer_depletion_mode: "Deplete",
       trapless_enabled: false,
     };
 
+    const food = profile.skill_loadouts["MelvorBase:Combat"].food!;
+    const foodStatus = () => syncGuideWithProfile(strategy, { "MelvorBase:Mining": 50 }, profile, null).phaseStatus["p-food"];
+    expect(foodStatus()).not.toBe("done");
+    food.enabled = true;
+    expect(foodStatus()).not.toBe("done");
+    food.quantity_override = null;
     const after = syncGuideWithProfile(strategy, { "MelvorBase:Mining": 50 }, profile, null);
-    expect(after.completedPhases).toBe(strategy.macro_phases.length);
+    expect(after.phaseStatus["p-trapless"]).toBe("done");
+    expect(after.phaseStatus["p-trap"]).not.toBe("done");
+    profile.skill_loadouts["MelvorBase:Hunting"].trapless_enabled = false;
+    const trapped = syncGuideWithProfile(strategy, { "MelvorBase:Mining": 50 }, profile, null);
+    expect(trapped.phaseStatus["p-trap"]).toBe("done");
+    expect(trapped.completedPhases).toBe(strategy.macro_phases.length - 1);
   });
 
   it("tracks Mastery Guild phase completion and mastery_targets in allTargetsReached", () => {
@@ -427,7 +450,7 @@ describe("guideSync", () => {
       .phaseStatus["phase-mastery"]).toBe("active");
   });
 
-  it("back-propagates any checkpoint-free phase and marks all phases done when allTargetsReached", () => {
+  it("requires evidence for timed preparation and marks all phases done when allTargetsReached", () => {
     const base = makeStrategy();
     const strategy: GuideStrategy = {
       ...base,
@@ -454,13 +477,18 @@ describe("guideSync", () => {
     };
 
     const profile = createDefaultProfile("backprop-test", "Test");
-    // Completing the optional unlock phase back-propagates to the checkpoint-free Prepare phase.
+    // A purchase alone is insufficient evidence for a timed gather.
+    strategy.route.steps[0].outputs = { Ore: 3 };
     profile.shop_purchases["MelvorBase:IronPickaxeHead"] = 1;
     profile.skills["MelvorBase:Mining"] = { level: 10, xp: 1500 };
     const mid = syncGuideWithProfile(strategy, { "MelvorBase:Mining": 50 }, profile, null);
-    expect(mid.phaseStatus["phase-prep"]).toBe("done");
+    expect(mid.phaseStatus["phase-prep"]).toBe("active");
     expect(mid.phaseStatus["phase-0"]).toBe("done");
-    expect(mid.phaseStatus["phase-1"]).toBe("active");
+    expect(mid.phaseStatus["phase-1"]).toBe("upcoming");
+    profile.owned_pool.bank_quantities.Ore = 3;
+    const ready = syncGuideWithProfile(strategy, { "MelvorBase:Mining": 50 }, profile, null);
+    expect(ready.phaseStatus["phase-prep"]).toBe("done");
+    expect(ready.phaseStatus["phase-1"]).toBe("active");
 
     // Reaching all targets marks EVERY phase done (even if an optional unlock was skipped!).
     const skippedUnlockProfile = createDefaultProfile("all-done", "Test");
@@ -565,8 +593,10 @@ describe("guideSync", () => {
     const sMid = syncGuideWithProfile(strategy, { "MelvorBase:Mining": 50 }, profile, null);
     expect(sMid.liveNextAction?.active_label).toBe("Iron Ore");
     expect(sMid.liveNextAction?.step_index).toBe(2);
-    // Relative next_interaction_hours: 6.5 - 2.0 = 4.5h (not absolute 6.5h).
-    expect(sMid.liveNextAction?.next_interaction_hours).toBeCloseTo(4.5, 5);
+    // 6.5h interaction, less 2h before this step and 2h already completed.
+    expect(sMid.liveNextAction?.next_interaction_hours).toBeCloseTo(2.5, 5);
+    expect(sMid.liveNextAction?.active_hours).toBe(2);
+    expect(sMid.liveNextAction?.active_actions).toBe(2500);
     // Remaining hours prorated: 2h done + 2h half of Iron = 4h done => 8h remaining.
     expect(sMid.remainingHours).toBeCloseTo(8, 3);
     expect(sMid.liveNextAction?.collect_targets).toEqual({ "MelvorBase:IronOre": 400 });
@@ -702,6 +732,8 @@ describe("guideSync", () => {
         warnings: [],
         combat: [],
       },
+      conditions: guideConditions(profile),
+      baselineXp: { "MelvorBase:Mining": 0 },
       baselineLevels: {
         "MelvorBase:Hitpoints": 10,
         "MelvorBase:Mining": 1,
@@ -713,8 +745,46 @@ describe("guideSync", () => {
       },
     };
 
+    const exact = makeStrategy();
+    exact.macro_phases[1].skills_advanced["MelvorBase:Mining"] = [10, 11];
+    exact.macro_phases[1].target_checkpoints["MelvorBase:Mining"] = 11;
+    exact.macro_phases[1].duration_hours = 1;
+    Object.assign(exact.route.steps[1], {
+      xp_by_skill: { "MelvorBase:Mining": 10 }, actions: 10, active_hours: 1,
+      start_hours: 0, finish_hours: 1, next_interaction_hours: 1,
+    });
+    const fromSave = { ...profile, skills: { "MelvorBase:Mining": { level: 10, xp: 1348 } } };
+    const pin = { ...pinned, baselineXp: { "MelvorBase:Mining": 1348 } };
+    const syncExact = () => syncGuideWithProfile(exact, { "MelvorBase:Mining": 11 }, fromSave, pin);
+    expect(syncExact().remainingHours).toBe(1);
+    fromSave.skills["MelvorBase:Mining"].xp += 5;
+    expect(syncExact().liveNextAction?.active_actions).toBe(5);
+    expect(syncExact().remainingHours).toBeCloseTo(0.5);
+    fromSave.offline_cap_hours = 2;
+    expect(syncExact().driftReasons.join(" ")).toContain("schedule");
+
     const normal = syncGuideWithProfile(strategy, targets, profile, pinned);
     expect(normal.driftReasons).toEqual([]);
+
+    const hunt = { ...profile, hunting_animal_configs: {
+      chicken: { selected_trap: "snare", use_bait: true, trapless_enabled: false },
+    } };
+    expect(syncGuideWithProfile(strategy, targets, hunt, pinned).driftReasons.join(" ")).toContain("loadout");
+    const slayer = { ...profile, slayer_preferences: { ...profile.slayer_preferences,
+      enemy_loadouts: { goblin: createEmptySkillLoadout() },
+    } };
+    expect(syncGuideWithProfile(strategy, targets, slayer, pinned).driftReasons.join(" ")).toContain("loadout");
+    slayer.slayer_preferences.masters = {
+      novice: {
+        blocked_enemies: [], skipped_enemies: [], extended_enemies: [],
+        auto_slayer: false, current_task_length: 25, current_task_progress: 0,
+      },
+    };
+    const baseline = guideConditions(slayer);
+    slayer.slayer_preferences.masters.novice.current_task_progress += 1;
+    expect(guideConditions(slayer)).toBe(baseline);
+    slayer.slayer_preferences.masters.novice.skipped_enemies.push("goblin");
+    expect(guideConditions(slayer)).not.toBe(baseline);
 
     // Exceeding plannedFinal + 4 (Smithing 35 > 34) DOES flag off-route skill drift.
     profile.skills["MelvorBase:Smithing"] = { level: 35, xp: 23_000 };

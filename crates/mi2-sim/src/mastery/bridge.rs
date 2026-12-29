@@ -175,61 +175,44 @@ pub(super) fn fastest<'a>(
     // by the incumbent) and tighten using the fastest zero-input or lowest-active
     // candidate first so slow passive-supply losers abort early without altering
     // original-order tie-breaking.
-    let mut best_total = limit;
-    if let Some(&(seed_act, seed_active)) = eligible.iter().min_by(|(a, ha), (b, hb)| {
-        a.inputs
-            .per_hour
-            .is_empty()
-            .cmp(&b.inputs.per_hour.is_empty())
-            .reverse()
-            .then_with(|| ha.total_cmp(hb))
-    }) && seed_active <= best_total
-    {
-        let budget = (best_total - seed_active).max(0.0) + 1e-2;
-        let seed_bill = match finite_consumables::blended(seed_act, seed_active) {
-            finite_consumables::Query::Unreachable => None,
-            finite_consumables::Query::Value(bl) => {
-                prices.quote_bounded(&bl.inputs, seed_active, budget)
-            }
-            finite_consumables::Query::NoProjection => {
-                prices.quote_bounded(&seed_act.inputs, seed_active, budget)
-            }
-        };
-        if let Some(bill) = seed_bill {
-            let total = seed_active + bill.hours;
-            if total < best_total {
-                best_total = total;
-            }
-        }
-    }
-
-    let mut best: Option<(&'a ActivityRate, f64, supplies::Bill)> = None;
-    for (a, active) in eligible {
+    let seed_idx = eligible
+        .iter()
+        .enumerate()
+        .min_by(|(_, (a, ha)), (_, (b, hb))| {
+            a.inputs
+                .per_hour
+                .is_empty()
+                .cmp(&b.inputs.per_hour.is_empty())
+                .reverse()
+                .then_with(|| ha.total_cmp(hb))
+        })
+        .map(|(i, _)| i)?;
+    let mut quote = |act, hours, bound| match price_activity(prices, act, hours, bound + 1e-2) {
+        supplies::QuoteOutcome::Found(bill) => Some(*bill),
+        _ => None,
+    };
+    let (seed_act, seed_active) = eligible[seed_idx];
+    let mut seed = quote(seed_act, seed_active, limit);
+    let mut best_total = seed
+        .as_ref()
+        .map_or(limit, |b| limit.min(seed_active + b.hours));
+    let mut best = None;
+    for (i, (act, active)) in eligible.into_iter().enumerate() {
         if active > best_total {
             continue;
         }
-        let budget = (best_total - active).max(0.0) + 1e-2;
-        let Some(bill) = (match finite_consumables::blended(a, active) {
-            finite_consumables::Query::Unreachable => None,
-            finite_consumables::Query::Value(bl) => {
-                prices.quote_bounded(&bl.inputs, active, budget)
-            }
-            finite_consumables::Query::NoProjection => {
-                prices.quote_bounded(&a.inputs, active, budget)
-            }
-        }) else {
+        let bill = if i == seed_idx {
+            seed.take()
+        } else {
+            quote(act, active, best_total)
+        };
+        let Some(bill) = bill else {
             continue;
         };
         let total = active + bill.hours;
-        let beats = match &best {
-            None => true,
-            Some((_, prev, _)) => total.total_cmp(prev).is_lt(),
-        };
-        if beats {
-            if total < best_total {
-                best_total = total;
-            }
-            best = Some((a, total, bill));
+        if total < best_total || (best.is_none() && total == best_total) {
+            best_total = total;
+            best = Some((act, total, bill));
         }
     }
     best

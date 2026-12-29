@@ -2667,14 +2667,17 @@ pub(crate) fn screen_unlocks(
                 }
             }
 
-            // Fast delta probe for modifier-granting unlocks (Shop, Mastery Guild, Astrology, Gear).
+            // Existing enclosure upgrades can increase herd capacity or
+            // production without adding a pen. Measure that rate change
+            // here. New pens have already been valued by their slot count.
             if matches!(
                 u.kind,
                 UnlockKind::Shop
                     | UnlockKind::MasteryGuild
                     | UnlockKind::Astrology
                     | UnlockKind::Gear
-            ) {
+            ) || matches!(&u.effect, UnlockEffect::Ranching(inv) if inv.keeps_animals())
+            {
                 let mut upgraded = profile.clone();
                 if u.apply_preview_to_profile(catalog, &mut upgraded) {
                     // Restore `u.prereq_levels` on the throwaway screening profile so
@@ -2858,12 +2861,7 @@ pub(crate) fn screen_unlocks(
                                         standard_xp_for_level(col.min_level_required),
                                     );
                                 }
-                                let demand = crate::passive::PassiveDemand {
-                                    target: target.clone(),
-                                    duration_hours_cap: Some(1.0),
-                                    slot_override: Some(1),
-                                    ..crate::passive::PassiveDemand::farming("", 0)
-                                };
+                                let demand = super::matrix::passive_rate_demand(target.clone());
                                 let mut plan =
                                     crate::passive::training_slots(catalog, &proj, demand);
                                 let Some(allocation) = plan.allocations.first() else {

@@ -158,6 +158,10 @@ function buildRichProfile(catalog: CatalogIndexDto): PlayerProfile {
   p.preferred_sources = { "MelvorBase:PrefItem": "Recipe1" };
   p.keep_items = ["KeepB", "KeepA"];
   p.locked_bank_items = ["LockB", "LockA"];
+  p.current_hp = 17;
+  p.hunting_auto_swap = true;
+  p.hunting_survey_blocked = true;
+  p.bank_placeholders = ["ReservedB", "ReservedA"];
   p.owned_pool = {
     owned_items: ["MelvorBase:ItemC", "MelvorBase:ItemA"],
     bank_quantities: {
@@ -189,7 +193,7 @@ function referenceFingerprint(
     normalizedMasteryRanks[k] = sortedStrings(v);
   }
   const payload = {
-    v: 51,
+    v: 52,
     catalog: catalog?.fingerprint
       ? { namespace: catalog.namespace, ...catalog.fingerprint }
       : catalog
@@ -198,6 +202,10 @@ function referenceFingerprint(
     profile: {
       id: profile.id,
       gamemode: profile.gamemode,
+      health: profile.current_hp ?? null,
+      bankPlaceholders: sortedStrings(profile.bank_placeholders),
+      huntAutoSwap: profile.hunting_auto_swap ?? false,
+      huntSurveyBlocked: profile.hunting_survey_blocked ?? false,
       schema: profile.schema_version,
       skills: profile.skills,
       shop: profile.shop_purchases,
@@ -291,6 +299,7 @@ function referenceFingerprint(
       catalog: payload.catalog,
       schema,
       gamemode,
+      health: profile.current_hp ?? null,
       shop,
       loadouts,
       eq,

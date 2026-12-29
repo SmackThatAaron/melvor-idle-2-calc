@@ -231,6 +231,7 @@ fn build_rich_profile() -> PlayerProfile {
         displace_global_buffs: false,
         default_compost_item: Some("MelvorBase:Compost".to_string()),
         default_water_plots: true,
+        ..FarmingProfileState::default()
     };
     profile
         .unlocked_farming_plots

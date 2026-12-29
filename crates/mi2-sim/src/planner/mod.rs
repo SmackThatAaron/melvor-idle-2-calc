@@ -310,6 +310,7 @@ enum Op {
         items: Vec<String>,
         target: Stock,
     },
+    PrepareIngredient(Box<mastery::IngredientOrder>),
     Gate {
         skill: String,
         level: u32,
@@ -892,6 +893,7 @@ impl Context<'_> {
                 }
                 p.bulk_offset += 1;
             }
+            Op::PrepareIngredient(order) => order.prepare(self, p, seed)?,
             Op::Gate {
                 skill,
                 level,
@@ -1204,7 +1206,7 @@ fn run_mastery_on_ledger_seeded(
         max_upgrades: 0,
         setup_hours: 0.0,
         excluded_skills: excluded_skills.clone(),
-        deep: false,
+        deep: purchases.as_ref().is_some_and(|p| p.deep),
     };
     let lease = runner
         .cache()
@@ -1225,7 +1227,7 @@ fn run_mastery_on_ledger_seeded(
         if !excluded_skills.is_empty() {
             probes = probes.with_excluded_skills(excluded_skills.clone());
         }
-        let ctx = Context {
+        let mut ctx = Context {
             runner,
             req: &mreq,
             token,
@@ -1235,6 +1237,8 @@ fn run_mastery_on_ledger_seeded(
         path.ledger = ledger.clone();
         if let Some(p) = purchases.as_ref() {
             path.rank_budget = p.remaining;
+            ctx.plans.pilot_cap = p.pilot_cap;
+            ctx.plans.ingredient_policy = p.ingredient_policy.clone();
         }
         match ctx.mastery_path_seeded(path, skill_id, Some(rank_id), None, 0.0, seed) {
             Ok(mut out) => {

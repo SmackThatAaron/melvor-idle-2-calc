@@ -369,8 +369,7 @@ export function UpgradeRoiWidget({
             )}
           </div>
           <p className="mt-0.5 text-[11px] text-[var(--mi2-text-muted)]">
-            Shop, Astrology, Agility, Thieving, Mastery Guild, Pets &amp; unlockable Gear/Toolbelt
-            upgrades (including craft time &amp; material cost).
+            Upgrade comparisons use 16 eight-hour trials with dynamic levels and {useBankStock ? "bank stock" : "self-supplied materials"}. Batch size and trial depth can differ from the selected method.
           </p>
         </div>
 

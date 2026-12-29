@@ -33,7 +33,7 @@ const TARGET_COVERAGE: f64 = 0.95;
 const MAX_TRIALS: usize = 256;
 const MAX_SETUPS: usize = 12;
 const MAX_PRICE_QUOTES: usize = 8;
-const MAX_DURATION_HOURS: f64 = 720.0;
+pub(super) const MAX_DURATION_HOURS: f64 = 720.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -170,10 +170,13 @@ pub(super) fn plan_until(
     };
     let fights = target_fights(catalog, profile, &req.target)?;
     let cfg = CombatSimConfig {
-        // An average block has no saved assignment to settle. Paid goals
-        // calibrate against the same assignment as the finite replay.
-        fresh_slayer_tasks: goal.is_none(),
-        mastery_skill_id: goal.as_ref().map(|(skill, _, _)| (*skill).to_owned()),
+        // A supply order funds the next window, including a saved partial task.
+        // Goal draws are active play and retain the same policy as draw_goal.
+        enforce_auto_slayer: goal.is_none() && !profile.afk_schedule.is_continuous(),
+        // Calibration and holdouts never credit an account. The explicit
+        // MasteryTasks stop still installs its own qualifying counters. The
+        // paid draw_goal below observes every guild for the committed step.
+        mastery_skill_id: None,
         cancel_token: Some(token.clone()),
         progression_mode: req.progression_mode,
         max_duration_hours: if goal.is_some() {
@@ -294,6 +297,24 @@ pub(super) fn plan_until(
             check_cancel(token)?;
             if run.completed() && !run.lethal {
                 stock = stock.max_union(&run.demand());
+            }
+            // Even a short kill gate (e.g. the Mind Golbins) can have a
+            // wide food tail. Reserve a second observed spread before
+            // independent finite validation. Charge it to the paid order.
+            if matches!(simulation.stop, CombatStopCondition::Kills(_))
+                && let Some(food) = loadout.food.as_ref().filter(|f| f.enabled)
+            {
+                let id = &food.item_id;
+                let peak = demands
+                    .iter()
+                    .filter_map(|d| d.items.get(id))
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
+                let average = mean_stock.items.get(id).copied().unwrap_or(0);
+                if peak > average {
+                    stock.require(id, peak.saturating_add(peak - average));
+                }
             }
         }
         set_stock(&mut planned_profile, &scope, &stock);
@@ -1149,7 +1170,11 @@ impl BlockSim<'_> {
                 rng,
             )
             .into_inventory();
-            let completions = result.completions();
+            let completions = if self.cfg.observe_all_combat_guilds {
+                result.completions()
+            } else {
+                Vec::new()
+            };
             let mut consumed = CombatSupplyVector {
                 items: result.consumables_consumed,
                 prayer_points: result.prayer_points_consumed,
@@ -1223,7 +1248,11 @@ impl BlockSim<'_> {
                 )
             }
             .into_inventory();
-            let completions = result.completions();
+            let completions = if self.cfg.observe_all_combat_guilds {
+                result.completions()
+            } else {
+                Vec::new()
+            };
             let mut consumed = CombatSupplyVector {
                 items: result.consumables_consumed,
                 prayer_points: result.prayer_points_consumed,
@@ -1819,40 +1848,79 @@ fn candidate_loadouts(
             profile.owned_pool.consumable_quantity(&item.id) > 0 && item.capabilities.food.is_some()
         })
         .collect::<Vec<_>>();
-    for statistic in ["Healing", "Defense", "Offense", "Light"] {
-        let Some(food) = pick_food(&owned_food, statistic, base) else {
-            continue;
-        };
-        let mut loadout = base.clone();
+    // Reserve up to two of the existing pilot slots for combinations.
+    // A faster weapon can need better food, or its defensive stance, to
+    // survive. Each variant goes through the same finite validation below.
+    let kits = candidates.len();
+    let foods: Vec<_> = ["Healing", "Defense", "Offense", "Light"]
+        .into_iter()
+        .filter_map(|stat| pick_food(&owned_food, stat, base).map(|food| (stat, food)))
+        .collect();
+    let with_food = |kit: &SkillLoadout, food: &Item| {
+        let mut loadout = kit.clone();
         loadout.food = Some(ConsumableSlotConfig::new(
             food.id.clone(),
             DepletionMode::Deplete,
         ));
+        loadout
+    };
+    for (statistic, food) in &foods {
         push_candidate(
             &mut candidates,
             format!("{} food · {}", statistic, food.display_name),
-            loadout,
+            with_food(base, food),
         );
     }
-    if let Some(weapon) = base
-        .equipment
-        .get(WEAPON)
-        .and_then(|id| catalog.items.get(id))
-        .and_then(|item| item.capabilities.weapon.as_ref())
-        .and_then(|weapon| catalog.weapon_types.get(&weapon.weapon_type))
-    {
-        for id in &weapon.stances {
-            if let Some(stance) = catalog.attack_stances.get(id) {
-                let mut loadout = base.clone();
-                loadout.attack_stance = Some(id.clone());
-                push_candidate(
-                    &mut candidates,
-                    format!("{} stance", stance.display_name),
-                    loadout,
-                );
+    let mut stances = Vec::new();
+    for (kit_label, kit) in candidates.iter().take(kits) {
+        if let Some(weapon) = kit
+            .equipment
+            .get(WEAPON)
+            .and_then(|id| catalog.items.get(id))
+            .and_then(|item| item.capabilities.weapon.as_ref())
+            .and_then(|weapon| catalog.weapon_types.get(&weapon.weapon_type))
+        {
+            for id in &weapon.stances {
+                if let Some(stance) = catalog.attack_stances.get(id) {
+                    let mut loadout = kit.clone();
+                    loadout.attack_stance = Some(id.clone());
+                    let label = if kit == base {
+                        format!("{} stance", stance.display_name)
+                    } else {
+                        format!("{kit_label} · {} stance", stance.display_name)
+                    };
+                    push_candidate(&mut stances, label, loadout);
+                }
             }
         }
     }
+    // Include the base stance choices before multiplying the other kits.
+    for (label, setup) in &stances {
+        if setup.equipment == base.equipment {
+            push_candidate(&mut candidates, label.clone(), setup.clone());
+        }
+    }
+    let mut combinations = Vec::new();
+    for (label, food) in &foods {
+        for (kit_label, kit) in candidates.iter().take(kits).skip(1) {
+            let name = format!("{kit_label} · {label} food · {}", food.display_name);
+            push_candidate(&mut combinations, name, with_food(kit, food));
+        }
+    }
+    for (label, setup) in stances {
+        if let Some((_, food)) = foods.first() {
+            push_candidate(
+                &mut combinations,
+                format!("{label} · {}", food.display_name),
+                with_food(&setup, food),
+            );
+        }
+        push_candidate(&mut combinations, label, setup);
+    }
+    combinations.retain(|(_, kit)| !candidates.iter().any(|(_, single)| single == kit));
+    candidates.truncate(MAX_SETUPS - combinations.len().min(2));
+    let room = MAX_SETUPS - candidates.len();
+    candidates.extend(combinations.into_iter().take(room));
     candidates
 }
 
@@ -1978,6 +2046,91 @@ fn pick_food<'a>(food: &[&'a Item], statistic: &str, base: &SkillLoadout) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibration_stop_counters_preserve_the_paid_fight_stream() {
+        use rand_core::Rng;
+        let Some(c) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let mut profile = PlayerProfile::default();
+        for skill in ["Defence", "Attack", "Strength", "Hitpoints"] {
+            profile.set_skill_level(format!("MelvorBase:{skill}"), 90);
+        }
+        let target = CombatTarget::Enemy("MelvorBase:Golbin".to_owned());
+        let lo = SkillLoadout {
+            attack_stance: Some("MelvorBase:Block".into()),
+            equipment: [(WEAPON.into(), "MelvorBase:StoneSword".into())].into(),
+            ..Default::default()
+        };
+        let task = "MelvorBase:DefenceTask9";
+        for stop in [
+            CombatStopCondition::Kills(35),
+            CombatStopCondition::MasteryTasks(vec![(task.into(), 35)]),
+        ] {
+            let run = |observe: bool| {
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64(1234567);
+                let result = simulate_combat_trial_with_config(
+                    c,
+                    &profile,
+                    &lo,
+                    &target,
+                    stop.clone(),
+                    None,
+                    &CombatSimConfig {
+                        observe_all_combat_guilds: observe,
+                        max_duration_hours: 1.,
+                        ..Default::default()
+                    },
+                    &mut rng,
+                );
+                (result, rng.next_u64())
+            };
+            let (mut short, next) = run(false);
+            let (mut paid, after) = run(true);
+            assert_eq!(next, after);
+            assert_eq!(short.kills, 35);
+            if matches!(stop, CombatStopCondition::MasteryTasks(_)) {
+                assert_eq!(short.mastery_increments[task], 35);
+            }
+            assert!(paid.mastery_increments.contains_key(task));
+            short.mastery_increments.clear();
+            paid.mastery_increments.clear();
+            assert_eq!(short, paid);
+        }
+    }
+
+    #[test]
+    fn owned_alternatives_include_a_new_weapon_and_food_together() {
+        let Some(catalog) = crate::planner::guide::game::real_catalog() else {
+            return;
+        };
+        let mut profile = PlayerProfile::default();
+        let sword = "MelvorBase:StoneSword";
+        let shrimp = "MelvorBase:Shrimp";
+        let lobster = "MelvorBase:Lobster";
+        profile.owned_pool.mark_owned(sword);
+        profile.owned_pool.set_bank_quantity(shrimp, 10);
+        profile.owned_pool.set_bank_quantity(lobster, 10);
+        let base = SkillLoadout {
+            food: Some(ConsumableSlotConfig::new(shrimp, DepletionMode::Deplete)),
+            ..Default::default()
+        };
+        let options = candidate_loadouts(catalog, &profile, &base, &[], true);
+        assert!(options.len() <= MAX_SETUPS);
+        assert_eq!(options[0].1, base);
+        assert!(
+            options.iter().any(
+                |(_, kit)| kit.equipment.get(WEAPON).is_some_and(|w| w == sword)
+                    && kit.food.as_ref().is_some_and(|f| f.item_id == lobster)
+            ),
+            "{options:?}"
+        );
+        assert_eq!(
+            candidate_loadouts(catalog, &profile, &base, &[], false).len(),
+            1
+        );
+    }
 
     #[test]
     fn slayer_projection_uses_candidate_gear_and_keeps_enemy_overrides() {

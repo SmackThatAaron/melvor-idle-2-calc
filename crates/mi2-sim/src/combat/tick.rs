@@ -331,7 +331,7 @@ impl CombatTickTimer {
 
 // ==================== Parsed Attacks & Consumables ====================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParsedAttackHit {
     pub count: u32,
     pub interval_ms: f64,
@@ -436,6 +436,54 @@ impl ParsedAttack {
     }
 }
 
+// Every ordinary swing survives a potential snapshot replacement in the middle of
+// a turn. Share the canonical definition without incrementing its reference count
+// across all workers. A catalog can override Normal, so compare *all* fields once
+// during setup, never assume its ID alone implies the default mechanics.
+static NORMAL_ATTACK: std::sync::LazyLock<Arc<ParsedAttack>> =
+    std::sync::LazyLock::new(|| Arc::new(ParsedAttack::default_normal()));
+
+fn shared_attack(catalog: &GameCatalog, id: &str) -> Arc<ParsedAttack> {
+    let parsed = ParsedAttack::from_catalog(catalog, id);
+    if parsed.id == DEFAULT_ATTACK_ID
+        && parsed.damage_type.is_none()
+        && parsed.is_avoidable
+        && parsed.pre_hit_effects.is_empty()
+        && parsed.on_hit_effects.is_empty()
+        && parsed.hits == NORMAL_ATTACK.hits
+    {
+        Arc::clone(&NORMAL_ATTACK)
+    } else {
+        Arc::new(parsed)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TurnAttack {
+    Normal,
+    Custom(Arc<ParsedAttack>),
+}
+
+impl TurnAttack {
+    fn new(attack: &Arc<ParsedAttack>) -> Self {
+        if Arc::ptr_eq(attack, &NORMAL_ATTACK) {
+            Self::Normal
+        } else {
+            Self::Custom(Arc::clone(attack))
+        }
+    }
+}
+
+impl std::ops::Deref for TurnAttack {
+    type Target = ParsedAttack;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Normal => &NORMAL_ATTACK,
+            Self::Custom(attack) => attack,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NormalizedAttackEntry {
     pub attack: Arc<ParsedAttack>,
@@ -460,13 +508,13 @@ fn normalize_attacks(catalog: &GameCatalog, raw: &[AttackChance]) -> Vec<Normali
     let mut out = Vec::new();
     if total < 1.0 {
         out.push(NormalizedAttackEntry {
-            attack: Arc::new(ParsedAttack::from_catalog(catalog, DEFAULT_ATTACK_ID)),
+            attack: shared_attack(catalog, DEFAULT_ATTACK_ID),
             chance: (1.0 - total).max(0.0),
         });
         for id in order {
             let ch = grouped[&id];
             out.push(NormalizedAttackEntry {
-                attack: Arc::new(ParsedAttack::from_catalog(catalog, &id)),
+                attack: shared_attack(catalog, &id),
                 chance: ch,
             });
         }
@@ -474,33 +522,30 @@ fn normalize_attacks(catalog: &GameCatalog, raw: &[AttackChance]) -> Vec<Normali
         for id in order {
             let ch = grouped[&id] / total;
             out.push(NormalizedAttackEntry {
-                attack: Arc::new(ParsedAttack::from_catalog(catalog, &id)),
+                attack: shared_attack(catalog, &id),
                 chance: ch,
             });
         }
     }
     if out.is_empty() {
         out.push(NormalizedAttackEntry {
-            attack: Arc::new(ParsedAttack::from_catalog(catalog, DEFAULT_ATTACK_ID)),
+            attack: shared_attack(catalog, DEFAULT_ATTACK_ID),
             chance: 1.0,
         });
     }
     out
 }
 
-fn roll_next_attack<'a>(
-    attacks: &'a [NormalizedAttackEntry],
-    rng: &mut Xoshiro256PlusPlus,
-) -> &'a Arc<ParsedAttack> {
+fn roll_next_attack(attacks: &[NormalizedAttackEntry], rng: &mut Xoshiro256PlusPlus) -> TurnAttack {
     let roll = next_double(rng);
     let mut acc = 0.0;
     for entry in attacks {
         acc += entry.chance;
         if roll < acc {
-            return &entry.attack;
+            return TurnAttack::new(&entry.attack);
         }
     }
-    &attacks[0].attack
+    TurnAttack::new(&attacks[0].attack)
 }
 
 // ==================== Static Character Modifier Block & Snapshots ====================
@@ -751,7 +796,7 @@ static NEXT_FIGHT_SNAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 /// Immutable stat breakdowns, attacks and modifiers can be shared across kills.
 /// The analytical bound is computed once for this exact configuration.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FightSnapshotShared {
     pub(crate) snap_id: u64,
     pub(crate) has_stat_provenance: bool,
@@ -805,6 +850,8 @@ pub struct FightSnapshotShared {
     pub player_consumable_triggers: Vec<ConsumableTriggerItem>,
     pub(crate) has_compiled_player_triggers: bool,
     pub(crate) has_compiled_configured_triggers: bool,
+    base_player_attack: BaseAttack,
+    base_enemy_attack: BaseAttack,
     pub base_player_live: Arc<LiveCombatantStats>,
     pub base_enemy_live: Arc<LiveCombatantStats>,
 
@@ -861,6 +908,31 @@ pub struct LiveCombatantStats {
     pub percent_damage_taken_from_attacks: f64,
     pub immunity_from: f64,
     pub darkness_penalty: i64,
+}
+
+/// Statistics for the snapshot's two ordinary attack directions. A special
+/// attack may override the damage type and effects can replace either actor.
+#[derive(Debug, Clone, Copy)]
+struct BaseAttack {
+    hit_chance: f64,
+    defender_resistance: f64,
+}
+
+impl BaseAttack {
+    fn new(
+        attacker: &LiveCombatantStats,
+        defender: &LiveCombatantStats,
+        damage_type: &str,
+    ) -> Self {
+        Self {
+            hit_chance: compute_hit_chance(
+                attacker.accuracy_rating,
+                defender.evasion_against_opp,
+                attacker.flat_hit_chance,
+            ),
+            defender_resistance: defender.resistance_against(attacker, damage_type),
+        }
+    }
 }
 
 impl LiveCombatantStats {
@@ -2886,6 +2958,16 @@ pub fn build_fight_snapshot(
             snap_id: NEXT_FIGHT_SNAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             has_stat_provenance: cfg.collect_stat_provenance,
             analytical_lethal_warning: Default::default(),
+            base_player_attack: BaseAttack::new(
+                &base_player_live,
+                &base_enemy_live,
+                &player_damage_type,
+            ),
+            base_enemy_attack: BaseAttack::new(
+                &base_enemy_live,
+                &base_player_live,
+                &enemy_damage_type,
+            ),
             food_restored_snapshot,
             mask: mask.clone(),
             configured_supplies,
@@ -4547,7 +4629,7 @@ pub fn build_encounter_summary(
 #[derive(Debug, Clone)]
 enum TurnActionState {
     Attack {
-        attack: Arc<ParsedAttack>,
+        attack: TurnAttack,
         turn_id: u64,
         is_executing: bool,
         is_started: bool,
@@ -4730,6 +4812,7 @@ impl EncounterSample {
         &mut self,
         catalog: &GameCatalog,
         pool: &DropPool,
+        bank: &mut crate::stats::BankCapacity,
         rng: &mut Xoshiro256PlusPlus,
     ) {
         let Some([items, buriable, currency]) = self.loot_chances else {
@@ -4737,7 +4820,8 @@ impl EncounterSample {
         };
         self.items_looted.clear();
         self.currency_looted.clear();
-        roll_drop_pool(
+        roll_drops(
+            Some(bank),
             catalog,
             pool,
             items,
@@ -4754,6 +4838,7 @@ impl EncounterSample {
         &self,
         catalog: &GameCatalog,
         pool: &DropPool,
+        bank: &mut crate::stats::BankCapacity,
         items_out: &mut BTreeMap<String, u64>,
         currency_out: &mut BTreeMap<String, u64>,
         rng: &mut Xoshiro256PlusPlus,
@@ -4763,7 +4848,8 @@ impl EncounterSample {
         };
         items_out.clear();
         currency_out.clear();
-        roll_drop_pool(
+        roll_drops(
+            Some(bank),
             catalog,
             pool,
             items,
@@ -4843,6 +4929,16 @@ pub struct EncounterSample {
     pub total_effect_healing: u64,
     pub total_reflect_damage: u64,
     pub effects_applied: BTreeMap<String, u64>,
+}
+
+impl EncounterSample {
+    fn add_xp(&mut self, skill_id: &str, amount: f64) {
+        if let Some(total) = self.xp_gained.get_mut(skill_id) {
+            *total += amount;
+        } else {
+            self.xp_gained.insert(skill_id.to_owned(), amount);
+        }
+    }
 }
 
 // ==================== Mutable Combat Session State ====================
@@ -4949,6 +5045,7 @@ pub(super) struct CachedBracketHandle {
 pub(crate) type SnapshotCacheKey = (String, String, Option<String>, bool, bool, Option<String>);
 
 pub struct CombatSessionState {
+    pub(super) bank: crate::stats::BankCapacity,
     live_stats_cache: LiveStatsCache,
     pub(super) guild: Option<Box<super::guild::Tracker>>,
     level_goal: Option<(String, f64)>,
@@ -4967,6 +5064,7 @@ pub struct CombatSessionState {
     /// Tracks which item IDs have already had an explicit `quantity_override` seeded once so
     /// switching loadouts back and forth in Slayer never resets depleted overrides.
     pub initialized_override_items: BTreeSet<String>,
+    pub(super) loot_kinds: rustc_hash::FxHashMap<String, super::food::LootKind>,
     /// Tracks whether the initial unmodified imbuement activation check has been recorded
     /// for the current session or Slayer loadout switch.
     pub(crate) imbuement_activation_checked: bool,
@@ -5014,7 +5112,10 @@ impl CombatSessionState {
             "MelvorBase:Prayer",
             "MelvorBase:Slayer",
         ] {
-            let entry = working_profile.skills.entry(sid.to_string()).or_default();
+            let entry = match working_profile.skills.get_mut(sid) {
+                Some(entry) => entry,
+                None => working_profile.skills.entry(sid.to_owned()).or_default(),
+            };
             if entry.level == 0 {
                 entry.level = 1;
             }
@@ -5103,6 +5204,7 @@ impl CombatSessionState {
         Self {
             level_goal: None,
             level_goal_reached: false,
+            bank: crate::stats::BankCapacity::new(catalog, profile),
             profile: working_profile,
             base_loadout: loadout.clone(),
             mask,
@@ -5112,6 +5214,7 @@ impl CombatSessionState {
             item_stocks,
             profile_stocks_dirty,
             initialized_override_items,
+            loot_kinds: Default::default(),
             imbuement_activation_checked: false,
             player_effects: CombatEffectsStore::default(),
             milestones: Vec::new(),
@@ -5355,8 +5458,23 @@ impl CombatSessionState {
             return false;
         }
         let rem = cur - qty;
+        self.bank.consume(item_id, qty);
         self.sync_pool_stock(item_id, rem);
         true
+    }
+
+    /// Keep immediate wallet visibility for cost trackers without allocating
+    /// a currency ID on every attack. Prayer Points has no legacy alias.
+    pub(super) fn pay_prayer_points(&mut self, amount: u64) {
+        const ID: &str = "MelvorBase:PrayerPoints";
+        self.prayer_points_remaining = self.prayer_points_remaining.saturating_sub(amount);
+        let balance = self.prayer_points_remaining as i64;
+        let pool = &mut self.profile.owned_pool;
+        if let Some(points) = pool.currencies.get_mut(ID) {
+            *points = balance;
+        } else {
+            pool.set_currency(ID, balance);
+        }
     }
 
     // Frozen snapshots still accumulate XP. Keep the stop threshold separate from
@@ -5430,7 +5548,10 @@ impl CombatSessionState {
             .level_goal
             .as_ref()
             .is_some_and(|(id, threshold)| id == skill_id && entry.xp >= *threshold);
-        if cfg.progression_mode == ProgressionMode::Dynamic {
+        if cfg.progression_mode == ProgressionMode::Dynamic
+            && entry.level < cfg.skill_level_cap
+            && entry.xp >= standard_xp_for_level(entry.level + 1)
+        {
             let new_lvl = standard_level_from_xp(entry.xp, cfg.skill_level_cap);
             if new_lvl > entry.level {
                 let old_lvl = entry.level;
@@ -5538,6 +5659,33 @@ pub fn roll_drop_pool(
     currency_out: &mut BTreeMap<String, u64>,
     rng: &mut Xoshiro256PlusPlus,
 ) {
+    roll_drops(
+        None,
+        catalog,
+        pool,
+        item_double_chance,
+        buriable_double_chance,
+        currency_double_chance,
+        items_out,
+        currency_out,
+        rng,
+    );
+}
+
+// Roll everything, including the doubling checks, even if the bank will
+// reject the stack. Insertion order matters for the final free slot.
+#[allow(clippy::too_many_arguments)]
+fn roll_drops(
+    mut bank: Option<&mut crate::stats::BankCapacity>,
+    catalog: &GameCatalog,
+    pool: &DropPool,
+    item_double_chance: f64,
+    buriable_double_chance: f64,
+    currency_double_chance: f64,
+    items_out: &mut BTreeMap<String, u64>,
+    currency_out: &mut BTreeMap<String, u64>,
+    rng: &mut Xoshiro256PlusPlus,
+) {
     let double_items = roll_chance(rng, item_double_chance);
 
     for fi in &pool.fixed_items {
@@ -5545,15 +5693,20 @@ pub fn roll_drop_pool(
         if double_items {
             qty *= 2;
         }
-        if catalog
-            .items
-            .get(&fi.item_id)
-            .is_some_and(|i| i.capabilities.bury.is_some())
+        if buriable_double_chance > 0.
+            && catalog
+                .items
+                .get(&fi.item_id)
+                .is_some_and(|i| i.capabilities.bury.is_some())
             && roll_chance(rng, buriable_double_chance)
         {
             qty *= 2;
         }
-        if qty > 0 {
+        if qty > 0
+            && bank
+                .as_mut()
+                .is_none_or(|b| b.credit(&fi.item_id, qty as u64))
+        {
             *items_out.entry(fi.item_id.clone()).or_insert(0) += qty as u64;
         }
     }
@@ -5579,15 +5732,20 @@ pub fn roll_drop_pool(
         if double_items {
             qty *= 2;
         }
-        if catalog
-            .items
-            .get(&chosen.item_id)
-            .is_some_and(|i| i.capabilities.bury.is_some())
+        if buriable_double_chance > 0.
+            && catalog
+                .items
+                .get(&chosen.item_id)
+                .is_some_and(|i| i.capabilities.bury.is_some())
             && roll_chance(rng, buriable_double_chance)
         {
             qty *= 2;
         }
-        if qty > 0 {
+        if qty > 0
+            && bank
+                .as_mut()
+                .is_none_or(|b| b.credit(&chosen.item_id, qty as u64))
+        {
             *items_out.entry(chosen.item_id.clone()).or_insert(0) += qty as u64;
         }
     }
@@ -6219,10 +6377,12 @@ fn run_enemy_encounter_inner(
 
     // Ensure initial HP reflects true modified MaxHitpoints (+Flat/+PercentMaxHitpoints)
     // and never exceeds current MaxHitpoints.
-    if !session.hp_initialized || session.auto_eat.current_hp <= 0.0 {
-        session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
+    if !session.hp_initialized {
+        session.auto_eat.current_hp = session.profile.starting_hp(p_stats.max_hitpoints as f64);
         session.hp_initialized = true;
-    } else if session.auto_eat.current_hp > p_stats.max_hitpoints as f64 {
+    } else if session.auto_eat.current_hp <= 0.0
+        || session.auto_eat.current_hp > p_stats.max_hitpoints as f64
+    {
         session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
     }
 
@@ -6234,12 +6394,10 @@ fn run_enemy_encounter_inner(
     // Spawn wait loop: runs `advance_rare_event_timer` + `CombatEffects.Tick()` (with Armour
     // subtraction and full Auto-Eat side-effects) on EVERY spawn tick including the final tick
     // (e.g. tick 180) before `spawn_timer.tick()` finishes spawning.
-    static DEFAULT_NORMAL_ATTACK: std::sync::LazyLock<Arc<ParsedAttack>> =
-        std::sync::LazyLock::new(|| Arc::new(ParsedAttack::default_normal()));
     let mut snapshot_dirty = false;
     let mut pending_lethal_check = false;
     let mut spawn_p_turn = TurnActionState::Attack {
-        attack: Arc::clone(&DEFAULT_NORMAL_ATTACK),
+        attack: TurnAttack::Normal,
         turn_id: 0,
         is_executing: false,
         is_started: false,
@@ -6482,7 +6640,7 @@ fn run_enemy_encounter_inner(
 
     let mut player_turn_timer = CombatTickTimer::default();
     let mut player_turn = TurnActionState::Attack {
-        attack: roll_next_attack(&snap.player_attacks, rng).clone(),
+        attack: roll_next_attack(&snap.player_attacks, rng),
         turn_id: 1,
         is_executing: false,
         is_started: false,
@@ -6496,7 +6654,7 @@ fn run_enemy_encounter_inner(
 
     let mut enemy_turn_timer = CombatTickTimer::default();
     let mut enemy_turn = TurnActionState::Attack {
-        attack: roll_next_attack(&snap.enemy_attacks, rng).clone(),
+        attack: roll_next_attack(&snap.enemy_attacks, rng),
         turn_id: 1,
         is_executing: false,
         is_started: false,
@@ -7061,7 +7219,7 @@ fn run_enemy_encounter_inner(
                 for &(ref skill_id, base_rate, flat_xp, pct_xp) in &snap.player_damage_xp_rates {
                     let xp = ((base_rate * bonus_equiv + flat_xp) * (1.0 + pct_xp)).max(0.0);
                     if xp > 0.0 {
-                        *sample.xp_gained.entry(skill_id.clone()).or_insert(0.0) += xp;
+                        sample.add_xp(skill_id, xp);
                         session.award_skill_xp(skill_id, xp, cfg);
                     }
                 }
@@ -7074,7 +7232,7 @@ fn run_enemy_encounter_inner(
                     snap.player_loot_buriable_double,
                     snap.player_loot_currency_double,
                 ]);
-                sample.roll_loot(catalog, &enemy.drops, rng);
+                sample.roll_loot(catalog, &enemy.drops, &mut session.bank, rng);
             }
 
             // EnemyKilled consumable trigger
@@ -7355,61 +7513,50 @@ fn step_character_turn(
     // OnAttackTurnStarted (total_attack_count == 0): Prayer drain + Imbuement rune burn!
     if total_attack_count == 0 && !started_already {
         let mut need_refresh_before_hit = false;
-        match side {
-            CombatSide::Player => {
-                if let TurnActionState::Attack { is_started, .. } = player_turn {
-                    *is_started = true;
-                }
-                // Consume offensive (Player-triggered) prayers; immediately deactivate any unaffordable unbuffered prayers!
-                need_refresh_before_hit |= consume_prayers_for_turn_start(
-                    session,
-                    snap,
-                    false,
-                    sample,
-                    snapshot_dirty,
-                    rng,
-                );
-                // Consume Imbuement runes; immediately deactivate if exhausted!
-                if snap.player_imbuement_id.is_some() {
-                    require_item_qtys(sample, &snap.player_imbuement_rune_costs);
-                    let rune_mode = session.base_loadout.rune_depletion_mode;
-                    let affordable = rune_mode != DepletionMode::Deplete
-                        || snap
-                            .player_imbuement_rune_costs
-                            .iter()
-                            .all(|rc| session.stock_of(&rc.item_id) >= rc.quantity as u64);
-                    if !affordable {
-                        session.mask.imbuement_active = false;
-                        session.invalidate_snapshots();
-                        *snapshot_dirty = true;
-                        need_refresh_before_hit = true;
-                    } else if !roll_chance(rng, snap.player_imbuement_rune_preservation) {
-                        for rc in &snap.player_imbuement_rune_costs {
-                            let q = rc.quantity.max(1) as u64;
-                            session.consume_stock(&rc.item_id, q, rune_mode);
-                            *sample.runes_consumed.entry(rc.item_id.clone()).or_insert(0) += q;
-                            sample.record_item_consumed(&rc.item_id, q);
-                        }
+
+        if let TurnActionState::Attack { is_started, .. } = match side {
+            CombatSide::Player => &mut *player_turn,
+            CombatSide::Enemy => &mut *enemy_turn,
+        } {
+            *is_started = true;
+        }
+        if !snap.player_prayers.is_empty() || !snap.configured_supplies.prayers.is_empty() {
+            need_refresh_before_hit = consume_prayers_for_turn_start(
+                session,
+                snap,
+                side == CombatSide::Enemy,
+                sample,
+                snapshot_dirty,
+                rng,
+            );
+        }
+        if side == CombatSide::Player {
+            // Consume Imbuement runes; immediately deactivate if exhausted!
+            if snap.player_imbuement_id.is_some() {
+                require_item_qtys(sample, &snap.player_imbuement_rune_costs);
+                let rune_mode = session.base_loadout.rune_depletion_mode;
+                let affordable = rune_mode != DepletionMode::Deplete
+                    || snap
+                        .player_imbuement_rune_costs
+                        .iter()
+                        .all(|rc| session.stock_of(&rc.item_id) >= rc.quantity as u64);
+                if !affordable {
+                    session.mask.imbuement_active = false;
+                    session.invalidate_snapshots();
+                    *snapshot_dirty = true;
+                    need_refresh_before_hit = true;
+                } else if !roll_chance(rng, snap.player_imbuement_rune_preservation) {
+                    for rc in &snap.player_imbuement_rune_costs {
+                        let q = rc.quantity.max(1) as u64;
+                        session.consume_stock(&rc.item_id, q, rune_mode);
+                        *sample.runes_consumed.entry(rc.item_id.clone()).or_insert(0) += q;
+                        sample.record_item_consumed(&rc.item_id, q);
                     }
-                } else if let Some(imb) = &snap.configured_supplies.imbuement {
-                    for (rune_id, qty) in &imb.turn_rune_costs {
-                        sample.require_item(rune_id, *qty);
-                    }
                 }
-            }
-            CombatSide::Enemy => {
-                if let TurnActionState::Attack { is_started, .. } = enemy_turn {
-                    *is_started = true;
+            } else if let Some(imb) = &snap.configured_supplies.imbuement {
+                for (rune_id, qty) in &imb.turn_rune_costs {
+                    sample.require_item(rune_id, *qty);
                 }
-                // Consume defensive (Enemy-triggered) prayers!
-                need_refresh_before_hit |= consume_prayers_for_turn_start(
-                    session,
-                    snap,
-                    true,
-                    sample,
-                    snapshot_dirty,
-                    rng,
-                );
             }
         }
         if need_refresh_before_hit {
@@ -7609,13 +7756,7 @@ fn consume_prayers_for_turn_start(
         }
         if !roll_chance(rng, pr.preservation_chance) {
             if mode == DepletionMode::Deplete {
-                session.prayer_points_remaining = session
-                    .prayer_points_remaining
-                    .saturating_sub(pr.modified_cost);
-                session.profile.owned_pool.set_currency(
-                    "MelvorBase:PrayerPoints",
-                    session.prayer_points_remaining as i64,
-                );
+                session.pay_prayer_points(pr.modified_cost);
                 points_dropped = true;
                 // Per DLL `ActivePrayerSlot.ActivatedConsumesOnBufferStartedHandler`:
                 // `Wallet.RemoveQuantity` (IL 0080) fires `CostTrackerMaxAffordableChangedHandler`
@@ -7814,10 +7955,27 @@ fn perform_single_attack_hit(
     };
 
     // 2. Hit Roll (unless immune or unavoidable)
-    let hit_chance = compute_hit_chance(
-        atk_stats.accuracy_rating,
-        def_stats.evasion_against_opp,
-        atk_stats.flat_hit_chance,
+    // Compare both live allocations after pre-hit effects. A nonzero
+    // generation can still be back to the original pair after expiry.
+    let base = if Arc::ptr_eq(p_stats, &snap.base_player_live)
+        && Arc::ptr_eq(e_stats, &snap.base_enemy_live)
+    {
+        Some(match attacker {
+            CombatSide::Player => snap.base_player_attack,
+            CombatSide::Enemy => snap.base_enemy_attack,
+        })
+    } else {
+        None
+    };
+    let hit_chance = base.map_or_else(
+        || {
+            compute_hit_chance(
+                atk_stats.accuracy_rating,
+                def_stats.evasion_against_opp,
+                atk_stats.flat_hit_chance,
+            )
+        },
+        |b| b.hit_chance,
     );
     let was_hit =
         def_stats.immunity_from <= 0.0 && (!attack.is_avoidable || roll_chance(rng, hit_chance));
@@ -7865,12 +8023,14 @@ fn perform_single_attack_hit(
 
         // 6. ModifyAttackDamage + Apply Damage + Reflect + Ward + Armour Break
         if raw > 0 {
-            let snap_shared = Arc::clone(&snap.shared);
             let attack_dt = attack.damage_type.as_deref().unwrap_or(match attacker {
-                CombatSide::Player => snap_shared.player_damage_type.as_str(),
-                CombatSide::Enemy => snap_shared.enemy_damage_type.as_str(),
+                CombatSide::Player => snap.player_damage_type.as_str(),
+                CombatSide::Enemy => snap.enemy_damage_type.as_str(),
             });
-            let defender_res = def_stats.resistance_against(atk_stats, attack_dt);
+            let defender_res = match (base, &attack.damage_type) {
+                (Some(b), None) => b.defender_resistance,
+                _ => def_stats.resistance_against(atk_stats, attack_dt),
+            };
             let mut d = (raw as f64) * (1.0 + atk_stats.percent_damage_dealt);
             d *= 1.0
                 + def_stats.percent_damage_taken
@@ -7979,9 +8139,15 @@ fn perform_single_attack_hit(
                     }
                 }
                 CombatSide::Player => {
+                    // Only an incoming hit needs the type to outlive a mutable
+                    // snapshot update during Auto-Eat and effect processing.
+                    let incoming = Arc::clone(&snap.shared);
                     let attack_damage_kind = PlayerDamageKind::Attack {
                         raw_damage: raw,
-                        damage_type: attack_dt,
+                        damage_type: attack
+                            .damage_type
+                            .as_deref()
+                            .unwrap_or(&incoming.enemy_damage_type),
                         player_armour_broken: *player_armour_broken,
                     };
                     if session.player_effects.has_any_effects()
@@ -8202,37 +8368,39 @@ fn perform_single_attack_hit(
     // effects have their `applied_while_attacking`/`applied_during_attack` guard cleared by the
     // immediately following `on_attacked`/`on_defended` call, while already-charged effects are
     // NOT re-added on the hit that consumes them!
-    fire_attack_and_defend_triggers(
-        catalog,
-        session,
-        snap,
-        attacker,
-        defender,
-        total_attack_count,
-        total_hit_count,
-        total_miss_count,
-        was_hit,
-        p_stats,
-        e_stats,
-        enemy_hp,
-        *player_ward,
-        *enemy_ward,
-        *player_armour_broken,
-        *enemy_armour_broken,
-        *player_last_dmg_dealt,
-        *enemy_last_dmg_dealt,
-        player_is_dying,
-        enemy_is_dying,
-        lethal_oneshot_death,
-        food_exhaustion_death,
-        player_turn,
-        player_turn_timer,
-        enemy_turn,
-        enemy_turn_timer,
-        sample,
-        snapshot_dirty,
-        rng,
-    );
+    if !snap.shared.combat_effect_triggers.is_empty() {
+        fire_attack_and_defend_triggers(
+            catalog,
+            session,
+            snap,
+            attacker,
+            defender,
+            total_attack_count,
+            total_hit_count,
+            total_miss_count,
+            was_hit,
+            p_stats,
+            e_stats,
+            enemy_hp,
+            *player_ward,
+            *enemy_ward,
+            *player_armour_broken,
+            *enemy_armour_broken,
+            *player_last_dmg_dealt,
+            *enemy_last_dmg_dealt,
+            player_is_dying,
+            enemy_is_dying,
+            lethal_oneshot_death,
+            food_exhaustion_death,
+            player_turn,
+            player_turn_timer,
+            enemy_turn,
+            enemy_turn_timer,
+            sample,
+            snapshot_dirty,
+            rng,
+        );
+    }
 
     // ActiveAttackChargingEffect (`Attacked`) & ActiveAttackCountingEffect (`Defended`)
     session.player_effects.on_attacked(attacker, was_hit);
@@ -8262,7 +8430,7 @@ fn perform_single_attack_hit(
                 let per_dmg = ((base_rate + flat_xp) * (1.0 + pct_xp)).max(0.0);
                 let xp = per_dmg * (health_damage as f64);
                 if xp > 0.0 {
-                    *sample.xp_gained.entry(skill_id.clone()).or_insert(0.0) += xp;
+                    sample.add_xp(skill_id, xp);
                     if session.award_skill_xp(skill_id, xp, cfg) {
                         *snapshot_dirty = true;
                     }
@@ -8283,10 +8451,7 @@ fn perform_single_attack_hit(
                     * (1.0 + snap.player_prayer_xp_pct))
                     .max(0.0);
                 if mod_pr_xp > 0.0 {
-                    *sample
-                        .xp_gained
-                        .entry("MelvorBase:Prayer".to_string())
-                        .or_insert(0.0) += mod_pr_xp;
+                    sample.add_xp("MelvorBase:Prayer", mod_pr_xp);
                     if session.award_skill_xp("MelvorBase:Prayer", mod_pr_xp, cfg) {
                         *snapshot_dirty = true;
                     }
@@ -8306,28 +8471,21 @@ fn perform_single_attack_hit(
                 );
             }
         }
+    }
 
+    // Skip dispatch only when both active and configured-but-depleted slots
+    // are empty. Missing deterministic charges still contribute to peak stock.
+    if snap.has_compiled_player_triggers || snap.has_compiled_configured_triggers {
+        let event = if attacker == CombatSide::Player {
+            "MelvorBase:CharacterAttacked"
+        } else {
+            "MelvorBase:CharacterDefended"
+        };
         *snapshot_dirty |= consume_triggers_for_event_attack(
             catalog,
             session,
             snap,
-            "MelvorBase:CharacterAttacked",
-            was_hit,
-            total_attack_count,
-            total_hit_count,
-            total_miss_count,
-            p_stats.base_max_ward,
-            e_stats.base_max_ward,
-            sample,
-            rng,
-        );
-    } else {
-        // Player defended against Enemy (`CharacterDefended` lanterns/utility charges)
-        *snapshot_dirty |= consume_triggers_for_event_attack(
-            catalog,
-            session,
-            snap,
-            "MelvorBase:CharacterDefended",
+            event,
             was_hit,
             total_attack_count,
             total_hit_count,
@@ -8416,6 +8574,7 @@ fn apply_player_damage(
             .filter(|f| f.depletion_mode == DepletionMode::Deplete)
             .map(|f| f.item_id.clone())
     {
+        session.bank.consume(&food_id, newly_consumed);
         session.sync_pool_stock(&food_id, session.auto_eat.food_remaining);
     }
     ae_out
@@ -8758,49 +8917,51 @@ fn finish_turn_and_transition(
     }
 
     // 1. Fire TurnEnded handlers (EndOfTurnDamage, EndOfTurnHealing, Stun/TurnCounting/RandomMagnitude)
-    let p_roll = FormulaRollInput {
-        min_hit: p_stats.min_hit,
-        max_hit: p_stats.max_hit,
-        current_hp: session.auto_eat.current_hp as i64,
-        max_hp: p_stats.max_hitpoints,
-        last_attack_damage_dealt: player_last_dmg_dealt,
-    };
-    let e_roll = FormulaRollInput {
-        min_hit: e_stats.min_hit,
-        max_hit: e_stats.max_hit,
-        current_hp: *enemy_hp,
-        max_hp: e_stats.max_hitpoints,
-        last_attack_damage_dealt: enemy_last_dmg_dealt,
-    };
-    let turn_events = session
-        .player_effects
-        .on_turn_ended(side, p_roll, e_roll, rng);
-    process_effect_events(
-        catalog,
-        session,
-        snap,
-        turn_events,
-        p_stats,
-        e_stats,
-        enemy_hp,
-        *player_ward,
-        *enemy_ward,
-        player_armour_broken,
-        enemy_armour_broken,
-        player_last_dmg_dealt,
-        enemy_last_dmg_dealt,
-        player_is_dying,
-        enemy_is_dying,
-        lethal_oneshot_death,
-        food_exhaustion_death,
-        player_turn,
-        player_turn_timer,
-        enemy_turn,
-        enemy_turn_timer,
-        sample,
-        snapshot_dirty,
-        rng,
-    );
+    if !session.player_effects.list(side).is_empty() {
+        let p_roll = FormulaRollInput {
+            min_hit: p_stats.min_hit,
+            max_hit: p_stats.max_hit,
+            current_hp: session.auto_eat.current_hp as i64,
+            max_hp: p_stats.max_hitpoints,
+            last_attack_damage_dealt: player_last_dmg_dealt,
+        };
+        let e_roll = FormulaRollInput {
+            min_hit: e_stats.min_hit,
+            max_hit: e_stats.max_hit,
+            current_hp: *enemy_hp,
+            max_hp: e_stats.max_hitpoints,
+            last_attack_damage_dealt: enemy_last_dmg_dealt,
+        };
+        let turn_events = session
+            .player_effects
+            .on_turn_ended(side, p_roll, e_roll, rng);
+        process_effect_events(
+            catalog,
+            session,
+            snap,
+            turn_events,
+            p_stats,
+            e_stats,
+            enemy_hp,
+            *player_ward,
+            *enemy_ward,
+            player_armour_broken,
+            enemy_armour_broken,
+            player_last_dmg_dealt,
+            enemy_last_dmg_dealt,
+            player_is_dying,
+            enemy_is_dying,
+            lethal_oneshot_death,
+            food_exhaustion_death,
+            player_turn,
+            player_turn_timer,
+            enemy_turn,
+            enemy_turn_timer,
+            sample,
+            snapshot_dirty,
+            rng,
+        );
+    }
     if side == CombatSide::Player {
         *snapshot_dirty |= consume_triggers_for_event(
             catalog,
@@ -8898,7 +9059,7 @@ fn finish_turn_and_transition(
         };
     } else {
         *turn_slot = TurnActionState::Attack {
-            attack: roll_next_attack(attacks, rng).clone(),
+            attack: roll_next_attack(attacks, rng),
             turn_id: next_turn_id,
             is_executing: false,
             is_started: false,
@@ -9464,7 +9625,7 @@ fn apply_single_effect(
                 }
                 let next_turn_id = player_turn.turn_id().wrapping_add(1);
                 *player_turn = TurnActionState::Attack {
-                    attack: roll_next_attack(&snap.player_attacks, rng).clone(),
+                    attack: roll_next_attack(&snap.player_attacks, rng),
                     turn_id: next_turn_id,
                     is_executing: false,
                     is_started: false,
@@ -9485,7 +9646,7 @@ fn apply_single_effect(
                 }
                 let next_turn_id = enemy_turn.turn_id().wrapping_add(1);
                 *enemy_turn = TurnActionState::Attack {
-                    attack: roll_next_attack(&snap.enemy_attacks, rng).clone(),
+                    attack: roll_next_attack(&snap.enemy_attacks, rng),
                     turn_id: next_turn_id,
                     is_executing: false,
                     is_started: false,
@@ -9814,9 +9975,6 @@ fn fire_attack_and_defend_triggers(
 ) {
     let p_atk = attacker == CombatSide::Player;
     let e_atk = attacker == CombatSide::Enemy;
-    if snap.shared.combat_effect_triggers.is_empty() {
-        return;
-    }
     let shared = Arc::clone(&snap.shared);
     for b in &shared.combat_effect_triggers {
         let should_fire = match b.trigger {
@@ -11251,7 +11409,7 @@ mod h2_chained_effect_tests {
         let mut sample = EncounterSample::default();
 
         let mut player_turn = TurnActionState::Attack {
-            attack: snap.player_attacks[0].attack.clone(),
+            attack: TurnAttack::new(&snap.player_attacks[0].attack),
             turn_id: 1,
             is_executing: true,
             is_started: true,
@@ -11262,7 +11420,7 @@ mod h2_chained_effect_tests {
             total_hit_count: 0,
         };
         let mut enemy_turn = TurnActionState::Attack {
-            attack: snap.enemy_attacks[0].attack.clone(),
+            attack: TurnAttack::new(&snap.enemy_attacks[0].attack),
             turn_id: 1,
             is_executing: false,
             is_started: false,

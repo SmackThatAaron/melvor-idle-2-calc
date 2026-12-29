@@ -453,6 +453,11 @@ fn synthetic_bank_locks_survive_profile_round_trip_without_creating_stock() {
     );
     assert_eq!(profile.owned_pool.bank_quantity("MelvorBase:CopperOre"), 3);
     assert!(!profile.owned_pool.is_owned("MelvorBase:CookedShrimp"));
+    assert!(
+        profile
+            .bank_placeholders
+            .contains("MelvorBase:CookedShrimp")
+    );
     let mut json = serde_json::to_value(&profile).unwrap();
     let read = |value| serde_json::from_value::<mi2_data::profile::PlayerProfile>(value).unwrap();
     assert_eq!(
@@ -1596,7 +1601,7 @@ fn test_wave_a_save_import_lit_lantern_farming_stance_gp_and_mastery_guild_linke
 
         write_dotnet_string(&mut ent, "Player");
         let mut pl = Vec::new();
-        write_region(&mut pl, &[]); // GlobalHealth
+        write_region(&mut pl, &37i32.to_le_bytes()); // GlobalHealth
         write_region(&mut pl, &[]); // Ward
         write_region(&mut pl, &[]); // TurnTimer
         pl.extend_from_slice(&0i32.to_le_bytes()); // TurnKind = Idle
@@ -1721,6 +1726,7 @@ fn test_wave_a_save_import_lit_lantern_farming_stance_gp_and_mastery_guild_linke
     let compressed = brotli_compress(&raw);
     let SaveImportResult { profile, warnings } =
         import_save_bytes(&compressed, &catalog).expect("import Wave A synthetic save");
+    assert_eq!(profile.current_hp, Some(37.0));
     assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
 
     // Store the fallback once. Readers using either spelling share that balance.
@@ -2038,4 +2044,51 @@ fn discovers_saves_under_macos_application_support_root() {
     assert_eq!(found[0].file_name, "slot1.sav");
     assert_eq!(found[0].path, sav_path);
     assert!(!found[0].is_backup);
+}
+
+#[test]
+fn synthetic_hunting_and_mill_state_survive_import() {
+    fn write_running_timer(out: &mut Vec<u8>) {
+        out.push(1);
+        out.extend(1i32.to_le_bytes());
+        out.extend(18000i32.to_le_bytes());
+        out.extend(60i32.to_le_bytes());
+    }
+    let mut raw = build_synthetic_header(34, "Synthetic", 1, 0);
+    raw.extend(2i32.to_le_bytes());
+    let mut hunting = Vec::new();
+    hunting.extend(1i32.to_le_bytes());
+    write_dotnet_string(&mut hunting, "Action");
+    let mut action = vec![1];
+    write_running_timer(&mut action);
+    action.extend(0i32.to_le_bytes());
+    action.extend([0, 0, 0, 0, 1]); // blocked survey, no selections, auto-swap
+    write_region(&mut hunting, &action);
+    write_dotnet_string(&mut raw, "MelvorBase:Hunting");
+    write_region(&mut raw, &hunting);
+    let mut farm = Vec::new();
+    farm.extend(2i32.to_le_bytes());
+    write_dotnet_string(&mut farm, "GrainMillInventory");
+    let mut hopper = vec![0; 14]; // StackableInventory header
+    hopper.extend(1i32.to_le_bytes());
+    hopper.extend(10i32.to_le_bytes());
+    hopper.extend([0, 0]);
+    write_dotnet_string(&mut hopper, "MelvorBase:Wheat");
+    write_region(&mut farm, &hopper);
+    write_dotnet_string(&mut farm, "GrainMill");
+    let mut mill = vec![1];
+    write_running_timer(&mut mill);
+    mill.push(1);
+    write_dotnet_string(&mut mill, "MelvorBase:Flour");
+    mill.push(0);
+    write_region(&mut farm, &mill);
+    write_dotnet_string(&mut raw, "MelvorBase:Farming");
+    write_region(&mut raw, &farm);
+    let result = import_save_bytes(&brotli_compress(&raw), &GameCatalog::default()).unwrap();
+    let p = result.profile;
+    assert!(p.hunting_auto_swap && p.hunting_survey_blocked);
+    let saved = p.farming.grain_mill.unwrap();
+    assert_eq!(saved.ticks_left, Some(60));
+    assert_eq!(saved.recipe_id.as_deref(), Some("MelvorBase:Flour"));
+    assert_eq!(saved.hopper["MelvorBase:Wheat"], 10);
 }

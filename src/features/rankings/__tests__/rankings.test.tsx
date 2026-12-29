@@ -1464,6 +1464,9 @@ describe("RankingsView", () => {
 
     await user.click(screen.getByRole("button", { name: /Re-Rank/i }));
     await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("start_skill_rankings", {
+        req: expect.objectContaining({ force_refresh: true }),
+      });
       expect(screen.getByRole("button", { name: /Cancel Scan/i })).toBeInTheDocument();
     });
 
@@ -2056,7 +2059,7 @@ describe("MasteryRushPanel background prewarm handoff", () => {
     });
 
     const onOpenTarget = vi.fn();
-    render(
+    const { rerender } = render(
       <MasteryRushPanel
         catalog={catalog}
         profile={profile}
@@ -2067,6 +2070,15 @@ describe("MasteryRushPanel background prewarm handoff", () => {
 
     const progressCard = await screen.findByTestId("mastery-rush-progress");
     expect(progressCard).toHaveTextContent(/Calculating mastery tasks/i);
+    rerender(
+      <MasteryRushPanel
+        catalog={structuredClone(catalog)}
+        profile={{ ...structuredClone(profile), updated_at_epoch_ms: 1234 }}
+        lockedSkillId={skillId}
+        onOpenTargetInCalculator={onOpenTarget}
+      />,
+    );
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "plan_mastery_rush")).toHaveLength(1);
 
     await act(async () => {
       resolveMastery(prepReport);

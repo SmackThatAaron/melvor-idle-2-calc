@@ -10,8 +10,10 @@ use crate::{
     combat::CombatTrialOutcome,
     skills::{SkillTrialOutcome, StopReason},
 };
-use mi2_data::profile::{OvergrowthStacks, SkillLoadout};
-use std::collections::BTreeMap;
+use mi2_data::profile::{OvergrowthStacks, PlayerProfile, SkillLoadout};
+use rand_xoshiro::Xoshiro256PlusPlus;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OrderProbe {
@@ -22,6 +24,109 @@ pub(crate) struct OrderProbe {
     pub check_survival: bool,
 }
 
+// Orders of different sizes often start with the same full batches of
+// catches. Reuse only a deterministic trial, before projecting the tail,
+// charging stock or crediting the journal. Those still depend on the order.
+struct HuntBatch {
+    catalog: Weak<()>,
+    profile: PlayerProfile,
+    overrides: BTreeMap<String, u64>,
+    loadout: SkillLoadout,
+    target: crate::skills::SkillActionTarget,
+    config: crate::skills::SkillSimConfig,
+    before: Xoshiro256PlusPlus,
+    after: Xoshiro256PlusPlus,
+    result: SkillTrialOutcome,
+}
+
+// Keep a bounded set for the whole search, including parallel scoring
+// passes. A new journal or inventory snapshot must never alias an old one.
+type HuntBucket = Mutex<VecDeque<Arc<HuntBatch>>>;
+const HUNT_BUCKETS: usize = 64;
+const HUNTS_PER_BUCKET: usize = 8;
+
+#[derive(Default)]
+pub(crate) struct HuntSamples(OnceLock<Box<[HuntBucket]>>);
+
+impl std::fmt::Debug for HuntSamples {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HuntSamples")
+    }
+}
+
+impl HuntSamples {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run(
+        &self,
+        catalog: &GameCatalog,
+        ledger: &TrialStockLedger,
+        loadout: &SkillLoadout,
+        target: &crate::skills::SkillActionTarget,
+        cfg: &crate::skills::SkillSimConfig,
+        rng: &mut Xoshiro256PlusPlus,
+        simulate: impl FnOnce(&mut Xoshiro256PlusPlus) -> SkillTrialOutcome,
+    ) -> SkillTrialOutcome {
+        use rand_core::Rng;
+        use std::hash::{Hash, Hasher};
+
+        let cancelled = || cfg.cancel_token.as_ref().is_some_and(|t| t.is_cancelled());
+        if cancelled() {
+            return simulate(rng);
+        }
+        // Probe a copy of the stream for the bucket. Full equality, including
+        // the complete RNG state and fractional journal XP, decides a hit.
+        let before = rng.clone();
+        let mut hash = rustc_hash::FxHasher::default();
+        before.clone().next_u64().hash(&mut hash);
+        target.hash(&mut hash);
+        ledger.stock_overrides.hash(&mut hash);
+        super::probes::hash_profile_bucket(&ledger.active, &mut hash);
+        let buckets = self
+            .0
+            .get_or_init(|| (0..HUNT_BUCKETS).map(|_| Mutex::default()).collect());
+        let bucket = &buckets[hash.finish() as usize % HUNT_BUCKETS];
+        let identity = catalog.identity.downgrade();
+        if let Ok(mut rows) = bucket.lock()
+            && let Some(index) = rows.iter().position(|r| {
+                r.before == before
+                    && Weak::ptr_eq(&r.catalog, &identity)
+                    && r.target == *target
+                    && r.config == *cfg
+                    && r.loadout == *loadout
+                    && r.overrides == ledger.stock_overrides
+                    && r.profile == ledger.active
+            })
+        {
+            let hit = rows.remove(index).unwrap();
+            rows.push_front(Arc::clone(&hit));
+            drop(rows);
+            rng.clone_from(&hit.after);
+            return hit.result.clone();
+        }
+        let result = simulate(rng);
+        if result.stop_reason == StopReason::TargetItemReached && !cancelled() {
+            let entry = Arc::new(HuntBatch {
+                catalog: identity,
+                profile: ledger.active.clone(),
+                overrides: ledger.stock_overrides.clone(),
+                loadout: loadout.clone(),
+                target: target.clone(),
+                config: cfg.clone(),
+                before,
+                after: rng.clone(),
+                result: result.clone(),
+            });
+            if let Ok(mut rows) = bucket.lock() {
+                if rows.len() == HUNTS_PER_BUCKET {
+                    rows.pop_back();
+                }
+                rows.push_front(entry);
+            }
+        }
+        result
+    }
+}
+
 pub(super) fn needs_survival_check(catalog: &GameCatalog, node: &ResolvedDagNode) -> bool {
     // Failed thefts at zero-damage targets only cost time. No amount of
     // repetition can turn them into a death, even when equipment expires.
@@ -30,12 +135,39 @@ pub(super) fn needs_survival_check(catalog: &GameCatalog, node: &ResolvedDagNode
             if catalog.thieving_recipes.get(recipe_id).is_some_and(|r| r.damage <= 0))
 }
 
+impl ResolvedDagNode {
+    /// A short sample can see only the boosted rate. The skill and combat
+    /// engines know when the last charge expires, including partial minutes.
+    pub(crate) fn has_finite_event(&self, profile: &PlayerProfile) -> bool {
+        if profile
+            .active_astrology_bonus_event
+            .as_ref()
+            .is_some_and(|event| event.is_activated && event.charges_left > 0)
+        {
+            return true;
+        }
+        if profile.active_rare_bonus_events.is_empty() {
+            return false;
+        }
+        let skill = match self.source_kind {
+            SourceKind::CombatDrop { .. }
+            | SourceKind::DungeonReward { .. }
+            | SourceKind::SlayerMaster { .. } => Some("MelvorBase:Combat"),
+            _ => self.skill_id.as_deref(),
+        };
+        skill
+            .and_then(|id| profile.active_rare_bonus_events.get(id))
+            .is_some_and(|event| event.charges_left > 0)
+    }
+}
+
 impl ResolvedDagPlan {
     pub(super) fn probes_drop(&self, node: &ResolvedDagNode) -> bool {
         self.order_probe.is_some_and(|p| !p.check_survival)
             && !self.observe_mastery
             && !node.is_combat_activity()
             && matches!(node.source_kind, SourceKind::CombatDrop { .. })
+            && !node.has_finite_event(&self.active_working_profile)
     }
 
     /// A one-item rare roll can take thousands of kills. Only a frozen
@@ -116,7 +248,10 @@ impl ResolvedDagPlan {
         };
         // A partial probe cannot project actual mastery events or finite
         // Overgrowth stacks. Use whole batches in stateful routes.
-        if self.observe_mastery || (probe.check_survival && needs_survival_check(catalog, node)) {
+        if self.observe_mastery
+            || node.has_finite_event(&self.active_working_profile)
+            || (probe.check_survival && needs_survival_check(catalog, node))
+        {
             return needed;
         }
         if node.skill_id.as_deref() == Some("MelvorBase:Woodcutting") {
@@ -278,6 +413,7 @@ impl Scale {
         self.lots(&mut result.currency_spent);
         self.lots(&mut result.currency_gained);
         self.lots(&mut result.items_produced);
+        self.lots(&mut result.guaranteed_artisan_products);
         self.lots(&mut result.byproducts_produced);
     }
 
@@ -499,6 +635,17 @@ impl Projection<'_> {
             {
                 peak = peak.max(result.food_required);
             }
+            // The final artisan step can consume its charge before rewards
+            // are read. Hunting also removes the last bait before the trap
+            // roll. Let the skill engine settle that attempt in real units,
+            // even when the projected batch would use exactly the balance.
+            let expires_before_reward = matches!(&self.node.source_kind,
+                SourceKind::Recipe { recipe_id, .. } if self.catalog.artisan_recipes.contains_key(recipe_id))
+                || batch_kit
+                    .bait
+                    .as_ref()
+                    .is_some_and(|bait| bait.enabled && bait.item_id == *id);
+            let available = available.saturating_sub(u64::from(expires_before_reward));
             scale.restrict(available, spent, peak);
         }
         if let Some(after) = result.final_overgrowth.as_mut() {
@@ -644,6 +791,89 @@ impl Projection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hunt_batches_require_identical_state_and_advance_the_original_stream() {
+        use crate::skills::{SkillActionTarget, SkillSimConfig, StopCondition};
+        use rand_core::{Rng, SeedableRng};
+        use std::cell::Cell;
+
+        let catalog = GameCatalog::default();
+        let cache = HuntSamples::default();
+        let mut ledger = TrialStockLedger::from_profile(&PlayerProfile::default());
+        ledger
+            .active
+            .hunting_journal
+            .entry("cow".into())
+            .or_default();
+        let token = crate::runner::SimJobToken::new();
+        let cfg = SkillSimConfig {
+            cancel_token: Some(token.clone()),
+            stop_condition: StopCondition::TargetItemQty {
+                item_id: "hide".into(),
+                quantity: 128,
+            },
+            ..Default::default()
+        };
+        let target = SkillActionTarget::Hunting {
+            animal_id: "cow".into(),
+        };
+        let kit = SkillLoadout::default();
+        let draws = Cell::new(0);
+        let run = |c: &GameCatalog,
+                   l: &TrialStockLedger,
+                   k: &SkillLoadout,
+                   config: &SkillSimConfig,
+                   seed| {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+            let outcome = cache.run(c, l, k, &target, config, &mut rng, |r| {
+                draws.set(draws.get() + 1);
+                SkillTrialOutcome {
+                    stop_reason: if token.is_cancelled() {
+                        StopReason::Cancelled
+                    } else {
+                        StopReason::TargetItemReached
+                    },
+                    actions_completed: r.next_u64() % 100,
+                    elapsed_ticks: r.next_u64() % 1000,
+                    ..Default::default()
+                }
+            });
+            (outcome, rng)
+        };
+        let first = run(&catalog, &ledger, &kit, &cfg, 7);
+        assert_eq!(first, run(&catalog, &ledger, &kit, &cfg, 7));
+        assert_eq!(draws.get(), 1);
+        run(&catalog, &ledger, &kit, &cfg, 8);
+        run(&GameCatalog::default(), &ledger, &kit, &cfg, 7);
+        let other_kit = SkillLoadout {
+            trapless_enabled: true,
+            ..kit.clone()
+        };
+        run(&catalog, &ledger, &other_kit, &cfg, 7);
+        let shorter = SkillSimConfig {
+            max_duration_hours: 0.01,
+            ..cfg.clone()
+        };
+        run(&catalog, &ledger, &kit, &shorter, 7);
+        ledger.stock_overrides.insert("bait".into(), 1);
+        run(&catalog, &ledger, &kit, &cfg, 7);
+        ledger.stock_overrides.clear();
+        ledger
+            .active
+            .hunting_journal
+            .get_mut("cow")
+            .unwrap()
+            .journal_xp = 0.5;
+        run(&catalog, &ledger, &kit, &cfg, 7);
+        assert_eq!(draws.get(), 7);
+        token.cancel();
+        assert_eq!(
+            run(&catalog, &ledger, &kit, &cfg, 7).0.stop_reason,
+            StopReason::Cancelled
+        );
+        assert_eq!(draws.get(), 8);
+    }
 
     #[test]
     fn provisional_mixed_woodcutting_scales_only_net_stacks_and_splits_at_depletion() {
@@ -954,6 +1184,47 @@ mod tests {
             },
         );
         catalog
+    }
+
+    #[test]
+    fn a_projected_hunt_leaves_the_last_bait_for_the_actual_trap_roll() {
+        let catalog = GameCatalog::default();
+        let profile = mi2_data::profile::PlayerProfile::default();
+        let ledger = TrialStockLedger::from_profile(&profile);
+        for (available, projected) in [(10, 9), (11, 10)] {
+            let mut bait =
+                mi2_data::profile::ConsumableSlotConfig::new("bait", DepletionMode::Deplete);
+            bait.quantity_override = Some(available);
+            let mut kit = SkillLoadout {
+                bait: Some(bait),
+                ..Default::default()
+            };
+            let mut node = test_thieving_node("pelt", kit.clone(), Default::default());
+            node.skill_id = Some("MelvorBase:Hunting".into());
+            node.source_kind = SourceKind::Gathering {
+                skill_id: "MelvorBase:Hunting".into(),
+                recipe_id: "boar".into(),
+            };
+            let mut result = SkillTrialOutcome {
+                stop_reason: StopReason::TargetItemReached,
+                elapsed_hours: 1. / 3600.,
+                actions_completed: 1,
+                items_produced: BTreeMap::from([("pelt".into(), 1)]),
+                consumables_consumed: BTreeMap::from([("bait".into(), 1)]),
+                ..Default::default()
+            };
+            let split = Projection {
+                catalog: &catalog,
+                node: &node,
+                ledger: &ledger,
+            }
+            .project_skill(&mut result, 10, 1, &mut kit);
+            assert_eq!(split, available == 10);
+            assert_eq!(result.actions_completed, projected);
+            if split {
+                assert_eq!(deplete_qty_override(&kit, "bait"), Some(1));
+            }
+        }
     }
 
     #[test]

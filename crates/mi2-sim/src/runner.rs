@@ -69,7 +69,7 @@ fn stage2_chunk_size() -> usize {
 fn ranking_stream_batch_size() -> usize {
     (rayon::current_num_threads() * 2).max(32)
 }
-const MIN_COMBAT_LAB_DURATION_HOURS: f64 = 0.05;
+const MIN_COMBAT_LAB_DURATION_HOURS: f64 = 1.0 / (crate::stats::TICKS_PER_SECOND * 3600.0);
 const MAX_COMBAT_LAB_DURATION_HOURS: f64 = 720.0;
 const DISABLED_DISTILLERY_CATEGORY: &str = "MelvorBase:Distillery";
 
@@ -673,6 +673,10 @@ pub struct CombatLabReport {
     pub net_gp_per_hr_dist: DistributionSummary,
     pub final_stats: AggregatedStats,
     pub slayer_per_enemy: BTreeMap<String, SlayerEnemyAvgBreakdown>,
+    #[serde(default)]
+    pub slayer_blocked_enemies: BTreeSet<String>,
+    #[serde(default)]
+    pub slayer_available_enemies: Vec<String>,
     /// Effective post-modifier Slayer Master block cost (`SlayerTasksStats.BlockCost`, honors `PercentBlockCost`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slayer_effective_block_cost: Option<u64>,
@@ -1136,17 +1140,13 @@ impl SimRunner {
         let is_currency = target_node.is_currency;
 
         let candidates = if is_currency {
-            self.catalog.acquisition_index.sources_for_currency(
-                &target_item_id,
-                &req.profile,
-                req.preview_locked,
-            )
+            self.catalog
+                .acquisition_index
+                .sources_for_currency(&target_item_id, &req.profile, true)
         } else {
-            self.catalog.acquisition_index.sources_for_item(
-                &target_item_id,
-                &req.profile,
-                req.preview_locked,
-            )
+            self.catalog
+                .acquisition_index
+                .sources_for_item(&target_item_id, &req.profile, true)
         };
 
         let filtered: Vec<_> = candidates
@@ -1154,6 +1154,11 @@ impl SimRunner {
             .filter(|c| {
                 if c.source_id == current_source_id {
                     return true;
+                }
+                // A payable tool can unlock the selected source inside the chain.
+                // Keep that selection without exposing unrelated locked sources.
+                if !req.preview_locked && !c.status.is_unlocked() {
+                    return false;
                 }
                 if matches!(
                     c.kind,
@@ -1452,7 +1457,9 @@ impl SimRunner {
             profile,
             &scan_profile,
             use_schedule,
-            &eval_schedule,
+            // Continuous resupply and one explicit 24-hour check-in share
+            // a comparison horizon, but passive stock evolves differently.
+            &profile.afk_schedule,
         );
 
         // Route exclusions and guild projections belong to this job.
@@ -2971,7 +2978,9 @@ impl SimRunner {
                 let mut cost_label = String::new();
                 let mut affordable = true;
                 let mut has_unpriced_currency = false;
-                let mut craft_item_id: Option<String> = None;
+                // Non-shop equipment still has to be obtainable, including
+                // the container behind an otherwise unlocked open action.
+                let mut craft_item_id = Some(item.id.clone());
 
                 if let Some(shop_src) = unlocked_sources
                     .iter()
@@ -2982,6 +2991,7 @@ impl SimRunner {
                     let (gp, lbl, aff) = eval_cost_bundle(&sp.costs);
                     cost_gp = gp;
                     has_unpriced_currency = has_non_gp_currency(&sp.costs);
+                    craft_item_id = None;
                     cost_label = format!("Shop Gear · {lbl}");
                     affordable = aff;
                 } else if let Some(thiev_src) = unlocked_sources.iter().find(|s| {
@@ -3010,7 +3020,6 @@ impl SimRunner {
                         .unwrap_or("Craft");
                     cost_label = format!("{sk_name} · Craftable");
                     affordable = true;
-                    craft_item_id = Some(item.id.clone());
                 } else if let Some(combat_src) = unlocked_sources.iter().find(|s| {
                     matches!(
                         s.kind,
@@ -3141,7 +3150,9 @@ impl SimRunner {
                 let mut final_cost_label = cand.cost_label.clone();
                 let mut final_cost_gp = cand.cost_gp;
                 let mut craft_hours = 0.0;
+                let mut affordable_now = cand.affordable_now;
                 if let Some(ref item_id) = cand.craft_item_id {
+                    affordable_now = false;
                     let mut craft_req = ChainRequest::new(
                         req.profile.clone(),
                         ChainTarget::Item {
@@ -3178,7 +3189,20 @@ impl SimRunner {
                             &c_samples,
                             1,
                         );
-                        if c_rep.denominator_hours.is_finite() && c_rep.denominator_hours > 0.0 {
+                        affordable_now = cand.affordable_now
+                            && c_rep.blocked_reason.is_none()
+                            && !c_rep.lethal_oneshot_warning
+                            && c_rep.death_probability == 0.
+                            && c_samples.iter().all(|s| {
+                                !s.incomplete
+                                    && !s.aborted_by_budget
+                                    && s.output_quantity >= 1.
+                                    && !s.node_samples.iter().any(|n| n.duration_capped)
+                            });
+                        if affordable_now
+                            && c_rep.denominator_hours.is_finite()
+                            && c_rep.denominator_hours > 0.0
+                        {
                             craft_hours = c_rep.denominator_hours;
                             let mat_gp = (c_rep.direct_gp
                                 + c_rep.banked_gp
@@ -3202,8 +3226,13 @@ impl SimRunner {
                     }
                 }
 
+                if !affordable_now && !req.include_unaffordable {
+                    return Ok(None);
+                }
                 // GP income cannot repay a separate currency such as Slayer Coins.
-                let payback_hours = if cand.has_unpriced_currency {
+                let payback_hours = if cand.has_unpriced_currency
+                    || (cand.craft_item_id.is_some() && !affordable_now)
+                {
                     None
                 } else if delta_gp > 1e-6 && (final_cost_gp > 0.0 || craft_hours > 0.0) {
                     Some(craft_hours + (final_cost_gp / delta_gp))
@@ -3219,7 +3248,7 @@ impl SimRunner {
                     constellation_name: cand.constellation_name.clone(),
                     cost_label: final_cost_label,
                     cost_gp: final_cost_gp,
-                    affordable_now: cand.affordable_now,
+                    affordable_now,
                     baseline_gp_per_hr: baseline.true_net_gp_per_hr,
                     upgraded_gp_per_hr: up_rep.true_net_gp_per_hr,
                     delta_gp_per_hr: delta_gp,
@@ -3333,6 +3362,7 @@ impl SimRunner {
         let cfg = CombatSimConfig {
             cancel_token: Some(token.clone()),
             progression_mode: req.progression_mode,
+            enforce_auto_slayer: !req.profile.afk_schedule.is_continuous(),
             stop_on_death: true,
             max_duration_hours: duration_h + 1.0,
             fighting_slayer_task: req.fighting_slayer_task && !is_dungeon,
@@ -3497,6 +3527,8 @@ impl SimRunner {
         let mut xp_hr_sum: BTreeMap<String, f64> = BTreeMap::new();
         let mut effects_hr_sum: BTreeMap<String, f64> = BTreeMap::new();
         let mut slayer_per_enemy: BTreeMap<String, SlayerEnemyAvgBreakdown> = BTreeMap::new();
+        let mut slayer_blocked_enemies = BTreeSet::new();
+        let mut slayer_available_enemies = Vec::new();
         let mut slayer_effective_block_cost: Option<u64> = None;
         let mut slayer_effective_reroll_cost: Option<u64> = None;
         let mut slayer_effective_extension_cost: Option<u64> = None;
@@ -3570,7 +3602,28 @@ impl SimRunner {
                     .collect::<Result<Vec<_>, SimError>>()?;
 
                 for r in chunk {
+                    // A locked master or empty pool cannot supply a survival sample.
+                    match r.stop_reason {
+                        crate::combat::CombatStopReason::Cancelled => {
+                            return Err(SimError::Cancelled);
+                        }
+                        crate::combat::CombatStopReason::InvalidTarget => {
+                            return Err(SimError::InvalidTarget(format!(
+                                "Slayer master {mid} is locked or unavailable for this profile"
+                            )));
+                        }
+                        crate::combat::CombatStopReason::NoAvailableEnemies => {
+                            return Err(SimError::InvalidTarget(format!(
+                                "No eligible Slayer assignments remain for {mid}. Check unlocks and blocks."
+                            )));
+                        }
+                        _ => {}
+                    }
                     let h = r.elapsed_hours.max(1e-6);
+                    window.food_depleted_trials += usize::from(r.food_exhausted);
+                    for (id, count) in r.effects_applied {
+                        *effects_hr_sum.entry(id).or_default() += count as f64 / h;
+                    }
                     kills_per_hr_sum += r.kills_per_hr;
                     clears_per_hr_sum += r.tasks_completed as f64 / h;
                     window.average_kills += r.total_kills as f64;
@@ -3648,6 +3701,8 @@ impl SimRunner {
                     fph_vals.push(r.food_per_hr);
                     gp_vals.push((gross_gp - cons_gp) / h);
                     if slayer_effective_block_cost.is_none() && r.effective_block_cost > 0 {
+                        slayer_blocked_enemies = r.blocked_enemies_effective;
+                        slayer_available_enemies = r.available_pool;
                         slayer_effective_block_cost = Some(r.effective_block_cost);
                         slayer_effective_reroll_cost = Some(r.effective_reroll_cost);
                         slayer_effective_extension_cost = Some(r.effective_extension_cost);
@@ -4012,6 +4067,8 @@ impl SimRunner {
             net_gp_per_hr_dist: compute_distribution_summary(&gp_vals),
             final_stats: final_stats.unwrap_or_default(),
             slayer_per_enemy,
+            slayer_blocked_enemies,
+            slayer_available_enemies,
             slayer_effective_block_cost,
             slayer_effective_reroll_cost,
             slayer_effective_extension_cost,
@@ -5061,11 +5118,11 @@ impl SimRunner {
             no_bank_loadouts_unchanged,
             token,
         )?;
-        // Safety guard: never allow an auto-optimized Combat loadout swap to introduce death or
-        // lethal one-shot risk if the player's currently equipped loadout is safer!
-        if matches!(cand.target, ChainTarget::Combat(_))
-            && owned_loadout_override.is_some()
-            && (row.lethal_oneshot_warning || row.death_probability > 0.001)
+        // A representative skill loadout is only a candidate. A costly
+        // charge can help the representative recipe but lose on this one.
+        let combat = matches!(cand.target, ChainTarget::Combat(_));
+        if owned_loadout_override.is_some()
+            && (!combat || row.lethal_oneshot_warning || row.death_probability > 0.001)
         {
             let (base_row, base_bi) = self.evaluate_ranking_variant(
                 probes,
@@ -5081,7 +5138,8 @@ impl SimRunner {
                 false,
                 token,
             )?;
-            if (!base_row.lethal_oneshot_warning && row.lethal_oneshot_warning)
+            if (!combat && compare_rankings(&base_row, &row, objective).is_gt())
+                || (!base_row.lethal_oneshot_warning && row.lethal_oneshot_warning)
                 || base_row.death_probability + 0.001 < row.death_probability
             {
                 return Ok((base_row, base_bi));
@@ -5626,9 +5684,13 @@ impl SimRunner {
         let mut lethal_hit = rep.lethal_oneshot_warning || projection.lethal_hit;
 
         if use_schedule && !unobtainable {
-            // Only the no-bank rate projection may assume continuous passive
-            // resupply. Funded requests use the same check-ins as the timeline.
-            if !use_bank_stock && matches!(cand.target, ChainTarget::Passive(_)) {
+            if !use_bank_stock
+                && matches!(cand.target, ChainTarget::Passive(_))
+                && profile.afk_schedule.is_continuous()
+                && profile.offline_cap_hours.is_none_or(|cap| cap >= 24.)
+            {
+                // Continuous no-bank rates already include active prep.
+                // Scheduled check-ins and offline caps always use the full replay.
                 afk_xp_per_day = Some(effective_target_xp_per_hr * 24.0);
                 afk_net_gp_per_day = Some(true_net_gp_per_hr * 24.0);
                 afk_idle_waste_fraction = Some(0.0);
@@ -5676,7 +5738,9 @@ impl SimRunner {
                             || srep.max_death_probability > 0.0;
                     }
                     Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-                    Err(_) => {}
+                    Err(_) => {
+                        afk_stall_warning = true;
+                    }
                 }
             }
         }
@@ -5687,7 +5751,9 @@ impl SimRunner {
             .max(projection.death_probability);
         let is_endless = is_endless && !lethal_hit && eff_death_prob <= 0.001;
 
-        let rank_score = if unobtainable {
+        let rank_score = if unobtainable
+            || (objective == ObjectiveMetric::BestAfkSchedule && afk_xp_per_day.is_none())
+        {
             -1e12
         } else {
             match objective {

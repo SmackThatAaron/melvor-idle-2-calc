@@ -6,6 +6,28 @@ use mi2_data::OpenableCapability;
 use rand_core::Rng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+/// Open at most the packs on hand. A miss still consumes a pack and pays
+/// out its other drops, even when the requested item never appears.
+pub(crate) fn open_from_stock(
+    packs: &OpenableCapability,
+    item: &str,
+    target: u64,
+    available: u64,
+    token: &SimJobToken,
+    rng: &mut Xoshiro256PlusPlus,
+) -> Option<(u64, crate::stock::Stock)> {
+    let batch = roll(packs, item, Some(target), available, Some(token), rng)?;
+    let mut outputs = crate::stock::Stock::new();
+    if batch.made > 0 {
+        outputs.insert(item.to_owned(), batch.made);
+    }
+    for (id, count) in batch.extras {
+        let qty = outputs.entry(id.to_owned()).or_default();
+        *qty = qty.saturating_add(count);
+    }
+    Some((batch.opened, outputs))
+}
+
 /// Visit the mean items from one opening with the same valid weights and
 /// quantity bounds as `roll`. Fixed drops and weighted drops are additive.
 pub(super) fn expected<'a>(packs: &'a OpenableCapability, mut visit: impl FnMut(&'a str, f64)) {

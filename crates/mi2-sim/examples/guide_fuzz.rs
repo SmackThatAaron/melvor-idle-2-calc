@@ -15,6 +15,7 @@
 //!   --save PATH      Optional real `.sav` to include mutated variants of
 //!   --max-skills K   Max skills per randomized goal (default: 5; pass 25 for full-account fuzz)
 //!   --verbose        Show planner warnings and the paid steps for each replay
+//!   --check-blocks   Replay stalled restricted cases with only the sampled exclusions removed
 //!   --no-fail-fast   Run all cases and summarize failures instead of stopping at first failure
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -190,6 +191,7 @@ fn main() {
         .find(|w| w[0] == "--save")
         .map(|w| w[1].clone());
     let verbose = args.iter().any(|a| a == "--verbose");
+    let check_blocks = args.iter().any(|a| a == "--check-blocks");
     let fail_fast = !args.iter().any(|a| a == "--no-fail-fast");
 
     let t0 = Instant::now();
@@ -235,6 +237,7 @@ fn main() {
 
     let mut passed = 0usize;
     let mut stalled = 0usize;
+    let mut restricted = 0usize;
     let mut invariant_failures = 0usize;
     let mut failure_notes: Vec<String> = Vec::new();
 
@@ -351,7 +354,14 @@ fn main() {
                     );
                 }
                 let Some(guide) = report.guide else {
-                    case_errors.push("Missing report.guide".into());
+                    invariant_failures += 1;
+                    failure_notes.push(format!(
+                        "case={} seed={case_seed} targets={short_targets:?} missing report.guide",
+                        idx + 1
+                    ));
+                    if fail_fast {
+                        break;
+                    }
                     continue;
                 };
                 let active_targets: BTreeMap<String, u32> = targets
@@ -362,10 +372,28 @@ fn main() {
 
                 if let Some(fastest) = guide.fastest {
                     let route = &fastest.route;
+                    if route.completed > route.trials {
+                        case_errors.push(format!(
+                            "More completed replays than trials ({}/{})",
+                            route.completed, route.trials
+                        ));
+                    }
+                    for warning in &route.warnings {
+                        if warning.starts_with("No combat supply estimate")
+                            && warning.contains("invalid schedule")
+                        {
+                            case_errors.push(warning.clone());
+                        }
+                    }
                     if verbose {
                         eprintln!(
-                            "   completed {}/{} warnings={:?}",
-                            route.completed, route.trials, route.warnings
+                            "   completed {}/{} modeled_hours={:.3} active_hours={:.3} passive_hours={:.3} warnings={:?}",
+                            route.completed,
+                            route.trials,
+                            fastest.total_hours,
+                            fastest.active_hours,
+                            fastest.passive_hours,
+                            route.warnings
                         );
                         for s in &route.steps {
                             eprintln!(
@@ -444,10 +472,61 @@ fn main() {
                             route.completed, route.trials, case_stalled
                         ));
                     }
-                } else if !active_targets.is_empty() && excluded.is_empty() {
+                } else if !active_targets.is_empty() {
                     case_stalled.push("fastest=None".into());
                 }
             }
+        }
+
+        // A random exclusion can be entirely unrelated to a stall. Keep
+        // the exact profile, goals, bank policy and upgrade budget. Start
+        // a fresh job so the control cannot read the restricted caches.
+        if check_blocks
+            && !case_stalled.is_empty()
+            && !excluded.is_empty()
+            && case_errors.is_empty()
+        {
+            let control = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+                let mut unrestricted = req.clone();
+                unrestricted.excluded_skills.clear();
+                let report = plan_guide_with_callbacks(
+                    &runner,
+                    &unrestricted,
+                    &SimJobToken::new(),
+                    |_| {},
+                    |_| {},
+                )
+                .map_err(|err| err.to_string())?;
+                let fastest = report
+                    .guide
+                    .and_then(|g| g.fastest)
+                    .ok_or("missing guide")?;
+                let route = fastest.route;
+                if route.completed == 0
+                    || targets.iter().any(|(id, &goal)| {
+                        profile.skill_level(id) < goal
+                            && route.final_levels.get(id).copied().unwrap_or(1) < goal
+                    })
+                {
+                    return Err("unmet targets".to_owned());
+                }
+                Ok((route.completed, route.trials))
+            }));
+            match control {
+                Ok(Ok((completed, trials))) => eprintln!(
+                    "   Control seed={case_seed} without exclusions completed {completed}/{trials}"
+                ),
+                Ok(Err(reason)) => {
+                    case_errors.push(format!("Also stalled without exclusions ({reason})"))
+                }
+                Err(_) => case_errors.push("Control panicked without exclusions".to_owned()),
+            }
+        }
+        if (!case_errors.is_empty() || !case_stalled.is_empty()) && save_path.is_none() {
+            eprintln!(
+                "   Reproduce with guide_fuzz --seed {case_seed} --cases 1 --max-skills {max_skills} --check-blocks --verbose"
+            );
         }
 
         let status = if !case_errors.is_empty() {
@@ -456,6 +535,9 @@ fn main() {
         } else if !case_stalled.is_empty() && excluded.is_empty() {
             stalled += 1;
             "STALL"
+        } else if !case_stalled.is_empty() {
+            restricted += 1;
+            "BLOCK"
         } else {
             passed += 1;
             "OK"
@@ -486,7 +568,7 @@ fn main() {
             }
         );
 
-        if status != "OK" {
+        if status != "OK" && status != "BLOCK" {
             failure_notes.push(format!(
                 "case={} seed={} kind={} targets={:?} excl={:?} stalled={:?} errors={:?}",
                 idx + 1,
@@ -508,7 +590,7 @@ fn main() {
         t0.elapsed().as_secs_f64()
     );
     println!(
-        "Passed: {passed}/{cases} | Invariant Failures: {invariant_failures} | Unexcluded Stalls: {stalled}"
+        "Passed: {passed}/{cases} | Invariant Failures: {invariant_failures} | Unexcluded Stalls: {stalled} | Incomplete with exclusions: {restricted}"
     );
     if !failure_notes.is_empty() {
         println!("\nIssues found:");

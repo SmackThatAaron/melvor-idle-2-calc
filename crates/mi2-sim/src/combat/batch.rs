@@ -11,6 +11,7 @@ pub(crate) struct CombatBatch<'a> {
     target: &'a CombatTarget,
     cfg: &'a CombatSimConfig,
     opening: Opening,
+    workers: Vec<std::sync::OnceLock<Opening>>,
 }
 
 impl<'a> CombatBatch<'a> {
@@ -83,7 +84,39 @@ impl<'a> CombatBatch<'a> {
             loadout,
             target,
             cfg,
+            // Long parallel cohorts otherwise contend on the same three Arc
+            // counters per spawn. Keep the large multi-wave case shared.
+            workers: if session.snapshot_cache.len() <= 8 && rayon::current_num_threads() > 1 {
+                (0..rayon::current_num_threads())
+                    .map(|_| std::sync::OnceLock::new())
+                    .collect()
+            } else {
+                Vec::new()
+            },
             opening: session.snapshot_cache,
+        })
+    }
+
+    fn opening(&self, stop: &CombatStopCondition) -> &Opening {
+        if matches!(stop, CombatStopCondition::DurationHours(hours) if *hours < 0.25)
+            || matches!(
+                stop,
+                CombatStopCondition::Kills(0..=30) | CombatStopCondition::DungeonClears(0..=3)
+            )
+        {
+            return &self.opening;
+        }
+        let Some(worker) = rayon::current_thread_index().and_then(|i| self.workers.get(i)) else {
+            return &self.opening;
+        };
+        worker.get_or_init(|| {
+            let mut local = self.opening.clone();
+            for snap in local.values_mut() {
+                let shared = std::sync::Arc::make_mut(&mut snap.shared);
+                std::sync::Arc::make_mut(&mut shared.base_player_live);
+                std::sync::Arc::make_mut(&mut shared.base_enemy_live);
+            }
+            local
         })
     }
 
@@ -92,6 +125,7 @@ impl<'a> CombatBatch<'a> {
         stop: CombatStopCondition,
         rng: &mut Xoshiro256PlusPlus,
     ) -> CombatTrialOutcome {
+        let opening = self.opening(&stop);
         simulate_from_start(
             self.catalog,
             self.profile,
@@ -101,7 +135,7 @@ impl<'a> CombatBatch<'a> {
             None,
             self.cfg,
             rng,
-            Some(&self.opening),
+            Some(opening),
         )
     }
 }

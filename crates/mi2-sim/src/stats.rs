@@ -4541,6 +4541,142 @@ impl AutoEatConfig {
     }
 }
 
+/// Stack admission for finite inventory simulations. An existing stack can
+/// receive any amount even when no free slots remain. Track only changed
+/// balances so a trial never copies an entire large bank.
+#[derive(Clone, Debug)]
+pub(crate) struct BankCapacity {
+    original: mi2_data::profile::Shared<BTreeMap<String, u64>>,
+    placeholders: mi2_data::profile::Shared<BTreeSet<String>>,
+    changed: FxHashMap<String, u64>,
+    used: usize,
+    limit: usize,
+}
+
+impl BankCapacity {
+    fn stack_limit(catalog: &GameCatalog, profile: &PlayerProfile) -> usize {
+        // BankInventoryComponentStats.ComputeMaxStacks. All live slot
+        // bonuses come from unconditional Bank shop purchases.
+        let mut extra = 0.;
+        for (id, count) in &profile.shop_purchases {
+            let Some(bonuses) = catalog
+                .shop_purchases
+                .get(id)
+                .and_then(|p| p.provides.bonuses.as_ref())
+            else {
+                continue;
+            };
+            for modifier in &bonuses.component {
+                if modifier.stat.stats_type == "MelvorBase:BankInventory"
+                    && modifier.stat.name == "FlatMaxStacks"
+                    && modifier.condition.is_none()
+                    && modifier.scaling.is_none()
+                {
+                    extra += modifier.value * f64::from(*count);
+                }
+            }
+        }
+        100_i64.saturating_add(extra as i64).max(1) as usize
+    }
+
+    pub(crate) fn new(catalog: &GameCatalog, profile: &PlayerProfile) -> Self {
+        let original = profile.owned_pool.bank_quantities.clone();
+        let placeholders = profile.bank_placeholders.clone();
+        Self {
+            used: original.values().filter(|&&q| q != 0).count()
+                + placeholders
+                    .iter()
+                    .filter(|id| original.get(*id).copied().unwrap_or(0) == 0)
+                    .count(),
+            original,
+            placeholders,
+            changed: FxHashMap::default(),
+            limit: Self::stack_limit(catalog, profile),
+        }
+    }
+
+    pub(crate) fn free_slots(&self) -> usize {
+        self.limit.saturating_sub(self.used)
+    }
+
+    pub(crate) fn would_free_stack(&self, id: &str, qty: u64) -> bool {
+        qty > 0
+            && self
+                .changed
+                .get(id)
+                .or_else(|| self.original.get(id))
+                .is_some_and(|&n| n > 0 && n <= qty)
+            && !self.placeholders.contains(id)
+    }
+
+    /// Overlay quantities replace original stacks. A zero means the stack
+    /// was already consumed, except where the player reserved it.
+    pub(crate) fn accepts_after(&self, id: &str, overrides: &BTreeMap<String, u64>) -> bool {
+        if self.placeholders.contains(id)
+            || overrides
+                .get(id)
+                .or_else(|| self.original.get(id))
+                .is_some_and(|&n| n > 0)
+        {
+            return true;
+        }
+        let mut used = self.used;
+        for (key, &qty) in overrides {
+            if self.placeholders.contains(key) {
+                continue;
+            }
+            let initial = self.original.get(key).copied().unwrap_or(0);
+            if initial == 0 && qty > 0 {
+                used += 1;
+            }
+            if initial > 0 && qty == 0 {
+                used -= 1;
+            }
+        }
+        used < self.limit
+    }
+
+    pub(crate) fn credit(&mut self, id: &str, qty: u64) -> bool {
+        if qty == 0 {
+            return true;
+        }
+        if let Some(n) = self.changed.get_mut(id) {
+            if *n == 0 && !self.placeholders.contains(id) {
+                if self.used >= self.limit {
+                    return false;
+                }
+                self.used += 1;
+            }
+            *n = n.saturating_add(qty);
+        } else {
+            let n = self.original.get(id).copied().unwrap_or(0);
+            if n == 0 && !self.placeholders.contains(id) {
+                if self.used >= self.limit {
+                    return false;
+                }
+                self.used += 1;
+            }
+            self.changed.insert(id.to_owned(), n.saturating_add(qty));
+        }
+        true
+    }
+
+    pub(crate) fn consume(&mut self, id: &str, qty: u64) {
+        let n = if let Some(n) = self.changed.get_mut(id) {
+            n
+        } else {
+            let Some(&initial) = self.original.get(id) else {
+                return;
+            };
+            self.changed.entry(id.to_owned()).or_insert(initial)
+        };
+        if *n > 0 && *n <= qty && !self.placeholders.contains(id) {
+            self.used -= 1;
+        }
+        *n = n.saturating_sub(qty);
+    }
+}
+
 /// Shared mutable Auto-Eat & health pool state across Combat, Thieving, and Agility.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoEatState {

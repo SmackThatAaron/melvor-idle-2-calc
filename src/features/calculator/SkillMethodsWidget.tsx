@@ -59,7 +59,8 @@ export interface SkillMethodsWidgetProps {
   activeSkillId: string | null;
   onSelectSkillId?: (skillId: string) => void;
   selectedTarget: ChainTarget | null;
-  onSelectTarget: (target: ChainTarget, locked?: boolean) => void;
+  useBankStock?: boolean;
+  onSelectTarget: (target: ChainTarget, locked?: boolean, row?: SkillRankingRow) => void;
   mode: CalcMode;
   onChangeMode: (mode: CalcMode) => void;
   objective: ObjectiveMetric;
@@ -109,7 +110,7 @@ type MethodTableSort = "bestXp" | "bestGp" | "level";
 function isRowSafe(sim: SkillRankingRow | undefined): boolean {
   if (!sim) return true;
   if (sim.lethal_oneshot_warning) return false;
-  return Number.isFinite(sim.death_probability) && sim.death_probability < 0.01;
+  return sim.death_probability === 0;
 }
 
 function isCombatTargetSameEntity(a: ChainTarget | null, b: ChainTarget): boolean {
@@ -151,6 +152,7 @@ export function SkillMethodsWidget({
   onSelectSkillId,
   selectedTarget,
   onSelectTarget,
+  useBankStock = true,
   mode,
   onChangeMode,
   objective,
@@ -222,86 +224,14 @@ export function SkillMethodsWidget({
       return { byTargetKey, byCombatEntityId, byRecipeKey, hasAny: false };
     }
 
-    // Check prewarmed & cached ranking buckets in priority order (current stats only)
-    const candidateSpecs: Array<{
-      skill_id: string | null;
-      objective: ObjectiveMetric;
-      use_bank_stock: boolean;
-      include_craft_ups: boolean;
-    }> = isCombatView
-      ? [
-          {
-            skill_id: "MelvorBase:Combat",
-            objective: "EffectiveTargetXpPerHr",
-            use_bank_stock: true,
-            include_craft_ups: false,
-          },
-          {
-            skill_id: "MelvorBase:Combat",
-            objective: "TrueNetGpPerHr",
-            use_bank_stock: true,
-            include_craft_ups: true,
-          },
-          {
-            skill_id: null,
-            objective: "TrueNetGpPerHr",
-            use_bank_stock: true,
-            include_craft_ups: true,
-          },
-          {
-            skill_id: null,
-            objective: "TrueNetGpPerHr",
-            use_bank_stock: false,
-            include_craft_ups: true,
-          },
-        ]
-      : isSlayerView
-        ? [
-            {
-              skill_id: "MelvorBase:Slayer",
-              objective: "EffectiveTargetXpPerHr",
-              use_bank_stock: true,
-              include_craft_ups: false,
-            },
-            {
-              skill_id: null,
-              objective: "TrueNetGpPerHr",
-              use_bank_stock: true,
-              include_craft_ups: true,
-            },
-            {
-              skill_id: null,
-              objective: "TrueNetGpPerHr",
-              use_bank_stock: false,
-              include_craft_ups: true,
-            },
-          ]
-        : [
-            {
-              skill_id: effectiveSkillId,
-              objective: "EffectiveTargetXpPerHr",
-              use_bank_stock: true,
-              include_craft_ups: false,
-            },
-            {
-              skill_id: effectiveSkillId,
-              objective: "TrueNetGpPerHr",
-              use_bank_stock: true,
-              include_craft_ups: true,
-            },
-            {
-              skill_id: null,
-              objective: "TrueNetGpPerHr",
-              use_bank_stock: true,
-              include_craft_ups: true,
-            },
-            {
-              skill_id: null,
-              objective: "TrueNetGpPerHr",
-              use_bank_stock: false,
-              include_craft_ups: true,
-            },
-          ];
+    // A fallback GP scan must not displace a skill XP scan, or supply
+    // numbers from the opposite bank policy.
+    const sid = isCombatView ? "MelvorBase:Combat" : effectiveSkillId;
+    const candidateSpecs: RankingRequest[] = [
+      { profile, skill_id: sid, objective: "EffectiveTargetXpPerHr", include_craft_ups: false },
+      { profile, skill_id: sid, objective: "TrueNetGpPerHr", include_craft_ups: true },
+      { profile, skill_id: null, objective: "TrueNetGpPerHr", include_craft_ups: true },
+    ];
 
     const preferBetterRow = (existing: SkillRankingRow | undefined, incoming: SkillRankingRow) => {
       if (!existing) return true;
@@ -319,7 +249,7 @@ export function SkillMethodsWidget({
         objective: spec.objective,
         schedule_aware: false,
         preview_locked: previewLocked,
-        use_bank_stock: spec.use_bank_stock,
+        use_bank_stock: useBankStock,
         optimize_owned_gear: true,
         include_craft_ups: spec.include_craft_ups,
       };
@@ -327,6 +257,7 @@ export function SkillMethodsWidget({
       const hit = getCachedRankings(key);
       if (!hit) continue;
 
+      const seenCombat = new Set(byCombatEntityId.keys());
       for (const r of hit.value) {
         const tKey = chainTargetKey(r.target);
         if (!byTargetKey.has(tKey)) {
@@ -334,7 +265,7 @@ export function SkillMethodsWidget({
         }
         if ("Combat" in r.target) {
           const cid = r.target_id;
-          if (preferBetterRow(byCombatEntityId.get(cid), r)) {
+          if (!seenCombat.has(cid) && preferBetterRow(byCombatEntityId.get(cid), r)) {
             byCombatEntityId.set(cid, r);
           }
         } else {
@@ -352,7 +283,7 @@ export function SkillMethodsWidget({
       byRecipeKey,
       hasAny: byTargetKey.size > 0 || byCombatEntityId.size > 0 || byRecipeKey.size > 0,
     };
-  }, [catalog, profile, effectiveSkillId, isCombatView, isSlayerView, previewLocked, rankingsCacheTick]);
+  }, [catalog, profile, effectiveSkillId, isCombatView, isSlayerView, previewLocked, rankingsCacheTick, useBankStock]);
 
   const activeSort: MethodTableSort =
     userSortOverride ?? (isCombatOrSlayer && cachedSimLookup.hasAny ? "bestXp" : "level");
@@ -1267,13 +1198,17 @@ export function SkillMethodsWidget({
                     ? (row.baseXp / row.baseIntervalSec) * 3600
                     : null;
                 const clickTarget =
-                  simRow && "Combat" in simRow.target ? simRow.target : row.target;
+                  simRow?.target ?? row.target;
 
                 return (
                   <tr
                     key={row.key}
                     data-testid={`skill-method-row-${row.entityId}`}
-                    onClick={() => row.unlocked ? onSelectTarget(clickTarget) : onSelectTarget(clickTarget, true)}
+                    onClick={() => {
+                      if (simRow) onSelectTarget(clickTarget, !row.unlocked, simRow);
+                      else if (row.unlocked) onSelectTarget(clickTarget);
+                      else onSelectTarget(clickTarget, true);
+                    }}
                     className={`cursor-pointer border-b border-[var(--mi2-border)] transition ${
                       isSelected
                         ? "bg-[var(--mi2-gold-soft)]/80"
@@ -1324,17 +1259,17 @@ export function SkillMethodsWidget({
                                 >
                                   —
                                 </span>
-                              ) : simRow.death_probability > 0.0001 ? (
+                              ) : simRow.death_probability > 0 ? (
                                 <span className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.2 text-[9.5px] font-semibold text-amber-200">
-                                  {Math.round(simRow.death_probability * 100)}% death
+                                  {simRow.death_probability < 0.001 ? "<0.1" : formatNumber(simRow.death_probability * 100, 1)}% death
                                 </span>
                               ) : (
                                 <span
                                   className="inline-flex items-center gap-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.2 text-[9.5px] font-semibold text-emerald-200"
-                                  title="0% simulated death probability with Auto-Eat"
+                                  title="No deaths were observed in this sample. Longer fights can differ."
                                 >
                                   <ShieldCheck className="h-2.5 w-2.5" aria-hidden="true" />
-                                  Safe
+                                  {simRow.calculator_settings ? "No deaths sampled" : "Preliminary · no deaths sampled"}
                                 </span>
                               )
                             )}

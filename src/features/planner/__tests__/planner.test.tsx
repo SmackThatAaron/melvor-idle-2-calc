@@ -656,7 +656,7 @@ describe("What to do next", () => {
     };
     const guideStrategy = {
       label: "Fastest Leveling Guide",
-      route: path,
+      route: { ...path, completed: 23, trials: 24 },
       macro_phases: [
         {
           id: "phase-0",
@@ -745,7 +745,9 @@ describe("What to do next", () => {
     await user.clear(screen.getByLabelText("Level"));
     await user.type(screen.getByLabelText("Level"), "78");
     await user.click(screen.getByRole("button", { name: "Build Leveling Guide" }));
-    await screen.findByText(/Deep validated guide/);
+    await screen.findByText(/Deep guide with incomplete runs/);
+    expect(screen.getByText(/23\/24 simulations reached every goal/)).toBeVisible();
+    expect(screen.getByText(/successful runs only/)).toHaveTextContent("median completed run");
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(invoke.mock.calls[0][1].req.goal).toMatchObject({
       Guide: { targets: {}, allow_sell_surplus: true, use_bank_stock: true },
@@ -804,6 +806,41 @@ describe("What to do next", () => {
     expect(invoke.mock.calls.map(([, args]) => args)).toMatchObject([
       { background: false, req: { goal, max_upgrades: 0, deep: true } },
     ]);
+  });
+
+  it.each(["guide", "specific"])("keeps one pending %s run across a metadata-only Steam sync", async (mode) => {
+    const { profile, settings } = fixture();
+    profile.id = "planner-sync-" + mode;
+    const props = {
+      catalog,
+      profile,
+      initialGoal: mode === "guide" ? null : settings.goal,
+      activeSkill: sid,
+      onSchedule: () => {},
+      cancelGeneration: 0,
+    };
+    let finish!: () => void;
+    invoke.mockImplementation(async (name) => {
+      if (name === "plan_route") return new Promise((resolve) => {
+        finish = () => resolve(report);
+      });
+    });
+    const user = userEvent.setup();
+    const { rerender, unmount } = render(<PlannerView {...props} />);
+    if (mode === "guide") {
+      await user.click(screen.getByRole("button", { name: "Build Leveling Guide" }));
+    }
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("plan_route", expect.anything()));
+    rerender(<PlannerView {...props}
+      profile={{ ...structuredClone(profile), name: "Renamed", updated_at_epoch_ms: 7000 }}
+      catalog={structuredClone(catalog)}
+    />);
+    await settle();
+    expect(invoke.mock.calls.map(([name]) => name)).toEqual(["plan_route"]);
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+    unmount();
+    await act(async () => finish());
+    expect(invoke.mock.calls.map(([name]) => name)).toEqual(["plan_route", "cancel_sim"]);
   });
 
   it("cancels a pending guide run cleanly on catalog or tab changes", async () => {

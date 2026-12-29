@@ -6,7 +6,7 @@ use crate::GameCatalog;
 use crate::profile::PlayerProfile;
 use crate::requirements::{
     Requirement, RequirementKind, RequirementLookup, RequirementStatus, UnmetRequirement,
-    append_condition_group, evaluate_requirements_with_lookup,
+    append_condition_group, evaluate_requirements_with_lookup, requirements_met_with_lookup,
 };
 
 fn sanitize_chance(c: f64) -> f64 {
@@ -1522,19 +1522,11 @@ impl AcquisitionIndex {
 
         let mut results = Vec::new();
         if let Some(indexed) = self.item_sources.get(item_id) {
-            for src in indexed {
-                let status = self.evaluate_source(src, profile);
-                if preview_locked || status.is_unlocked() {
-                    results.push(CandidateSource {
-                        source_id: src.source_id.clone(),
-                        kind: src.kind.clone(),
-                        label: src.label.clone(),
-                        skill_id: src.skill_id.clone(),
-                        expected_quantity_per_action: src.expected_quantity_per_action,
-                        status,
-                    });
-                }
-            }
+            results.extend(
+                indexed
+                    .iter()
+                    .filter_map(|src| self.candidate(src, profile, preview_locked)),
+            );
         }
 
         results.push(CandidateSource {
@@ -1619,55 +1611,88 @@ impl AcquisitionIndex {
 
         let mut results = Vec::new();
         if let Some(indexed) = self.currency_sources.get(currency_id) {
-            for src in indexed {
-                let status = self.evaluate_source(src, profile);
-                if preview_locked || status.is_unlocked() {
-                    results.push(CandidateSource {
-                        source_id: src.source_id.clone(),
-                        kind: src.kind.clone(),
-                        label: src.label.clone(),
-                        skill_id: src.skill_id.clone(),
-                        expected_quantity_per_action: src.expected_quantity_per_action,
-                        status,
-                    });
-                }
-            }
+            results.extend(
+                indexed
+                    .iter()
+                    .filter_map(|src| self.candidate(src, profile, preview_locked)),
+            );
         }
         results
     }
 
-    fn evaluate_source(&self, src: &IndexedSource, profile: &PlayerProfile) -> RequirementStatus {
+    fn candidate(
+        &self,
+        src: &IndexedSource,
+        profile: &PlayerProfile,
+        preview_locked: bool,
+    ) -> Option<CandidateSource> {
+        let status = self.evaluate_source(src, profile, preview_locked)?;
+        Some(CandidateSource {
+            source_id: src.source_id.clone(),
+            kind: src.kind.clone(),
+            label: src.label.clone(),
+            skill_id: src.skill_id.clone(),
+            expected_quantity_per_action: src.expected_quantity_per_action,
+            status,
+        })
+    }
+
+    fn evaluate_source(
+        &self,
+        src: &IndexedSource,
+        profile: &PlayerProfile,
+        preview_locked: bool,
+    ) -> Option<RequirementStatus> {
         // Quest access permits starting the work. Only the game's completed,
         // unclaimed state permits collecting its bundle. Requirements used
         // to start the quest no longer apply once its steps are finished.
         if let SourceKind::QuestReward { quest_id } = &src.kind {
             let claimed = profile.has_completed_quest(quest_id);
             if !claimed && profile.claimable_quests.contains(quest_id) {
-                return RequirementStatus::Unlocked;
+                return Some(RequirementStatus::Unlocked);
             }
-            return RequirementStatus::Locked(vec![UnmetRequirement {
-                kind: "QuestReward".into(),
-                description: if claimed {
-                    "Quest reward already claimed".into()
-                } else {
-                    "Finish all quest steps to claim this reward".into()
-                },
-                target_id: Some(quest_id.clone()),
-                required: None,
-                current: None,
-            }]);
+            return preview_locked.then(|| {
+                RequirementStatus::Locked(vec![UnmetRequirement {
+                    kind: "QuestReward".into(),
+                    description: if claimed {
+                        "Quest reward already claimed".into()
+                    } else {
+                        "Finish all quest steps to claim this reward".into()
+                    },
+                    target_id: Some(quest_id.clone()),
+                    required: None,
+                    current: None,
+                }])
+            });
         }
         if let SourceKind::MasteryGuildReward { bonus_id, .. } = &src.kind
             && profile.mastery_guild_bonuses.contains(bonus_id)
         {
-            return RequirementStatus::Locked(vec![UnmetRequirement {
-                kind: "MasteryGuildReward".into(),
-                description: "Mastery reward already received".into(),
-                target_id: Some(bonus_id.clone()),
-                required: None,
-                current: None,
-            }]);
+            return preview_locked.then(|| {
+                RequirementStatus::Locked(vec![UnmetRequirement {
+                    kind: "MasteryGuildReward".into(),
+                    description: "Mastery reward already received".into(),
+                    target_id: Some(bonus_id.clone()),
+                    required: None,
+                    current: None,
+                }])
+            });
         }
+        // A filtered query never displays reasons for unavailable sources.
+        // Check only as far as needed, retaining the diagnostic path for
+        // previews and prerequisite planning.
+        if !preview_locked {
+            let met =
+                |reqs: &[Requirement]| requirements_met_with_lookup(reqs, profile, &self.lookup);
+            return (met(&src.requirements)
+                && (src.any_of_requirement_groups.is_empty()
+                    || src
+                        .any_of_requirement_groups
+                        .iter()
+                        .any(|(_, reqs)| met(reqs))))
+            .then_some(RequirementStatus::Unlocked);
+        }
+
         let mut unmet = Vec::new();
         if let RequirementStatus::Locked(mut direct_unmet) =
             evaluate_requirements_with_lookup(&src.requirements, profile, &self.lookup)
@@ -1706,9 +1731,9 @@ impl AcquisitionIndex {
         }
 
         if unmet.is_empty() {
-            RequirementStatus::Unlocked
+            Some(RequirementStatus::Unlocked)
         } else {
-            RequirementStatus::Locked(unmet)
+            Some(RequirementStatus::Locked(unmet))
         }
     }
 }

@@ -988,7 +988,7 @@ pub(crate) fn thieving_training_status(
     )
 }
 
-fn has_thieving_kit(profile: &PlayerProfile, ov: Option<&ChainNodeOverride>) -> bool {
+pub(super) fn has_thieving_kit(profile: &PlayerProfile, ov: Option<&ChainNodeOverride>) -> bool {
     ov.and_then(|o| o.loadout.as_ref())
         .or_else(|| profile.skill_loadouts.get(THIEVING_SKILL_ID))
         .is_some_and(|kit| {
@@ -1054,6 +1054,86 @@ pub(super) fn item_sources_for_chain(
         .acquisition_index
         .sources_for_item(item_id, &req.profile, true);
     filter_chain_sources(catalog, req, all, ov, probes)
+}
+
+/// Reject an item only if every unlocked supplier lacks a mandatory
+/// starting input. This is an optimistic check for any positive quantity,
+/// never a prediction from a failed finite trial. Allow every source of
+/// each ingredient, including indexed secondary products, unpriced shops
+/// and any amount of bank stock. Unknowns go through normal resolution.
+pub(crate) fn no_supplier_for_order(catalog: &GameCatalog, req: &ChainRequest, id: &str) -> bool {
+    if req.preview_locked
+        || !req.node_overrides.is_empty()
+        || req.no_bank_consumables
+        || has_thieving_kit(&req.profile, None)
+    {
+        return false;
+    }
+    fn blocked(
+        c: &GameCatalog,
+        req: &ChainRequest,
+        id: &str,
+        remaining: &mut u32,
+        ingredient: bool,
+    ) -> bool {
+        if *remaining == 0 || (ingredient && super::available_stock(&req.profile, id, false) > 0) {
+            return false;
+        }
+        *remaining -= 1;
+        item_sources_for_chain(c, req, id, None, None)
+            .iter()
+            .all(|src| match &src.kind {
+                SourceKind::UseBankStock => true,
+                SourceKind::Openable { container_item_id } => {
+                    blocked(c, req, container_item_id, remaining, true)
+                }
+                SourceKind::Recipe {
+                    skill_id,
+                    recipe_id,
+                } => {
+                    // Ingredient costs, even preserved costs, have a minimum
+                    // startup quantity of one. Other recipe families have
+                    // different input semantics and are deliberately left open.
+                    c.artisan_recipes.get(recipe_id).is_some_and(|r| {
+                        r.skill_id == *skill_id
+                            && r.ingredients.items.iter().any(|line| {
+                                line.quantity > 0 && blocked(c, req, &line.item_id, remaining, true)
+                            })
+                    })
+                }
+                SourceKind::Gathering {
+                    skill_id,
+                    recipe_id,
+                } if skill_id == "MelvorBase:Hunting" => {
+                    let Some(animal) = c.hunting_animals.get(recipe_id) else {
+                        return false;
+                    };
+                    // A manually equipped trap can have its own supply
+                    // mode. It can help only on a compatible animal.
+                    let equipped = req
+                        .profile
+                        .skill_loadouts
+                        .get(skill_id)
+                        .and_then(|l| l.trap.as_ref());
+                    // Use exactly the same accessible trapless and compatible
+                    // trap choices as the solver. Bait is never mandatory.
+                    let kits = crate::mastery::supplies::hunting_setups(c, &req.profile, animal);
+                    !kits.is_empty()
+                        && kits.iter().filter(|(_, k)| k.bait.is_none()).all(|(_, k)| {
+                            k.trap.as_ref().is_some_and(|t| {
+                                !equipped.is_some_and(|slot| slot.item_id == t.item_id)
+                                    && blocked(c, req, &t.item_id, remaining, true)
+                            })
+                        })
+                }
+                _ => false,
+            })
+    }
+    // Bound the optional check on cyclic or highly branching graphs.
+    // Exhaustion falls back to the complete search.
+    // This order is for additional production after the caller has taken
+    // root stock. Stock is still a possible way to fund any ingredient.
+    blocked(catalog, req, id, &mut 32, false)
 }
 
 pub(super) fn currency_sources_for_chain(

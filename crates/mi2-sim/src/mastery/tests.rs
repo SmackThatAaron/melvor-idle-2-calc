@@ -2675,6 +2675,7 @@ fn bounded_match_preserves_unbounded_winner_and_never_poisons_orders_cache() {
     let shared_orders = std::sync::Arc::new(supplies::Orders::default());
     let mut est_bounded =
         supplies::Estimator::new(&cat, &profile, true, None, &token).with_orders(&shared_orders);
+    let mut selected = None;
     let (r_b, act_b, st_b, _, _) = match_task_to_best_activity_with_ceiling(
         &cat,
         &profile,
@@ -2683,8 +2684,13 @@ fn bounded_match_preserves_unbounded_winner_and_never_poisons_orders_cache() {
         100.0,
         &rates,
         &mut est_bounded,
-        f64::INFINITY,
+        1.1,
+        &mut selected,
     );
+    let winner = selected.expect("priced the winning activity");
+    assert!(std::ptr::eq(winner.activity, act_b.unwrap()));
+    assert_eq!(winner.hours, 100. / r_b);
+    assert_eq!(winner.bill.hours, 0.);
 
     let mut est_unbounded = supplies::Estimator::new(&cat, &profile, true, None, &token);
     let (r_u, act_u, st_u, _, _) = match_task_to_best_activity(
@@ -2758,6 +2764,7 @@ fn bounded_match_preserves_unbounded_winner_and_never_poisons_orders_cache() {
         &pruned_rates,
         &mut est_pruned,
         1.0, // strictly below SlowPassive's 50.5h
+        &mut None,
     );
     assert_eq!(st_p, MasteryTaskStatus::Locked);
     assert!(
@@ -2769,4 +2776,65 @@ fn bounded_match_preserves_unbounded_winner_and_never_poisons_orders_cache() {
         "Ceiling-pruned candidate must never pollute blocked_inputs: {:?}",
         est_pruned.pilots.blocked_inputs
     );
+}
+
+#[test]
+fn ingredient_growth_overlaps_only_the_remaining_unbanked_plots() {
+    let Some(c) = crate::planner::guide::game::real_catalog() else {
+        return;
+    };
+    let mut c = c.clone();
+    use crate::skills::standard_xp_for_level;
+    let mut p = PlayerProfile::default();
+    for (st, i, n) in [
+        ("FishingItemGained", "RawShrimp", 20.),
+        ("WoodcuttingItemGained", "BirdNest", 1.),
+        ("BankItemFound", "PotatoSeed", 3.),
+    ] {
+        p.set_item_statistic(format!("MelvorBase:{st}"), format!("MelvorBase:{i}"), n);
+    }
+    for skill in ["Farming", "Cooking"] {
+        p.set_skill_progress(format!("MelvorBase:{skill}"), 15, standard_xp_for_level(15));
+    }
+    for plot in ["Allotment1", "Herb1"] {
+        p.farming
+            .unlocked_plots
+            .insert(format!("MelvorBase:{plot}"));
+    }
+    for (item, n) in [("LettuceSeed", 3), ("PenrilHerbSeed", 2)] {
+        p.owned_pool
+            .set_bank_quantity(format!("MelvorBase:{item}"), n);
+    }
+    let id = "MelvorBase:CookingTask40";
+    let mut task = c.mastery_guild_tasks[id].clone();
+    task.linked_task = None;
+    let d = &mut task.goal.as_mut().unwrap()["Data"];
+    d["Recipe"] = "MelvorBase:VegeBait".into();
+    d["MaxProgress"] = 4.into();
+    c.mastery_guild_tasks.clear();
+    c.mastery_guild_tasks.insert(id.into(), task);
+    for (a, b, expected) in [(0, 0, 2.5), (1, 0, 2.), (0, 1, 2.5), (1, 1, 0.)] {
+        p.owned_pool.set_bank_quantity("MelvorBase:Lettuce", a);
+        p.owned_pool.set_bank_quantity("MelvorBase:PenrilHerb", b);
+        let r = plan_mastery_rush(
+            &c,
+            &MasteryRushRequest {
+                profile: p.clone(),
+                skill_id: "MelvorBase:Cooking".into(),
+                target_rank_id: None,
+                use_bank_stock: true,
+                include_locked: true,
+                min_thieving_success_chance: None,
+            },
+            None,
+            &SimJobToken::new(),
+        )
+        .unwrap();
+        let row = &r.all_tasks.iter().find(|x| x.task_id == id).unwrap();
+        assert!(
+            (row.prep_hours - expected).abs() < 1e-6,
+            "{a} {b} {:?}",
+            row.prep_hours
+        );
+    }
 }

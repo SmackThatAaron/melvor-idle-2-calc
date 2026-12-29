@@ -184,6 +184,8 @@ impl Ledgers {
 
 #[derive(Default, Clone, PartialEq)]
 pub(super) struct BalanceChange {
+    pub final_hp: Option<f64>,
+    pub final_hunting_survey_blocked: Option<bool>,
     pub bonuses: Vec<crate::skills::BonusUpdate>,
     pub slayer_task: Option<crate::combat::SlayerTaskUpdate>,
     items: BTreeMap<String, i128>,
@@ -207,6 +209,12 @@ impl BalanceChange {
         *self.currencies.entry(id.into()).or_default() -= i128::from(n);
     }
     fn apply(&self, state: &mut CycleState) {
+        if let Some(hp) = self.final_hp {
+            state.profile.current_hp = Some(hp);
+        }
+        if let Some(blocked) = self.final_hunting_survey_blocked {
+            state.profile.hunting_survey_blocked = blocked;
+        }
         for bonus in &self.bonuses {
             bonus.apply(&mut state.profile);
         }

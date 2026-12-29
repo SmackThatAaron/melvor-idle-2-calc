@@ -24,7 +24,10 @@ import type { CatalogIndexDto, PlayerProfile } from "../../lib/types";
 type Amounts = Record<string, number>;
 
 function TrialRange({ route }: Pick<GuideStrategy, "route">) {
-  if (route.trials <= 1) return null;
+  if (route.completed < 2)
+    return <small>{route.completed}/{route.trials} trials finished · No reliable range</small>;
+  if (route.completed < 5)
+    return <small>{route.completed}/{route.trials} finished · Observed {formatHours(route.p10)}–{formatHours(route.p90)}</small>;
   return (
     <small>
       P10–P90 {formatHours(route.p10)}–{formatHours(route.p90)} (
@@ -148,11 +151,11 @@ export function GuideResults({
       ? nextStep.next_interaction_hours > nextStep.finish_hours + 1e-6
       : nextCard.next_interaction_hours > nextCard.active_hours + 1e-6
     : false;
-  const checkBackHours = nextCard
-    ? nextStep
-      ? Math.max(0, nextStep.next_interaction_hours - nextStep.start_hours)
-      : nextCard.next_interaction_hours
-    : 0;
+  const checkBackHours = nextCard?.next_interaction_hours ?? 0;
+  const incomplete = !guide.is_preview && strategy.route.completed < strategy.route.trials;
+  const warnings = strategy === guide.fastest
+    ? [...new Set([...report.warnings, ...strategy.route.warnings])]
+    : strategy.route.warnings;
   const pctComplete =
     sync && sync.totalPhases > 0
       ? Math.round((sync.completedPhases / sync.totalPhases) * 100)
@@ -160,6 +163,23 @@ export function GuideResults({
 
   return (
     <>
+      {pinnedRecord?.sessionOnly && (
+        <p className="route-warn" role="status">The guide could not be saved. It is available only in this session.</p>
+      )}
+      {incomplete && !sync?.allTargetsReached && (
+        <section className="route-card route-warn" role="status">
+          <strong>{strategy.route.completed}/{strategy.route.trials} simulations reached every goal.</strong>{" "}
+          {strategy.route.completed === 0
+            ? "No completion estimate is available. The steps show partial progress only."
+            : "The estimate averages successful runs only. The steps follow the median completed run."}
+          {strategy.route.warnings[0] && <p>{strategy.route.warnings[0]}</p>}
+        </section>
+      )}
+      {!incomplete && !guide.is_preview && strategy.route.completed > 1 && (
+        <p className="route-note">
+          Times average completed runs. Steps and remaining time follow the median run and can differ from that average.
+        </p>
+      )}
       {sync && sync.driftReasons.length > 0 && (
         <section className="route-card guide-drift" role="status">
           <div>
@@ -185,7 +205,7 @@ export function GuideResults({
           {sync && sync.totalPhases > 0 && (
             <span className="guide-progress-pill">
               {sync.completedPhases}/{sync.totalPhases} phases ({pctComplete}%) ·{" "}
-              {formatHours(sync.remainingHours)} left
+              {incomplete && strategy.route.completed === 0 && !sync.allTargetsReached ? "Partial route" : `${formatHours(sync.remainingHours)} left`}
             </span>
           )}
         </div>
@@ -254,13 +274,13 @@ export function GuideResults({
             onClick={() => setPreferFewerSwitches(false)}
           >
             <span>Fastest Leveling Guide</span>
-            <b>{formatHours(guide.fastest.total_hours)}</b>
+            <b>{!guide.is_preview && guide.fastest.route.completed === 0 ? "Incomplete" : formatHours(guide.fastest.total_hours)}</b>
             <span>
               {guide.fastest.route.manual_switches} switches ·{" "}
               {guide.fastest.unlock_summary.length} unlocks ·{" "}
               {guide.fastest.macro_phases.length} phases
             </span>
-            <TrialRange route={guide.fastest.route} />
+            {!guide.is_preview && <TrialRange route={guide.fastest.route} />}
           </button>
 
           {guide.fewer_switches && (
@@ -271,12 +291,12 @@ export function GuideResults({
               onClick={() => setPreferFewerSwitches(true)}
             >
               <span>Fewer Switches / AFK-Friendly</span>
-              <b>{formatHours(guide.fewer_switches.total_hours)}</b>
+              <b>{!guide.is_preview && guide.fewer_switches.route.completed === 0 ? "Incomplete" : formatHours(guide.fewer_switches.total_hours)}</b>
               <span>
                 {guide.fewer_switches.route.manual_switches} switches ·{" "}
                 {guide.fewer_switches.macro_phases.length} phases
               </span>
-              <small>
+              {(guide.is_preview || (guide.fastest.route.completed > 0 && guide.fewer_switches.route.completed > 0)) && <small>
                 +
                 {formatHours(
                   Math.max(
@@ -292,8 +312,8 @@ export function GuideResults({
                     guide.fewer_switches.route.manual_switches,
                 )}{" "}
                 fewer switches
-              </small>
-              <TrialRange route={guide.fewer_switches.route} />
+              </small>}
+              {!guide.is_preview && <TrialRange route={guide.fewer_switches.route} />}
             </button>
           )}
         </div>
@@ -561,12 +581,12 @@ export function GuideResults({
         </section>
       )}
 
-      {report.warnings.length > 0 && (
+      {warnings.length > 0 && (
         <section className="route-card">
           <details>
-            <summary>Notes & Warnings ({report.warnings.length})</summary>
+            <summary>Notes & Warnings ({warnings.length})</summary>
             <ul>
-              {report.warnings.map((w, i) => (
+              {warnings.map((w, i) => (
                 <li key={i} className="route-warn">
                   {w}
                 </li>

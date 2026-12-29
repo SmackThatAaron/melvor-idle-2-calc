@@ -197,7 +197,7 @@ pub(super) fn run_dungeon_clear_with_tasks(
                 snap.player_loot_buriable_double,
                 snap.player_loot_currency_double,
             ]);
-            agg.roll_loot(catalog, &dungeon.rewards, rng);
+            agg.roll_loot(catalog, &dungeon.rewards, &mut session.bank, rng);
         }
     }
 

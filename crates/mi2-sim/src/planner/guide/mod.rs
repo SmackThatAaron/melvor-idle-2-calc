@@ -257,7 +257,7 @@ pub fn plan_guide_with_callbacks<FP, FV>(
     mut on_preview: FV,
 ) -> Result<PlannerReport, SimError>
 where
-    FP: FnMut(GuideProgressEvent),
+    FP: FnMut(GuideProgressEvent) + Send,
     FV: FnMut(&PlannerReport),
 {
     let started = Instant::now();
@@ -369,7 +369,8 @@ where
     // When all targeted skill levels are already reached (`targets.is_empty()`) but Mastery
     // Guild ranks remain (`!mastery_targets.is_empty()`), bypass the LP/beam stages cleanly
     // and compare mastery orders on the funded ledger in validation.
-    let (mut beam_res, shadow_top) = if targets.is_empty() {
+    let mut access_failures = BTreeMap::new();
+    let (mut beam_res, shadow_top, beam_max_upgrades) = if targets.is_empty() {
         let empty_matrix = ActivityMatrix {
             target_levels: BTreeMap::new(),
             starting_levels: catalog
@@ -407,8 +408,10 @@ where
                 before_training: Vec::new(),
                 fewer_switches: None,
                 evaluated_candidates: 0,
+                time_limited: false,
             },
             vec![],
+            req.max_upgrades,
         )
     } else {
         on_progress(GuideProgressEvent {
@@ -448,7 +451,18 @@ where
                 match ctx.open_training(&access, skill) {
                     Ok(opened) => access = opened,
                     Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-                    Err(_) => {} // Retain the locked target for explicit deficit reporting.
+                    Err(err) => {
+                        let name = catalog
+                            .skills
+                            .get(skill)
+                            .map_or(skill.as_str(), |s| s.display_name.as_str());
+                        let detail = match err {
+                            SimError::InvalidTarget(reason) => reason,
+                            other => other.to_string(),
+                        };
+                        let warning = format!("Could not prepare {name}. {detail}");
+                        access_failures.insert(skill.clone(), warning);
+                    }
                 }
             }
         }
@@ -488,7 +502,7 @@ where
         let base_lp = lp::solve_macro_lp(&matrix, &lp::LpOverlay::default(), true)
             .map_err(SimError::InvalidTarget)?;
 
-        let preview_strategy = strategy_from_lp(
+        let mut preview_strategy = strategy_from_lp(
             catalog,
             &matrix,
             &base_lp,
@@ -499,10 +513,11 @@ where
         );
 
         let shadow_top = top_shadow_items(catalog, &base_lp);
-        let mut warnings = Vec::new();
-        if base_lp.had_deficit {
-            warnings.extend(base_lp.deficits.iter().cloned());
-        }
+        preview_strategy
+            .route
+            .warnings
+            .extend(access_failures.values().cloned());
+        let warnings = preview_strategy.route.warnings.clone();
 
         let preview_guide = GuideReport {
             targets: targets.clone(),
@@ -536,6 +551,7 @@ where
 
         // Stage 2: Multi-pass unlock & synergy beam search (Shop, Mastery Guild, Astrology,
         // Gear/Synergy Tools, Quests, Farming Plots, Ranching Lands/Enclosures, Combat Kits).
+        let beam_max_upgrades = req.max_upgrades.saturating_sub(access.upgrade_count());
         let mut res = beam::run_campaign_beam(
             runner,
             &access.ledger.profile,
@@ -544,7 +560,7 @@ where
             &req.excluded_skills,
             allow_sell_surplus,
             pilot_bank,
-            req.max_upgrades.saturating_sub(access.upgrade_count()),
+            beam_max_upgrades,
             (req.setup_hours - access.current_setup_hours()).max(0.),
             req.deep,
             started,
@@ -558,7 +574,7 @@ where
             state.access = access.ops.clone();
             state.matrix.use_bank_stock = use_bank_stock;
         }
-        (res, shadow_top)
+        (res, shadow_top, beam_max_upgrades)
     };
     let _ = shadow_top;
     for state in std::iter::once(&mut beam_res.fastest)
@@ -587,25 +603,38 @@ where
         elapsed_ms: started.elapsed().as_millis() as u64,
     });
 
-    // Stage 3: Exact two-lane stateful Ledger rollout & Monte Carlo validation.
-    let (mut fastest_strategy, mut combat_setups, mut final_shadow_top) =
-        validate::validate_campaign(
-            runner,
-            &req.profile,
-            &beam_res.fastest,
-            &beam_res.before_training,
-            &req.excluded_skills,
-            &mastery_targets,
-            "Fastest Leveling Guide".into(),
-            req.deep,
-            true,
-            started,
-            token,
-            &mut on_progress,
-        )?;
+    // Split the validation range if the AFK plan also needs a replay.
+    let split = beam_res.fewer_switches.is_some();
+    let mut report_validation = |mut ev: GuideProgressEvent, alternative: bool| {
+        if split {
+            ev.fraction = 0.72 + if alternative { 0.13 } else { 0. } + (ev.fraction - 0.72) * 0.5;
+        }
+        on_progress(ev);
+    };
 
-    let mut validated = fastest_strategy.route.trials;
-    let fewer_strategy = if let Some(ref alt_state) = beam_res.fewer_switches {
+    // Stage 3: Exact two-lane stateful Ledger rollout & Monte Carlo validation.
+    let (
+        mut fastest_strategy,
+        mut combat_setups,
+        mut final_shadow_top,
+        mut pilot_runs,
+        mut validated,
+    ) = validate::validate_campaign(
+        runner,
+        &req.profile,
+        &beam_res.fastest,
+        &beam_res.before_training,
+        &req.excluded_skills,
+        &mastery_targets,
+        "Fastest Leveling Guide".into(),
+        req.deep,
+        true,
+        started,
+        token,
+        &mut |ev| report_validation(ev, false),
+    )?;
+
+    let mut fewer_strategy = if let Some(ref alt_state) = beam_res.fewer_switches {
         match validate::validate_campaign(
             runner,
             &req.profile,
@@ -618,10 +647,11 @@ where
             false,
             started,
             token,
-            &mut on_progress,
+            &mut |ev| report_validation(ev, true),
         ) {
-            Ok((mut s, alt_setups, alt_shadow)) => {
-                validated += s.route.trials;
+            Ok((mut s, alt_setups, alt_shadow, pilots, attempts)) => {
+                pilot_runs += pilots;
+                validated += attempts;
                 // Batch rounding and supply orders can reverse the LP order.
                 // Keep each strategy's timeline and combat kit together.
                 if s.route.completed > 0 && s.route.fastest_order(&fastest_strategy.route).is_lt() {
@@ -642,6 +672,27 @@ where
         None
     };
 
+    // A failed opening can be repaired by training another target.
+    // Only show blockers on routes that still fall short after paid replay.
+    for strategy in std::iter::once(&mut fastest_strategy).chain(fewer_strategy.iter_mut()) {
+        let route = &mut strategy.route;
+        if route.completed == 0 {
+            for (skill, message) in &access_failures {
+                if route.final_levels.get(skill).copied().unwrap_or_default() < targets[skill] {
+                    route.warnings.insert(0, message.clone());
+                }
+            }
+        }
+    }
+    if beam_res.time_limited {
+        fastest_strategy
+            .route
+            .warnings
+            .push(beam_time_limit_warning(
+                beam_res.evaluated_candidates,
+                beam_max_upgrades,
+            ));
+    }
     let mut final_warnings = fastest_strategy.route.warnings.clone();
     final_warnings.sort();
     final_warnings.dedup();
@@ -668,15 +719,14 @@ where
         stage_total: 4,
         fraction: 1.0,
         detail: format!(
-            "Guide validated ({:.1}h total, {} unlocks, {} trials)",
-            fastest_strategy.total_hours,
-            fastest_strategy.unlock_summary.len(),
-            fastest_strategy.route.trials
+            "Guide replay finished · {}/{} completed · {} comparisons · {} validation runs",
+            fastest_strategy.route.completed, fastest_strategy.route.trials, pilot_runs, validated
         ),
         elapsed_ms: started.elapsed().as_millis() as u64,
     });
 
-    let evaluated = beam_res.fastest.matrix.columns.len() + beam_res.evaluated_candidates;
+    let evaluated =
+        beam_res.fastest.matrix.columns.len() + beam_res.evaluated_candidates + pilot_runs + 1;
 
     Ok(PlannerReport {
         deep: req.deep,
@@ -1052,5 +1102,42 @@ pub(super) fn strategy_from_lp(
         passive_hours,
         is_preview,
         final_mastery_ranks: BTreeMap::new(),
+    }
+}
+
+fn beam_time_limit_warning(evaluated_candidates: usize, max_upgrades: usize) -> String {
+    match (evaluated_candidates, max_upgrades) {
+        (0, 0) => "The search reached its time limit before checking free setup changes and ways to meet missing requirements.".into(),
+        (0, _) => "The search reached its time limit before checking setup options. A faster route may be available.".into(),
+        (count, 0) => format!(
+            "The search reached its time limit after checking {count} options for free setup changes or missing requirements."
+        ),
+        (count, _) => format!(
+            "Upgrade search stopped at its time limit after checking {count} candidates. Some cheaper setups may be missing."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::beam_time_limit_warning;
+
+    #[test]
+    fn beam_time_limit_warning_reflects_paid_upgrade_cap_and_progress() {
+        let w00 = beam_time_limit_warning(0, 0);
+        assert!(w00.contains("free setup changes"));
+        assert!(w00.contains("missing requirements"));
+        assert!(!w00.contains("Upgrade search"));
+
+        let w04 = beam_time_limit_warning(0, 4);
+        assert!(w04.contains("before checking setup options"));
+
+        let w30 = beam_time_limit_warning(3, 0);
+        assert!(w30.contains("3 options for free setup changes or missing requirements"));
+
+        let w34 = beam_time_limit_warning(3, 4);
+        assert!(
+            w34.contains("Upgrade search stopped at its time limit after checking 3 candidates")
+        );
     }
 }

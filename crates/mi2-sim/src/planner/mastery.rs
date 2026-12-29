@@ -33,6 +33,205 @@ fn is_item_goal(catalog: &GameCatalog, row: &MasteryRushTaskRow) -> bool {
     condition(catalog, &row.task_id).is_some_and(|c| c["Type"] == "MelvorBase:ItemStatistic")
 }
 
+#[derive(Clone, Default)]
+pub(super) enum IngredientPolicy {
+    #[default]
+    Direct,
+    Observe(std::sync::Arc<std::sync::atomic::AtomicBool>),
+    Reprice,
+}
+
+// The same recipe can advance both the ingredient order and the active
+// goal. Forecast their joint demand, then pay and recalibrate on actual gains.
+#[derive(Clone)]
+enum IngredientGoal {
+    Level(u32),
+    ItemValue { task: String, target: u64 },
+}
+
+#[derive(Clone)]
+pub(super) struct IngredientOrder {
+    skill: String,
+    goal: IngredientGoal,
+    item: String,
+    active_per_item: f64,
+    prep_per_item: f64,
+}
+
+impl IngredientOrder {
+    fn from_bill(skill: &str, level: u32, bill: &crate::mastery::supplies::Bill) -> Option<Self> {
+        let step = bill.direct_ingredient(skill)?;
+        let active = bill.bridge_xp_per_input;
+        let prep = bill.supplier_xp_for(skill) / step.qty_to_produce as f64;
+        if active <= 0. || !active.is_finite() || prep <= 0. || !prep.is_finite() {
+            return None;
+        }
+        Some(Self {
+            skill: skill.into(),
+            goal: IngredientGoal::Level(level),
+            item: step.item_id.clone(),
+            active_per_item: active,
+            prep_per_item: prep,
+        })
+    }
+
+    fn for_value(catalog: &GameCatalog, skill: &str, row: &MasteryRushTaskRow) -> Option<Self> {
+        let goal = catalog
+            .mastery_guild_tasks
+            .get(&row.task_id)?
+            .goal
+            .as_ref()?;
+        let data = &goal["Data"];
+        if goal["Type"] != "MelvorBase:ActionGainItemValue"
+            || data["Component"]["Entity"] != skill
+            || !data["Item"].is_null()
+            || !data["Conditions"].is_null()
+        {
+            return None;
+        }
+        let ChainTarget::SkillAction(SkillActionTarget::Artisan {
+            recipe_id,
+            alternative_reward_mode_id: None,
+            ..
+        }) = row.best_activity_target.as_ref()?
+        else {
+            return None;
+        };
+        let recipe = catalog.artisan_recipes.get(recipe_id)?;
+        let step = row.supply_bill.direct_ingredient(skill)?;
+        let cost = recipe
+            .ingredients
+            .items
+            .iter()
+            .find(|c| c.item_id == step.item_id && c.quantity > 0)?;
+        let [product] = recipe.products.as_slice() else {
+            return None;
+        };
+        if product.chance < 1. || product.quantity <= 0 {
+            return None;
+        }
+        let price = |id: &str| {
+            let p = &catalog.items.get(id)?.sells_for;
+            (data["Currency"] == p.currency_id && p.quantity > 0).then_some(p.quantity as f64)
+        };
+        Some(Self {
+            skill: skill.into(),
+            goal: IngredientGoal::ItemValue {
+                task: row.task_id.clone(),
+                target: row.target_progress.ceil() as u64,
+            },
+            item: step.item_id.clone(),
+            active_per_item: price(&product.item_id)? * product.quantity as f64
+                / cost.quantity as f64,
+            prep_per_item: price(&step.item_id)?,
+        })
+    }
+
+    fn quantity(&self, catalog: &GameCatalog, profile: &PlayerProfile) -> u64 {
+        let gap = match &self.goal {
+            IngredientGoal::Level(level) => level_gap(profile, &self.skill, *level),
+            IngredientGoal::ItemValue { task, target } => {
+                supplies::remaining_task(catalog, profile, &self.skill, task, *target) as f64
+            }
+        };
+        let have = profile.owned_pool.consumable_quantity(&self.item);
+        let remaining = gap - have as f64 * self.active_per_item;
+        // Banked units earn only assembly credit. Allow for floating-point
+        // rate conversion at an exact integer boundary, then round once.
+        let units = remaining / (self.active_per_item + self.prep_per_item);
+        let buy = (units - 8. * f64::EPSILON * units.abs()).ceil() as u64;
+        have.saturating_add(buy)
+    }
+
+    pub(super) fn prepare(&self, ctx: &Context<'_>, path: &mut Path, seed: u64) -> Result<()> {
+        let profile = &path.ledger.profile;
+        let qty = self.quantity(ctx.catalog(), profile);
+        if qty > profile.owned_pool.consumable_quantity(&self.item) {
+            ctx.procure(path, &Stock::from([(self.item.clone(), qty)]), seed)?;
+        }
+        Ok(())
+    }
+}
+
+// Test all gates of the prospective recipe at the proposed skill level.
+fn ingredient_checkpoint(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+    row: &MasteryRushTaskRow,
+) -> Option<MasteryRushTaskRow> {
+    let current = profile.skill_level(skill);
+    let target = row.target_progress as u32;
+    if row.category_id != "LevelBridge"
+        || IngredientOrder::from_bill(skill, target, &row.supply_bill).is_none()
+    {
+        return None;
+    }
+    let mut next = target;
+    let mut trained = profile.clone();
+    for recipe in catalog
+        .artisan_recipes
+        .values()
+        .filter(|r| r.skill_id == skill)
+    {
+        let reqs = catalog.effective_artisan_recipe_requirements(recipe);
+        let Some(level) = reqs
+            .iter()
+            .filter_map(|r| match &r.kind {
+                RequirementKind::Level { skill_id, level } if skill_id == skill => Some(*level),
+                _ => None,
+            })
+            .max()
+            .filter(|&n| current < n && n < next)
+        else {
+            continue;
+        };
+        trained.set_skill_level(skill, level);
+        if evaluate_requirements(&reqs, &trained, catalog).is_unlocked() {
+            next = level;
+        }
+    }
+    if next == target {
+        return None;
+    }
+    let mut bridge = row.clone();
+    bridge.target_progress = next as f64;
+    bridge.remaining_progress = (next - current) as f64;
+    bridge.level_after_step = Some(next);
+    bridge.title = format!("Train {} to Level {next}", short(skill));
+    Some(bridge)
+}
+
+fn level_gap(profile: &PlayerProfile, skill: &str, level: u32) -> f64 {
+    use crate::skills::standard_xp_for_level;
+    let xp = profile
+        .skills
+        .get(skill)
+        .map_or(0., |s| s.xp)
+        .max(standard_xp_for_level(profile.skill_level(skill)));
+    (standard_xp_for_level(level) - xp).max(0.)
+}
+
+// Preparing ingredients can itself train the requested skill. Split a
+// long level order before paying for all of it, then calibrate the rest
+// from actual XP and leftovers. This estimate never awards XP or changes
+// the final target. The first batch still stops at a real level.
+fn preparation_checkpoint(current: u32, xp: f64, level: u32, prep_xp: f64) -> Option<u32> {
+    use crate::skills::{standard_level_from_xp, standard_xp_for_level};
+    if !prep_xp.is_finite() || prep_xp <= 0. || current.saturating_add(1) >= level {
+        return None;
+    }
+    let xp = xp.max(standard_xp_for_level(current));
+    let gap = standard_xp_for_level(level) - xp;
+    if gap <= 0. {
+        return None;
+    }
+    // If all inputs were made from scratch, the active share of the
+    // missing XP would be gap / (gap + prep_xp).
+    let first = standard_level_from_xp(xp + gap * (gap / (gap + prep_xp)), level);
+    (first > current && first < level).then_some(first)
+}
+
 // Long combat orders can pass an earlier level task, a new Slayer
 // master, and multiple gear unlocks. Pay up to the next milestone first,
 // then reprice the remaining guild points with the actual loot and XP.
@@ -656,10 +855,18 @@ impl Context<'_> {
     ) -> Result<Path> {
         let base = recovery_seed.unwrap_or(SEED);
         let run_batch = |path: &mut Path, mut op: Op| -> Result<()> {
-            // A recovery or Guide trial is already a holdout. Size its
-            // finite order independently even on a continuous schedule.
-            if recovery_seed.is_some()
-                && let Op::Skill(b) = &mut op
+            // An uncalibrated pilot can die or run out of traps before the
+            // proposed route even reaches validation. Use the same independent
+            // order sizing as an adaptive replay for these variable demands.
+            if let Op::Skill(b) = &mut op
+                && !b.done(self.catalog(), &path.ledger.profile)
+                && (recovery_seed.is_some()
+                    || matches!(
+                        b.target,
+                        crate::skills::SkillActionTarget::Hunting { .. }
+                            | crate::skills::SkillActionTarget::Thieving { .. }
+                            | crate::skills::SkillActionTarget::Agility { .. }
+                    ))
             {
                 b.calibrate(self, &path.ledger.profile)?;
             }
@@ -726,14 +933,21 @@ impl Context<'_> {
         let mut baseline = None;
         let mut supply_unlocks = 0;
         let mut support_checks = support::Checks::default();
+        let mut check_ingredient_unlock =
+            !matches!(self.plans.ingredient_policy, IngredientPolicy::Direct);
         let mut fight_count = 0;
         // A replay can diverge from the rate projection after each funded
         // task. Each extra restart below completes at least one new task.
         let tasks = progress.tasks.len();
         let setup_steps = path.rank_budget.count;
         let plot_restarts = self.catalog().farming_plots.len();
-        for _ in
-            0..=self.catalog().mastery_guild_ranks.len() + tasks + 3 + setup_steps + plot_restarts
+        let ingredient_restart = usize::from(check_ingredient_unlock);
+        for _ in 0..=self.catalog().mastery_guild_ranks.len()
+            + tasks
+            + 3
+            + setup_steps
+            + plot_restarts
+            + ingredient_restart
         {
             self.check()?;
             let report = plan_mastery_with_handoff_cost(
@@ -857,6 +1071,14 @@ impl Context<'_> {
             let mut restart = false;
             let mut earned_in_replay = false;
             while start < rows.len() {
+                self.check()?;
+                if self
+                    .plans
+                    .pilot_cap
+                    .is_some_and(|limit| path.cost() > limit + 1e-8)
+                {
+                    return Err(invalid("Comparison already exceeds the completed route"));
+                }
                 let row = &rows[start];
                 let combat_levels =
                     matches!(row.best_activity_target, Some(ChainTarget::Combat(_))).then(|| {
@@ -921,7 +1143,25 @@ impl Context<'_> {
                     break;
                 }
                 let end = bundle_end(self.catalog(), &rows, start);
-                let bridge = combat_checkpoint(self.catalog(), &path.ledger.profile, skill, row);
+                let bridge = combat_checkpoint(self.catalog(), &path.ledger.profile, skill, row)
+                    .or_else(|| {
+                        if !check_ingredient_unlock {
+                            return None;
+                        }
+                        let checkpoint = ingredient_checkpoint(
+                            self.catalog(),
+                            &path.ledger.profile,
+                            skill,
+                            row,
+                        )?;
+                        check_ingredient_unlock = false;
+                        if let IngredientPolicy::Observe(seen) = &self.plans.ingredient_policy {
+                            seen.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return None;
+                        }
+                        Some(checkpoint)
+                    });
+                let row = bridge.as_ref().unwrap_or(row);
                 let bundle = match &bridge {
                     Some(checkpoint) => std::slice::from_ref(checkpoint),
                     None => &rows[start..end],
@@ -1028,21 +1268,69 @@ impl Context<'_> {
                         None
                     };
                     if let Some(stop) = stop {
-                        let op = Op::Skill(Box::new(supplies::Batch {
+                        let batch = supplies::Batch {
                             target: target.clone(),
                             setup,
-                            stop,
+                            stop: stop.clone(),
                             label: label.clone(),
                             buffer: None,
                             item_statistic: item_goal
                                 .and_then(|c| c["Data"]["Statistic"].as_str())
                                 .map(str::to_owned),
-                            guard_hours: Some(
-                                (bundle.iter().map(|r| r.estimated_hours).fold(0., f64::max) * 12.)
-                                    .clamp(8., 10_000.),
-                            ),
-                        }));
-                        run_batch(&mut path, op)?;
+                            // Incidental event credit can reduce the projected
+                            // time to zero even when this seed observed none.
+                            // Apply the normal batch ceiling to the actual wait.
+                            guard_hours: if matches!(
+                                stop,
+                                StopCondition::AstrologyObservation { .. }
+                            ) {
+                                None
+                            } else {
+                                Some(
+                                    (bundle.iter().map(|r| r.estimated_hours).fold(0., f64::max)
+                                        * 12.)
+                                        .clamp(8., 10_000.),
+                                )
+                            },
+                        };
+                        let profile = &path.ledger.profile;
+                        let artisan_level = row.category_id == "LevelBridge"
+                            && matches!(target, crate::skills::SkillActionTarget::Artisan { .. })
+                            && row.supply_bill.supplier_xp_for(skill) > 0.;
+                        let order = if artisan_level {
+                            IngredientOrder::from_bill(
+                                skill,
+                                row.target_progress as u32,
+                                &row.supply_bill,
+                            )
+                        } else {
+                            bundle
+                                .iter()
+                                .find_map(|r| IngredientOrder::for_value(self.catalog(), skill, r))
+                        };
+                        if let Some(order) = order {
+                            run_batch(&mut path, Op::PrepareIngredient(Box::new(order)))?;
+                        } else if artisan_level
+                            && let Some(level) = preparation_checkpoint(
+                                profile.skill_level(skill),
+                                profile.skills.get(skill).map_or(0., |s| s.xp),
+                                row.target_progress as u32,
+                                row.supply_bill.supplier_xp_for(skill),
+                            )
+                        {
+                            let mut first = batch.clone();
+                            first.stop = StopCondition::TargetLevel {
+                                skill_id: Some(skill.into()),
+                                target_level: level,
+                            };
+                            first.label = format!(
+                                "{} to {} {level}",
+                                row.best_activity_name.as_deref().unwrap_or("Train"),
+                                short(skill)
+                            );
+                            run_batch(&mut path, Op::Skill(Box::new(first)))?;
+                        }
+                        run_batch(&mut path, Op::Skill(Box::new(batch)))?;
                     }
                 }
                 let mut task = Task {
@@ -1149,6 +1437,171 @@ mod tests {
     const SKILL: &str = "MelvorBase:Woodcutting";
     const TREE: &str = "MelvorBase:Tree";
     const LOG: &str = "MelvorBase:Log";
+
+    #[test]
+    fn level_ingredient_charges_only_new_units_and_rechecks_earned_xp() {
+        let catalog = GameCatalog::default();
+        let order = IngredientOrder {
+            skill: "skill".into(),
+            goal: IngredientGoal::Level(47),
+            item: "part".into(),
+            active_per_item: 21.,
+            prep_per_item: 5.,
+        };
+        let mut profile = PlayerProfile::default();
+        let target = crate::skills::standard_xp_for_level(47);
+        profile.set_skill_progress("skill", 46, target - 260.);
+        assert_eq!(order.quantity(&catalog, &profile), 10);
+        // A quote of 26 / 21 assembly actions would round up to two
+        // ingredients. Preparing the first one closes the 5 XP gap.
+        profile.set_skill_progress("skill", 46, target - 26.);
+        assert_eq!(order.quantity(&catalog, &profile), 1);
+        profile.set_skill_progress("skill", 46, target - 260.);
+        profile.owned_pool.set_bank_quantity("part", 5);
+        // Five banked parts earn 105 XP on assembly. The 155 XP left
+        // needs six parts when production and assembly both train us.
+        assert_eq!(order.quantity(&catalog, &profile), 11);
+        profile.set_skill_progress("skill", 46, target - 105.);
+        assert_eq!(order.quantity(&catalog, &profile), 5);
+        profile.set_skill_progress("skill", 47, target);
+        assert_eq!(order.quantity(&catalog, &profile), 5);
+    }
+
+    #[test]
+    fn previously_earned_item_value_and_banked_parts_are_counted_once() {
+        let catalog = GameCatalog::default();
+        let order = IngredientOrder {
+            skill: "skill".into(),
+            goal: IngredientGoal::ItemValue {
+                task: "value".into(),
+                target: 130,
+            },
+            item: "part".into(),
+            active_per_item: 20.,
+            prep_per_item: 5.,
+        };
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity("part", 2);
+        let record = |p: &mut PlayerProfile, progress| {
+            p.mastery_guild_task_progress
+                .entry("skill".into())
+                .or_default()
+                .entry("value".into())
+                .or_default()
+                .progress = progress;
+        };
+        record(&mut profile, 15.);
+        // Remaining value 115 = 2 banked assemblies + 3 new pairs.
+        assert_eq!(order.quantity(&catalog, &profile), 5);
+        record(&mut profile, 30.);
+        profile.owned_pool.set_bank_quantity("part", 5);
+        assert_eq!(order.quantity(&catalog, &profile), 5);
+        record(&mut profile, 130.);
+        profile.owned_pool.set_bank_quantity("part", 0);
+        assert_eq!(order.quantity(&catalog, &profile), 0);
+    }
+
+    #[test]
+    fn preparation_and_assembly_share_one_paid_level_goal() {
+        let Some(catalog) = guide::game::real_catalog() else {
+            return;
+        };
+        let mut profile = PlayerProfile::default();
+        let craft = "MelvorBase:Crafting";
+        let gem = "MelvorBase:Topaz";
+        let raw = "MelvorBase:UncutTopaz";
+        let bar = "MelvorBase:SilverBar";
+        for (skill, level) in [
+            (craft, 18),
+            ("MelvorBase:Mining", 20),
+            ("MelvorBase:Smithing", 18),
+            ("MelvorBase:Woodcutting", 10),
+        ] {
+            profile.set_skill_progress(skill, level, crate::skills::standard_xp_for_level(level));
+        }
+        let initial = profile.skills[craft].xp;
+        let pairs = (level_gap(&profile, craft, 47) / 26.).ceil() as u64;
+        profile.owned_pool.set_bank_quantity(raw, pairs);
+        profile.owned_pool.set_bank_quantity(bar, pairs);
+        let runner = SimRunner::new(catalog.clone().into(), profile.clone());
+        let req = PlannerRequest {
+            profile,
+            goal: Goal::Mastery {
+                skill_id: craft.into(),
+                rank_id: None,
+                min_thieving_success_chance: None,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.,
+            excluded_skills: Default::default(),
+            deep: false,
+        };
+        let token = SimJobToken::new();
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &token,
+            plans: ledger::Plans::for_job(&req.goal, &token),
+        };
+        let prep = Op::PrepareIngredient(Box::new(IngredientOrder {
+            skill: craft.into(),
+            goal: IngredientGoal::Level(47),
+            item: gem.into(),
+            active_per_item: 21.,
+            prep_per_item: 5.,
+        }));
+        let mut batch = supplies::Batch {
+            target: SkillActionTarget::Artisan {
+                skill_id: craft.into(),
+                recipe_id: "MelvorBase:SilverTopazRing".into(),
+                alternative_reward_mode_id: None,
+            },
+            setup: Default::default(),
+            stop: StopCondition::TargetLevel {
+                skill_id: Some(craft.into()),
+                target_level: 47,
+            },
+            label: "Make rings".into(),
+            buffer: None,
+            item_statistic: None,
+            guard_hours: None,
+        };
+        let mut path = Path::new(&req);
+        ctx.advance(&mut path, &prep, 17).unwrap();
+        assert_eq!(
+            path.ledger.profile.skills[craft].xp,
+            initial + 5. * pairs as f64
+        );
+        batch.calibrate(&ctx, &path.ledger.profile).unwrap();
+        ctx.advance(&mut path, &Op::Skill(Box::new(batch)), 18)
+            .unwrap();
+        let paid = &path.ledger.profile;
+        assert_eq!(paid.skills[craft].xp, initial + 26. * pairs as f64);
+        assert_eq!(paid.skill_level(craft), 47);
+        assert_eq!(path.ledger.steps.len(), 2);
+        for id in [raw, gem, bar] {
+            assert_eq!(paid.owned_pool.bank_quantity(id), 0, "{id}");
+        }
+        assert_eq!(
+            paid.item_statistic("MelvorBase:CraftingItemGained", gem),
+            pairs as f64
+        );
+        ctx.advance(&mut path, &prep, 19).unwrap();
+        assert_eq!(path.ledger.steps.len(), 2);
+    }
+
+    #[test]
+    fn prep_xp_can_split_a_large_level_order_but_never_replace_it() {
+        let xp = crate::skills::standard_xp_for_level(18);
+        let gap = crate::skills::standard_xp_for_level(47) - xp;
+        let first = preparation_checkpoint(18, xp, 47, gap * 5. / 21.).unwrap();
+        assert!(first > 18 && first < 47);
+        assert!(crate::skills::standard_xp_for_level(first) - xp <= gap * 21. / 26.);
+        assert!(crate::skills::standard_xp_for_level(first + 1) - xp > gap * 21. / 26.);
+        assert_eq!(preparation_checkpoint(18, xp, 19, 400.), None);
+        assert_eq!(preparation_checkpoint(18, xp, 47, 0.), None);
+        assert_eq!(preparation_checkpoint(18, xp, 47, f64::NAN), None);
+    }
 
     fn replay(goals: &[Value], profile: PlayerProfile) -> Path {
         replay_with(goals, profile, |_| {})

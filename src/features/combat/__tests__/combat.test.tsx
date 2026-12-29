@@ -23,6 +23,7 @@ import type {
 import { createDefaultProfile, createEmptySkillLoadout } from "../../../lib/types";
 import { AutoEatGauge } from "../AutoEatGauge";
 import { CombatLabView } from "../CombatLabView";
+import { slayerAlternatives, slayerComparison } from "../slayerPolicies";
 
 const mockInvoke = vi.fn();
 const mockListen = vi.fn();
@@ -963,6 +964,84 @@ describe("CombatLabView", () => {
     await waitFor(() => expect(windows).toEqual([1.5]));
     await user.selectOptions(screen.getByRole("combobox", { name: "Window" }), "4");
     await waitFor(() => expect(windows).toEqual([1.5, 4]));
+  });
+
+  it("shortlists joint Slayer policies only for affordable, eligible opponents", () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const report = buildSlayerReport();
+    const master = catalog.slayer_masters[0]!;
+    const req = { target: report.target, profile };
+    const current = profile.slayer_preferences.masters[master.id]!;
+    const first = "MelvorBase:Goblin";
+    const second = "MelvorBase:SkeletonKing";
+    const third = "test:Other";
+    current.skipped_enemies = [];
+    current.resume_current_task = true;
+    current.current_task_enemy = first;
+    current.current_task_length = 15;
+    current.current_task_progress = 13;
+    report.slayer_effective_block_cost = 400;
+    report.slayer_available_enemies = [first, second, third];
+    report.slayer_per_enemy[second] = {
+      ...report.slayer_per_enemy[first]!, enemy_id: second, slayer_coins_gross: 500,
+    };
+    report.slayer_per_enemy[third] = {
+      ...report.slayer_per_enemy[first]!, enemy_id: third, slayer_coins_gross: 5000,
+    };
+    const currency = master.reward_currency;
+    profile.owned_pool.currencies[currency] = 399;
+    expect(slayerAlternatives(catalog, req, report).every((x) => !x.block)).toBe(true);
+    profile.owned_pool.currencies[currency] = 480;
+    const joint = slayerAlternatives(catalog, req, report).find((x) =>
+      x.block === second && x.order.profile.slayer_preferences.masters[master.id]!.skipped_enemies.includes(first),
+    )!;
+    expect(joint.order.profile.owned_pool.currencies[currency]).toBe(80);
+    expect(joint.order.profile.slayer_preferences.masters[master.id]!.current_task_progress).toBe(13);
+    expect(current.skipped_enemies).toEqual([]);
+    expect(profile.owned_pool.currencies[currency]).toBe(480);
+    report.slayer_available_enemies = [first, third];
+    expect(slayerAlternatives(catalog, req, report).some((x) => x.block === second)).toBe(false);
+    master.block_slot_requirements = [];
+    expect(slayerAlternatives(catalog, req, report).every((x) => !x.block)).toBe(true);
+    expect(slayerComparison(report, joint)).toBeNull();
+  });
+
+  it("replays Slayer comparisons without saving and charges up-front blocks once", async () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    profile.id = "slayer-policy-comparison";
+    const master = catalog.slayer_masters[0]!;
+    const coin = master.reward_currency;
+    profile.owned_pool.currencies[coin] = 650;
+    const report = buildSlayerReport();
+    report.slayer_effective_block_cost = 500;
+    report.lethal_oneshot_warning = false;
+    report.death_probability = 0;
+    report.slayer_available_enemies = master.enemy_ids;
+    report.window = {
+      duration_hours: 4, average_kills: 80, average_clears: 1, average_food_consumed: 0,
+      average_death_hours: null, hit_death_trials: 0, stalled_trials: 0, food_depleted_trials: 0,
+      food_starting_quantity: null,
+    };
+    const calls: CombatLabRequest[] = [];
+    mockInvoke.mockImplementation(async (cmd: string, { req }: { req: CombatLabRequest }) => {
+      if (cmd !== "run_combat_lab") return null;
+      calls.push(req);
+      return { ...report, slayer_blocked_enemies: req.profile.slayer_preferences.masters[master.id]!.blocked_enemies };
+    });
+    const save = vi.fn();
+    render(<CombatLabView catalog={catalog} profile={profile} selectedTarget={report.target}
+      syncStatus={null} previewLocked={false} trialDepth={2000} onSelectTarget={vi.fn()}
+      onChangeProfile={vi.fn()} onSaveProfile={save} onOpenCalculator={vi.fn()} />);
+    const compare = await screen.findByRole("button", { name: /Compare blocks and rerolls/ });
+    expect(calls).toHaveLength(1);
+    await userEvent.setup().click(compare);
+    const list = await screen.findByRole("list", { name: "Slayer rule comparison" });
+    expect(await within(list).findByText(/3,325 net SC/)).toBeInTheDocument();
+    expect(calls.some((req) => req.profile.owned_pool.currencies[coin] === 150)).toBe(true);
+    expect(profile.owned_pool.currencies[coin]).toBe(650);
+    expect(save).not.toHaveBeenCalled();
   });
 
   it("displays full enemy combat diagnostics, Dungeon wave table, Slayer Master task pool table, Auto-Equip Safe Combat, and Stat Inspector", async () => {

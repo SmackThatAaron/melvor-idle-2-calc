@@ -281,6 +281,31 @@ fn profile_with_lockpick(stock: u64) -> PlayerProfile {
 }
 
 #[test]
+fn preview_keeps_the_funded_source_when_the_tool_must_be_farmed_first() {
+    let p = profile_with_lockpick(0);
+    let r = SimRunner::new(Arc::new(base_catalog(json!({}))), p.clone());
+    let t = SimJobToken::new();
+    let mut q = ChainRequest::new(
+        p,
+        ChainTarget::Item {
+            item_id: "MelvorBase:ThugChestKeyHalfB".into(),
+        },
+    );
+    q.mode = CalcMode::TargetQuantity(1);
+    q.objective = ObjectiveMetric::FastestTime;
+    q.stage1_trials = 16;
+    q.stage2_trials = 16;
+    let a = r.run_chain_two_stage(&q, &t, |_| {}).unwrap();
+    assert_eq!(a.goal_completed_trials, Some(16));
+    let rows = r
+        .preview_node_alternatives(&q, &a.root.node_path, &t)
+        .unwrap();
+    assert!(rows.iter().any(|v| v.is_current_selection
+        && v.source_id == a.root.source_id
+        && v.blocked_reason.is_none()));
+}
+
+#[test]
 fn rare_key_tail_promotes_configured_lockpick_and_passes_planner_validation() {
     let catalog = base_catalog(json!({}));
     let profile = profile_with_lockpick(3);

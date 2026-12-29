@@ -25,6 +25,7 @@ import {
   getCachedOrPriorRankings,
   getCachedRankings,
   invalidateSimCacheForProfile,
+  rankingRoiProfile,
   setCachedRankings,
 } from "../simCache";
 import {
@@ -446,9 +447,21 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     expect(getCachedOrPriorRankings(key(b), b.id)).toBeNull();
     expect(hunting(a)).not.toBe(hunting(b));
     expect(fight(a)).not.toBe(fight(b));
+    const scheduled: PlayerProfile = { ...a, afk_schedule: { Repeating: [2, 8] }, offline_cap_hours: 12 };
+    expect(key(scheduled)).toBe(key(a));
+    expect(hunting(scheduled)).not.toBe(hunting(a));
+    expect(fight(scheduled)).not.toBe(fight(a));
+    const afkKey = (profile: PlayerProfile) => buildRankingsCacheKey({ profile, schedule_aware: true }, catalog);
+    expect(afkKey(scheduled)).not.toBe(afkKey(a));
+    expect(getCachedOrPriorRankings(key({ ...a, current_hp: 12 }), a.id)).toBeNull();
+    expect(afkKey({ ...a, offline_cap_hours: 12 })).not.toBe(afkKey(a));
     const changes: PlayerProfile[] = [
       { ...a, owned_pool: { ...a.owned_pool, bank_quantities: { "test:Supply": 1 } } },
-      { ...a, afk_schedule: { Repeating: [2, 8] } },
+      { ...a, bank_placeholders: ["Reserved"] },
+      { ...a, hunting_auto_swap: true },
+      { ...a, hunting_survey_blocked: true },
+      { ...a, farming: { ...a.farming, bonus_ticks_left: { Plot: 1 } } },
+      { ...a, farming: { ...a.farming, grain_mill: { hopper: { Wheat: 1 } } } },
       { ...a, completed_quests: ["test:Unlock"] },
     ];
     for (const changed of changes) {
@@ -1092,6 +1105,80 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     expect(third.populated).toBe(9);
   });
 
+  it("counts quests and only missing skills and reports real method progress and per-job failures", async () => {
+    const catalog = buildCatalog();
+    catalog.quests = [{ id: "Quest" } as CatalogIndexDto["quests"][number]];
+    const profile = createDefaultProfile("progress", "Player", catalog);
+    const statuses: PrewarmStatus[] = [];
+    const opts = {
+      profile, catalog, previewLocked: false, isCancelled: () => false,
+      priority: { activeTab: "quests" as const },
+      onStatus: (status: PrewarmStatus | null) => { if (status) statuses.push(status); },
+    };
+    let attempt = 0;
+    mockInvoke.mockImplementation(async (cmd: string, { req }) => {
+      if (cmd === "prewarm_quest_progression") return { quests: [] };
+      if (cmd === "prewarm_skill_rankings") return buildRows();
+      if (cmd === "prewarm_upgrade_roi") return { entries: [] };
+      if (cmd === "prewarm_mastery_rush") {
+        emitEvent("prewarm:progress", { done: 5, total: 10, current_name: "Selecting tasks" });
+        if (req.skill_id === "MelvorBase:Crafting" && attempt++ === 0) throw new Error("Retry");
+        return { skill_id: req.skill_id };
+      }
+      throw new Error(cmd);
+    });
+    const first = await prewarmProfileCache(opts);
+    expect(first.failed).toEqual(["Mastery Rush · Crafting"]);
+    expect(statuses[0]).toMatchObject({ currentLabel: "Quest progression", totalSteps: 10 });
+    statuses.length = 0;
+    const retry = await prewarmProfileCache(opts);
+    expect(retry).toMatchObject({ populated: 1, failed: [] });
+    expect(statuses[0]).toMatchObject({ currentLabel: "Mastery Rush · Crafting", totalSteps: 1, completedSteps: 0 });
+    expect(statuses[1]).toMatchObject({ stepDone: 5, stepTotal: 10, overallPercent: 50 });
+  });
+
+  it("compares upgrades with the ranked kit and only applies the offline cap to scheduled runs", () => {
+    const profile = createDefaultProfile("roi", "Player", buildCatalog());
+    profile.offline_cap_hours = 4;
+    const kit = createEmptySkillLoadout();
+    kit.equipment.Weapon = "Hammer";
+    const row = { ...buildRows()[0], recommended_loadout: kit };
+    const continuous = rankingRoiProfile(profile, row, false);
+    expect(continuous.offline_cap_hours).toBeNull();
+    expect(continuous.afk_schedule).toBe("Continuous");
+    expect(continuous.skill_loadouts[row.skill_id]).toEqual(kit);
+    expect(rankingRoiProfile(profile, row, true).afk_schedule)
+      .toEqual({ SingleWindow: { hours: 24, offline_cap_hours: 4 } });
+    expect(profile.offline_cap_hours).toBe(4);
+    expect(profile.skill_loadouts[row.skill_id]).not.toBe(kit);
+    const saved = createEmptySkillLoadout();
+    profile.slayer_preferences.enemy_loadouts.Dragon = saved;
+    const combat = rankingRoiProfile(profile, { ...row, target: { Combat: { Enemy: "Dragon" } } });
+    expect(combat.slayer_preferences.enemy_loadouts.Dragon).toBe(kit);
+    expect(profile.slayer_preferences.enemy_loadouts.Dragon).toBe(saved);
+  });
+
+  it("keeps an in-flight continuous ranking during an AFK-only edit and ignores post-completion events", async () => {
+    const catalog = buildCatalog();
+    const profile = createDefaultProfile("flight", "Hero", catalog);
+    const view = (player: PlayerProfile) => (
+      <RankingsView catalog={catalog} profile={player} previewLocked={false}
+        onSelectTarget={vi.fn()} onOpenAfkSchedule={vi.fn()} />
+    );
+    let scans = 0;
+    mockInvoke.mockImplementation(async (cmd: string) =>
+      cmd === "start_skill_rankings" ? { job_id: ++scans } : null);
+    const { rerender } = render(view(profile));
+    await waitFor(() => expect(scans).toBe(1));
+    rerender(view({ ...profile, afk_schedule: { Repeating: [2, 8] }, offline_cap_hours: 8 }));
+    expect(scans).toBe(1);
+    const rows = buildRows();
+    act(() => emitEvent("rankings:complete", { job_id: 1, total_rows: rows.length, rows }));
+    act(() => emitEvent("rankings:error", { job_id: 1, message: "Obsolete ranking failure" }));
+    expect(screen.queryByText("Obsolete ranking failure")).toBeNull();
+    expect(screen.getByTestId("ranking-row-MelvorBase:Stag")).toBeVisible();
+  });
+
   it("keeps prior cached Rankings visible while recomputing on profile change and atomically replaces the old slot on completion", async () => {
     const catalog = buildCatalog();
     const profileV1 = createDefaultProfile("hero", "Hero", catalog);
@@ -1360,7 +1447,7 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
         loadout_override: null,
         duration_hours: 1,
         trials: 1000,
-        progression_mode: "FrozenSnapshot",
+        progression_mode: "Dynamic",
         fighting_slayer_task: false,
         slayer_master_id: null,
         time_weather: profile.time_weather,
@@ -1784,7 +1871,7 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     const dungeonRow = screen.getByTestId("skill-method-row-MelvorBase:GoblinCave");
     expect(dungeonRow).toHaveTextContent(/68\.0K XP\/h/i);
     expect(dungeonRow).toHaveTextContent(/15 clr\/h/i);
-    expect(dungeonRow).toHaveTextContent(/Safe/i);
+    expect(dungeonRow).toHaveTextContent(/Preliminary · no deaths sampled/i);
     expect(screen.queryByText(/Click to sim/i)).not.toBeInTheDocument();
 
     // Attack view defaults to Best XP/hr with safe Goblin Cave (68K) ranked ahead of safe Golbin (42K)
@@ -1854,8 +1941,7 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     expect(prewarmOrder[0]).toEqual({ skill_id: null, use_bank_stock: true });
     expect(prewarmOrder[1]).toEqual({ skill_id: null, use_bank_stock: false });
 
-    // On calculator tab, warm Combat rankings, then ALL Mastery Rush skills (active skill #1!)
-    // BEFORE the two Money Guide scans.
+    // On calculator tab the visible skill comes before combat, history and money scans.
     invalidateSimCacheForProfile(profile.id);
     const calcCallOrder: string[] = [];
     const origImpl = mockInvoke.getMockImplementation();
@@ -1879,8 +1965,8 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     });
     const firstMasteryIdx = calcCallOrder.findIndex((c) => c.startsWith("mr:"));
     const firstMoneyIdx = calcCallOrder.findIndex((c) => c.startsWith("rk:all:"));
-    expect(calcCallOrder[0]).toBe("rk:MelvorBase:Combat:bank");
-    expect(firstMasteryIdx).toBeGreaterThan(0);
+    expect(firstMasteryIdx).toBe(0);
+    expect(calcCallOrder[1]).toBe("rk:MelvorBase:Combat:bank");
     expect(firstMasteryIdx).toBeLessThan(firstMoneyIdx);
     expect(calcCallOrder[firstMasteryIdx]).toBe("mr:MelvorBase:Crafting");
 
@@ -2044,6 +2130,13 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
       bank_limited_actions: 480,
       effective_target_xp_per_hr: 80_000,
     };
+    craftRow.calculator_settings = {
+      mode: { TargetQuantity: 480 }, use_bank_for_submaterials: true, objective: "TrueNetGpPerHr",
+      denominator: "WallClockMax", progression_mode: "Dynamic", afk_schedule: "Continuous",
+      steady_state_hours: 24, preview_locked: false, fund_gp: true,
+    };
+    craftRow.recommended_loadout = createEmptySkillLoadout();
+    const selectQuote = vi.fn();
     const moneyKey = buildRankingsCacheKey(
       {
         profile,
@@ -2057,6 +2150,14 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
       },
       catalog,
     );
+    const otherPolicy = buildRankingsCacheKey({
+      profile, skill_id: "MelvorBase:Crafting", objective: "EffectiveTargetXpPerHr",
+      preview_locked: false, schedule_aware: false, use_bank_stock: false,
+      optimize_owned_gear: true, include_craft_ups: false,
+    }, catalog);
+    setCachedRankings(otherPolicy, profile.id, [
+      { ...craftRow, effective_target_xp_per_hr: 999_999, uses_bank_stock: false },
+    ]);
     setCachedRankings(moneyKey, profile.id, [craftRow]);
 
     // 1. SkillMethodsWidget on Crafting shows BOTH crafts needed for Lv 60 AND bank-limited crafts!
@@ -2067,7 +2168,7 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
         previewLocked={false}
         activeSkillId="MelvorBase:Crafting"
         selectedTarget={null}
-        onSelectTarget={vi.fn()}
+        onSelectTarget={selectQuote}
         mode="SteadyState"
         onChangeMode={vi.fn()}
         objective="EffectiveTargetXpPerHr"
@@ -2084,6 +2185,8 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     );
     expect(screen.getByTestId("bank-crafts-MelvorBase:StagLeatherGloves").title)
       .toContain("Excludes currency costs");
+    await userEvent.setup().click(screen.getByTestId("skill-method-row-MelvorBase:StagLeatherBody"));
+    expect(selectQuote).toHaveBeenCalledWith(craftRow.target, false, craftRow);
     view1.unmount();
 
     // 2. RankingsView shows bank-limited crafts on BOTH the Bank-Limited badge and the XP/hr subline

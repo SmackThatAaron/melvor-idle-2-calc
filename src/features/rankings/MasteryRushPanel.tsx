@@ -194,6 +194,7 @@ export function NextRankTime({ catalog, profile, skillId, useBankStock, minThiev
       title={route ? "Uses your bank and check-in schedule" : "Training and supply rates only. Open the tier to estimate with your schedule."}
     >
       {formatHours(hours)} {route ? "incl. waits" : "by rate"}
+      {route && route.completed < route.trials && ` · ${route.completed}/${route.trials}`}
     </span>
   );
 }
@@ -292,13 +293,18 @@ export function ScheduledMasteryTime({ request, catalog }: {
   return (
     <div className="mt-3 border-t border-[var(--mi2-border)] pt-2 text-xs" aria-label="Scheduled rank plan">
       <div className="flex flex-wrap items-baseline justify-between gap-1">
-        <span>Validated with your bank and schedule</span>
+        <span>{route.completed < route.trials ? "Estimate with your bank and schedule" : "Validated with your bank and schedule"}</span>
         <strong className="mi2-mono text-2xl font-bold text-[#f5d388]">{formatHours(route.hours)}</strong>
       </div>
       <div className="text-[var(--mi2-text-muted)]">
         Includes {formatHours(route.wait_hours)} waiting · {route.check_ins} check-in{route.check_ins === 1 ? "" : "s"}
         {planned.deep ? " · Refined" : " · Quick estimate"}
       </div>
+      {route.completed < route.trials && (
+        <p className="text-amber-200">
+          {route.completed}/{route.trials} replays reached the rank. Time averages completed replays only.
+        </p>
+      )}
       {planned.fewer_switches && planned.fastest && (
         <>
           <div>Fewer switches · {route.manual_switches} within 5% of fastest</div>
@@ -593,13 +599,13 @@ export function MasteryRushPanel({
     }
   }, []);
 
-  const loadingRef = useRef(false);
+  const runningKeyRef = useRef<string | null>(null);
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
-      const wasLoading = loadingRef.current;
+      const wasLoading = runningKeyRef.current !== null;
       isMountedRef.current = false;
-      loadingRef.current = false;
+      runningKeyRef.current = null;
       attachedBgKeyRef.current = null;
       reqSeqRef.current += 1;
       releaseForegroundSlot();
@@ -660,10 +666,10 @@ export function MasteryRushPanel({
   const runPlanner = useCallback(
     async (forceRefresh = false) => {
       if (!catalog || !currentRequest || !currentCacheKey) {
-        const wasLoading = loadingRef.current;
+        const wasLoading = runningKeyRef.current !== null;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
-        loadingRef.current = false;
+        runningKeyRef.current = null;
         if (wasLoading) {
           void cancelSim("mastery_rush").catch(() => {});
         }
@@ -675,13 +681,16 @@ export function MasteryRushPanel({
         setIsAttachedBg(false);
         return;
       }
+      // A sync can replace the DTOs while this same calculation is in flight.
+      // Reissuing it on the shared channel would cancel the first solve.
+      if (!forceRefresh && runningKeyRef.current === currentCacheKey) return;
       const lookup = getCachedOrPriorMasteryRush(currentCacheKey, profile.id);
       setPlan(lookup && { ...lookup, requestKey: currentCacheKey });
       if (!forceRefresh && lookup && !lookup.isPrior) {
-        const wasLoading = loadingRef.current;
+        const wasLoading = runningKeyRef.current !== null;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
-        loadingRef.current = false;
+        runningKeyRef.current = null;
         setIsAttachedBg(false);
         if (wasLoading) {
           void cancelSim("mastery_rush").catch(() => {});
@@ -694,10 +703,10 @@ export function MasteryRushPanel({
       }
 
       if (!forceRefresh && isKeyComputingInBackground(currentCacheKey)) {
-        const wasLoading = loadingRef.current;
+        const wasLoading = runningKeyRef.current !== null;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = currentCacheKey;
-        loadingRef.current = false;
+        runningKeyRef.current = null;
         setIsAttachedBg(true);
         setLiveProgress(null);
         if (wasLoading) {
@@ -717,13 +726,13 @@ export function MasteryRushPanel({
       const prevRelease = foregroundReleaseRef.current;
       foregroundReleaseRef.current = release;
       prevRelease?.();
-      loadingRef.current = true;
+      runningKeyRef.current = currentCacheKey;
       setLoading(true);
       setError(null);
       try {
         const res = await planMasteryRush(currentRequest);
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
-        loadingRef.current = false;
+        runningKeyRef.current = null;
         const stored = setCachedMasteryRush(currentCacheKey, profile.id, res);
         setPlan({ entry: stored, requestKey: currentCacheKey, isPrior: false });
         setLoading(false);
@@ -742,7 +751,7 @@ export function MasteryRushPanel({
         }
         release();
         if (isMountedRef.current && seq === reqSeqRef.current) {
-          loadingRef.current = false;
+          runningKeyRef.current = null;
           setLoading(false);
           setLiveProgress(null);
           setIsAttachedBg(false);
@@ -759,10 +768,10 @@ export function MasteryRushPanel({
       if (bucket !== "mastery" || key !== currentCacheKey) return;
       const hit = getCachedMasteryRush(currentCacheKey);
       if (hit && hit.profileId === profile.id && isMountedRef.current) {
-        const wasLoading = loadingRef.current;
+        const wasLoading = runningKeyRef.current !== null;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
-        loadingRef.current = false;
+        runningKeyRef.current = null;
         if (wasLoading) {
           void cancelSim("mastery_rush").catch(() => {});
         }
@@ -804,7 +813,7 @@ export function MasteryRushPanel({
     let active = true;
     let unlisten: (() => void) | null = null;
     void onMasteryProgress((payload) => {
-      if (!active || !loadingRef.current || payload.skill_id !== effectiveSkillId) return;
+      if (!active || !runningKeyRef.current || payload.skill_id !== effectiveSkillId) return;
       setLiveProgress(payload);
     }).then((fn) => {
       if (active) unlisten = fn;

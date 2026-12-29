@@ -39,6 +39,7 @@ import type {
 import {
   buildPlannerCacheKey,
   buildPlannerCacheKeyPair,
+  buildProfileCatalogFingerprint,
   lookupPlanner,
   storePlanner,
 } from "../../lib/simCache";
@@ -148,14 +149,28 @@ function goalTitle(goal: PlannerGoal, catalog: CatalogIndexDto) {
 }
 
 export function PlannerView({
-  catalog,
-  profile,
+  catalog: syncedCatalog,
+  profile: syncedProfile,
   activeSkill,
   initialGoal,
   onSchedule,
   cancelGeneration,
   onLeaveRunning,
 }: Props) {
+  // Steam sync replaces both objects even for a metadata-only update.
+  // Keep the same request snapshot while every gameplay input matches.
+  // Include all bank balances and task progress, even for specific goals.
+  const incoming = useMemo(() => ({
+    profile: syncedProfile,
+    catalog: syncedCatalog,
+    fingerprint: buildProfileCatalogFingerprint(syncedProfile, syncedCatalog),
+    warnings: JSON.stringify(syncedCatalog.unmodeled_schema_warnings),
+  }), [syncedProfile, syncedCatalog]);
+  const [snapshot, setSnapshot] = useState(incoming);
+  if (snapshot.fingerprint !== incoming.fingerprint || snapshot.warnings !== incoming.warnings) {
+    setSnapshot(incoming);
+  }
+  const { profile, catalog } = snapshot;
   const [recent, setRecent] = useState(() => rememberedRoutes(profile.id));
   const [pinnedGuide, setPinnedGuide] = useState<PinnedGuideRecord | null>(() =>
     loadPinnedGuide(profile.id),
@@ -232,6 +247,8 @@ export function PlannerView({
       : result
         ? { ...result, stale: result.stale || resultMismatched }
         : null;
+  const validation = view?.report.guide?.fastest?.route;
+  const incomplete = !!validation && validation.completed < validation.trials;
   const [retry, setRetry] = useState(0);
   const [initialCancel] = useState(cancelGeneration);
   const [filter, setFilter] = useState("");
@@ -475,7 +492,7 @@ export function PlannerView({
       const deepKey = buildPlannerCacheKey(deepReq, catalog);
       const cached = lookupPlanner(deepKey, profile);
       if (cached && !cached.stale && cached.report.guide && !cached.report.guide.is_preview) {
-        const pinned = savePinnedGuide(profile.id, submitted, cached.report, profile);
+        const pinned = savePinnedGuide(profile.id, submitted, cached.report, profile, catalog);
         if (pinned) setPinnedGuide(pinned);
         setResult({
           report: cached.report,
@@ -500,13 +517,13 @@ export function PlannerView({
         try {
           setState("Building your tailored leveling guide");
           unlistenProgress = await onPlannerProgress((payload) => {
-            if (live && payload.request_id === requestId) {
+            if (live && busy && payload.request_id === requestId) {
               setProgressEvent(payload.event);
               setState(`${payload.event.stage} — ${payload.event.detail}`);
             }
           });
           unlistenPreview = await onPlannerPreview((payload) => {
-            if (live && payload.request_id === requestId) {
+            if (live && busy && payload.request_id === requestId) {
               setResult({
                 report: payload.report,
                 stale: false,
@@ -523,7 +540,7 @@ export function PlannerView({
           busy = false;
           if (!live) return;
           storePlanner(deepKey, profile, report);
-          const pinned = savePinnedGuide(profile.id, submitted, report, profile);
+          const pinned = savePinnedGuide(profile.id, submitted, report, profile, catalog);
           if (pinned) setPinnedGuide(pinned);
           setResult({
             report,
@@ -1507,16 +1524,17 @@ export function PlannerView({
               )}
               {view && (
                 <p>
-                  <CheckCircle2 size={14} />{" "}
+                  {incomplete && !view.report.guide?.is_preview
+                    ? <ShieldAlert size={14} /> : <CheckCircle2 size={14} />}{" "}
                   {view.report.guide?.is_preview
                     ? state
                       ? "Fast macro preview (deep optimization running)"
                       : "Fast macro preview (stopped before deep refinement)"
                     : view.report.deep
-                      ? "Deep validated guide"
+                      ? incomplete ? "Deep guide with incomplete runs" : "Deep validated guide"
                       : "First estimate"}{" "}
                   · {view.report.evaluated} options checked ·{" "}
-                  {view.report.validated} passed replay
+                  {view.report.validated} replay attempts
                 </p>
               )}
             </section>

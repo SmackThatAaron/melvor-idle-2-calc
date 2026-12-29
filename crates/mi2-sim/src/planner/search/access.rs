@@ -11,6 +11,9 @@ pub(in crate::planner) struct Earn {
     requirement: Requirement,
     pub(super) target: ChainTarget,
     source: Option<String>,
+    // Selected by the access pilot when a direct recipe cannot fund a
+    // locked ingredient. Replay the same strategy against the live bank.
+    prepare_inputs: Option<Box<CandidateSource>>,
 }
 
 impl Earn {
@@ -31,10 +34,34 @@ impl Earn {
         let Some(missing) = before.unmet().first() else {
             return Ok(());
         };
-        let count = (missing.required.ok_or_else(|| invalid(reason(&before)))?
+        let mut count = (missing.required.ok_or_else(|| invalid(reason(&before)))?
             - missing.current.unwrap_or_default())
         .ceil() as u64;
         let start = path.ledger.steps.len();
+        if let Some(recipe) = &self.prepare_inputs {
+            let inputs = ctx.recipe_inputs(recipe, count)?;
+            let key = target_key(&self.target);
+            if !path.acquiring.insert(key.to_owned()) {
+                return Err(invalid(format!("Circular recipe prerequisite for {key}")));
+            }
+            let result = ctx.procure(path, &inputs, seed.wrapping_add(0x696e707574));
+            path.acquiring.remove(key);
+            result?;
+            // A supplier can itself earn credit. Only the live statistic
+            // counts here, even when the bank already holds the product.
+            let after_prep = status(path);
+            if let Some(left) = after_prep.unmet().first() {
+                count = (left.required.ok_or_else(|| invalid(reason(&after_prep)))?
+                    - left.current.unwrap_or_default())
+                .ceil() as u64;
+            } else {
+                path.chain_phases(
+                    start,
+                    format!("Meet prerequisite · {}", missing.description),
+                );
+                return Ok(());
+            }
+        }
         match &self.target {
             ChainTarget::Currency { currency_id } if self.source.is_none() => {
                 ctx.sell_in_stages(path, currency_id, count, seed)?;
@@ -118,19 +145,16 @@ impl Earn {
                     ..Default::default()
                 };
                 let stop = crate::combat::CombatStopCondition::Kills(count);
-                let plan = combat::plan_until(
+                let checked = &ctx.plans.fight_checks.measure(
                     ctx.catalog(),
                     profile,
                     &request,
-                    ctx.token,
-                    Some((style, stop.clone(), &Default::default())),
+                    style,
+                    &stop,
                     1,
-                    |_, _| None,
+                    &Default::default(),
+                    ctx.token,
                 )?;
-                let checked = plan
-                    .candidates
-                    .first()
-                    .ok_or_else(|| invalid("No safe setup for prerequisite combat"))?;
                 ctx.prepare_combat(path, checked, seed.wrapping_add(0x70726570))?;
                 request.seed = seed;
                 let fight = combat::replay_goal(
@@ -878,6 +902,7 @@ impl Context<'_> {
                 requirement: req.clone(),
                 target,
                 source,
+                prepare_inputs: None,
             }));
             let seed = SEED.wrapping_add(path.ops.len() as u64);
             self.advance(&mut path, &op, seed)?;
@@ -894,7 +919,7 @@ impl Context<'_> {
             RequirementKind::ItemStatistic {
                 statistic_id,
                 item_id,
-                ..
+                value,
             } => {
                 let producer = statistic_id
                     .strip_suffix("ItemGained")
@@ -903,6 +928,21 @@ impl Context<'_> {
                     return Err(invalid(reason(&status)));
                 }
                 let start = if let Some(id) = producer {
+                    // An ItemGained prerequisite counts products earned with
+                    // the specified skill. Bank stock cannot substitute.
+                    let excluded = if prefix.optional_depth > 0 {
+                        &self.req.excluded_skills
+                    } else {
+                        &self.plans.probes.excluded_skills
+                    };
+                    if upgrades::excludes_training(catalog, excluded, id) {
+                        let skill = &catalog.skills[id].display_name;
+                        let item = catalog.items.get(item_id).map_or(item_id.as_str(), |i| i.display_name.as_str());
+                        let current = prefix.ledger.profile.item_statistic(statistic_id, item_id);
+                        return Err(invalid(format!(
+                            "{skill} is excluded. This unlock requires earning {item} through {skill} ({current}/{value}). Bank stock does not count."
+                        )));
+                    }
                     self.open_skill(prefix, id)?
                 } else {
                     prefix.clone()
@@ -935,16 +975,25 @@ impl Context<'_> {
                             Err(_) => continue,
                         }
                     }
-                    self.keep_access(
-                        &mut best,
-                        earn(
-                            path,
-                            ChainTarget::Item {
-                                item_id: item_id.clone(),
-                            },
-                            Some(source.source_id),
-                        ),
-                    )?;
+                    let target = ChainTarget::Item { item_id: item_id.clone() };
+                    let alternative = (producer.is_some() && matches!(source.kind, SourceKind::Recipe { .. }))
+                        .then(|| path.clone());
+                    let direct = earn(path, target.clone(), Some(source.source_id.clone()));
+                    if matches!(direct, Err(SimError::InvalidTarget(_)))
+                        && let Some(mut path) = alternative
+                    {
+                        let op = Op::Earn(Box::new(Earn {
+                            requirement: req.clone(),
+                            target,
+                            source: Some(source.source_id.clone()),
+                            prepare_inputs: Some(Box::new(source)),
+                        }));
+                        let seed = SEED.wrapping_add(path.ops.len() as u64);
+                        let trial = self.advance(&mut path, &op, seed).map(|()| path);
+                        self.keep_access(&mut best, trial)?;
+                    } else {
+                        self.keep_access(&mut best, direct)?;
+                    }
                 }
                 best.ok_or_else(|| invalid(reason(&status)))
             }
@@ -1069,14 +1118,9 @@ impl Context<'_> {
                 statistic_id,
                 currency_id,
                 ..
-            } if statistic_id == "MelvorBase:BankCurrencyFromSale"
-                && !matches!(
-                    self.req.goal,
-                    Goal::Guide {
-                        allow_sell_surplus: false,
-                        ..
-                    }
-                ) =>
+            // A purpose-grown sale is a prerequisite, independent of the
+            // optional liquidation of leftover stock.
+            } if statistic_id == "MelvorBase:BankCurrencyFromSale" =>
             {
                 let target = ChainTarget::Currency {
                     currency_id: currency_id.clone(),

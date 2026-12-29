@@ -1618,21 +1618,34 @@ fn hunting_retry_bonus_resets_and_cached_stats_expire_with_bait() {
     trap.trap_bonuses.clear();
     trap.fail_bonuses[0].value = 1.0;
     catalog.hunting_journal_bonuses.clear();
-    let bait = loadout.bait.as_mut().unwrap();
-    bait.depletion_mode = DepletionMode::Deplete;
-    bait.quantity_override = Some(2);
-    let out = simulate_skill_trial(
-        &catalog,
-        &profile,
-        &loadout,
-        &target,
-        &default_cfg(StopCondition::Actions(20)),
-        &mut Xoshiro256PlusPlus::seed_from_u64(402),
-    );
-    assert_eq!(out.hunting_traps_with_bait, 2);
-    assert_eq!(out.hunting_traps_without_fail, 2);
-    assert_eq!(out.failures, 18);
-    assert_eq!(out.consumables_consumed["MelvorBase:WoodenSnare"], 38);
+    // ConsumeBait updates inventory before rolling success. At zero base
+    // chance the last bait is spent on a failed attempt. Its guaranteed
+    // retry succeeds unbaited and clears the failure bonus for the next trap.
+    for (stock, clean) in [(1, 0), (2, 1), (20, 19), (21, 20)] {
+        let bait = loadout.bait.as_mut().unwrap();
+        bait.depletion_mode = DepletionMode::Deplete;
+        bait.quantity_override = Some(stock);
+        let out = simulate_skill_trial(
+            &catalog,
+            &profile,
+            &loadout,
+            &target,
+            &default_cfg(StopCondition::Actions(20)),
+            &mut Xoshiro256PlusPlus::seed_from_u64(402),
+        );
+        assert_eq!(out.actions_completed, 20);
+        assert_eq!(out.hunting_traps_with_bait, clean);
+        assert_eq!(out.hunting_traps_without_fail, clean);
+        assert_eq!(out.failures, 20 - clean);
+        assert_eq!(
+            out.consumables_consumed["MelvorBase:CarrotBait"],
+            stock.min(20)
+        );
+        assert_eq!(
+            out.consumables_consumed["MelvorBase:WoodenSnare"],
+            40 - clean
+        );
+    }
 }
 
 #[test]

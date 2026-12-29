@@ -58,23 +58,14 @@ impl DagOptimizer<'_> {
         }
     }
 
-    pub(super) fn price_time(
-        &mut self,
-    ) -> Option<(
-        String,
-        bool,
-        CandidateSource,
-        SourceSelectionReason,
-        bool,
-        Option<String>,
-    )> {
+    pub(super) fn price_time(&mut self) -> Option<RootSourceResolution> {
         let req = self.req;
         if matches!(req.mode, CalcMode::MaxFromStock) {
             return None;
         }
         let mut prices = Prices::default();
         let mut last_root = None;
-        while let Ok(resolved) = infer_root_source_and_item(self.catalog, req, self) {
+        while let Ok(mut resolved) = infer_root_source_and_item(self.catalog, req, self) {
             if self
                 .probes
                 .as_ref()
@@ -83,21 +74,27 @@ impl DagOptimizer<'_> {
             {
                 break;
             }
-            let (item, currency, root, _, _, _) = &resolved;
-            let cfg = find_override(req, item, item);
-            let (demand, uses_bank) = root_node_finite_demand(req, item, *currency, cfg);
-            self.quantity_sensitive |= uses_bank;
-            let (unit, _, _, _, sensitive) = self.evaluate_candidate_unit(
-                item,
-                root,
-                Some(item),
-                &mut vec![item.clone()],
-                &mut Vec::new(),
-                0,
-                demand,
-                None,
-            );
-            self.quantity_sensitive |= sensitive;
+            let item = &resolved.item;
+            let unit = if let Some(estimate) = resolved.estimate.take() {
+                estimate
+            } else {
+                let cfg = find_override(req, item, item);
+                let (demand, uses_bank) =
+                    root_node_finite_demand(req, item, resolved.currency, cfg);
+                self.quantity_sensitive |= uses_bank;
+                let (unit, _, _, _, sensitive) = self.evaluate_candidate_unit(
+                    item,
+                    &resolved.selection.0,
+                    Some(item),
+                    &mut vec![item.clone()],
+                    &mut Vec::new(),
+                    0,
+                    demand,
+                    None,
+                );
+                self.quantity_sensitive |= sensitive;
+                unit
+            };
             if req.objective == ObjectiveMetric::FastestTime {
                 if self.optimistic_hunts && (unit.unpriced_hunt || !unit.feasible()) {
                     self.optimistic_hunts = false;

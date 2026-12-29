@@ -163,6 +163,12 @@ pub struct DecodedMasteryTask {
 /// Complete raw structured data decoded from a `.sav` binary before catalog normalization.
 #[derive(Debug, Clone)]
 pub struct DecodedSave {
+    pub farming_bonus_ticks: BTreeMap<String, u32>,
+    pub grain_mill: mi2_data::profile::SavedGrainMill,
+    pub current_hp: Option<i32>,
+    pub bank_placeholders: BTreeSet<String>,
+    pub hunting_survey_blocked: bool,
+    pub hunting_auto_swap: bool,
     pub header: SaveHeaderPreview,
     pub entity_count: usize,
     pub woodcutting_overgrowth: mi2_data::profile::OvergrowthStacks,
@@ -532,16 +538,6 @@ impl<'a> BinCursor<'a> {
         };
         Ok((state == 2).then(|| left.clamp(1, i32::MAX as i64) as u32))
     }
-
-    /// Skips a serialized `QueuedTimer` (13 bytes `< Alpha0_10_0`, 21 bytes `>= Alpha0_10_0`).
-    fn skip_queued_timer(&mut self, ctx: &str) -> Result<(), SaveError> {
-        if self.version < save_version::ALPHA_0_10_0 {
-            self.skip_tick_timer(ctx)
-        } else {
-            let _ = self.read_bytes(21, ctx)?;
-            Ok(())
-        }
-    }
 }
 
 /// Formats a 16-byte .NET `Guid.ToByteArray()` mixed-endian buffer as lowercase hyphenated UUID.
@@ -629,6 +625,12 @@ pub fn decode_uncompressed_save(raw: &[u8]) -> Result<DecodedSave, SaveError> {
     let entity_count = cursor.read_count("Game.EntityCount")?;
 
     let mut out = DecodedSave {
+        farming_bonus_ticks: BTreeMap::new(),
+        grain_mill: Default::default(),
+        current_hp: None,
+        bank_placeholders: BTreeSet::new(),
+        hunting_survey_blocked: false,
+        hunting_auto_swap: false,
         header,
         entity_count,
         skill_xp: BTreeMap::new(),
@@ -750,6 +752,8 @@ fn decode_component(
         (_, "RareEvents") => decode_rare_events(entity_id, cursor, out)?,
         ("MelvorBase:Slayer", "Tasks") => decode_slayer_tasks(cursor, out)?,
         ("MelvorBase:Farming", "Passive") => decode_farming_passive(cursor, out)?,
+        ("MelvorBase:Farming", "GrainMill") => decode_grain_mill(cursor, out)?,
+        ("MelvorBase:Farming", "GrainMillInventory") => decode_mill_inventory(cursor, out)?,
         ("MelvorBase:Ranching", "Passive") => decode_ranching_passive(cursor, out)?,
         (_, "MasteryGuild") => decode_mastery_guild(entity_id, cursor, out)?,
         (_, "Statistics") => decode_statistics(entity_id, cursor, out)?,
@@ -793,7 +797,10 @@ fn decode_bank_inventory(
             if is_locked {
                 out.locked_bank_items.insert(item_id.clone());
             }
-            if !is_placeholder && quantity > 0 {
+            if is_placeholder {
+                out.bank_placeholders.insert(item_id.clone());
+            }
+            if quantity > 0 {
                 let entry = out.bank_quantities.entry(item_id).or_insert(0);
                 *entry = entry.saturating_add(quantity as u64);
             }
@@ -991,7 +998,10 @@ fn decode_combat_player(
     cursor: &mut BinCursor<'_>,
     out: &mut DecodedSave,
 ) -> Result<(), SaveError> {
-    cursor.skip_region("Player.GlobalHealth")?;
+    let mut health = cursor.read_region("Player.GlobalHealth")?;
+    if health.remaining() > 0 {
+        out.current_hp = Some(health.read_i32("Player.CurrentHealth")?.max(0));
+    }
     // CharacterComponent base
     cursor.skip_region("Character.Ward")?;
     cursor.skip_region("Character.TurnTimer")?;
@@ -1155,9 +1165,19 @@ fn decode_hunting_action(
             },
         );
     }
-    let _allow_surveying = cursor.read_bool("HuntingAction.AllowSurveying")?;
+    out.hunting_survey_blocked = !cursor.read_bool("HuntingAction.AllowSurveying")?;
     if cursor.read_bool("HuntingAction.HasSelectedAnimal")? {
         out.hunting_selected_animal = Some(cursor.read_string("HuntingAction.SelectedAnimal")?);
+    }
+    if cursor.remaining() > 0 {
+        if cursor.read_bool("HuntingAction.HasCurrentAnimal")? {
+            cursor.read_string("HuntingAction.CurrentAnimal")?;
+        }
+        if cursor.read_bool("HuntingAction.HasSelectedLocation")? {
+            cursor.read_string("HuntingAction.SelectedLocation")?;
+        }
+        out.hunting_auto_swap = cursor.version < save_version::ALPHA_0_9_0
+            || cursor.read_bool("HuntingAction.AutoSwapToNextTrap")?;
     }
     Ok(())
 }
@@ -1351,6 +1371,48 @@ fn decode_slayer_tasks(cursor: &mut BinCursor<'_>, out: &mut DecodedSave) -> Res
     Ok(())
 }
 
+fn decode_grain_mill(cursor: &mut BinCursor<'_>, out: &mut DecodedSave) -> Result<(), SaveError> {
+    let active = cursor.read_bool("GrainMill.Active")?;
+    let remaining = cursor.remaining_ticks("GrainMill.Timer")?;
+    let recipe = cursor
+        .read_bool("GrainMill.HasRecipe")?
+        .then(|| cursor.read_string("GrainMill.Recipe"))
+        .transpose()?;
+    let ready = if cursor.read_bool("GrainMill.HasReady")? {
+        let qty = cursor.read_i32("GrainMill.Quantity")?.max(0) as u64;
+        Some((cursor.read_string("GrainMill.Product")?, qty))
+    } else {
+        None
+    };
+    out.grain_mill.recipe_id = recipe;
+    out.grain_mill.ticks_left = remaining.filter(|_| active);
+    out.grain_mill.ready = ready;
+    Ok(())
+}
+
+fn decode_mill_inventory(
+    cursor: &mut BinCursor<'_>,
+    out: &mut DecodedSave,
+) -> Result<(), SaveError> {
+    // Same StackableInventory header as a bank tab, without the tab wrapper.
+    cursor.read_bytes(3 * 4 + 2, "GrainMillInventory.Header")?;
+    let count = cursor.read_count("GrainMillInventory.StackCount")?;
+    let mut hopper = BTreeMap::new();
+    for _ in 0..count {
+        let qty = cursor.read_i32("GrainMillInventory.Quantity")?;
+        cursor.read_bool("GrainMillInventory.Placeholder")?;
+        if cursor.version >= save_version::ALPHA_0_4_4 {
+            cursor.read_bool("GrainMillInventory.Locked")?;
+        }
+        let id = cursor.read_string("GrainMillInventory.Item")?;
+        if qty > 0 {
+            hopper.insert(id, qty as u64);
+        }
+    }
+    out.grain_mill.hopper = hopper;
+    Ok(())
+}
+
 fn decode_farming_passive(
     cursor: &mut BinCursor<'_>,
     out: &mut DecodedSave,
@@ -1428,7 +1490,9 @@ fn decode_farming_passive(
             }
             5 => {
                 let recipe = p_cursor.read_string("FarmingProvidingBonus.Recipe")?;
-                p_cursor.skip_queued_timer("FarmingProvidingBonus.Timer")?;
+                if let Some(ticks) = p_cursor.queued_ticks(queue, "FarmingProvidingBonus.Timer")? {
+                    out.farming_bonus_ticks.insert(plot_id.clone(), ticks);
+                }
                 (Some(recipe), true)
             }
             _ => (None, false),

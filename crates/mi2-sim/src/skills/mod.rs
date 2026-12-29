@@ -226,6 +226,12 @@ pub struct SkillSimConfig {
     /// when `stop_condition == StopCondition::UntilRequiredDepleted`).
     #[serde(default)]
     pub enforce_ingredient_stock: bool,
+    /// Default local game setting. A failed grant still resolves the rest of the action.
+    #[serde(default = "default_true")]
+    pub stop_on_bank_full: bool,
+    /// Demand calibration uses synthetic stock and has no physical inventory.
+    #[serde(skip)]
+    pub ignore_bank_capacity: bool,
     /// Stop immediately on player death (matches live Melvor Idle 2 `QueueStop = true`).
     #[serde(default = "default_true")]
     pub stop_on_death: bool,
@@ -256,6 +262,8 @@ impl Default for SkillSimConfig {
             progression_mode: ProgressionMode::Dynamic,
             max_duration_hours: DEFAULT_MAX_DURATION_HOURS,
             enforce_ingredient_stock: false,
+            stop_on_bank_full: true,
+            ignore_bank_capacity: false,
             stop_on_death: true,
             time_weather: None,
             skill_level_cap: DEFAULT_SKILL_LEVEL_CAP,
@@ -326,6 +334,7 @@ pub enum StopReason {
     RequiredConsumableDepleted,
     PlayerDied,
     MissingRequiredInput,
+    BankFull,
     InvalidTarget,
     MaxDurationSafetyCap,
     Cancelled,
@@ -334,6 +343,11 @@ pub enum StopReason {
 /// Complete outcome of a single active non-combat skill simulation trial.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SkillTrialOutcome {
+    /// Shared health only for activities that can damage the player.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_hp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_hunting_survey_blocked: Option<bool>,
     /// Qualifying primary catches. XP, bait and timers still use casts.
     #[serde(default)]
     pub fishing_catches: u64,
@@ -453,6 +467,10 @@ pub struct SkillTrialOutcome {
     /// Total Artisan crafting steps skipped during the trial.
     #[serde(default)]
     pub artisan_steps_skipped: u64,
+    /// Guaranteed yield of ordinary item orders, including modifiers at
+    /// craft completion. Used only to carry spare supplies between quotes.
+    #[serde(skip)]
+    pub guaranteed_artisan_products: BTreeMap<String, u64>,
     /// Final `AggregatedStats` provenance snapshot at trial end.
     pub final_stats: AggregatedStats,
 }
@@ -707,7 +725,48 @@ pub(crate) struct TriggerEvent<'a> {
 
 pub(crate) type CostList = Vec<(String, u64)>;
 
+/// Recipe and category constraints cannot change during one trial. Resolve
+/// their catalog and JSON predicates once. Only monotonic counters belong
+/// here, so several linked milestones on the same counter reduce to one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Counter {
+    Ineligible,
+    Actions,
+    Successes,
+    Damage,
+    DoubleDamage,
+    InstantCuts,
+    EarlyBreaks,
+    Steps,
+    Skipped,
+    Outputs,
+    TargetQuantity,
+    BaitedCatches,
+    FirstAttemptCatches,
+}
+
+impl Counter {
+    fn read(self, rt: &SimRuntime<'_>) -> u64 {
+        match self {
+            Self::Ineligible => 0,
+            Self::Actions => rt.actions_completed,
+            Self::Successes => rt.successful_actions,
+            Self::Damage => rt.woodcutting_damage_dealt,
+            Self::DoubleDamage => rt.woodcutting_double_damage_procs,
+            Self::InstantCuts => rt.woodcutting_instant_cuts,
+            Self::EarlyBreaks => rt.mining_early_breaks,
+            Self::Steps => rt.completed_artisan_steps,
+            Self::Skipped => rt.artisan_steps_skipped,
+            Self::Outputs => rt.total_primary_output_qty(),
+            Self::TargetQuantity => rt.stop_target_produced,
+            Self::BaitedCatches => rt.hunting_traps_with_bait,
+            Self::FirstAttemptCatches => rt.hunting_traps_without_fail,
+        }
+    }
+}
+
 pub(crate) struct SimRuntime<'a> {
+    counter_goals: Option<Vec<(Counter, u64)>>,
     pub catalog: &'a GameCatalog,
     pub starting_profile: &'a PlayerProfile,
     pub working_profile: std::borrow::Cow<'a, PlayerProfile>,
@@ -738,7 +797,9 @@ pub(crate) struct SimRuntime<'a> {
     pub currency_spent: BTreeMap<String, u64>,
     pub currency_gained: BTreeMap<String, u64>,
     pub xp_gained: BTreeMap<String, f64>,
-    pub hunting_journal_xp_gained: BTreeMap<String, f64>,
+    // A trial hunts one animal. Keep the same sequence of XP additions
+    // for frozen stop checks, then publish the keyed result once.
+    active_journal_xp_gained: f64,
     pub agility_technique_xp_gained: BTreeMap<String, f64>,
     pub astrology_knowledge_gained: BTreeMap<String, f64>,
     pub astrology_events_triggered: BTreeMap<String, u64>,
@@ -768,6 +829,7 @@ pub(crate) struct SimRuntime<'a> {
 
     pub enforce_ingredients: bool,
     pub bank_stock: BTreeMap<String, u64>,
+    pub capacity: Option<crate::stats::BankCapacity>,
     pub currency_stock: BTreeMap<String, u64>,
 
     consumers: Vec<consumables::Consumer<'a>>,
@@ -877,6 +939,95 @@ fn debit_stock(
     }
 }
 
+fn normalize_profile<'a>(
+    catalog: &GameCatalog,
+    profile: &'a PlayerProfile,
+    skill_id: &str,
+) -> std::borrow::Cow<'a, PlayerProfile> {
+    // Most frozen trials can read the normalized save directly. Copy on
+    // the first correction or in-trial change, never mutate the caller.
+    let mut working_profile = std::borrow::Cow::Borrowed(profile);
+    for (id, progress) in &profile.skills {
+        let level = progress.level.max(1);
+        let min_xp = standard_xp_for_level(level);
+        if progress.level != level || !progress.xp.is_finite() || progress.xp < min_xp {
+            let entry = working_profile.to_mut().skills.get_mut(id).unwrap();
+            entry.level = level;
+            if !entry.xp.is_finite() || entry.xp < min_xp {
+                entry.xp = min_xp;
+            }
+        }
+    }
+    if !profile.skills.contains_key(skill_id) {
+        working_profile
+            .to_mut()
+            .skills
+            .entry(skill_id.to_owned())
+            .or_default();
+    }
+
+    for (aid, entry) in &profile.hunting_journal {
+        let cap = if catalog
+            .hunting_animals
+            .get(aid)
+            .is_some_and(|a| !a.log_to_journal)
+        {
+            1
+        } else {
+            HUNTING_JOURNAL_LEVEL_CAP
+        };
+        let level = entry.journal_level.clamp(1, cap);
+        let min_xp = hunting_journal_xp_for_level(level);
+        if entry.journal_level != level
+            || !entry.journal_xp.is_finite()
+            || entry.journal_xp < min_xp
+        {
+            let changed = working_profile
+                .to_mut()
+                .hunting_journal
+                .get_mut(aid)
+                .unwrap();
+            changed.journal_level = level;
+            if !changed.journal_xp.is_finite() || changed.journal_xp < min_xp {
+                changed.journal_xp = min_xp;
+            }
+        }
+    }
+
+    for (tid, entry) in &profile.agility_techniques {
+        let cap = catalog
+            .agility_techniques
+            .get(tid)
+            .map_or(50, |t| t.level_cap.max(1));
+        let level = entry.level.clamp(1, cap);
+        let min_xp = agility_technique_xp_for_level(level);
+        if entry.level != level || !entry.xp.is_finite() || entry.xp < min_xp {
+            let changed = working_profile
+                .to_mut()
+                .agility_techniques
+                .get_mut(tid)
+                .unwrap();
+            changed.level = level;
+            if !changed.xp.is_finite() || changed.xp < min_xp {
+                changed.xp = min_xp;
+            }
+        }
+    }
+
+    for (cid, entry) in &profile.astrology_constellations {
+        if !entry.knowledge.is_finite() || entry.knowledge < 0.0 {
+            let changed = working_profile
+                .to_mut()
+                .astrology_constellations
+                .get_mut(cid)
+                .unwrap();
+            changed.knowledge = 0.0;
+        }
+    }
+
+    working_profile
+}
+
 impl<'a> SimRuntime<'a> {
     pub fn new(
         catalog: &'a GameCatalog,
@@ -885,88 +1036,25 @@ impl<'a> SimRuntime<'a> {
         target: &SkillActionTarget,
         cfg: &'a SkillSimConfig,
     ) -> Self {
+        Self::with_initial(catalog, profile, loadout, target, cfg, None)
+    }
+
+    fn with_initial(
+        catalog: &'a GameCatalog,
+        profile: &'a PlayerProfile,
+        loadout: &SkillLoadout,
+        target: &SkillActionTarget,
+        cfg: &'a SkillSimConfig,
+        shared: Option<&'a SharedInitialCache>,
+    ) -> Self {
         let skill_id = target.skill_id().to_string();
         let target_id = target.target_id().to_string();
-        // Most frozen trials can read the normalized save directly. Copy on
-        // the first correction or in-trial change, never mutate the caller.
-        let mut working_profile = std::borrow::Cow::Borrowed(profile);
-        for (id, progress) in &profile.skills {
-            let level = progress.level.max(1);
-            let min_xp = standard_xp_for_level(level);
-            if progress.level != level || !progress.xp.is_finite() || progress.xp < min_xp {
-                let entry = working_profile.to_mut().skills.get_mut(id).unwrap();
-                entry.level = level;
-                if !entry.xp.is_finite() || entry.xp < min_xp {
-                    entry.xp = min_xp;
-                }
-            }
-        }
-        if !profile.skills.contains_key(&skill_id) {
-            working_profile
-                .to_mut()
-                .skills
-                .entry(skill_id.clone())
-                .or_default();
-        }
-
-        for (aid, entry) in &profile.hunting_journal {
-            let cap = if catalog
-                .hunting_animals
-                .get(aid)
-                .is_some_and(|a| !a.log_to_journal)
-            {
-                1
-            } else {
-                HUNTING_JOURNAL_LEVEL_CAP
-            };
-            let level = entry.journal_level.clamp(1, cap);
-            let min_xp = hunting_journal_xp_for_level(level);
-            if entry.journal_level != level
-                || !entry.journal_xp.is_finite()
-                || entry.journal_xp < min_xp
-            {
-                let changed = working_profile
-                    .to_mut()
-                    .hunting_journal
-                    .get_mut(aid)
-                    .unwrap();
-                changed.journal_level = level;
-                if !changed.journal_xp.is_finite() || changed.journal_xp < min_xp {
-                    changed.journal_xp = min_xp;
-                }
-            }
-        }
-
-        for (tid, entry) in &profile.agility_techniques {
-            let cap = catalog
-                .agility_techniques
-                .get(tid)
-                .map_or(50, |t| t.level_cap.max(1));
-            let level = entry.level.clamp(1, cap);
-            let min_xp = agility_technique_xp_for_level(level);
-            if entry.level != level || !entry.xp.is_finite() || entry.xp < min_xp {
-                let changed = working_profile
-                    .to_mut()
-                    .agility_techniques
-                    .get_mut(tid)
-                    .unwrap();
-                changed.level = level;
-                if !changed.xp.is_finite() || changed.xp < min_xp {
-                    changed.xp = min_xp;
-                }
-            }
-        }
-
-        for (cid, entry) in &profile.astrology_constellations {
-            if !entry.knowledge.is_finite() || entry.knowledge < 0.0 {
-                let changed = working_profile
-                    .to_mut()
-                    .astrology_constellations
-                    .get_mut(cid)
-                    .unwrap();
-                changed.knowledge = 0.0;
-            }
-        }
+        let prepared = shared.and_then(|cache| cache.prepared.as_ref());
+        let working_profile = if let Some(setup) = prepared {
+            std::borrow::Cow::Borrowed(setup.corrected.as_deref().unwrap_or(profile))
+        } else {
+            normalize_profile(catalog, profile, &skill_id)
+        };
 
         let enforce_ingredients = cfg.enforce_ingredient_stock
             || matches!(cfg.stop_condition, StopCondition::UntilRequiredDepleted);
@@ -1090,7 +1178,8 @@ impl<'a> SimRuntime<'a> {
             _ => None,
         };
 
-        Self {
+        let mut runtime = Self {
+            counter_goals: None,
             catalog,
             starting_profile: profile,
             working_profile,
@@ -1118,7 +1207,7 @@ impl<'a> SimRuntime<'a> {
             currency_spent: BTreeMap::new(),
             currency_gained: BTreeMap::new(),
             xp_gained: BTreeMap::new(),
-            hunting_journal_xp_gained: BTreeMap::new(),
+            active_journal_xp_gained: 0.0,
             agility_technique_xp_gained: BTreeMap::new(),
             astrology_knowledge_gained: BTreeMap::new(),
             astrology_events_triggered: BTreeMap::new(),
@@ -1144,6 +1233,12 @@ impl<'a> SimRuntime<'a> {
             total_damage_taken: 0,
             enforce_ingredients,
             bank_stock,
+            capacity: (enforce_ingredients && !cfg.ignore_bank_capacity).then(|| {
+                prepared
+                    .and_then(|initial| initial.bank.as_ref())
+                    .cloned()
+                    .unwrap_or_else(|| crate::stats::BankCapacity::new(catalog, profile))
+            }),
             currency_stock,
             consumers,
             bait_stock,
@@ -1163,7 +1258,151 @@ impl<'a> SimRuntime<'a> {
             stop_target_xp,
             advance_calls: 0,
             stop_reason: None,
+        };
+        if let StopCondition::MasteryTasks(tasks) = &cfg.stop_condition {
+            // Ordinary single-product Artisan recipes have no byproducts.
+            // Price thresholds can use the exact same item counter as a
+            // quantity stop, including doubled rolls and modified payouts.
+            // Alternate modes introduce sacrificed items and other rewards.
+            let product = match target {
+                SkillActionTarget::Artisan {
+                    recipe_id,
+                    alternative_reward_mode_id: None,
+                    ..
+                } => catalog.artisan_recipes.get(recipe_id).and_then(|r| {
+                    match r.products.as_slice() {
+                        [product] => Some(product.item_id.as_str()),
+                        _ => None,
+                    }
+                }),
+                _ => None,
+            };
+            runtime.counter_goals = runtime.resolve_counter_goals(tasks, product);
+            if runtime
+                .counter_goals
+                .as_ref()
+                .is_some_and(|goals| goals.iter().any(|(c, _)| *c == Counter::TargetQuantity))
+            {
+                runtime.stop_target_item = product.map(str::to_owned);
+            }
         }
+        runtime
+    }
+
+    fn resolve_counter_goals(
+        &self,
+        tasks: &BTreeMap<String, u64>,
+        product: Option<&str>,
+    ) -> Option<Vec<(Counter, u64)>> {
+        let mut goals = Vec::<(Counter, u64)>::new();
+        let meta = self.target_metadata();
+        for (id, &n) in tasks {
+            let goal = self
+                .catalog
+                .mastery_guild_tasks
+                .get(id)?
+                .goal
+                .as_ref()?
+                .as_object()?;
+            let kind = goal.get("Type")?.as_str()?;
+            let data = goal
+                .get("Data")
+                .and_then(serde_json::Value::as_object)
+                .unwrap_or(goal);
+            let (counter, n) = match (product, kind.rsplit(':').next()?) {
+                (
+                    _,
+                    "HuntingTrapAnimal"
+                    | "TrapAnimal"
+                    | "TrapAnimalGoal"
+                    | "HuntingTrapAnimalLocation",
+                ) if self.skill_id == "MelvorBase:Hunting" => {
+                    // Invalid filters and combinations still use the full
+                    // species-by-attempt table and its bait exhaustion rules.
+                    let field = |key: &str| data.get(key).and_then(|v| v.as_str());
+                    if field("Animal").is_some_and(|id| id != self.target_id)
+                        || field("Location").is_some_and(|id| Some(id) != meta.location.as_deref())
+                        || field("Species").is_some_and(|id| !id.is_empty())
+                    {
+                        return None;
+                    }
+                    let enabled = |key: &str| data.get(key).and_then(|v| v.as_bool()) == Some(true);
+                    let counter = match (enabled("WithoutFail"), enabled("UsingBait")) {
+                        (false, false) => Counter::Actions,
+                        (true, false) => Counter::FirstAttemptCatches,
+                        (false, true) => Counter::BaitedCatches,
+                        (true, true) => return None,
+                    };
+                    (counter, n)
+                }
+                _ if self.skill_id == "MelvorBase:Hunting" => return None,
+                (Some(item), "ActionGainItemValue") => {
+                    let price = &self.catalog.items.get(item)?.sells_for;
+                    if price.quantity <= 0
+                        || data
+                            .get("Currency")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s != price.currency_id)
+                        || data
+                            .get("Item")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s != item)
+                    {
+                        (Counter::Ineligible, n)
+                    } else {
+                        (Counter::TargetQuantity, n.div_ceil(price.quantity as u64))
+                    }
+                }
+                (Some(item), "ActionGainItem" | "GainItem" | "GainItemGoal") => {
+                    if data.get("Item").and_then(|v| v.as_str()) == Some(item) {
+                        (Counter::TargetQuantity, n)
+                    } else {
+                        (Counter::Ineligible, n)
+                    }
+                }
+                _ => match self.recipe_counter(kind, data, meta)? {
+                    Counter::Outputs if product.is_some() => (Counter::TargetQuantity, n),
+                    counter => (counter, n),
+                },
+            };
+            if let Some((_, amount)) = goals.iter_mut().find(|(c, _)| *c == counter) {
+                *amount = n.max(*amount);
+            } else {
+                goals.push((counter, n));
+            }
+        }
+        // A baitless continuation is valid while any non-bait goal
+        // remains. Check that work first, regardless of task ID order.
+        if let Some(i) = goals.iter().position(|(c, _)| *c == Counter::BaitedCatches) {
+            let last = goals.len() - 1;
+            goals.swap(i, last);
+        }
+        Some(goals)
+    }
+
+    /// A bounded reward table can use the buffered path when even every
+    /// distinct drop together would fit. Count rare and currently gated
+    /// drops too, because progress may change rates during the run.
+    fn check_output_bound(&mut self, max_stacks: usize) {
+        if self
+            .capacity
+            .as_ref()
+            .is_some_and(|bank| bank.free_slots() >= max_stacks)
+            && !self.has_triggers()
+        {
+            self.capacity = None;
+        }
+    }
+
+    /// Ingredient and product totals may be buffered only if no stop needs
+    /// their per-action state. Triggers and capacity checks have separate gates.
+    fn needs_live_totals(&self) -> bool {
+        matches!(self.cfg.stop_condition, StopCondition::MasteryTasks(_))
+            && self.counter_goals.as_ref().is_none_or(|goals| {
+                goals
+                    .iter()
+                    .any(|(counter, _)| *counter == Counter::Outputs)
+            })
     }
 
     pub fn mark_stats_dirty(&mut self) {
@@ -1209,8 +1448,28 @@ impl<'a> SimRuntime<'a> {
     }
 
     #[inline]
+    fn accepts_item(&mut self, item_id: &str, qty: u64) -> bool {
+        if qty == 0 {
+            return false;
+        }
+        if self
+            .capacity
+            .as_mut()
+            .is_none_or(|bank| bank.credit(item_id, qty))
+        {
+            return true;
+        }
+        // Queue the stop. XP, consumable charges and other rolls from this
+        // action are still settled before the next should_stop_now check.
+        if self.cfg.stop_on_bank_full {
+            self.stop_reason.get_or_insert(StopReason::BankFull);
+        }
+        false
+    }
+
+    #[inline]
     pub fn record_primary_item(&mut self, item_id: &str, qty: u64, rng: &mut Xoshiro256PlusPlus) {
-        if qty > 0 {
+        if self.accepts_item(item_id, qty) {
             accumulate(&mut self.items_produced, item_id, qty);
             if self.stop_target_item.as_deref() == Some(item_id) {
                 self.stop_target_produced += qty;
@@ -1231,7 +1490,7 @@ impl<'a> SimRuntime<'a> {
 
     #[inline]
     pub fn record_byproduct(&mut self, item_id: &str, qty: u64, rng: &mut Xoshiro256PlusPlus) {
-        if qty > 0 {
+        if self.accepts_item(item_id, qty) {
             accumulate(&mut self.byproducts_produced, item_id, qty);
             if self.stop_target_item.as_deref() == Some(item_id) {
                 self.stop_target_produced += qty;
@@ -1252,6 +1511,9 @@ impl<'a> SimRuntime<'a> {
 
     pub fn record_ingredient(&mut self, item_id: &str, qty: u64) {
         if qty > 0 {
+            if let Some(bank) = &mut self.capacity {
+                bank.consume(item_id, qty);
+            }
             accumulate(&mut self.ingredients_consumed, item_id, qty);
         }
     }
@@ -1301,12 +1563,7 @@ impl<'a> SimRuntime<'a> {
             }
         }
         if paid > 0 {
-            for (id, qty) in item_costs {
-                self.record_ingredient(id, qty.saturating_mul(paid));
-            }
-            for (cid, qty) in currency_costs {
-                self.record_currency_spent(cid, qty.saturating_mul(paid));
-            }
+            self.pay_repeated_costs(item_costs, currency_costs, paid);
         }
     }
 
@@ -1338,6 +1595,9 @@ impl<'a> SimRuntime<'a> {
 
     pub fn record_consumable(&mut self, item_id: &str, qty: u64) {
         if qty > 0 {
+            if let Some(bank) = &mut self.capacity {
+                bank.consume(item_id, qty);
+            }
             accumulate(&mut self.consumables_consumed, item_id, qty);
         }
     }
@@ -1370,6 +1630,31 @@ impl<'a> SimRuntime<'a> {
         }
     }
 
+    // Charge counts govern expiry. While an event is active its ID alone
+    // determines the modifiers in a snapshot of the current action.
+    fn active_bonus_ids(&self) -> (Option<&str>, Option<&str>) {
+        (
+            self.active_astrology_bonus_event
+                .as_ref()
+                .filter(|e| e.is_activated && e.charges_left > 0)
+                .map(|e| e.event_id.as_str()),
+            self.active_rare_bonus_event
+                .as_ref()
+                .filter(|e| e.is_activated && e.charges_left > 0)
+                .map(|e| e.event_id.as_str()),
+        )
+    }
+
+    fn apply_active_bonuses(&self, ctx: &mut ModifierContext) {
+        let (astrology, rare) = self.active_bonus_ids();
+        if let Some(id) = astrology {
+            ctx.active_astrology_bonus_events.push(id.to_owned());
+        }
+        if let Some(id) = rare {
+            ctx.active_rare_bonus_events.push(id.to_owned());
+        }
+    }
+
     /// Builds a base [`ModifierContext`] populated with trial settings (`time_weather`,
     /// `ignore_unlock_requirements`, `require_consumable_stock: true`, and any pre-activated
     /// `ActiveAstrologyBonusEvent`).
@@ -1378,18 +1663,7 @@ impl<'a> SimRuntime<'a> {
         ctx.time_weather = self.cfg.time_weather.clone();
         ctx.ignore_unlock_requirements = self.cfg.ignore_unlock_requirements;
         ctx.require_consumable_stock = true;
-        if let Some(active) = &self.active_astrology_bonus_event
-            && active.is_activated
-            && active.charges_left > 0
-        {
-            ctx.active_astrology_bonus_events = vec![active.event_id.clone()];
-        }
-        if let Some(active) = &self.active_rare_bonus_event
-            && active.is_activated
-            && active.charges_left > 0
-        {
-            ctx.active_rare_bonus_events = vec![active.event_id.clone()];
-        }
+        self.apply_active_bonuses(&mut ctx);
         ctx
     }
 
@@ -1482,6 +1756,94 @@ impl<'a> SimRuntime<'a> {
         true
     }
 
+    /// Whole XP additions below 2^53 give the same balances one at a time
+    /// or in a single payment. Include the level-changing action, then stop.
+    #[inline]
+    fn whole_xp_batch(&self, xp: f64, mut count: u64) -> Option<u64> {
+        let whole = |v: f64| v >= 0. && v == v.trunc();
+        if xp < 1. || !whole(xp) || !whole(self.active_xp_gained) {
+            return None;
+        }
+        let mut largest = self.active_xp_gained;
+        if self.cfg.progression_mode == ProgressionMode::Dynamic {
+            if !whole(self.active_skill_xp) {
+                return None;
+            }
+            largest = largest.max(self.active_skill_xp);
+            if self.active_skill_level < self.cfg.skill_level_cap {
+                let needed = (self.active_skill_next_xp - self.active_skill_xp) as u64;
+                count = count.min(needed.div_ceil(xp as u64).max(1));
+            }
+        }
+        (largest + count as f64 * xp < (1u64 << 53) as f64).then_some(count)
+    }
+
+    /// Advance a run of guaranteed successes with no triggers or intervening
+    /// effects. Stop at the first level change so the caller rebuilds stats.
+    /// Callers supply the event/stock limit and settle their own rewards.
+    fn complete_fixed_actions(&mut self, limit: u64, steps: u64, interval: u64, xp: f64) -> u64 {
+        debug_assert!(!self.has_triggers() && self.active_rare_bonus_event.is_none());
+        let interval = interval.max(1);
+        let remaining = self
+            .effective_limit_ticks
+            .saturating_sub(self.elapsed_ticks);
+        let mut work = remaining / interval;
+        if self.cfg.cancel_token.is_some() {
+            work = work.min(64 - (self.advance_calls & 63));
+        }
+        let mut count = limit.min(work / steps);
+        // Leave the last partial interval and the next cancellation poll
+        // to the normal loop if no whole batch fits before the boundary.
+        if count < 2 || !self.advance_ticks(interval) {
+            return 0;
+        }
+        let mut leveled = false;
+        if xp.is_finite() && xp > 0. {
+            let dynamic = self.cfg.progression_mode == ProgressionMode::Dynamic;
+            if let Some(actions) = self.whole_xp_batch(xp, count) {
+                count = actions;
+                let gain = count as f64 * xp;
+                self.active_xp_gained += gain;
+                if dynamic {
+                    self.active_skill_xp_dirty = true;
+                    self.active_skill_xp += gain;
+                    leveled = self.active_skill_level < self.cfg.skill_level_cap
+                        && self.active_skill_xp >= self.active_skill_next_xp;
+                }
+            } else if dynamic {
+                // Preserve the per-action addition order for fractional XP.
+                self.active_skill_xp_dirty = true;
+                for n in 1..=count {
+                    self.active_xp_gained += xp;
+                    self.active_skill_xp += xp;
+                    if self.active_skill_level < self.cfg.skill_level_cap
+                        && self.active_skill_xp >= self.active_skill_next_xp
+                    {
+                        leveled = true;
+                        count = n;
+                        break;
+                    }
+                }
+            } else {
+                for _ in 0..count {
+                    self.active_xp_gained += xp;
+                }
+            }
+        }
+        let work = count * steps;
+        if self.cfg.cancel_token.is_some() {
+            self.advance_calls = self.advance_calls.wrapping_add(work - 1);
+        }
+        self.elapsed_ticks += (work - 1) * interval;
+        self.sub_actions_performed += work;
+        self.actions_completed += count;
+        self.successful_actions += count;
+        if leveled {
+            self.on_active_skill_level_up_slow();
+        }
+        count
+    }
+
     /// Advances an action countdown matching DLL entity tick order where `Action.Tick()`
     /// executes BEFORE `RareEvents.Tick()` on the completion tick: ticks `1..=step-1` advance
     /// the rare-event timer immediately (so mid-action expiry removes modifiers before the
@@ -1561,6 +1923,26 @@ impl<'a> SimRuntime<'a> {
                 false
             }
             StopCondition::UntilRequiredDepleted => false,
+            StopCondition::MasteryTasks(_) => {
+                let Some(goals) = &self.counter_goals else {
+                    return self.should_stop_now_slow();
+                };
+                for &(counter, amount) in goals {
+                    if counter.read(self) < amount {
+                        // Bait is last. Only the generic predicate can
+                        // diagnose depletion when no other work remains.
+                        return counter == Counter::BaitedCatches
+                            && !self
+                                .working_loadout
+                                .bait
+                                .as_ref()
+                                .is_some_and(|b| b.enabled)
+                            && self.should_stop_now_slow();
+                    }
+                }
+                self.stop_reason = Some(StopReason::ActionsReached);
+                true
+            }
             _ => self.should_stop_now_slow(),
         }
     }
@@ -1605,12 +1987,7 @@ impl<'a> SimRuntime<'a> {
                                         .journal_xp
                                         .max(hunting_journal_xp_for_level(entry.journal_level))
                                 });
-                            base_xp
-                                + self
-                                    .hunting_journal_xp_gained
-                                    .get(&self.target_id)
-                                    .copied()
-                                    .unwrap_or(0.0)
+                            base_xp + self.active_journal_xp_gained
                                 >= hunting_journal_xp_for_level(*level)
                         }
                     }
@@ -1972,6 +2349,20 @@ impl<'a> SimRuntime<'a> {
         self.can_afford_costs_slow(item_costs, currency_costs)
     }
 
+    fn item_balance(&self, id: &str) -> u64 {
+        self.bank_stock
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| self.starting_profile.owned_pool.bank_quantity(id))
+    }
+
+    fn currency_balance(&self, id: &str) -> u64 {
+        self.currency_stock
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| self.starting_profile.owned_pool.currency(id).max(0) as u64)
+    }
+
     #[cold]
     #[inline(never)]
     fn can_afford_costs_slow(
@@ -1979,45 +2370,40 @@ impl<'a> SimRuntime<'a> {
         item_costs: &[(String, u64)],
         currency_costs: &[(String, u64)],
     ) -> bool {
-        for (item_id, qty) in item_costs {
-            if self
-                .bank_stock
-                .get(item_id)
-                .copied()
-                .unwrap_or_else(|| self.starting_profile.owned_pool.bank_quantity(item_id))
-                < *qty
-            {
-                return false;
-            }
-        }
-        for (curr_id, qty) in currency_costs {
-            if self
-                .currency_stock
-                .get(curr_id)
-                .copied()
-                .unwrap_or_else(|| self.starting_profile.owned_pool.currency(curr_id).max(0) as u64)
-                < *qty
-            {
-                return false;
-            }
-        }
-        true
+        item_costs
+            .iter()
+            .all(|(id, qty)| self.item_balance(id) >= *qty)
+            && currency_costs
+                .iter()
+                .all(|(id, qty)| self.currency_balance(id) >= *qty)
     }
 
     /// Deducts and records `item_costs` and `currency_costs` (caller checks preservation first).
     pub fn pay_costs(&mut self, item_costs: &[(String, u64)], currency_costs: &[(String, u64)]) {
+        self.pay_repeated_costs(item_costs, currency_costs, 1);
+    }
+
+    #[inline]
+    fn pay_repeated_costs(
+        &mut self,
+        item_costs: &[(String, u64)],
+        currency_costs: &[(String, u64)],
+        count: u64,
+    ) {
         for (item_id, qty) in item_costs {
-            self.record_ingredient(item_id, *qty);
+            let total = qty.saturating_mul(count);
+            self.record_ingredient(item_id, total);
             if self.enforce_ingredients {
-                debit_stock(&mut self.bank_stock, item_id, *qty, || {
+                debit_stock(&mut self.bank_stock, item_id, total, || {
                     self.starting_profile.owned_pool.bank_quantity(item_id)
                 });
             }
         }
         for (curr_id, qty) in currency_costs {
-            self.record_currency_spent(curr_id, *qty);
+            let total = qty.saturating_mul(count);
+            self.record_currency_spent(curr_id, total);
             if self.enforce_ingredients {
-                debit_stock(&mut self.currency_stock, curr_id, *qty, || {
+                debit_stock(&mut self.currency_stock, curr_id, total, || {
                     self.starting_profile.owned_pool.currency(curr_id).max(0) as u64
                 });
             }
@@ -2077,18 +2463,7 @@ impl<'a> SimRuntime<'a> {
         ctx.time_weather = self.cfg.time_weather.clone();
         ctx.ignore_unlock_requirements = self.cfg.ignore_unlock_requirements;
         ctx.require_consumable_stock = true;
-        if let Some(active) = &self.active_astrology_bonus_event
-            && active.is_activated
-            && active.charges_left > 0
-        {
-            ctx.active_astrology_bonus_events = vec![active.event_id.clone()];
-        }
-        if let Some(active) = &self.active_rare_bonus_event
-            && active.is_activated
-            && active.charges_left > 0
-        {
-            ctx.active_rare_bonus_events = vec![active.event_id.clone()];
-        }
+        self.apply_active_bonuses(&mut ctx);
         let max_hp = crate::stats::compute_player_max_hp(
             self.catalog,
             &self.working_profile,
@@ -2120,7 +2495,10 @@ impl<'a> SimRuntime<'a> {
             f.enabled = false;
             f.quantity_override = Some(0);
         }
-        self.auto_eat_state = Some(AutoEatState::new(max_hp, food_remaining));
+        self.auto_eat_state = Some(AutoEatState::new(
+            self.starting_profile.starting_hp(max_hp),
+            food_remaining,
+        ));
     }
 
     /// Applies damage directly to the shared player health pool via [`AutoEatState`].
@@ -2198,7 +2576,9 @@ impl<'a> SimRuntime<'a> {
             }
         }
 
-        if self.skill_id == "MelvorBase:Hunting" {
+        // Only goal hints read this trial-local discovery history. Paid
+        // replay credits the reported catches and drops on its own ledger.
+        if self.cfg.evaluate_mastery_hints && self.skill_id == "MelvorBase:Hunting" {
             if !self.hunting_traps_by_species.is_empty() {
                 hunting::credit_species(
                     self.working_profile.to_mut(),
@@ -2248,6 +2628,8 @@ impl<'a> SimRuntime<'a> {
 
         let elapsed_hours = self.elapsed_hours();
         SkillTrialOutcome {
+            final_hp: self.auto_eat_state.as_ref().map(|ae| ae.current_hp),
+            final_hunting_survey_blocked: None,
             fishing_catches: if self.skill_id == "MelvorBase:Fishing" {
                 self.successful_actions
             } else {
@@ -2270,7 +2652,7 @@ impl<'a> SimRuntime<'a> {
             currency_gained: self.currency_gained,
             xp_gained: self.xp_gained,
             final_skill_levels,
-            hunting_journal_xp_gained: self.hunting_journal_xp_gained,
+            hunting_journal_xp_gained: BTreeMap::new(),
             final_hunting_journal_levels,
             agility_technique_xp_gained: self.agility_technique_xp_gained,
             final_agility_technique_levels,
@@ -2308,6 +2690,7 @@ impl<'a> SimRuntime<'a> {
             woodcutting_instant_cuts: self.woodcutting_instant_cuts,
             mining_early_breaks: self.mining_early_breaks,
             artisan_steps_skipped: self.artisan_steps_skipped,
+            guaranteed_artisan_products: BTreeMap::new(),
             final_stats,
         }
     }
@@ -2496,12 +2879,12 @@ impl<'a> SimRuntime<'a> {
             .sum()
     }
 
-    fn goal_achieved_amount(
+    fn recipe_counter(
         &self,
         kind: &str,
         data: &serde_json::Map<String, serde_json::Value>,
         meta: &TargetMeta,
-    ) -> u64 {
+    ) -> Option<Counter> {
         let short = kind.rsplit(':').next().unwrap_or(kind);
         let opt_str = |k: &str| data.get(k).and_then(serde_json::Value::as_str);
 
@@ -2512,6 +2895,201 @@ impl<'a> SimRuntime<'a> {
         let loc_ok = || opt_str("Location").is_none_or(|l| meta.location.as_deref() == Some(l));
         let potency_ok = || opt_str("Potency").is_none_or(|p| meta.potency.as_deref() == Some(p));
 
+        Some(match short {
+            "WoodcuttingCutTree" | "CutTree" | "CutTreeGoal" => {
+                if self.skill_id == "MelvorBase:Woodcutting"
+                    && recipe_ok("Recipe")
+                    && recipe_ok("Tree")
+                {
+                    Counter::Actions
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "WoodcuttingDamageTree" | "DamageTree" | "DamageTreeGoal" => {
+                if self.skill_id == "MelvorBase:Woodcutting"
+                    && recipe_ok("Recipe")
+                    && recipe_ok("Tree")
+                {
+                    Counter::Damage
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "WoodcuttingDealDoubleDamage" => {
+                if self.skill_id == "MelvorBase:Woodcutting" && recipe_ok("Recipe") {
+                    Counter::DoubleDamage
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "WoodcuttingInstantCut" => {
+                if self.skill_id == "MelvorBase:Woodcutting" && recipe_ok("Recipe") {
+                    Counter::InstantCuts
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "MiningMineRock" | "MineRock" | "MineRockGoal" => {
+                if self.skill_id == "MelvorBase:Mining"
+                    && recipe_ok("Recipe")
+                    && recipe_ok("Rock")
+                    && cat_ok()
+                {
+                    Counter::Actions
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "MiningEarlyBreak" => {
+                if self.skill_id == "MelvorBase:Mining" && recipe_ok("Recipe") && cat_ok() {
+                    Counter::EarlyBreaks
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "FishingFishRecipe" | "FishRecipe" | "FishRecipeGoal" => {
+                if self.skill_id == "MelvorBase:Fishing" && recipe_ok("Recipe") {
+                    Counter::Successes
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "ArtisanCreateRecipe" | "CreateRecipe" | "CreateRecipeGoal" => {
+                if recipe_ok("Recipe") && cat_ok() && sub_ok() {
+                    let use_qty = data
+                        .get("UseOutputQuantity")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if use_qty {
+                        Counter::Outputs
+                    } else {
+                        Counter::Actions
+                    }
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "ArtisanCreateRecipeGoalCategory" => {
+                if let Some(gc) = opt_str("GoalCategory")
+                    && meta.goal_categories.iter().any(|c| c == gc)
+                {
+                    Counter::Outputs
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "ArtisanCompleteStep" | "CompleteStep" | "CompleteStepGoal" => {
+                if recipe_ok("Recipe") && cat_ok() && sub_ok() {
+                    Counter::Steps
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "ArtisanSkipStep" => {
+                if recipe_ok("Recipe") && cat_ok() && sub_ok() {
+                    Counter::Skipped
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "CookRecipe" => {
+                if self.skill_id == "MelvorBase:Cooking"
+                    && recipe_ok("Recipe")
+                    && cat_ok()
+                    && sub_ok()
+                {
+                    let use_qty = data
+                        .get("UseOutputQuantity")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if use_qty {
+                        Counter::Outputs
+                    } else {
+                        Counter::Successes
+                    }
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "FiremakingBurnRecipe" => {
+                if self.skill_id == "MelvorBase:Firemaking" && recipe_ok("Recipe") {
+                    Counter::Actions
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "HerbloreBrewPotionTimes" | "BrewPotionTimes" | "BrewPotionTimesGoal" => {
+                if self.skill_id == "MelvorBase:Herblore" && recipe_ok("Recipe") {
+                    Counter::Actions
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "HerbloreBrewPotionCategory" => {
+                if self.skill_id == "MelvorBase:Herblore" && cat_ok() && potency_ok() {
+                    Counter::Outputs
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "HerbloreBrewPotionGroup" => {
+                let group_ok =
+                    opt_str("PotionGroup").is_none_or(|g| meta.potion_group.as_deref() == Some(g));
+                if self.skill_id == "MelvorBase:Herblore" && group_ok && potency_ok() {
+                    Counter::Outputs
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "ThievingPickpocketTarget" | "PickpocketTarget" | "PickpocketTargetGoal" => {
+                if self.skill_id == "MelvorBase:Thieving"
+                    && recipe_ok("Target")
+                    && recipe_ok("Recipe")
+                {
+                    Counter::Actions
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "ThievingPickpocketTargetType" => {
+                let type_ok =
+                    opt_str("TargetType").is_none_or(|t| meta.recipe_type.as_deref() == Some(t));
+                if self.skill_id == "MelvorBase:Thieving" && type_ok && loc_ok() {
+                    Counter::Actions
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "AgilityCompleteCourse" | "CompleteCourse" | "CompleteCourseGoal" => {
+                if self.skill_id == "MelvorBase:Agility" && recipe_ok("Course") {
+                    Counter::Actions
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            "AstrologyStudyConstellation" | "StudyConstellation" | "StudyConstellationGoal" => {
+                if self.skill_id == "MelvorBase:Astrology" && recipe_ok("Constellation") {
+                    Counter::Actions
+                } else {
+                    Counter::Ineligible
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    fn goal_achieved_amount(
+        &self,
+        kind: &str,
+        data: &serde_json::Map<String, serde_json::Value>,
+        meta: &TargetMeta,
+    ) -> u64 {
+        let short = kind.rsplit(':').next().unwrap_or(kind);
+        let opt_str = |k: &str| data.get(k).and_then(serde_json::Value::as_str);
+
+        let recipe_ok = |key: &str| opt_str(key).is_none_or(|t| t == self.target_id);
+        let loc_ok = || opt_str("Location").is_none_or(|l| meta.location.as_deref() == Some(l));
         match short {
             "ActionGainItem" | "GainItem" | "GainItemGoal" => {
                 opt_str("Item").map_or(0, |item_id| self.total_produced(item_id))
@@ -2551,103 +3129,6 @@ impl<'a> SimRuntime<'a> {
                 }
                 total_val
             }
-            "WoodcuttingCutTree" | "CutTree" | "CutTreeGoal" => {
-                if self.skill_id == "MelvorBase:Woodcutting"
-                    && recipe_ok("Recipe")
-                    && recipe_ok("Tree")
-                {
-                    self.actions_completed
-                } else {
-                    0
-                }
-            }
-            "WoodcuttingDamageTree" | "DamageTree" | "DamageTreeGoal" => {
-                if self.skill_id == "MelvorBase:Woodcutting"
-                    && recipe_ok("Recipe")
-                    && recipe_ok("Tree")
-                {
-                    self.woodcutting_damage_dealt
-                } else {
-                    0
-                }
-            }
-            "WoodcuttingDealDoubleDamage" => {
-                if self.skill_id == "MelvorBase:Woodcutting" && recipe_ok("Recipe") {
-                    self.woodcutting_double_damage_procs
-                } else {
-                    0
-                }
-            }
-            "WoodcuttingInstantCut" => {
-                if self.skill_id == "MelvorBase:Woodcutting" && recipe_ok("Recipe") {
-                    self.woodcutting_instant_cuts
-                } else {
-                    0
-                }
-            }
-            "MiningMineRock" | "MineRock" | "MineRockGoal" => {
-                if self.skill_id == "MelvorBase:Mining"
-                    && recipe_ok("Recipe")
-                    && recipe_ok("Rock")
-                    && cat_ok()
-                {
-                    self.actions_completed
-                } else {
-                    0
-                }
-            }
-            "MiningEarlyBreak" => {
-                if self.skill_id == "MelvorBase:Mining" && recipe_ok("Recipe") && cat_ok() {
-                    self.mining_early_breaks
-                } else {
-                    0
-                }
-            }
-            "FishingFishRecipe" | "FishRecipe" | "FishRecipeGoal" => {
-                if self.skill_id == "MelvorBase:Fishing" && recipe_ok("Recipe") {
-                    self.successful_actions
-                } else {
-                    0
-                }
-            }
-            "ArtisanCreateRecipe" | "CreateRecipe" | "CreateRecipeGoal" => {
-                if recipe_ok("Recipe") && cat_ok() && sub_ok() {
-                    let use_qty = data
-                        .get("UseOutputQuantity")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    if use_qty {
-                        self.total_primary_output_qty()
-                    } else {
-                        self.actions_completed
-                    }
-                } else {
-                    0
-                }
-            }
-            "ArtisanCreateRecipeGoalCategory" => {
-                if let Some(gc) = opt_str("GoalCategory")
-                    && meta.goal_categories.iter().any(|c| c == gc)
-                {
-                    self.total_primary_output_qty()
-                } else {
-                    0
-                }
-            }
-            "ArtisanCompleteStep" | "CompleteStep" | "CompleteStepGoal" => {
-                if recipe_ok("Recipe") && cat_ok() && sub_ok() {
-                    self.completed_artisan_steps
-                } else {
-                    0
-                }
-            }
-            "ArtisanSkipStep" => {
-                if recipe_ok("Recipe") && cat_ok() && sub_ok() {
-                    self.artisan_steps_skipped
-                } else {
-                    0
-                }
-            }
             "ArtisanPreserveItem"
             | "PreserveCookingItem"
             | "PreserveHerbloreItem"
@@ -2660,55 +3141,6 @@ impl<'a> SimRuntime<'a> {
                     self.preserved_items.values().copied().sum()
                 } else {
                     self.preservation_procs
-                }
-            }
-            "CookRecipe" => {
-                if self.skill_id == "MelvorBase:Cooking"
-                    && recipe_ok("Recipe")
-                    && cat_ok()
-                    && sub_ok()
-                {
-                    let use_qty = data
-                        .get("UseOutputQuantity")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    if use_qty {
-                        self.total_primary_output_qty()
-                    } else {
-                        self.successful_actions
-                    }
-                } else {
-                    0
-                }
-            }
-            "FiremakingBurnRecipe" => {
-                if self.skill_id == "MelvorBase:Firemaking" && recipe_ok("Recipe") {
-                    self.actions_completed
-                } else {
-                    0
-                }
-            }
-            "HerbloreBrewPotionTimes" | "BrewPotionTimes" | "BrewPotionTimesGoal" => {
-                if self.skill_id == "MelvorBase:Herblore" && recipe_ok("Recipe") {
-                    self.actions_completed
-                } else {
-                    0
-                }
-            }
-            "HerbloreBrewPotionCategory" => {
-                if self.skill_id == "MelvorBase:Herblore" && cat_ok() && potency_ok() {
-                    self.total_primary_output_qty()
-                } else {
-                    0
-                }
-            }
-            "HerbloreBrewPotionGroup" => {
-                let group_ok =
-                    opt_str("PotionGroup").is_none_or(|g| meta.potion_group.as_deref() == Some(g));
-                if self.skill_id == "MelvorBase:Herblore" && group_ok && potency_ok() {
-                    self.total_primary_output_qty()
-                } else {
-                    0
                 }
             }
             "HuntingTrapAnimal" | "TrapAnimal" | "TrapAnimalGoal" | "HuntingTrapAnimalLocation" => {
@@ -2725,39 +3157,6 @@ impl<'a> SimRuntime<'a> {
                         .unwrap_or(false),
                 )
             }
-            "ThievingPickpocketTarget" | "PickpocketTarget" | "PickpocketTargetGoal" => {
-                if self.skill_id == "MelvorBase:Thieving"
-                    && recipe_ok("Target")
-                    && recipe_ok("Recipe")
-                {
-                    self.actions_completed
-                } else {
-                    0
-                }
-            }
-            "ThievingPickpocketTargetType" => {
-                let type_ok =
-                    opt_str("TargetType").is_none_or(|t| meta.recipe_type.as_deref() == Some(t));
-                if self.skill_id == "MelvorBase:Thieving" && type_ok && loc_ok() {
-                    self.actions_completed
-                } else {
-                    0
-                }
-            }
-            "AgilityCompleteCourse" | "CompleteCourse" | "CompleteCourseGoal" => {
-                if self.skill_id == "MelvorBase:Agility" && recipe_ok("Course") {
-                    self.actions_completed
-                } else {
-                    0
-                }
-            }
-            "AstrologyStudyConstellation" | "StudyConstellation" | "StudyConstellationGoal" => {
-                if self.skill_id == "MelvorBase:Astrology" && recipe_ok("Constellation") {
-                    self.actions_completed
-                } else {
-                    0
-                }
-            }
             "AstrologyObserveEvent" => {
                 if self.skill_id != "MelvorBase:Astrology" {
                     return 0;
@@ -2772,7 +3171,9 @@ impl<'a> SimRuntime<'a> {
                 }
             }
             "ExperienceGoal" => self.skill_xp_gained(&self.skill_id).floor().max(0.0) as u64,
-            _ => 0,
+            _ => self
+                .recipe_counter(kind, data, meta)
+                .map_or(0, |counter| counter.read(self)),
         }
     }
 
@@ -3436,16 +3837,33 @@ impl SimRuntime<'_> {
 
 /// Immutable initial skill stats cache shared across independent seeds inside one `SkillTrials`.
 #[derive(Default)]
-pub(crate) struct SharedInitialCache(
-    std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-);
+pub(crate) struct SharedInitialCache {
+    stats: std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    wood_rolls: Option<std::sync::Arc<gathering::WoodRolls>>,
+    // Only SkillTrials binds every seed to the same immutable profile.
+    // Chain caches may vary inventory, so they leave this unset.
+    prepared: Option<PreparedTrial>,
+}
+struct PreparedTrial {
+    corrected: Option<Box<PlayerProfile>>,
+    bank: Option<crate::stats::BankCapacity>,
+}
 
 impl SharedInitialCache {
+    pub(crate) fn with_wood_rolls(
+        wood_rolls: Option<std::sync::Arc<gathering::WoodRolls>>,
+    ) -> Self {
+        Self {
+            wood_rolls,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn get_or_init<T: Send + Sync + 'static>(
         &self,
         build: impl FnOnce() -> T,
     ) -> std::sync::Arc<T> {
-        let cell = self.0.get_or_init(|| std::sync::Arc::new(build()));
+        let cell = self.stats.get_or_init(|| std::sync::Arc::new(build()));
         std::sync::Arc::clone(cell)
             .downcast::<T>()
             .expect("SkillTrials SharedInitialCache type mismatch")
@@ -3472,15 +3890,52 @@ impl<'a> SkillTrials<'a> {
         target: &'a SkillActionTarget,
         cfg: SkillSimConfig,
     ) -> Self {
+        let corrected = match normalize_profile(catalog, profile, target.skill_id()) {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(profile) => Some(Box::new(profile)),
+        };
+        let bank = (!cfg.ignore_bank_capacity
+            && (cfg.enforce_ingredient_stock
+                || matches!(cfg.stop_condition, StopCondition::UntilRequiredDepleted)))
+        .then(|| crate::stats::BankCapacity::new(catalog, profile));
         Self {
             catalog,
             profile,
             setup,
             target,
             cfg,
-            hunting: Default::default(),
-            initial: Default::default(),
+            hunting: hunting::SharedStats::for_trials(),
+            initial: SharedInitialCache {
+                prepared: Some(PreparedTrial { corrected, bank }),
+                ..Default::default()
+            },
         }
+    }
+
+    /// One independent calibration seed. Only completion, deaths and
+    /// consumption are observed. Never use this result to credit loot or
+    /// continue a random stream on the ledger.
+    pub(crate) fn measure_demand(&self, seed: u64) -> SkillTrialOutcome {
+        use rand_core::SeedableRng;
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        if self.cfg.ignore_bank_capacity
+            && !self.cfg.evaluate_mastery_hints
+            && self.cfg.progression_mode == ProgressionMode::Dynamic
+            && matches!(self.cfg.stop_condition, StopCondition::TargetLevel { .. })
+            && let SkillActionTarget::Thieving { recipe_id } = self.target
+        {
+            return thieving::simulate_thieving::<true>(
+                self.catalog,
+                self.profile,
+                &self.setup,
+                self.target,
+                recipe_id,
+                &self.cfg,
+                &mut rng,
+                Some(&self.initial),
+            );
+        }
+        self.run(&mut rng)
     }
 
     pub(crate) fn run(&self, rng: &mut Xoshiro256PlusPlus) -> SkillTrialOutcome {
@@ -3603,9 +4058,16 @@ pub(crate) fn dispatch_skill_trial(
             rng,
             initial_shared,
         ),
-        SkillActionTarget::Hunting { .. } => {
-            hunting::simulate_hunting(catalog, profile, loadout, target, cfg, rng, hunting_shared)
-        }
+        SkillActionTarget::Hunting { .. } => hunting::simulate_hunting(
+            catalog,
+            profile,
+            loadout,
+            target,
+            cfg,
+            rng,
+            hunting_shared,
+            initial_shared,
+        ),
         SkillActionTarget::Agility { course_id, path_id } => agility::simulate_agility(
             catalog,
             profile,
@@ -3617,7 +4079,7 @@ pub(crate) fn dispatch_skill_trial(
             rng,
             initial_shared,
         ),
-        SkillActionTarget::Thieving { recipe_id } => thieving::simulate_thieving(
+        SkillActionTarget::Thieving { recipe_id } => thieving::simulate_thieving::<false>(
             catalog,
             profile,
             loadout,
@@ -3689,6 +4151,83 @@ pub fn simulate_astrology_to_knowledge_with_token(
         rng,
         None,
     )
+}
+
+#[test]
+fn fixed_crafts_match_each_xp_addition_through_level_changes() {
+    let catalog = GameCatalog::default();
+    let profile = PlayerProfile::default();
+    let loadout = SkillLoadout::default();
+    let target = SkillActionTarget::Artisan {
+        skill_id: "MelvorBase:Crafting".into(),
+        recipe_id: "thread".into(),
+        alternative_reward_mode_id: None,
+    };
+    for progression_mode in [ProgressionMode::Dynamic, ProgressionMode::FrozenSnapshot] {
+        for cap in [1, 99] {
+            let cfg = SkillSimConfig {
+                skill_level_cap: cap,
+                progression_mode,
+                ..Default::default()
+            };
+            for start in [0., 0.5, 81., 82., 120., (1u64 << 53) as f64 - 8.] {
+                for earned in [0., 0.3, (1u64 << 53) as f64 - 4.] {
+                    for xp in [0., 1., 2., 4.23, 1000.] {
+                        let mut rt = SimRuntime::new(&catalog, &profile, &loadout, &target, &cfg);
+                        rt.active_skill_xp = start;
+                        rt.active_xp_gained = earned;
+                        let mut expected = start;
+                        let mut gained = earned;
+                        let mut n = 0;
+                        for _ in 0..257 {
+                            n += 1;
+                            gained += xp;
+                            if xp > 0. && progression_mode == ProgressionMode::Dynamic {
+                                expected += xp;
+                                if cap > 1 && expected >= standard_xp_for_level(2) {
+                                    break;
+                                }
+                            }
+                        }
+                        assert_eq!(rt.complete_fixed_actions(257, 3, 5, xp), n);
+                        assert_eq!(rt.active_xp_gained.to_bits(), gained.to_bits());
+                        assert_eq!(rt.active_skill_xp.to_bits(), expected.to_bits());
+                        assert_eq!(rt.elapsed_ticks, n * 15);
+                        assert_eq!(rt.actions_completed, n);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn long_fixed_actions_only_split_at_a_real_cancellation_poll() {
+    let catalog = GameCatalog::default();
+    let profile = PlayerProfile::default();
+    let loadout = SkillLoadout::default();
+    let target = SkillActionTarget::Artisan {
+        skill_id: "MelvorBase:Crafting".into(),
+        recipe_id: "thread".into(),
+        alternative_reward_mode_id: None,
+    };
+    let mut cfg = SkillSimConfig {
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        ..Default::default()
+    };
+    let mut rt = SimRuntime::new(&catalog, &profile, &loadout, &target, &cfg);
+    assert_eq!(rt.complete_fixed_actions(7, 67, 3, 5.), 7);
+    assert_eq!(rt.elapsed_ticks, 7 * 67 * 3);
+    assert_eq!(rt.active_xp_gained, 35.);
+    let token = crate::runner::SimJobToken::new();
+    cfg.cancel_token = Some(token.clone());
+    let mut rt = SimRuntime::new(&catalog, &profile, &loadout, &target, &cfg);
+    assert_eq!(rt.complete_fixed_actions(7, 67, 3, 5.), 0);
+    assert_eq!(rt.complete_fixed_actions(40, 2, 3, 5.), 32);
+    token.cancel();
+    assert_eq!(rt.complete_fixed_actions(40, 2, 3, 5.), 0);
+    assert_eq!(rt.stop_reason, Some(StopReason::Cancelled));
+    assert_eq!(rt.elapsed_ticks, 64 * 3);
 }
 
 #[cfg(test)]

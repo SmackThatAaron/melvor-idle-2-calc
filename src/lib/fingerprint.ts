@@ -534,6 +534,7 @@ export function buildProfileCatalogFingerprintInternal(
   f = writeField(ph, f, '"astro":', profile.astrology_constellations);
   f = writeField(ph, f, '"astroEv":', profile.active_astrology_bonus_event ?? null);
   f = writeStatField(ph, f, '"astroEventStats":', profile.astrology_event_statistics, statProj);
+  f = writeSortedStringsField(ph, f, '"bankPlaceholders":', profile.bank_placeholders);
   if (profile.claimable_quests?.length) {
     f = writeSortedStringsField(ph, f, '"claimableQuests":', profile.claimable_quests);
   }
@@ -547,13 +548,16 @@ export function buildProfileCatalogFingerprintInternal(
   f = writeStatField(ph, f, '"farmRecipeStats":', profile.farming_recipe_statistics, statProj);
   f = writeField(ph, f, '"farming":', profile.farming);
   f = writeField(ph, f, '"gamemode":', profile.gamemode);
+  f = writeField(ph, f, '"health":', profile.current_hp ?? null);
   f = writeStatField(ph, f, '"huntAnimalStats":', profile.hunting_animal_statistics, statProj);
+  f = writeField(ph, f, '"huntAutoSwap":', profile.hunting_auto_swap ?? false);
   f = writeField(ph, f, '"huntCollectablesFound":', profile.hunting_unique_collectables_found ?? 0);
   f = writeField(ph, f, '"huntConfigs":', profile.hunting_animal_configs ?? {});
   f = writeField(ph, f, '"huntJournal":', profile.hunting_journal);
   f = writeField(ph, f, '"huntRareFound":', profile.hunting_unique_rare_species_found ?? 0);
   f = writeField(ph, f, '"huntSelected":', profile.hunting_selected_animal ?? null);
   f = writeField(ph, f, '"huntSpeciesStats":', profile.hunting_species_statistics ?? null);
+  f = writeField(ph, f, '"huntSurveyBlocked":', profile.hunting_survey_blocked ?? false);
   f = writeField(ph, f, '"id":', profile.id);
   f = writeStatField(ph, f, '"itemStats":', profile.item_statistics, statProj);
   f = writeSortedStringsField(ph, f, '"keepItems":', profile.keep_items);
@@ -627,6 +631,7 @@ export function buildProfileCatalogFingerprintInternal(
   cf = writeField(ch, cf, '"catalog":', catalogPayload);
   cf = writeField(ch, cf, '"eq":', profile.equipped_items);
   cf = writeField(ch, cf, '"gamemode":', profile.gamemode);
+  cf = writeField(ch, cf, '"health":', profile.current_hp ?? null);
   cf = writeField(ch, cf, '"loadouts":', profile.skill_loadouts);
   cf = writeSortedStringsField(ch, cf, '"locks":', profile.locked_bank_items);
   cf = writeSortedStringsField(ch, cf, '"mgBonuses":', profile.mastery_guild_bonuses);
@@ -767,9 +772,12 @@ export function createFingerprintPlan(
   pushField(p1, '"astroEv":', profile.active_astrology_bonus_event ?? null);
   const chunk1 = `,${p1.join(",")},"astroEventStats":`;
 
-  const chunk2 = profile.claimable_quests?.length
-    ? `,"claimableQuests":${stableStringify(sortedStrings(profile.claimable_quests))},"currencyStats":`
-    : `,"currencyStats":`;
+  const p2: string[] = [];
+  pushSortedStringsField(p2, '"bankPlaceholders":', profile.bank_placeholders);
+  if (profile.claimable_quests?.length) {
+    pushSortedStringsField(p2, '"claimableQuests":', profile.claimable_quests);
+  }
+  const chunk2 = `,${p2.join(",")},"currencyStats":`;
 
   const p3: string[] = [];
   pushField(p3, '"demo":', profile.is_demo);
@@ -786,15 +794,18 @@ export function createFingerprintPlan(
   const p6: string[] = [];
   pushField(p6, '"farming":', profile.farming);
   pushField(p6, '"gamemode":', profile.gamemode);
+  pushField(p6, '"health":', profile.current_hp ?? null);
   const chunk6 = `${p6.length ? `,${p6.join(",")}` : ""},"huntAnimalStats":`;
 
   const p7: string[] = [];
+  pushField(p7, '"huntAutoSwap":', profile.hunting_auto_swap ?? false);
   pushField(p7, '"huntCollectablesFound":', profile.hunting_unique_collectables_found ?? 0);
   pushField(p7, '"huntConfigs":', profile.hunting_animal_configs ?? {});
   pushField(p7, '"huntJournal":', profile.hunting_journal);
   pushField(p7, '"huntRareFound":', profile.hunting_unique_rare_species_found ?? 0);
   pushField(p7, '"huntSelected":', profile.hunting_selected_animal ?? null);
   pushField(p7, '"huntSpeciesStats":', profile.hunting_species_statistics ?? null);
+  pushField(p7, '"huntSurveyBlocked":', profile.hunting_survey_blocked ?? false);
   pushField(p7, '"id":', profile.id);
   const chunk7 = `,${p7.join(",")},"itemStats":`;
 
@@ -858,6 +869,7 @@ export function createFingerprintPlan(
   cPre.push(`"catalog":${catalogJson}`);
   pushField(cPre, '"eq":', profile.equipped_items);
   pushField(cPre, '"gamemode":', profile.gamemode);
+  pushField(cPre, '"health":', profile.current_hp ?? null);
   pushField(cPre, '"loadouts":', profile.skill_loadouts);
   pushSortedStringsField(cPre, '"locks":', profile.locked_bank_items);
   cPre.push(`"mgBonuses":${mgBonusesJson}`);

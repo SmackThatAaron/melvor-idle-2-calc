@@ -309,6 +309,28 @@ it("holds follow-up writes arriving during an in-flight flush while suspended, w
   }
 });
 
+it("coalesces background results without holding writes until all skills finish", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  const cache = await import("../simCache");
+  await cache.initSimCachePersistence();
+  const scheduler = await import("../simScheduler");
+  const release = scheduler.beginBackgroundSim("background");
+  try {
+    for (let i = 0; i < 3; i++) {
+      const profile = createDefaultProfile(`p${i}`, "Hero");
+      cache.setCachedRankings(cache.buildRankingsCacheKey({ profile }, data()), profile.id, []);
+      expect(disk.saveSimCacheBucket).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    expect(disk.saveSimCacheBucket).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(disk.saveSimCacheBucket.mock.calls[0][1])).toHaveLength(3);
+  } finally {
+    release();
+    vi.useRealTimers();
+  }
+});
+
 it("serializes a clear behind an in-flight save so late writes cannot restore old results", async () => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   const cache = await import("../simCache");

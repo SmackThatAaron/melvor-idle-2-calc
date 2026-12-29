@@ -65,6 +65,7 @@ export interface SavedPlan extends PlanOptions {
   denominator: RateDenominator;
   previewLocked: boolean;
   trialDepth: TrialDepth;
+  automaticDepth?: boolean;
   baseline: (PinnedBaseline & { options?: PlanOptions }) | null;
 }
 
@@ -304,6 +305,7 @@ export function readPlan(profileId: string, catalog: CatalogIndexDto, loadoutFin
       !validNodeOverrides(raw.nodeOverrides) ||
       !Array.isArray(raw.keepByproducts) ||
       !raw.keepByproducts.every((k) => typeof k === "string") ||
+      (raw.automaticDepth !== undefined && typeof raw.automaticDepth !== "boolean") ||
       (raw.trialDepth !== 2000 && raw.trialDepth !== 10000)
     )
       return null;
