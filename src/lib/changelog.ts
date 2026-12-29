@@ -15,6 +15,15 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.28",
+    date: "2026-12-29",
+    title: "Simpler route planning and smoother mastery routes",
+    highlights: [
+      "Choose a leveling guide or a single goal. Start with a preset or an empty custom selection, search skills and set shared targets. Advanced options are under Route Settings.",
+      "XP Calculator keeps recommended mastery steps visible, expands long prep lists on demand and loads comparison tasks in batches. Search still covers every task.",
+    ],
+  },
+  {
     version: "0.1.27",
     date: "2026-12-29",
     title: "Multi-ingredient pricing accuracy, 1.4-7.3x faster guides & combat/skill simulator parity",

@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -1748,6 +1748,47 @@ describe("MasteryRushPanel background prewarm handoff", () => {
     clearSimCache();
     resetSimScheduler();
     mockInvoke.mockReset();
+  });
+
+  it("keeps long mastery routes responsive and searches beyond the visible tasks", async () => {
+    const catalog = buildMockCatalog();
+    const profile = createDefaultProfile("long-route", "Miner", catalog);
+    const skillId = "MelvorBase:Mining";
+    const report = makeMasteryReport(skillId, "Expert Miner");
+    report.all_tasks = Array.from({ length: 200 }, (_, i) => ({
+      task_id: String(i), title: `Mine ore ${i}`, detail: "Mine", category_id: "ore",
+      category_name: "Ore", points: 1, current_progress: 0, target_progress: 10,
+      remaining_progress: 10, status: "Ready" as const, best_activity_name: `Spot ${i}`,
+      progress_per_hour: 10, estimated_hours: 1, incremental_hours: 1,
+      points_per_hour: 1, hours_per_point: 1, includes_upstream_crafting: true,
+      upstream_time_share: 0.5, in_recommended_plan: i < 40, cumulative_hours: i + 1,
+      cumulative_points: i + 1,
+    }));
+    report.recommended_steps = report.all_tasks.slice(0, 40).map((row) => ({
+      ...row,
+      prep_steps: Array.from({ length: 12 }, (_, i) => ({
+        item_id: String(i), item_name: `Material ${i}`, icon: "", source_label: "Collect",
+        kind: "bank" as const, qty_needed: 1, qty_from_bank: 1, qty_to_produce: 0,
+        hours: 0, is_passive: false, gp_cost: 0, depth: 0,
+      })),
+    }));
+    mockInvoke.mockImplementation(async (cmd: string) => cmd === "plan_mastery_rush" ? report : null);
+    const { container } = render(<MasteryRushPanel compact catalog={catalog} profile={profile} lockedSkillId={skillId} />);
+    const first = await screen.findByTestId("mastery-rush-step-1");
+    expect(screen.getByTestId("mastery-rush-step-40")).toBeInTheDocument();
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(25);
+    expect(first.querySelector("li")).toBeNull();
+    fireEvent.click(within(first).getByText("Show prep details"));
+    expect(first.querySelectorAll("li")).toHaveLength(12);
+    fireEvent.click(screen.getByText("Show 25 more tasks"));
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(50);
+    const input = screen.getByLabelText("Filter mastery tasks");
+    fireEvent.change(input, { target: { value: "ore 199" } });
+    expect(screen.getByText("Mine ore 199")).toBeInTheDocument();
+    expect(within(first).getByText("Hide prep details")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "" } });
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(25);
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "plan_mastery_rush")).toHaveLength(1);
   });
 
   it("shows an unearned pet as a rank blocker and never rounds an estimate up to a guarantee", async () => {

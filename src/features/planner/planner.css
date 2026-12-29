@@ -208,11 +208,6 @@
 .route-form details button {
   margin-top: 8px;
 }
-.route-intro {
-  display: grid;
-  gap: 10px;
-  padding: 28px;
-}
 .route-status {
   margin-top: 10px;
   color: var(--route-accent);
@@ -333,41 +328,138 @@
 }
 
 /* ==================== Leveling Guide Extensions ==================== */
-.guide-presets {
+/* The editor starts centered and becomes a compact sidebar beside a route. */
+.routes.route-builder {
+  max-width: 760px;
+  padding-block: clamp(8px, 4vh, 40px);
+}
+.route-builder .route-columns { grid-template-columns: minmax(0, 1fr); }
+.route-builder .route-results { display: none; }
+.route-builder .route-form { padding: clamp(16px, 3vw, 28px); gap: 18px; }
+.route-form {
+  container: plan / inline-size;
+  grid-template-columns: minmax(0, 1fr);
+}
+.route-form button, .route-form summary, .route-form .route-check { cursor: pointer; }
+.route-form button:disabled { cursor: not-allowed; opacity: .5; }
+.routes :is(button, input, select, summary):focus-visible {
+  outline: 2px solid var(--route-accent);
+  outline-offset: 2px;
+}
+.route-mode {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  grid-template-columns: 1fr 1fr;
+  padding: 4px;
+  gap: 4px;
+  background: var(--route-field);
+  border-radius: 10px;
+}
+.route-mode button, .route-submit {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  border-radius: 7px;
+}
+.route-mode button {
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--route-dim);
+  border: 1px solid transparent;
+}
+.route-mode button:hover { color: var(--route-text); }
+.route-mode svg { flex-shrink: 0; }
+.route-submit { gap: 12px; font-size: 15px; }
+.route-form h2 { margin: 4px 0 -4px; font-size: 18px; }
+.guide-presets, .route-skill-tools {
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
-.guide-presets button {
-  font-size: 12px;
+.guide-presets button, .route-skill-tools button {
+  flex: 1 0 auto;
+  font-size: 13px;
   font-weight: 600;
   border: 1px solid var(--route-line);
-  border-radius: 5px;
-  padding: 5px 6px;
-  background: var(--route-field);
+  border-radius: 7px;
+  padding: 8px 11px;
+  color: var(--route-dim);
+}
+.guide-presets button:hover, .route-skill-tools button:hover {
+  border-color: var(--route-accent);
   color: var(--route-text);
 }
-.guide-bulk-row {
-  margin: 8px 0;
-}
-.guide-skill-grid {
+.route-targets {
   display: grid;
-  gap: 6px;
-  max-height: 260px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding: 16px;
+  border-radius: 9px;
+  background: var(--route-field);
+}
+.route-targets p { margin: 3px 0 0; }
+.route-target-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.route-target-summary > div { flex: 1 1 185px; }
+.route-target-summary strong { font-size: 17px; }
+.route-target-summary > label { width: 94px; }
+.route-target-summary .route-link { align-self: center; }
+.route-targets input[type=checkbox], .route-options input[type=checkbox] {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.route-form .route-targets :is(input:not([type=checkbox]),select) { background: var(--route-card); }
+.route-skill-tools { align-items: center; }
+.route-skill-tools label { flex: 2 1 160px; position: relative; }
+.route-skill-tools svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--route-dim); }
+.route-form .route-skill-tools input[type=search] { padding-left: 32px; }
+.guide-skill-grid, .route-exclusions {
+  max-height: min(36vh, 330px);
   overflow-y: auto;
-  padding-right: 4px;
+  padding: 4px;
+  scrollbar-color: var(--route-line) transparent;
 }
 .guide-skill-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 56px minmax(92px, 118px);
+  grid-template-columns: minmax(0, 1fr) 68px minmax(105px, 38%);
+  gap: 7px;
   align-items: center;
-  gap: 6px;
+  border-top: 1px solid var(--route-line);
+  padding: 6px 0;
 }
-.guide-skill-row input[type="number"],
-.guide-mastery-select {
-  padding: 4px 6px;
-  font-size: 12px;
-  min-width: 0;
+.guide-skill-row .route-check { min-height: 34px; }
+.guide-skill-row[data-selected=false] .route-check { grid-column: 1 / -1; color: var(--route-dim); }
+.guide-mastery-select { grid-column: 3; }
+.route-form .guide-skill-row :is(input[type=number],select) { padding: 6px; font-size: 13px; }
+.route-options { border-block: 1px solid var(--route-line); }
+.route-options > summary { padding-block: 13px; }
+.route-options > summary small { font-weight: 400; margin-left: 8px; display: inline-block; }
+.route-options-body { display: grid; gap: 14px; padding-bottom: 16px; }
+.route-form .route-options-body .route-fields { grid-template-columns: 1fr 1fr; }
+.route-form details + details { margin: 0; }
+@container plan (min-width: 500px) {
+  .route-kinds { grid-template-columns: repeat(4, 1fr); }
+  .route-exclusions { grid-template-columns: repeat(3, 1fr); }
+}
+@container plan (max-width: 460px) {
+  .route-targets { padding: 12px; }
+  .route-target-summary > div { flex-basis: 100%; }
+  .route-target-summary .route-link { margin-left: auto; }
+  .route-target-summary label { flex: 1; }
+  .route-mode button { font-size: 13px; padding: 6px; gap: 5px; }
+  .route-mode svg { display: none; }
+  .guide-skill-row { grid-template-columns: minmax(0, 1fr) 60px; }
+  .guide-mastery-select { grid-column: 1 / -1; }
+  .guide-skill-row .route-check:has(+ select) { grid-column: 1 / -1; }
+  .route-skill-tools label { flex-basis: 100%; }
+  .route-skill-tools button { font-size: 12px; padding: 6px 4px; }
+  .route-options > summary small { display: block; margin: 3px 0 0 18px; }
 }
 .guide-progress-bar {
   width: 100%;
@@ -455,3 +547,15 @@
   background: #124149;
   color: #82e4e6;
 }
+
+.guide-total {
+  display: flex;
+  align-items: center;
+  gap: 6px 16px;
+  flex-wrap: wrap;
+}
+.guide-total > span:first-child { color: var(--route-accent); }
+.guide-total > span:last-of-type { color: var(--route-dim); font-size: 13px; }
+.guide-phase[open] > summary > svg { transform: rotate(90deg); }
+.route-results summary { cursor: pointer; }
+.route-results h2 + details { margin-top: 10px; }

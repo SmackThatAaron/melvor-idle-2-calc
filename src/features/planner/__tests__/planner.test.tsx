@@ -312,6 +312,63 @@ describe("planner cache", () => {
 });
 
 describe("planner controls", () => {
+  it("edits a preset in bulk and sends only the selected targets after filtering", async () => {
+    const { profile } = fixture();
+    profile.id = "edit-guide-selection";
+    const user = userEvent.setup();
+    invoke.mockImplementation(async () => ({ ...report, deep: true }));
+    render(<PlannerView catalog={catalog} profile={profile} initialGoal={null}
+      activeSkill={sid} onSchedule={() => {}} cancelGeneration={0} />);
+    const click = (name: string) => user.click(screen.getByRole("button", { name }));
+    expect(screen.queryByRole("button", { name: "Compare routes" })).toBeNull();
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(screen.getByText("Route settings").closest("details")).not.toHaveAttribute("open");
+    const target = screen.getByLabelText("Target level");
+    await user.clear(target);
+    await user.type(target, "65");
+    await click("Edit skills");
+    expect(screen.getByLabelText("Crafting target level")).toHaveValue(65);
+    expect(screen.getByLabelText("Mining target level")).toHaveValue(65);
+    await click("Clear all");
+    expect(screen.getByRole("button", { name: "Build Leveling Guide" })).toBeDisabled();
+    await user.type(screen.getByRole("searchbox"), "min");
+    expect(screen.queryByRole("checkbox", { name: /Crafting \(/ })).toBeNull();
+    await click("Add matches");
+    await click("Selected (1)");
+    expect(screen.getByRole("searchbox")).toHaveValue("");
+    expect(screen.queryByRole("checkbox", { name: /Crafting \(/ })).toBeNull();
+    await click("Done");
+    await click("Single goal");
+    expect(screen.queryByRole("button", { name: "Build Leveling Guide" })).toBeNull();
+    await click("Leveling guide");
+    expect(screen.getByLabelText("Target level")).toHaveValue(65);
+    await click("Build Leveling Guide");
+    await waitFor(() => expect(invoke.mock.calls.find(([name]) => name === "plan_route")
+      ?.[1].req.goal.Guide.targets).toEqual({ "game:Mining": 65 }));
+  });
+
+  it("keeps individual targets and clears rank requests for removed skills", async () => {
+    const { profile } = fixture();
+    profile.id = "custom-guide-mixed";
+    const user = userEvent.setup();
+    invoke.mockImplementation(async () => ({ ...report, deep: true }));
+    render(<PlannerView catalog={catalog} profile={profile} initialGoal={null}
+      activeSkill={sid} onSchedule={() => {}} cancelGeneration={0} />);
+    await user.click(screen.getByRole("button", { name: "Edit skills" }));
+    const mining = screen.getByLabelText("Mining target level");
+    await user.clear(mining);
+    await user.type(mining, "72");
+    expect(screen.getByLabelText("Target level")).toHaveValue(null);
+    expect(screen.getByLabelText("Crafting target level")).toHaveValue(99);
+    await user.selectOptions(screen.getByLabelText("Crafting mastery rank"), "game:Rank");
+    await user.click(screen.getByRole("checkbox", { name: /Crafting \(/ }));
+    await user.click(screen.getByRole("button", { name: "Build Leveling Guide" }));
+    await waitFor(() => expect(invoke.mock.calls.find(([name]) => name === "plan_route")
+      ?.[1].req.goal.Guide).toEqual(expect.objectContaining({
+        targets: { "game:Mining": 72 }, mastery_targets: {}, max_all_masteries: false,
+      })));
+  });
+
   it("preserves a rank-only guide on remount without adding levels after a profile change", async () => {
     const { profile } = fixture();
     profile.id = "guide-ranks-only";
@@ -359,10 +416,18 @@ describe("planner controls", () => {
       activeSkill={sid} onSchedule={() => {}} cancelGeneration={0} />);
     const select = (name: string) => user.click(screen.getByRole("button", { name }));
     for (const next of ["Custom", "Skilling", "Combat"]) {
-      await select(next === "Combat" ? "All 99 + Masteries" : "Masteries only");
-      expect(screen.getByLabelText(/Max Mastery Guild ranks/)).toBeChecked();
+      if (next === "Combat") {
+        await select("All skills");
+        await user.click(screen.getByLabelText(/Include max guild ranks/));
+        expect(screen.getByLabelText(/Include max guild ranks/)).toBeChecked();
+      } else {
+        await select("Masteries only");
+        expect(screen.getByLabelText("Crafting mastery rank")).toHaveValue("game:Rank");
+      }
       await select(next);
-      expect(screen.getByLabelText(/Max Mastery Guild ranks/)).not.toBeChecked();
+      expect(screen.getByLabelText(/Include max guild ranks/)).not.toBeChecked();
+      if (next === "Custom") await select("Select all");
+      else await select("Edit skills");
       const skill = next === "Combat" ? "Magic" : "Crafting";
       expect(screen.getByLabelText(`${skill} target level`)).toHaveValue(99);
     }
@@ -381,6 +446,7 @@ describe("planner controls", () => {
     expect(rememberedRoutes(profile.id)).toEqual([]);
     render(<PlannerView catalog={catalog} profile={profile} initialGoal={null}
       activeSkill={sid} onSchedule={() => {}} cancelGeneration={0} />);
+    await user.click(screen.getByRole("button", { name: "Single goal" }));
     await user.click(screen.getByRole("button", { name: "Skill level" }));
     expect(screen.getByLabelText("Level")).toHaveAttribute("max", "99");
     expect(screen.getByLabelText("Level")).toBeDisabled();
@@ -429,6 +495,7 @@ describe("planner controls", () => {
         cancelGeneration={0}
       />,
     );
+    await user.click(screen.getByRole("button", { name: "Single goal" }));
     await user.click(screen.getByRole("button", { name: "Item quantity" }));
     await user.click(
       screen.getByLabelText("Finish with this many in the bank"),
@@ -506,6 +573,7 @@ describe("planner controls", () => {
         cancelGeneration={0}
       />,
     );
+    await user.click(screen.getByRole("button", { name: "Single goal" }));
     await user.click(screen.getByRole("button", { name: "Item quantity" }));
     await user.click(screen.getByRole("button", { name: "Compare routes" }));
     await screen.findByText(/First estimate/);
@@ -741,9 +809,11 @@ describe("What to do next", () => {
     );
     const user = userEvent.setup();
     const { rerender } = render(<PlannerView {...props} />);
+    await user.click(screen.getByRole("button", { name: "Single goal" }));
     await user.click(screen.getByRole("button", { name: "Skill level" }));
     await user.clear(screen.getByLabelText("Level"));
     await user.type(screen.getByLabelText("Level"), "78");
+    await user.click(screen.getByRole("button", { name: "Leveling guide" }));
     await user.click(screen.getByRole("button", { name: "Build Leveling Guide" }));
     await screen.findByText(/Deep guide with incomplete runs/);
     expect(screen.getByText(/23\/24 simulations reached every goal/)).toBeVisible();
@@ -768,6 +838,7 @@ describe("What to do next", () => {
     expect(screen.getByText(/1\/1 phases \(100%\)/)).toBeInTheDocument();
 
     // Draft specific goal is preserved when switching back to Skill level.
+    await user.click(screen.getByRole("button", { name: "Single goal" }));
     await user.click(screen.getByRole("button", { name: "Skill level" }));
     expect(screen.getByLabelText("Level")).toHaveValue(78);
   });
@@ -793,7 +864,8 @@ describe("What to do next", () => {
     await settle();
     expect(screen.getByLabelText("Maximum upgrades")).toHaveValue(4);
     expect(invoke).not.toHaveBeenCalled();
-    const upgrades = screen.getByLabelText(/Include ROI-positive upgrades/i);
+    await user.click(screen.getByText("Route settings"));
+    const upgrades = screen.getByLabelText(/Allow upgrades that save time/i);
     await user.click(upgrades);
     expect(screen.getByLabelText("Maximum upgrades")).toHaveValue(0);
     await user.click(upgrades);
@@ -914,6 +986,7 @@ describe("What to do next", () => {
       />,
     );
     await user.click(screen.getByRole("button", { name: "Skilling" }));
+    await user.click(screen.getByText("Route settings"));
     await user.click(screen.getByLabelText(/Sell newly produced surplus/i));
     await user.clear(screen.getByLabelText("Maximum upgrades"));
     await user.type(screen.getByLabelText("Maximum upgrades"), "4");
@@ -1287,6 +1360,10 @@ describe("Leveling Guide UI regression guards", () => {
     await user.click(screen.getByRole("button", { name: "Custom" }));
     const craftingBox = screen.getByRole("checkbox", { name: /Crafting \(/ });
     const miningBox = screen.getByRole("checkbox", { name: /Mining \(/ });
+    expect(craftingBox).not.toBeChecked();
+    expect(miningBox).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Build Leveling Guide" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Select all" }));
     expect(craftingBox).toBeChecked();
     expect(miningBox).toBeChecked();
 
@@ -1296,7 +1373,7 @@ describe("Leveling Guide UI regression guards", () => {
     expect(craftingBox).not.toBeChecked();
     expect(miningBox).not.toBeChecked();
     expect(
-      screen.getByText(/Select at least one skill below or switch to All 99/),
+      screen.getByText(/Choose at least one skill to build your guide/),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Build Leveling Guide" }),
@@ -1368,9 +1445,10 @@ describe("Leveling Guide UI regression guards", () => {
     expect(screen.getByLabelText("Maximum upgrades")).toHaveValue(2);
 
     // Editing max_upgrades while in specific-goal mode must NOT clobber guideSettings (10).
+    await user.click(screen.getByText("Route settings"));
     await user.clear(screen.getByLabelText("Maximum upgrades"));
     await user.type(screen.getByLabelText("Maximum upgrades"), "1");
-    await user.click(screen.getByRole("button", { name: "All 99" }));
+    await user.click(screen.getByRole("button", { name: "Leveling guide" }));
     expect(screen.getByLabelText("Maximum upgrades")).toHaveValue(10);
   });
 

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   CheckCircle2,
+  ChevronRight,
   Clock3,
   RefreshCw,
   Sparkles,
@@ -161,6 +162,19 @@ export function GuideResults({
       ? Math.round((sync.completedPhases / sync.totalPhases) * 100)
       : 0;
 
+  const fastestSummary = guide.fastest && (
+    <>
+      <span>Fastest Leveling Guide</span>
+      <b>{!guide.is_preview && guide.fastest.route.completed === 0 ? "Incomplete" : formatHours(guide.fastest.total_hours)}</b>
+      <span>
+        {guide.fastest.route.manual_switches} switches ·{" "}
+        {guide.fastest.unlock_summary.length} unlocks ·{" "}
+        {guide.fastest.macro_phases.length} phases
+      </span>
+      {!guide.is_preview && <TrialRange route={guide.fastest.route} />}
+    </>
+  );
+
   return (
     <>
       {pinnedRecord?.sessionOnly && (
@@ -267,21 +281,15 @@ export function GuideResults({
       {/* Fastest vs Fewer-Switches / AFK-friendly comparison */}
       {guide.fastest && (
         <div className="route-choices">
-          <button
-            type="button"
-            className="route-choice"
-            aria-pressed={strategy === guide.fastest}
-            onClick={() => setPreferFewerSwitches(false)}
-          >
-            <span>Fastest Leveling Guide</span>
-            <b>{!guide.is_preview && guide.fastest.route.completed === 0 ? "Incomplete" : formatHours(guide.fastest.total_hours)}</b>
-            <span>
-              {guide.fastest.route.manual_switches} switches ·{" "}
-              {guide.fastest.unlock_summary.length} unlocks ·{" "}
-              {guide.fastest.macro_phases.length} phases
-            </span>
-            {!guide.is_preview && <TrialRange route={guide.fastest.route} />}
-          </button>
+          {guide.fewer_switches ? (
+            <button type="button" className="route-choice"
+              aria-pressed={strategy === guide.fastest}
+              onClick={() => setPreferFewerSwitches(false)}>
+              {fastestSummary}
+            </button>
+          ) : (
+            <div className="route-choice guide-total">{fastestSummary}</div>
+          )}
 
           {guide.fewer_switches && (
             <button
@@ -319,82 +327,10 @@ export function GuideResults({
         </div>
       )}
 
-      {/* Cross-Skill Synergies & Planned Unlocks (Shop, Masteries, Astrology, Quests, Gear, Passives) */}
-      {(strategy.synergy_highlights.length > 0 ||
-        strategy.unlock_summary.length > 0 ||
-        strategy.passive_summary.length > 0) && (
-        <section className="route-card">
-          <h2>
-            <Sparkles size={16} /> Cross-Skill Synergies, Unlocks & Concurrent
-            Passives
-          </h2>
-          {strategy.synergy_highlights.length > 0 && (
-            <div className="route-buffer">
-              <h3>Discovered Synergies</h3>
-              <ul>
-                {strategy.synergy_highlights.map((s, i) => (
-                  <li key={i}>{s}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {strategy.unlock_summary.length > 0 && (
-            <details open={strategy.unlock_summary.length <= 8}>
-              <summary>
-                Planned Unlocks & Upgrades ({strategy.unlock_summary.length} ·
-                Shop, Mastery Guild, Astrology, Quests, Gear, Farming/Ranching)
-              </summary>
-              <ul>
-                {strategy.unlock_summary.map((u) => (
-                  <li key={u.id}>
-                    <span className="route-tag">{u.kind}</span>{" "}
-                    <strong>{u.label}</strong> — setup{" "}
-                    {formatHours(u.setup_hours)}
-                    {u.budget_exempt && " · outside the optional upgrade budget"}
-                    {u.net_hours > 0.01 && (
-                      <>
-                        {" "}
-                        · saves{" "}
-                        <b className="route-ok">
-                          +{formatHours(u.net_hours)} net
-                        </b>
-                      </>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-          {strategy.passive_summary.length > 0 && (
-            <details>
-              <summary>
-                Concurrent Passive Schedule ({strategy.passive_summary.length}{" "}
-                active assignments)
-              </summary>
-              <ul>
-                {strategy.passive_summary.map((p, i) => (
-                  <li key={i}>
-                    <b>[{p.lane}]</b> {p.label} · {formatHours(p.duration_hours)}{" "}
-                    ({p.slots} {p.slots === 1 ? "slot" : "slots"}) · +
-                    {formatNumber(p.expected_xp)} XP
-                    {Object.keys(p.supplies_needed).length > 0 && (
-                      <> · needs {amounts(p.supplies_needed, 4)}</>
-                    )}
-                    {Object.keys(p.expected_outputs).length > 0 && (
-                      <> · harvests {amounts(p.expected_outputs, 4)}</>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-        </section>
-      )}
-
       {/* Phased Macro Roadmap with Expandable Exact Steps */}
       <section className="route-card">
         <h2>
-          Phased Leveling Roadmap ({strategy.macro_phases.length}{" "}
+          Route steps ({strategy.macro_phases.length}{" "}
           {strategy.macro_phases.length === 1 ? "phase" : "phases"})
         </h2>
         <div className="route-stats">
@@ -449,6 +385,7 @@ export function GuideResults({
               open={status === "active" || (pIdx === 0 && status !== "done")}
             >
               <summary className="guide-phase-summary">
+                <ChevronRight size={16} aria-hidden="true" />
                 <span className={`route-tag tag-${phase.kind}`}>
                   {status === "done"
                     ? "Done"
@@ -553,6 +490,75 @@ export function GuideResults({
           );
         })}
       </section>
+
+      {/* Cross-Skill Synergies & Planned Unlocks (Shop, Masteries, Astrology, Quests, Gear, Passives) */}
+      {(strategy.synergy_highlights.length > 0 ||
+        strategy.unlock_summary.length > 0 ||
+        strategy.passive_summary.length > 0) && (
+        <section className="route-card">
+          <h2>
+            <Sparkles size={16} /> How the plan fits together
+          </h2>
+          {strategy.synergy_highlights.length > 0 && (
+            <details>
+              <summary>Skills that work together ({strategy.synergy_highlights.length})</summary>
+              <ul>
+                {strategy.synergy_highlights.map((s, i) => (
+                  <li key={i}>{s}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {strategy.unlock_summary.length > 0 && (
+            <details>
+              <summary>
+                Unlocks and upgrades ({strategy.unlock_summary.length})
+              </summary>
+              <ul>
+                {strategy.unlock_summary.map((u) => (
+                  <li key={u.id}>
+                    <span className="route-tag">{u.kind}</span>{" "}
+                    <strong>{u.label}</strong> — setup{" "}
+                    {formatHours(u.setup_hours)}
+                    {u.budget_exempt && " · outside the optional upgrade budget"}
+                    {u.net_hours > 0.01 && (
+                      <>
+                        {" "}
+                        · saves{" "}
+                        <b className="route-ok">
+                          +{formatHours(u.net_hours)} net
+                        </b>
+                      </>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {strategy.passive_summary.length > 0 && (
+            <details>
+              <summary>
+                Background activities ({strategy.passive_summary.length})
+              </summary>
+              <ul>
+                {strategy.passive_summary.map((p, i) => (
+                  <li key={i}>
+                    <b>[{p.lane}]</b> {p.label} · {formatHours(p.duration_hours)}{" "}
+                    ({p.slots} {p.slots === 1 ? "slot" : "slots"}) · +
+                    {formatNumber(p.expected_xp)} XP
+                    {Object.keys(p.supplies_needed).length > 0 && (
+                      <> · needs {amounts(p.supplies_needed, 4)}</>
+                    )}
+                    {Object.keys(p.expected_outputs).length > 0 && (
+                      <> · harvests {amounts(p.expected_outputs, 4)}</>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </section>
+      )}
 
       {strategy.route.buffers.length > 0 && (
         <section className="route-card">

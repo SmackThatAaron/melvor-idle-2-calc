@@ -11,7 +11,7 @@ import {
   Sparkles,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
 import {
@@ -88,7 +88,7 @@ export function resolveMasterySkillId(
   return skillId;
 }
 
-const INITIAL_VISIBLE_TASKS = 120;
+const TASK_BATCH_SIZE = 25;
 
 type TaskSortKey = "eta" | "ptsPerHr" | "points" | "progressPct";
 
@@ -370,7 +370,10 @@ function PrepBreakdownBox({
   currentSkillId: string;
   onOpenTargetInCalculator?: (target: ChainTarget) => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   if (prepSteps.length === 0 && bankInputs.length === 0) return null;
+  const longList = prepSteps.length + bankInputs.length > 6;
+  const showDetails = !longList || expanded;
   const actionCount = prepSteps.filter((p) => p.kind !== "bank").length;
   return (
     <div
@@ -382,8 +385,18 @@ function PrepBreakdownBox({
           {title}
           {actionCount > 0 && ` (${actionCount} ${actionCount === 1 ? "step" : "steps"})`}
         </span>
+        {longList && (
+          <button
+            type="button"
+            aria-expanded={expanded}
+            className="rounded border border-sky-500/40 px-2 py-1 hover:bg-sky-500/15"
+            onClick={() => setExpanded(!expanded)}
+          >
+            {expanded ? "Hide prep details" : "Show prep details"}
+          </button>
+        )}
       </div>
-      {prepSteps.length > 0 && (
+      {showDetails && prepSteps.length > 0 && (
         <ul className="mt-1.5 space-y-1">
           {prepSteps.map((prep) => {
             const isBank = prep.kind === "bank";
@@ -459,7 +472,7 @@ function PrepBreakdownBox({
           })}
         </ul>
       )}
-      {bankInputs.length > 0 && (
+      {showDetails && bankInputs.length > 0 && (
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--mi2-text-muted)]">
           <span className="font-semibold text-[var(--mi2-text-dim)]">From bank:</span>
           {bankInputs.map((b) => (
@@ -575,7 +588,7 @@ export function MasteryRushPanel({
   const setMinThievingSuccess = onChangeMinThievingSuccess ?? setLocalThievingSuccess;
   const [searchQuery, setSearchQuery] = useState("");
   const [sortBy, setSortBy] = useState<TaskSortKey>("eta");
-  const [showAllTasks, setShowAllTasks] = useState(false);
+  const [taskLimit, setTaskLimit] = useState(TASK_BATCH_SIZE);
 
   const [plan, setPlan] = useState<(CacheLookupResult<MasteryRushReport> & {
     requestKey: string;
@@ -634,8 +647,8 @@ export function MasteryRushPanel({
   }, [resolvedInitialSkillId, resolvedLockedSkillId]);
 
   useEffect(() => {
-    setShowAllTasks(false);
-  }, [effectiveSkillId]);
+    setTaskLimit(TASK_BATCH_SIZE);
+  }, [effectiveSkillId, targetRankId, searchQuery, includeLocked, sortBy]);
 
   const currentRequest = useMemo<MasteryRushRequest | null>(() => {
     if (!effectiveSkillId) return null;
@@ -809,7 +822,7 @@ export function MasteryRushPanel({
 
   // Listen for live mastery solver progress events for the currently viewed skill
   useEffect(() => {
-    if (!effectiveSkillId) return;
+    if (!effectiveSkillId || report) return;
     let active = true;
     let unlisten: (() => void) | null = null;
     void onMasteryProgress((payload) => {
@@ -824,7 +837,7 @@ export function MasteryRushPanel({
       setLiveProgress(null);
       unlisten?.();
     };
-  }, [effectiveSkillId]);
+  }, [effectiveSkillId, report]);
 
   useEffect(() => {
     if (!loading || report) {
@@ -893,84 +906,6 @@ export function MasteryRushPanel({
       ? Math.min(100, (report.earned_points / report.target_rank.required_points) * 100)
       : 100;
 
-  // Group consecutive recommended steps that share the same activity/spot so they render
-  // bundled cleanly together with zero unnecessary backtracking.
-  const spotBundles = useMemo(() => {
-    const steps = report?.recommended_steps ?? [];
-    const bundles: Array<{
-      key: string;
-      activityName: string;
-      activityIcon: string | null;
-      activityTarget: ChainTarget | null;
-      sharedPriorityFish: string | null;
-      hasMixedPriorityFish: boolean;
-      totalSpotHours: number;
-      totalActiveHours: number;
-      totalPrepHours: number;
-      totalSpotPoints: number;
-      startIndex: number;
-      steps: MasteryRushTaskRow[];
-      stepRunningHours: number[];
-      bankInputs: MasteryBankInput[];
-      prepSteps: MasteryPrepStep[];
-    }> = [];
-    const spotKeyOf = (s: MasteryRushTaskRow): string => {
-      const tgt = s.best_activity_target;
-      return JSON.stringify([tgt, s.best_activity_name ?? s.task_id]);
-    };
-    const stepSplit = (s: MasteryRushTaskRow) => {
-      const prep = s.prep_hours ?? 0;
-      const active =
-        s.active_hours != null && (s.active_hours > 0 || prep > 0 || s.incremental_hours === 0)
-          ? s.active_hours
-          : Math.max(0, s.incremental_hours - prep);
-      return { active, prep };
-    };
-    for (let i = 0; i < steps.length; i += 1) {
-      const s = steps[i];
-      const actKey = spotKeyOf(s);
-      const { active, prep } = stepSplit(s);
-      const last = bundles[bundles.length - 1];
-      if (last && last.key === actKey) {
-        last.steps.push(s);
-        last.totalSpotHours += s.incremental_hours;
-        last.totalActiveHours += active;
-        last.totalPrepHours += prep;
-        last.totalSpotPoints += s.points;
-        last.stepRunningHours.push(last.totalSpotHours);
-        const fish = s.priority_fish_name ?? null;
-        if (fish && last.sharedPriorityFish && fish !== last.sharedPriorityFish) {
-          last.hasMixedPriorityFish = true;
-          last.sharedPriorityFish = null;
-        } else if (fish && !last.sharedPriorityFish && !last.hasMixedPriorityFish) {
-          last.sharedPriorityFish = fish;
-        }
-      } else {
-        bundles.push({
-          key: actKey,
-          activityName: s.best_activity_name ?? s.title,
-          activityIcon: s.best_activity_icon ?? null,
-          activityTarget: s.best_activity_target ?? null,
-          sharedPriorityFish: s.priority_fish_name ?? null,
-          hasMixedPriorityFish: false,
-          totalSpotHours: s.incremental_hours,
-          totalActiveHours: active,
-          totalPrepHours: prep,
-          totalSpotPoints: s.points,
-          startIndex: i,
-          steps: [s],
-          stepRunningHours: [s.incremental_hours],
-          bankInputs: [],
-          prepSteps: [],
-        });
-      }
-    }
-    for (const bundle of bundles) {
-      bundle.bankInputs = mergeBankInputs(bundle.steps);
-      bundle.prepSteps = mergePrepSteps(bundle.steps);
-    }
-    return bundles;
-  }, [report?.recommended_steps]);
 
   return (
     <div className={compact ? "space-y-3 p-3.5" : "space-y-4"} data-testid="mastery-rush-panel">
@@ -1313,320 +1248,7 @@ export function MasteryRushPanel({
 
           {/* Estimated plan */}
           {report.recommended_steps.length > 0 && (
-            <section className="mi2-card overflow-hidden" aria-label="Recommended mastery path">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] bg-[var(--mi2-gold-soft)]/50 px-4 py-2.5">
-                <div className="flex items-center gap-2 text-xs font-bold text-[#f5d388]">
-                  <Sparkles className="h-4 w-4" aria-hidden="true" />
-                  <span>
-                    {report.can_reach_target ? "Suggested route to" : "Partial route toward"} {report.target_rank?.display_name} ({spotBundles.length}{" "}
-                    {spotBundles.length === 1 ? "spot" : "spots"} · {report.recommended_steps.length}{" "}
-                    {report.recommended_steps.length === 1 ? "task" : "tasks"} ·{" "}
-                    {formatHours(report.total_rush_hours)} estimated)
-                  </span>
-                </div>
-                <span className="mi2-mono text-[11px] text-[var(--mi2-text-muted)]">
-                  Compatible tasks grouped · unlocks checked between steps
-                </span>
-              </div>
-
-              <div className="divide-y divide-[var(--mi2-border)]">
-                {spotBundles.map((bundle, bundleIdx) => {
-                  const prevBundleLastStep =
-                    bundleIdx > 0
-                      ? spotBundles[bundleIdx - 1].steps[
-                          spotBundles[bundleIdx - 1].steps.length - 1
-                        ]
-                      : null;
-                  const levelBeforeBundle =
-                    prevBundleLastStep?.level_after_step ??
-                    report.starting_skill_level ??
-                    0;
-                  const levelAfterBundle =
-                    bundle.steps[bundle.steps.length - 1]?.level_after_step ?? levelBeforeBundle;
-                  const leveledUpHere =
-                    levelBeforeBundle > 0 && levelAfterBundle > levelBeforeBundle;
-
-                  const isMulti = bundle.steps.length > 1;
-                  if (!isMulti) {
-                    const step = bundle.steps[0];
-                    const pct =
-                      step.target_progress > 0
-                        ? Math.min(100, (step.current_progress / step.target_progress) * 100)
-                        : 0;
-                    return (
-                      <div
-                        key={step.task_id}
-                        data-testid={`mastery-rush-step-${bundle.startIndex + 1}`}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--mi2-surface-hover)]/45"
-                      >
-                        <div className="flex min-w-0 flex-1 items-center gap-3">
-                          <span className="mi2-mono flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[11px] font-bold text-[#f5d388]">
-                            {bundleIdx + 1}
-                          </span>
-                          {step.best_activity_icon && (
-                            <GameIcon
-                              iconUrl={step.best_activity_icon}
-                              label={step.best_activity_name ?? step.title}
-                              size={24}
-                              decorative
-                              className="mi2-sprite shrink-0"
-                            />
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-xs font-semibold text-[var(--mi2-text)]">
-                                {step.title}
-                              </span>
-                              <span
-                                className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${categoryBadgeClass(
-                                  step.category_name,
-                                )}`}
-                              >
-                                {step.category_name} · +{step.points} pt
-                                {step.points === 1 ? "" : "s"}
-                              </span>
-                              {step.unlocked_at_level != null && (
-                                <span className="rounded border border-violet-400/45 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
-                                  Unlocked at Lv {step.unlocked_at_level}
-                                </span>
-                              )}
-                              {leveledUpHere && (
-                                <span className="rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
-                                  Levels to Lv {levelAfterBundle}
-                                </span>
-                              )}
-                              {step.priority_fish_name && (
-                                <span
-                                  data-testid={`mastery-priority-fish-${bundle.startIndex + 1}`}
-                                  className="rounded border border-sky-400/45 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
-                                >
-                                  Priority Fish: {step.priority_fish_name}
-                                </span>
-                              )}
-                              {step.includes_upstream_crafting && (
-                                <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200">
-                                  incl. {Math.round(step.upstream_time_share * 100)}% gather/craft
-                                </span>
-                              )}
-                            </div>
-                            <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-[var(--mi2-text-muted)]">
-                              <span>
-                                Method ·{" "}
-                                <strong className="text-[var(--mi2-text)]">{step.detail}</strong>
-                              </span>
-                              <span className="mi2-mono text-[10.5px]">
-                                {formatNumber(Math.floor(step.current_progress))} /{" "}
-                                {formatNumber(Math.ceil(step.target_progress))} (
-                                {Number.isFinite(pct) ? `${pct.toFixed(0)}%` : "—"})
-                              </span>
-                            </div>
-                            {step.thieving_advisory && (
-                              <div className="mt-1.5">
-                                <ThievingAdvisoryBadge advisory={step.thieving_advisory} />
-                              </div>
-                            )}
-                            <PrepBreakdownBox
-                              title="Prep needed"
-                              prepSteps={step.prep_steps ?? []}
-                              bankInputs={step.bank_inputs ?? []}
-                              currentSkillId={report.skill_id}
-                              onOpenTargetInCalculator={onOpenTargetInCalculator}
-                            />
-                          </div>
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-4">
-                          <div className="text-right tabular-nums">
-                            <div className="mi2-mono flex items-center justify-end gap-1 text-xs font-bold text-[var(--mi2-emerald)]">
-                              <Clock className="h-3 w-3" aria-hidden="true" />
-                              <span>+{formatHours(step.incremental_hours)}</span>
-                            </div>
-                            {(step.prep_hours ?? 0) > 1e-6 && (
-                              <div className="mi2-mono text-[10px] text-sky-200">
-                                {formatHours(
-                                  step.active_hours ??
-                                    Math.max(0, step.incremental_hours - (step.prep_hours ?? 0)),
-                                )}{" "}
-                                {report.skill_name.toLowerCase()} · {formatHours(step.prep_hours ?? 0)} prep
-                              </div>
-                            )}
-                            <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
-                              Cumul: {formatHours(step.cumulative_hours)} · +{step.cumulative_points}{" "}
-                              pts
-                            </div>
-                          </div>
-
-                          {step.best_activity_target && onOpenTargetInCalculator && (
-                            <button
-                              type="button"
-                              onClick={() => onOpenTargetInCalculator(step.best_activity_target!)}
-                              className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] hover:text-[#f5d388]"
-                            >
-                              Open
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  // Bundled multi-task spot card (simultaneous progress at one spot!)
-                  const lastStep = bundle.steps[bundle.steps.length - 1];
-                  return (
-                    <div
-                      key={`bundle-${bundle.startIndex}-${bundle.key}`}
-                      data-testid={`mastery-rush-bundle-${bundleIdx + 1}`}
-                      className="border-l-2 border-l-[var(--mi2-gold)] bg-[var(--mi2-gold-soft)]/15 px-4 py-2.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex min-w-0 flex-1 items-center gap-3">
-                          <span className="mi2-mono flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[11px] font-bold text-[#f5d388]">
-                            {bundleIdx + 1}
-                          </span>
-                          {bundle.activityIcon && (
-                            <GameIcon
-                              iconUrl={bundle.activityIcon}
-                              label={bundle.activityName}
-                              size={24}
-                              decorative
-                              className="mi2-sprite shrink-0"
-                            />
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-xs font-bold text-[#f5d388]">
-                                {bundle.activityName}
-                              </span>
-                              <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
-                                Same spot · {bundle.steps.length} simultaneous tasks · +
-                                {bundle.totalSpotPoints} pts
-                              </span>
-                              {leveledUpHere && (
-                                <span className="rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
-                                  Levels to Lv {levelAfterBundle}
-                                </span>
-                              )}
-                              {bundle.sharedPriorityFish && (
-                                <span
-                                  data-testid={`mastery-bundle-priority-fish-${bundleIdx + 1}`}
-                                  className="rounded border border-sky-400/45 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
-                                >
-                                  Priority Fish: {bundle.sharedPriorityFish}
-                                </span>
-                              )}
-                              {bundle.totalPrepHours > 1e-6 && bundle.totalSpotHours > 1e-6 && (
-                                <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200">
-                                  incl. {Math.round((bundle.totalPrepHours / bundle.totalSpotHours) * 100)}% prep
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-4">
-                          <div className="text-right tabular-nums">
-                            <div className="mi2-mono flex items-center justify-end gap-1 text-xs font-bold text-[var(--mi2-emerald)]">
-                              <Clock className="h-3 w-3" aria-hidden="true" />
-                              <span>
-                                {formatHours(bundle.totalSpotHours)}{" "}
-                                {bundle.totalPrepHours > 1e-6 ? "total" : "at spot"}
-                              </span>
-                            </div>
-                            {bundle.totalPrepHours > 1e-6 && (
-                              <div className="mi2-mono text-[10px] text-sky-200">
-                                {formatHours(bundle.totalActiveHours)} active ·{" "}
-                                {formatHours(bundle.totalPrepHours)} prep
-                              </div>
-                            )}
-                            <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
-                              Cumul: {formatHours(lastStep.cumulative_hours)} · +
-                              {lastStep.cumulative_points} pts
-                            </div>
-                          </div>
-
-                          {bundle.activityTarget && onOpenTargetInCalculator && (
-                            <button
-                              type="button"
-                              onClick={() => onOpenTargetInCalculator(bundle.activityTarget!)}
-                              className="rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-surface)] px-2.5 py-1 text-[11px] font-semibold text-[#f5d388] hover:brightness-110"
-                            >
-                              Open
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="mt-2 ml-9 space-y-1.5 border-l border-[var(--mi2-border-strong)] pl-3">
-                        {bundle.steps.map((step, subIdx) => {
-                          const pct =
-                            step.target_progress > 0
-                              ? Math.min(100, (step.current_progress / step.target_progress) * 100)
-                              : 0;
-                          return (
-                            <div
-                              key={step.task_id}
-                              data-testid={`mastery-rush-step-${bundle.startIndex + subIdx + 1}`}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--mi2-bg)]/55 px-2.5 py-1.5"
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="text-xs font-semibold text-[var(--mi2-text)]">
-                                    {step.title}
-                                  </span>
-                                  <span
-                                    className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${categoryBadgeClass(
-                                      step.category_name,
-                                    )}`}
-                                  >
-                                    {step.category_name} · +{step.points} pt
-                                    {step.points === 1 ? "" : "s"}
-                                  </span>
-                                  {step.unlocked_at_level != null && (
-                                    <span className="rounded border border-violet-400/45 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
-                                      Unlocked at Lv {step.unlocked_at_level}
-                                    </span>
-                                  )}
-                                  {bundle.hasMixedPriorityFish && step.priority_fish_name && (
-                                    <span className="rounded border border-sky-400/45 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
-                                      Priority Fish: {step.priority_fish_name}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="mt-0.5 flex flex-wrap items-center gap-3 text-[10.5px] text-[var(--mi2-text-muted)]">
-                                  <span>{step.detail}</span>
-                                  <span className="mi2-mono">
-                                    {formatNumber(Math.floor(step.current_progress))} /{" "}
-                                    {formatNumber(Math.ceil(step.target_progress))} (
-                                    {Number.isFinite(pct) ? `${pct.toFixed(0)}%` : "—"})
-                                  </span>
-                                </div>
-                              </div>
-                              <div className="mi2-mono shrink-0 text-right text-[11px] tabular-nums">
-                                <span className="font-semibold text-[var(--mi2-emerald)]">
-                                  {subIdx === 0
-                                    ? formatHours(step.incremental_hours)
-                                    : `+${formatHours(step.incremental_hours)} more`}
-                                </span>
-                                <div className="text-[10px] text-[var(--mi2-text-dim)]">
-                                  at {formatHours(bundle.stepRunningHours[subIdx])} total here
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                        <PrepBreakdownBox
-                          title="Prep needed for this spot"
-                          prepSteps={bundle.prepSteps}
-                          bankInputs={bundle.bankInputs}
-                          currentSkillId={report.skill_id}
-                          onOpenTargetInCalculator={onOpenTargetInCalculator}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
+            <RecommendedPath report={report} onOpenTargetInCalculator={onOpenTargetInCalculator} />
           )}
 
           {/* Full Incomplete Tasks Comparison Table */}
@@ -1689,10 +1311,7 @@ export function MasteryRushPanel({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--mi2-border)]">
-                  {(showAllTasks
-                    ? filteredTasks
-                    : filteredTasks.slice(0, INITIAL_VISIBLE_TASKS)
-                  ).map((row) => (
+                  {filteredTasks.slice(0, taskLimit).map((row) => (
                     <tr
                       key={row.task_id}
                       onClick={(e) => {
@@ -1774,26 +1393,17 @@ export function MasteryRushPanel({
                 </tbody>
               </table>
             </div>
-            {filteredTasks.length > INITIAL_VISIBLE_TASKS && (
+            {filteredTasks.length > taskLimit && (
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--mi2-border)] bg-[var(--mi2-bg)]/40 px-3 py-2 text-xs text-[var(--mi2-text-dim)]">
                 <span>
-                  Showing{" "}
-                  {showAllTasks
-                    ? filteredTasks.length
-                    : Math.min(INITIAL_VISIBLE_TASKS, filteredTasks.length)}{" "}
-                  of {filteredTasks.length} tasks
-                  {!showAllTasks
-                    ? ` (${filteredTasks.length - INITIAL_VISIBLE_TASKS} more hidden)`
-                    : ""}
+                  Showing {taskLimit} of {filteredTasks.length} tasks
                 </span>
                 <button
                   type="button"
-                  onClick={() => setShowAllTasks((prev) => !prev)}
+                  onClick={() => setTaskLimit((limit) => limit + TASK_BATCH_SIZE)}
                   className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] hover:text-[#f5d388]"
                 >
-                  {showAllTasks
-                    ? `Show first ${INITIAL_VISIBLE_TASKS}`
-                    : `Show all ${filteredTasks.length} tasks`}
+                  Show {Math.min(TASK_BATCH_SIZE, filteredTasks.length - taskLimit)} more tasks
                 </button>
               </div>
             )}
@@ -1803,3 +1413,408 @@ export function MasteryRushPanel({
     </div>
   );
 }
+
+// Task filters, sort order and solve progress change independently of the route.
+const RecommendedPath = memo(function RecommendedPath({
+  report,
+  onOpenTargetInCalculator,
+}: {
+  report: MasteryRushReport;
+  onOpenTargetInCalculator: MasteryRushPanelProps["onOpenTargetInCalculator"];
+}) {
+  // Group consecutive recommended steps that share the same activity/spot so they render
+  // bundled cleanly together with zero unnecessary backtracking.
+  const spotBundles = useMemo(() => {
+    const steps = report.recommended_steps;
+    const bundles: Array<{
+      key: string;
+      activityName: string;
+      activityIcon: string | null;
+      activityTarget: ChainTarget | null;
+      sharedPriorityFish: string | null;
+      hasMixedPriorityFish: boolean;
+      totalSpotHours: number;
+      totalActiveHours: number;
+      totalPrepHours: number;
+      totalSpotPoints: number;
+      startIndex: number;
+      steps: MasteryRushTaskRow[];
+      stepRunningHours: number[];
+      bankInputs: MasteryBankInput[];
+      prepSteps: MasteryPrepStep[];
+    }> = [];
+    const spotKeyOf = (s: MasteryRushTaskRow): string => {
+      const tgt = s.best_activity_target;
+      return JSON.stringify([tgt, s.best_activity_name ?? s.task_id]);
+    };
+    const stepSplit = (s: MasteryRushTaskRow) => {
+      const prep = s.prep_hours ?? 0;
+      const active =
+        s.active_hours != null && (s.active_hours > 0 || prep > 0 || s.incremental_hours === 0)
+          ? s.active_hours
+          : Math.max(0, s.incremental_hours - prep);
+      return { active, prep };
+    };
+    for (let i = 0; i < steps.length; i += 1) {
+      const s = steps[i];
+      const actKey = spotKeyOf(s);
+      const { active, prep } = stepSplit(s);
+      const last = bundles[bundles.length - 1];
+      if (last && last.key === actKey) {
+        last.steps.push(s);
+        last.totalSpotHours += s.incremental_hours;
+        last.totalActiveHours += active;
+        last.totalPrepHours += prep;
+        last.totalSpotPoints += s.points;
+        last.stepRunningHours.push(last.totalSpotHours);
+        const fish = s.priority_fish_name ?? null;
+        if (fish && last.sharedPriorityFish && fish !== last.sharedPriorityFish) {
+          last.hasMixedPriorityFish = true;
+          last.sharedPriorityFish = null;
+        } else if (fish && !last.sharedPriorityFish && !last.hasMixedPriorityFish) {
+          last.sharedPriorityFish = fish;
+        }
+      } else {
+        bundles.push({
+          key: actKey,
+          activityName: s.best_activity_name ?? s.title,
+          activityIcon: s.best_activity_icon ?? null,
+          activityTarget: s.best_activity_target ?? null,
+          sharedPriorityFish: s.priority_fish_name ?? null,
+          hasMixedPriorityFish: false,
+          totalSpotHours: s.incremental_hours,
+          totalActiveHours: active,
+          totalPrepHours: prep,
+          totalSpotPoints: s.points,
+          startIndex: i,
+          steps: [s],
+          stepRunningHours: [s.incremental_hours],
+          bankInputs: [],
+          prepSteps: [],
+        });
+      }
+    }
+    for (const bundle of bundles) {
+      if (bundle.steps.length === 1) continue; // Single spots read directly from the step.
+      bundle.bankInputs = mergeBankInputs(bundle.steps);
+      bundle.prepSteps = mergePrepSteps(bundle.steps);
+    }
+    return bundles;
+  }, [report.recommended_steps]);
+  return (
+    <section className="mi2-card overflow-hidden" aria-label="Recommended mastery path">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] bg-[var(--mi2-gold-soft)]/50 px-4 py-2.5">
+        <div className="flex items-center gap-2 text-xs font-bold text-[#f5d388]">
+          <Sparkles className="h-4 w-4" aria-hidden="true" />
+          <span>
+            {report.can_reach_target ? "Suggested route to" : "Partial route toward"} {report.target_rank?.display_name} ({spotBundles.length}{" "}
+            {spotBundles.length === 1 ? "spot" : "spots"} · {report.recommended_steps.length}{" "}
+            {report.recommended_steps.length === 1 ? "task" : "tasks"} ·{" "}
+            {formatHours(report.total_rush_hours)} estimated)
+          </span>
+        </div>
+        <span className="mi2-mono text-[11px] text-[var(--mi2-text-muted)]">
+          Compatible tasks grouped · unlocks checked between steps
+        </span>
+      </div>
+
+      <div className="divide-y divide-[var(--mi2-border)] [&>*]:[content-visibility:auto] [&>*]:[contain-intrinsic-size:auto_140px]">
+        {spotBundles.map((bundle, bundleIdx) => {
+          const prevBundleLastStep =
+            bundleIdx > 0
+              ? spotBundles[bundleIdx - 1].steps[
+                  spotBundles[bundleIdx - 1].steps.length - 1
+                ]
+              : null;
+          const levelBeforeBundle =
+            prevBundleLastStep?.level_after_step ??
+            report.starting_skill_level ??
+            0;
+          const levelAfterBundle =
+            bundle.steps[bundle.steps.length - 1]?.level_after_step ?? levelBeforeBundle;
+          const leveledUpHere =
+            levelBeforeBundle > 0 && levelAfterBundle > levelBeforeBundle;
+
+          const isMulti = bundle.steps.length > 1;
+          if (!isMulti) {
+            const step = bundle.steps[0];
+            const pct =
+              step.target_progress > 0
+                ? Math.min(100, (step.current_progress / step.target_progress) * 100)
+                : 0;
+            return (
+              <div
+                key={step.task_id}
+                data-testid={`mastery-rush-step-${bundle.startIndex + 1}`}
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--mi2-surface-hover)]/45"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <span className="mi2-mono flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[11px] font-bold text-[#f5d388]">
+                    {bundleIdx + 1}
+                  </span>
+                  {step.best_activity_icon && (
+                    <GameIcon
+                      iconUrl={step.best_activity_icon}
+                      label={step.best_activity_name ?? step.title}
+                      size={24}
+                      decorative
+                      className="mi2-sprite shrink-0"
+                    />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-semibold text-[var(--mi2-text)]">
+                        {step.title}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${categoryBadgeClass(
+                          step.category_name,
+                        )}`}
+                      >
+                        {step.category_name} · +{step.points} pt
+                        {step.points === 1 ? "" : "s"}
+                      </span>
+                      {step.unlocked_at_level != null && (
+                        <span className="rounded border border-violet-400/45 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
+                          Unlocked at Lv {step.unlocked_at_level}
+                        </span>
+                      )}
+                      {leveledUpHere && (
+                        <span className="rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                          Levels to Lv {levelAfterBundle}
+                        </span>
+                      )}
+                      {step.priority_fish_name && (
+                        <span
+                          data-testid={`mastery-priority-fish-${bundle.startIndex + 1}`}
+                          className="rounded border border-sky-400/45 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
+                        >
+                          Priority Fish: {step.priority_fish_name}
+                        </span>
+                      )}
+                      {step.includes_upstream_crafting && (
+                        <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200">
+                          incl. {Math.round(step.upstream_time_share * 100)}% gather/craft
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-[var(--mi2-text-muted)]">
+                      <span>
+                        Method ·{" "}
+                        <strong className="text-[var(--mi2-text)]">{step.detail}</strong>
+                      </span>
+                      <span className="mi2-mono text-[10.5px]">
+                        {formatNumber(Math.floor(step.current_progress))} /{" "}
+                        {formatNumber(Math.ceil(step.target_progress))} (
+                        {Number.isFinite(pct) ? `${pct.toFixed(0)}%` : "—"})
+                      </span>
+                    </div>
+                    {step.thieving_advisory && (
+                      <div className="mt-1.5">
+                        <ThievingAdvisoryBadge advisory={step.thieving_advisory} />
+                      </div>
+                    )}
+                    <PrepBreakdownBox
+                      title="Prep needed"
+                      prepSteps={step.prep_steps ?? []}
+                      bankInputs={step.bank_inputs ?? []}
+                      currentSkillId={report.skill_id}
+                      onOpenTargetInCalculator={onOpenTargetInCalculator}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-4">
+                  <div className="text-right tabular-nums">
+                    <div className="mi2-mono flex items-center justify-end gap-1 text-xs font-bold text-[var(--mi2-emerald)]">
+                      <Clock className="h-3 w-3" aria-hidden="true" />
+                      <span>+{formatHours(step.incremental_hours)}</span>
+                    </div>
+                    {(step.prep_hours ?? 0) > 1e-6 && (
+                      <div className="mi2-mono text-[10px] text-sky-200">
+                        {formatHours(
+                          step.active_hours ??
+                            Math.max(0, step.incremental_hours - (step.prep_hours ?? 0)),
+                        )}{" "}
+                        {report.skill_name.toLowerCase()} · {formatHours(step.prep_hours ?? 0)} prep
+                      </div>
+                    )}
+                    <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
+                      Cumul: {formatHours(step.cumulative_hours)} · +{step.cumulative_points}{" "}
+                      pts
+                    </div>
+                  </div>
+
+                  {step.best_activity_target && onOpenTargetInCalculator && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenTargetInCalculator(step.best_activity_target!)}
+                      className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] hover:text-[#f5d388]"
+                    >
+                      Open
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          }
+
+          // Bundled multi-task spot card (simultaneous progress at one spot!)
+          const lastStep = bundle.steps[bundle.steps.length - 1];
+          return (
+            <div
+              key={`bundle-${bundle.startIndex}-${bundle.key}`}
+              data-testid={`mastery-rush-bundle-${bundleIdx + 1}`}
+              className="border-l-2 border-l-[var(--mi2-gold)] bg-[var(--mi2-gold-soft)]/15 px-4 py-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <span className="mi2-mono flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[11px] font-bold text-[#f5d388]">
+                    {bundleIdx + 1}
+                  </span>
+                  {bundle.activityIcon && (
+                    <GameIcon
+                      iconUrl={bundle.activityIcon}
+                      label={bundle.activityName}
+                      size={24}
+                      decorative
+                      className="mi2-sprite shrink-0"
+                    />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-bold text-[#f5d388]">
+                        {bundle.activityName}
+                      </span>
+                      <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                        Same spot · {bundle.steps.length} simultaneous tasks · +
+                        {bundle.totalSpotPoints} pts
+                      </span>
+                      {leveledUpHere && (
+                        <span className="rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                          Levels to Lv {levelAfterBundle}
+                        </span>
+                      )}
+                      {bundle.sharedPriorityFish && (
+                        <span
+                          data-testid={`mastery-bundle-priority-fish-${bundleIdx + 1}`}
+                          className="rounded border border-sky-400/45 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
+                        >
+                          Priority Fish: {bundle.sharedPriorityFish}
+                        </span>
+                      )}
+                      {bundle.totalPrepHours > 1e-6 && bundle.totalSpotHours > 1e-6 && (
+                        <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200">
+                          incl. {Math.round((bundle.totalPrepHours / bundle.totalSpotHours) * 100)}% prep
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-4">
+                  <div className="text-right tabular-nums">
+                    <div className="mi2-mono flex items-center justify-end gap-1 text-xs font-bold text-[var(--mi2-emerald)]">
+                      <Clock className="h-3 w-3" aria-hidden="true" />
+                      <span>
+                        {formatHours(bundle.totalSpotHours)}{" "}
+                        {bundle.totalPrepHours > 1e-6 ? "total" : "at spot"}
+                      </span>
+                    </div>
+                    {bundle.totalPrepHours > 1e-6 && (
+                      <div className="mi2-mono text-[10px] text-sky-200">
+                        {formatHours(bundle.totalActiveHours)} active ·{" "}
+                        {formatHours(bundle.totalPrepHours)} prep
+                      </div>
+                    )}
+                    <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
+                      Cumul: {formatHours(lastStep.cumulative_hours)} · +
+                      {lastStep.cumulative_points} pts
+                    </div>
+                  </div>
+
+                  {bundle.activityTarget && onOpenTargetInCalculator && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenTargetInCalculator(bundle.activityTarget!)}
+                      className="rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-surface)] px-2.5 py-1 text-[11px] font-semibold text-[#f5d388] hover:brightness-110"
+                    >
+                      Open
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="mt-2 ml-9 space-y-1.5 border-l border-[var(--mi2-border-strong)] pl-3">
+                {bundle.steps.map((step, subIdx) => {
+                  const pct =
+                    step.target_progress > 0
+                      ? Math.min(100, (step.current_progress / step.target_progress) * 100)
+                      : 0;
+                  return (
+                    <div
+                      key={step.task_id}
+                      data-testid={`mastery-rush-step-${bundle.startIndex + subIdx + 1}`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--mi2-bg)]/55 px-2.5 py-1.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-semibold text-[var(--mi2-text)]">
+                            {step.title}
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${categoryBadgeClass(
+                              step.category_name,
+                            )}`}
+                          >
+                            {step.category_name} · +{step.points} pt
+                            {step.points === 1 ? "" : "s"}
+                          </span>
+                          {step.unlocked_at_level != null && (
+                            <span className="rounded border border-violet-400/45 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
+                              Unlocked at Lv {step.unlocked_at_level}
+                            </span>
+                          )}
+                          {bundle.hasMixedPriorityFish && step.priority_fish_name && (
+                            <span className="rounded border border-sky-400/45 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
+                              Priority Fish: {step.priority_fish_name}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-3 text-[10.5px] text-[var(--mi2-text-muted)]">
+                          <span>{step.detail}</span>
+                          <span className="mi2-mono">
+                            {formatNumber(Math.floor(step.current_progress))} /{" "}
+                            {formatNumber(Math.ceil(step.target_progress))} (
+                            {Number.isFinite(pct) ? `${pct.toFixed(0)}%` : "—"})
+                          </span>
+                        </div>
+                      </div>
+                      <div className="mi2-mono shrink-0 text-right text-[11px] tabular-nums">
+                        <span className="font-semibold text-[var(--mi2-emerald)]">
+                          {subIdx === 0
+                            ? formatHours(step.incremental_hours)
+                            : `+${formatHours(step.incremental_hours)} more`}
+                        </span>
+                        <div className="text-[10px] text-[var(--mi2-text-dim)]">
+                          at {formatHours(bundle.stepRunningHours[subIdx])} total here
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+                <PrepBreakdownBox
+                  title="Prep needed for this spot"
+                  prepSteps={bundle.prepSteps}
+                  bankInputs={bundle.bankInputs}
+                  currentSkillId={report.skill_id}
+                  onOpenTargetInCalculator={onOpenTargetInCalculator}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+});

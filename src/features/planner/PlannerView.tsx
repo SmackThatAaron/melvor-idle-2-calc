@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   CalendarClock,
+  ArrowRight,
+  Layers,
+  SlidersHorizontal,
+  Target,
   CheckCircle2,
   LoaderCircle,
   Route,
@@ -59,6 +63,7 @@ import {
   chainTargetKey,
   describeChainTarget,
 } from "../calculator/TargetPicker";
+import { GuideTargets, type GuidePreset } from "./GuideTargets";
 import { GuideResults } from "./GuideResults";
 import { RouteResults } from "./RouteResults";
 
@@ -189,18 +194,15 @@ export function PlannerView({
   const [lastUpgradeLimit, setLastUpgradeLimit] = useState(
     defaultGuideUpgrades.max_upgrades,
   );
-  const [guidePreset, setGuidePreset] = useState<
-    "all" | "all_masteries" | "masteries" | "skilling" | "combat" | "custom"
-  >(() => {
+  const [guidePreset, setGuidePreset] = useState<GuidePreset>(() => {
     const g = "Guide" in guideSettings.goal ? guideSettings.goal.Guide : null;
     if (g && rankOnly(g)) return "masteries";
     const targets = g?.targets ?? {};
     if (Object.keys(targets).length === 0) {
-      return g?.max_all_masteries ? "all_masteries" : "all";
+      return "all";
     }
     return "custom";
   });
-  const [bulkLevel, setBulkLevel] = useState(MAX_LIVE_SKILL_LEVEL);
   const [showGuide, setShowGuide] = useState(
     () => !initialGoal || "Guide" in initialGoal || "Next" in initialGoal,
   );
@@ -282,56 +284,6 @@ export function PlannerView({
         },
       },
     }));
-  };
-  const applyPreset = (
-    preset: "all" | "all_masteries" | "masteries" | "skilling" | "combat" | "custom",
-  ) => {
-    setGuidePreset(preset);
-    if (preset === "all") {
-      updateGuideGoal({
-        targets: {},
-        mastery_targets: {},
-        max_all_masteries: false,
-      });
-    } else if (preset === "masteries") {
-      // Empty targets request all live skills at 99. A level-1 floor
-      // keeps rank-only guides independent of profile changes.
-      const selected = rankSkills.filter((id) => id in guideGoal.targets);
-      const skills = selected.length > 0 ? selected : rankSkills;
-      const targets = Object.fromEntries(
-        skills.map((id) => [id, 1]),
-      );
-      const mastery_targets = Object.fromEntries(
-        Object.entries(guideGoal.mastery_targets ?? {}).filter(([id]) => id in targets),
-      );
-      updateGuideGoal({
-        targets,
-        mastery_targets,
-        max_all_masteries: Object.keys(mastery_targets).length === 0,
-      });
-    } else if (preset === "all_masteries") {
-      updateGuideGoal({
-        targets: {},
-        mastery_targets: {},
-        max_all_masteries: true,
-      });
-    } else if (preset === "skilling" || preset === "combat") {
-      const targets: Record<string, number> = {};
-      for (const s of catalog.skills) {
-        if (Boolean(s.is_combat) === (preset === "combat")) {
-          targets[s.id] = Math.max(profile.skills[s.id]?.level ?? 1, bulkLevel);
-        }
-      }
-      const mastery_targets = Object.fromEntries(
-        Object.entries(guideGoal.mastery_targets ?? {}).filter(([sid]) => sid in targets),
-      );
-      updateGuideGoal({ targets, mastery_targets, max_all_masteries: false });
-    } else if (!Object.keys(guideGoal.targets).length || guidePreset === "masteries" || rankOnly(guideGoal)) {
-      const targets = Object.fromEntries(
-        catalog.skills.map((s) => [s.id, Math.max(profile.skills[s.id]?.level ?? 1, bulkLevel)]),
-      );
-      updateGuideGoal({ targets, max_all_masteries: false });
-    }
   };
   const select = (goal: PlannerGoal) => setDraft((prev) => ({ ...prev, goal }));
   const ranks = catalog.mastery_guild_ranks;
@@ -441,7 +393,7 @@ export function PlannerView({
         const next = normalizedSettings.goal.Guide;
         if (rankOnly(next)) setGuidePreset("masteries");
         else if (Object.keys(next.targets).length === 0)
-          setGuidePreset(next.max_all_masteries ? "all_masteries" : "all");
+          setGuidePreset("all");
         else if (normalizedSettings !== guideSettings) setGuidePreset("custom");
         setGuideSettings(normalizedSettings);
       }
@@ -675,10 +627,14 @@ export function PlannerView({
     Number.isInteger(guideSettings.max_upgrades) && guideSettings.max_upgrades >= 0 &&
     Number.isFinite(guideSettings.setup_hours) && guideSettings.setup_hours >= 0;
   const customEmpty =
-    (guidePreset !== "all" && guidePreset !== "all_masteries" &&
+    (guidePreset !== "all" &&
       Object.keys(guideGoal.targets).length === 0) ||
     (guidePreset === "masteries" && !guideGoal.max_all_masteries &&
       Object.keys(guideGoal.mastery_targets ?? {}).length === 0);
+  const hasResults = Boolean(submitted || (showGuide && pinnedGuide?.report.guide));
+  const disabled = (showGuide ? !validUpgrades || customEmpty ||
+    Object.values(guideGoal.targets).some(n => n < 1 || n > MAX_LIVE_SKILL_LEVEL)
+    : !canSubmit) || (!!state && !hasEdits);
   const pin = "Level" in goal ? goal.Level.pin : null;
   const pinnedRecipe = pin
     ? recipes.find((r) => chainTargetKey(r.target) === chainTargetKey(pin))
@@ -686,15 +642,14 @@ export function PlannerView({
   const match = (text: string) =>
     text.toLowerCase().includes(filter.toLowerCase().trim());
   return (
-    <section className="routes" aria-label="Route Planner">
+    <section className={hasResults ? "routes" : "routes route-builder"} aria-label="Route Planner">
       <header className="route-heading">
         <div>
           <h1>
             <Route size={24} /> Route Planner
           </h1>
           <p>
-            From your current bank and unlocks, including supplies and check-in
-            waits.
+            Plan from your current levels, supplies and check-in schedule.
           </p>
         </div>
         <button className="route-link" onClick={onSchedule}>
@@ -710,307 +665,36 @@ export function PlannerView({
           className="route-card route-form"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!showGuide && canSubmit) start(draft);
+            if (!disabled) start(showGuide ? guideSettings : draft);
           }}
         >
-          <button
-            type="button"
-            className="route-submit"
-            aria-pressed={showGuide}
-            disabled={
-              !validUpgrades ||
-              customEmpty ||
-              (!!state && isGuide && showGuide && !hasEdits)
-            }
-            onClick={() => start({ ...guideSettings, goal: { Guide: guideGoal } })}
-          >
-            Build Leveling Guide
-          </button>
-          <div className="guide-presets" role="group" aria-label="Skill presets">
-            {(
-              [
-                ["all", "All 99"],
-                ["all_masteries", "All 99 + Masteries"],
-                ["masteries", "Masteries only"],
-                ["skilling", "Skilling"],
-                ["combat", "Combat"],
-                ["custom", "Custom"],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={showGuide && guidePreset === id}
-                onClick={() => applyPreset(id)}
-              >
-                {label}
-              </button>
-            ))}
+          <div className="route-mode" role="group" aria-label="Plan type">
+            <button type="button" aria-pressed={showGuide} onClick={() => setShowGuide(true)}>
+              <Layers size={17} /> Leveling guide
+            </button>
+            <button type="button" aria-pressed={!showGuide} onClick={() => setShowGuide(false)}>
+              <Target size={17} /> Single goal
+            </button>
           </div>
-          {showGuide && (
+          {showGuide ? (
             <>
-              <label className="route-check">
-                <input
-                  type="checkbox"
-                  checked={Boolean(guideGoal.max_all_masteries)}
-                  onChange={(event) => {
-                    const checked = event.target.checked;
-                    if (
-                      Object.keys(guideGoal.targets).length === 0 &&
-                      (guidePreset === "all" || guidePreset === "all_masteries")
-                    ) {
-                      setGuidePreset(checked ? "all_masteries" : "all");
-                    }
-                    updateGuideGoal({
-                      max_all_masteries: checked,
-                      ...(checked ? { mastery_targets: {} } : {}),
-                    });
-                  }}
-                />
-                Max Mastery Guild ranks for selected skills ({rankSkills.length}{" "}
-                guild skills)
-              </label>
-              <details open={guidePreset === "custom" || guidePreset === "masteries"}>
-                <summary>
-                  Selected skills (
-                  {(guidePreset === "all" || guidePreset === "all_masteries") &&
-                  Object.keys(guideGoal.targets).length === 0
-                    ? `All ${catalog.skills.length} to 99${guideGoal.max_all_masteries ? " + Max Masteries" : ""}`
-                    : `${Object.keys(guideGoal.targets).length} selected${
-                        guideGoal.max_all_masteries
-                          ? " + Max Masteries"
-                          : Object.keys(guideGoal.mastery_targets ?? {}).length > 0
-                            ? ` + ${Object.keys(guideGoal.mastery_targets ?? {}).length} Masteries`
-                            : ""
-                      }`}
-                  )
-                </summary>
-                {customEmpty && (
-                  <p className="route-warn">
-                    {guidePreset === "masteries"
-                      ? "Choose at least one skill and a guild rank."
-                      : "Select at least one skill below or switch to All 99."}
-                  </p>
-                )}
-                {guidePreset === "masteries" ? (
-                  <p>Train only as needed for the selected guild ranks.</p>
-                ) : (
-                  <div className="guide-bulk-row">
-                    <label>
-                      Target level for preset
-                      <input
-                        type="number"
-                        min={1}
-                        max={MAX_LIVE_SKILL_LEVEL}
-                        value={bulkLevel}
-                        onChange={(e) => {
-                          const parsed = Number.parseInt(e.target.value, 10);
-                          const lvl = Number.isFinite(parsed)
-                            ? Math.max(1, Math.min(MAX_LIVE_SKILL_LEVEL, parsed))
-                            : 99;
-                          setBulkLevel(lvl);
-                          if (Object.keys(guideGoal.targets).length > 0) {
-                            const updated: Record<string, number> = {};
-                            for (const sidKey of Object.keys(guideGoal.targets)) {
-                              updated[sidKey] = lvl;
-                            }
-                            updateGuideGoal({ targets: updated });
-                          }
-                        }}
-                      />
-                    </label>
-                  </div>
-                )}
-                <div className="guide-skill-grid">
-                  {catalog.skills.map((s) => {
-                    const curLvl = profile.skills[s.id]?.level ?? 1;
-                    const isAll =
-                      (guidePreset === "all" || guidePreset === "all_masteries") &&
-                      Object.keys(guideGoal.targets).length === 0;
-                    const selected = isAll || s.id in guideGoal.targets;
-                    const targetLvl = isAll
-                      ? MAX_LIVE_SKILL_LEVEL
-                      : (guideGoal.targets[s.id] ?? bulkLevel);
-                    const skillRanks = ranksBySkill.get(s.id) ?? [];
-                    if (guidePreset === "masteries" && !skillRanks.length) return null;
-                    const maxRank = skillRanks[skillRanks.length - 1];
-                    const masteryVal = guideGoal.max_all_masteries
-                      ? selected && maxRank
-                        ? maxRank.id
-                        : ""
-                      : (guideGoal.mastery_targets?.[s.id] ?? "");
-                    return (
-                      <div key={s.id} className="guide-skill-row">
-                        <label className="route-check">
-                          <input
-                            type="checkbox"
-                            checked={selected}
-                            onChange={(e) => {
-                              if (guidePreset !== "masteries") setGuidePreset("custom");
-                              const nextTargets = isAll
-                                ? Object.fromEntries(
-                                    catalog.skills.map((sk) => [
-                                      sk.id,
-                                      MAX_LIVE_SKILL_LEVEL,
-                                    ]),
-                                  )
-                                : { ...guideGoal.targets };
-                              const nextMasteries = {
-                                ...(guideGoal.mastery_targets ?? {}),
-                              };
-                              if (e.target.checked) {
-                                nextTargets[s.id] = guidePreset === "masteries"
-                                  ? 1
-                                  : Math.max(curLvl, bulkLevel);
-                              } else {
-                                delete nextTargets[s.id];
-                                delete nextMasteries[s.id];
-                              }
-                              updateGuideGoal({
-                                targets: nextTargets,
-                                mastery_targets: nextMasteries,
-                              });
-                            }}
-                          />
-                          <span>
-                            {s.display_name}{" "}
-                            <small>({curLvl})</small>
-                          </span>
-                        </label>
-                        {selected && guidePreset !== "masteries" && (
-                          <input
-                            type="number"
-                            aria-label={`${s.display_name} target level`}
-                            min={1}
-                            max={MAX_LIVE_SKILL_LEVEL}
-                            value={targetLvl}
-                            onChange={(e) => {
-                              setGuidePreset("custom");
-                              const parsed = Number.parseInt(e.target.value, 10);
-                              const lvl = Number.isFinite(parsed)
-                                ? Math.max(1, Math.min(MAX_LIVE_SKILL_LEVEL, parsed))
-                                : MAX_LIVE_SKILL_LEVEL;
-                              const nextTargets = isAll
-                                ? Object.fromEntries(
-                                    catalog.skills.map((sk) => [
-                                      sk.id,
-                                      MAX_LIVE_SKILL_LEVEL,
-                                    ]),
-                                  )
-                                : { ...guideGoal.targets };
-                              nextTargets[s.id] = lvl;
-                              updateGuideGoal({ targets: nextTargets });
-                            }}
-                          />
-                        )}
-                        {selected && skillRanks.length > 0 && (
-                          <select
-                            aria-label={`${s.display_name} mastery rank`}
-                            className="guide-mastery-select"
-                            value={masteryVal}
-                            onChange={(e) => {
-                              const nextRank = e.target.value;
-                              if (guidePreset !== "masteries") setGuidePreset("custom");
-                              const nextTargets = isAll
-                                ? Object.fromEntries(
-                                    catalog.skills.map((sk) => [
-                                      sk.id,
-                                      MAX_LIVE_SKILL_LEVEL,
-                                    ]),
-                                  )
-                                : { ...guideGoal.targets };
-                              const nextMasteries: Record<string, string> =
-                                guideGoal.max_all_masteries
-                                  ? Object.fromEntries(
-                                      Object.keys(nextTargets)
-                                        .map((skId) => {
-                                          const rs = ranksBySkill.get(skId);
-                                          const top = rs?.[rs.length - 1];
-                                          return top ? ([skId, top.id] as const) : null;
-                                        })
-                                        .filter(
-                                          (x): x is readonly [string, string] =>
-                                            x !== null,
-                                        ),
-                                    )
-                                  : { ...(guideGoal.mastery_targets ?? {}) };
-                              if (nextRank) {
-                                nextMasteries[s.id] = nextRank;
-                              } else {
-                                delete nextMasteries[s.id];
-                              }
-                              updateGuideGoal({
-                                targets: nextTargets,
-                                mastery_targets: nextMasteries,
-                                max_all_masteries: false,
-                              });
-                            }}
-                          >
-                            <option value="">No mastery</option>
-                            {skillRanks.map((r, ri) => (
-                              <option key={r.id} value={r.id}>
-                                {ri === skillRanks.length - 1
-                                  ? `Max (${r.display_name})`
-                                  : r.display_name}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </details>
-              <label className="route-check">
-                <input
-                  type="checkbox"
-                  checked={guideSettings.max_upgrades > 0}
-                  onChange={(event) => {
-                    const enabled = event.target.checked;
-                    if (!enabled) setLastUpgradeLimit(guideSettings.max_upgrades);
-                    setShowGuide(true);
-                    setGuideSettings({
-                      ...guideSettings,
-                      max_upgrades: enabled ? lastUpgradeLimit : 0,
-                    });
-                  }}
-                />
-                Include ROI-positive upgrades & detours (Shop, Masteries,
-                Astrology, Quests, Gear)
-              </label>
-              <label className="route-check">
-                <input
-                  type="checkbox"
-                  checked={guideGoal.allow_sell_surplus}
-                  onChange={(event) =>
-                    updateGuideGoal({ allow_sell_surplus: event.target.checked })
-                  }
-                />
-                Sell newly produced surplus for GP (bank stock untouched)
-              </label>
-              <p>
-                Solves cross-skill synergies (e.g. Essence Pickaxe feeding
-                Mining, Smithing & Runecrafting), concurrent Farming/Ranching
-                sustain, and safe Combat/Slayer progression. Cached to disk per
-                save.
-              </p>
+              <h2>What would you like to train?</h2>
+              <GuideTargets key={retry} compact={hasResults} catalog={catalog} profile={profile} goal={guideGoal}
+                preset={guidePreset} ranks={ranksBySkill}
+                update={(preset, patch) => {
+                  setGuidePreset(preset);
+                  updateGuideGoal(patch);
+                }} />
             </>
-          )}
-          <h2>Choose a specific goal</h2>
-          <div className="route-kinds">
-            {goals.map((k) => (
-              <button
-                type="button"
-                key={k}
-                aria-pressed={!showGuide && kind === k}
-                onClick={() => changeKind(k)}
-              >
-                {labels[k]}
-              </button>
-            ))}
-          </div>
-          {!showGuide && (
+          ) : (
             <>
+              <h2>What is your goal?</h2>
+              <div className="route-kinds">
+                {goals.map(k => (
+                  <button type="button" key={k} aria-pressed={kind === k}
+                    onClick={() => changeKind(k)}>{labels[k]}</button>
+                ))}
+              </div>
               {"Level" in goal && (
                 <>
                   <div className="route-fields">
@@ -1371,86 +1055,104 @@ export function PlannerView({
               )}
             </>
           )}
-          <h2>Optional upgrades</h2>
-          <div className="route-fields">
-            <label>
-              Maximum upgrades
-              <input
-                type="number"
-                min={0}
-                max={100}
-                required
-                value={limits.max_upgrades}
-                onChange={(e) => {
-                  const raw = e.target.value.trim();
-                  const parsed = raw === "" ? 0 : Number.parseInt(raw, 10);
-                  if (Number.isFinite(parsed)) {
-                    update({ max_upgrades: Math.max(0, Math.min(100, parsed)) });
-                  }
-                }}
-              />
-            </label>
-            <label>
-              Prep hours
-              <input
-                type="number"
-                min={0}
-                max={10000}
-                step="any"
-                required
-                value={limits.setup_hours}
-                onChange={(e) => {
-                  const raw = e.target.value.trim();
-                  const parsed = raw === "" ? 0 : Number(raw);
-                  if (Number.isFinite(parsed)) {
-                    update({ setup_hours: Math.max(0, Math.min(10_000, parsed)) });
-                  }
-                }}
-              />
-            </label>
-          </div>
-          <p>
-            Set upgrades to zero for owned setups only. Required supplies always
-            count toward the ETA.
-          </p>
-          <details>
-            <summary>
-              Exclude optional skills ({limits.excluded_skills.length})
+          <details className="route-options" key={showGuide ? "guide" : "single"}>
+            <summary><SlidersHorizontal size={15} /> Route settings
+              <small>{limits.max_upgrades ? "Up to " + limits.max_upgrades + " upgrades" : "Owned setups"}
+                {limits.excluded_skills.length > 0 && " · " + limits.excluded_skills.length + " excluded"}
+              </small>
             </summary>
-            <div className="route-exclusions">
-              {[
-                ...(catalog.skills.some((s) => s.is_combat) &&
-                !catalog.skills.some((s) => s.id === "MelvorBase:Combat")
-                  ? [{ id: "MelvorBase:Combat", display_name: "All combat" }]
-                  : []),
-                ...catalog.skills,
-              ].map((s) => (
-                <label key={s.id} className="route-check">
-                  <input
-                    type="checkbox"
-                    checked={limits.excluded_skills.includes(s.id)}
-                    onChange={(e) =>
-                      update({
-                        excluded_skills: e.target.checked
-                          ? [...limits.excluded_skills, s.id]
-                          : limits.excluded_skills.filter((id) => id !== s.id),
-                      })
-                    }
-                  />
-                  {s.display_name}
+            <div className="route-options-body">
+              {showGuide && <>
+                <label className="route-check">
+                  <input type="checkbox" checked={guideGoal.allow_sell_surplus}
+                    onChange={e => updateGuideGoal({ allow_sell_surplus: e.target.checked })} />
+                  Sell newly produced surplus for GP
                 </label>
-              ))}
+                <label className="route-check">
+                  <input type="checkbox" checked={guideSettings.max_upgrades > 0}
+                    onChange={e => {
+                      if (!e.target.checked) setLastUpgradeLimit(guideSettings.max_upgrades);
+                      update({ max_upgrades: e.target.checked ? lastUpgradeLimit : 0 });
+                    }} />
+                  Allow upgrades that save time
+                </label>
+              </>}
+              <div className="route-fields">
+                <label>
+                  Maximum upgrades
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    required
+                    value={limits.max_upgrades}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      const parsed = raw === "" ? 0 : Number.parseInt(raw, 10);
+                      if (Number.isFinite(parsed)) {
+                        update({ max_upgrades: Math.max(0, Math.min(100, parsed)) });
+                      }
+                    }}
+                  />
+                </label>
+                <label>
+                  Prep hours
+                  <input
+                    type="number"
+                    min={0}
+                    max={10000}
+                    step="any"
+                    required
+                    value={limits.setup_hours}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      const parsed = raw === "" ? 0 : Number(raw);
+                      if (Number.isFinite(parsed)) {
+                        update({ setup_hours: Math.max(0, Math.min(10_000, parsed)) });
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+              <p>
+                Set upgrades to zero to use owned setups. Required supplies still count toward the time estimate.
+              </p>
+              <details>
+                <summary>
+                  Exclude optional skills ({limits.excluded_skills.length})
+                </summary>
+                {limits.excluded_skills.length > 0 && <button type="button" className="route-link"
+                  onClick={() => update({ excluded_skills: [] })}>Clear exclusions</button>}
+                <div className="route-exclusions">
+                  {[
+                    ...(catalog.skills.some((s) => s.is_combat) &&
+                    !catalog.skills.some((s) => s.id === "MelvorBase:Combat")
+                      ? [{ id: "MelvorBase:Combat", display_name: "All combat" }]
+                      : []),
+                    ...catalog.skills,
+                  ].map((s) => (
+                    <label key={s.id} className="route-check">
+                      <input
+                        type="checkbox"
+                        checked={limits.excluded_skills.includes(s.id)}
+                        onChange={(e) =>
+                          update({
+                            excluded_skills: e.target.checked
+                              ? [...limits.excluded_skills, s.id]
+                              : limits.excluded_skills.filter((id) => id !== s.id),
+                          })
+                        }
+                      />
+                      {s.display_name}
+                    </label>
+                  ))}
+                </div>
+              </details>
             </div>
           </details>
-          {!showGuide && (
-            <button
-              type="submit"
-              className="route-submit"
-              disabled={!canSubmit || (!!state && !hasEdits)}
-            >
-              Compare routes
-            </button>
-          )}
+          <button type="submit" className="route-submit" disabled={disabled}>
+            {showGuide ? "Build Leveling Guide" : "Compare routes"} <ArrowRight size={17} />
+          </button>
           {recent.length > 0 && (
             <details>
               <summary>Recent goals</summary>
@@ -1539,35 +1241,6 @@ export function PlannerView({
               )}
             </section>
           )}
-          {!submitted && showGuide && !pinnedGuide && (
-            <section className="route-card route-intro">
-              <Route size={32} />
-              <h2>Tailored Multi-Skill Leveling Guide</h2>
-              <p>
-                Pick any combination of skills and target levels (or all skills
-                to 99), then click <b>Build Leveling Guide</b>. The engine
-                solves cross-skill synergies, shop unlocks, Mastery Guild
-                bonuses, Astrology, Quests, concurrent Farming/Ranching supply
-                sustain, and safe Combat/Slayer progression tailored to your
-                character&apos;s live save.
-              </p>
-            </section>
-          )}
-          {!submitted && !showGuide && (
-            <section className="route-card route-intro">
-              <Route size={32} />
-              <h2>Compare two ways to reach the same goal</h2>
-              <p>
-                See the fastest route found and the one with the fewest switches
-                within 5% of its time. Each plan lists what to prepare, how much
-                to make, and when to return.
-              </p>
-              <p>
-                <ShieldAlert size={17} /> For unattended batches, the supply
-                target is 95% of simulated blocks.
-              </p>
-            </section>
-          )}
           {view?.report.guide ? (
             <GuideResults
               catalog={catalog}
@@ -1578,7 +1251,7 @@ export function PlannerView({
                 view.report.guide.is_preview ? null : (view.pinnedRecord ?? null)
               }
               isRefining={Boolean(state)}
-              onReanchor={() => start({ ...guideSettings, goal: { Guide: guideGoal } })}
+              onReanchor={() => start(submitted ?? guideSettings)}
             />
           ) : !submitted && showGuide && pinnedGuide?.report.guide ? (
             <GuideResults

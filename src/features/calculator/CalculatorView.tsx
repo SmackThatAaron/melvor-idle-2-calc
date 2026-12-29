@@ -1692,6 +1692,11 @@ export function CalculatorView({
     document.scrollingElement?.scrollTo?.(0, 0);
   };
   const titles = {tree:"Supply chain",dag:"Flow map",afk:"AFK schedule",roi:"Upgrades"};
+  const openMasteryTarget = useCallback((target: ChainTarget) => {
+    setAutoEquipBanner(null);
+    onSelectTarget(target);
+  }, [onSelectTarget]);
+
   const renderWidget = (widgetId: CalcWidgetId) => {
 
     if (widgetId === "methods") {
@@ -1745,10 +1750,7 @@ export function CalculatorView({
           profile={profile}
           lockedSkillId={activeSkillId ?? activeModeSkillId}
           compact
-          onOpenTargetInCalculator={(nextTarget) => {
-            setAutoEquipBanner(null);
-            onSelectTarget(nextTarget);
-          }}
+          onOpenTargetInCalculator={openMasteryTarget}
         />
       );
     }
