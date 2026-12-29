@@ -15,6 +15,16 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.26",
+    date: "2026-12-29",
+    title: "Mastery Route Planner 3-7x speedup, live prewarm progress & full tri-platform OTA",
+    highlights: [
+      "Eliminated the 0% stall on Mastery Guild Route Planner jobs: added exact read-only wall-clock budget cutoffs across Farming, Grain Mill, and Ranching passive trials, exact lower-bound supply-order early abort, per-row ProbeBook dependency isolation, shared initial skill-stat caches, bounded projection cache retention (eliminating a 16s teardown stall), and deterministic parallel candidate scoring and level-bridge evaluation—cutting quick Mastery rank routes by 7.25x and deep multi-upgrade Mastery routes by 3x with 100% bit-exact output parity.",
+      "Improved background prewarm responsiveness and ordering: forwarded throttled live Route Planner stage/progress updates to the prewarm indicator so the first job visibly advances past 0%, and scheduled quick routes, Combat rankings, Mastery Rush, Money Guide, Upgrades ROI, and Quests ahead of deep multi-upgrade refinement so fast caches persist to disk immediately.",
+      "Published as a full tri-platform signed OTA release (Windows x64, macOS Apple Silicon & Intel, Linux x64 AppImage) so Windows and macOS updaters upgrade cleanly alongside Linux.",
+    ],
+  },
+  {
     version: "0.1.25",
     date: "2026-12-28",
     title: "Guide calculation stall fix (16x faster Mastery Rush) & Leveling Guide combat food calibration",
