@@ -167,10 +167,14 @@ fn continues(
 }
 
 fn treat_key(row: &MasteryRushTaskRow) -> String {
-    match &row.supply_bill.supplied_treats {
+    let treats = match &row.supply_bill.supplied_treats {
         None => String::new(),
         Some(ids) if ids.is_empty() => "banked-treats".into(),
         Some(ids) => format!("replenish-treats:{ids:?}"),
+    };
+    match &row.supply_bill.setup {
+        None => treats,
+        Some(lo) => format!("{treats}:potion:{:?}", lo.potion),
     }
 }
 
@@ -219,6 +223,7 @@ impl Context<'_> {
                 };
                 let demand = PassiveDemand {
                     demand_id: row.task_id.clone(),
+                    loadout_override: row.supply_bill.setup.clone(),
                     target: target.clone(),
                     use_treats: row.supply_bill.supplied_treats.is_some(),
                     supplied_treats: row.supply_bill.supplied_treats.clone(),
@@ -735,6 +740,20 @@ impl Context<'_> {
                         wall_hours_override: None,
                         settle_component: true,
                     });
+                }
+            }
+            // A preserved activation still requires one available bottle.
+            for batch in &batches {
+                if let Some(potion) = batch
+                    .row
+                    .supply_bill
+                    .setup
+                    .as_ref()
+                    .and_then(|lo| lo.potion.as_ref())
+                    .filter(|p| p.enabled)
+                {
+                    let n = needs.entry(potion.item_id.clone()).or_default();
+                    *n = (*n).max(1);
                 }
             }
             if needs.iter().all(|(id, &n)| self.balance(profile, id) >= n) {

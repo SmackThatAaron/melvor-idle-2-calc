@@ -714,6 +714,7 @@ impl PassiveLaneEngine {
         let demand = PassiveDemand {
             target: target.clone(),
             duration_hours_cap: Some(total_wall_h),
+            loadout_override: row.and_then(|r| r.supply_bill.setup.clone()),
             assume_infinite_inputs: false,
             ..PassiveDemand::farming("", 0)
         };
@@ -788,6 +789,13 @@ impl PassiveLaneEngine {
         // Check both sides before changing statistics or equipment. A later
         // GP reward must never mask an earlier debit from a sibling job.
         for pool in [&opening.owned_pool, &ledger.profile.owned_pool] {
+            if row
+                .and_then(|r| r.supply_bill.setup.as_ref())
+                .and_then(|lo| lo.potion.as_ref())
+                .is_some_and(|p| p.enabled && pool.consumable_quantity(&p.item_id) == 0)
+            {
+                return PassiveChunkOutcome::StarvedOrBlocked;
+            }
             if currencies
                 .iter()
                 .any(|(id, &qty)| (pool.currency(id).max(0) as u64) < qty)
@@ -997,7 +1005,15 @@ impl PassiveLaneEngine {
             };
             drop(lease);
             let mut tried = std::collections::BTreeSet::new();
+            // Concurrent plots of the same skill share one potion slot.
+            let mut active_setup = None;
             for row in plan.recommended_steps {
+                if active_setup
+                    .as_ref()
+                    .is_some_and(|setup| setup != &row.supply_bill.setup)
+                {
+                    continue;
+                }
                 let Some(crate::chain::ChainTarget::Passive(target)) = &row.best_activity_target
                 else {
                     continue;
@@ -1031,6 +1047,7 @@ impl PassiveLaneEngine {
                     rng,
                     token,
                 ) {
+                    active_setup = Some(row.supply_bill.setup.clone());
                     used.insert(bucket);
                     directives.push(dir);
                 }

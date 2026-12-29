@@ -15,6 +15,15 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.29",
+    date: "2026-12-29",
+    title: "Automatic potion comparisons for mastery routes",
+    highlights: [
+      "XP Calculator compares eligible potions with potion-free methods for active skills, Combat, Farming and Ranching. Estimates include ingredient gathering, brewing and available bank stock.",
+      "Combat checks potion effects against gear and survival. Passive routes track potion consumption through harvests and animal care, including jobs running alongside another skill.",
+    ],
+  },
+  {
     version: "0.1.28",
     date: "2026-12-29",
     title: "Simpler route planning and smoother mastery routes",

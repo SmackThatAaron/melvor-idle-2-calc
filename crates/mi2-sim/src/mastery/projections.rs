@@ -484,6 +484,14 @@ impl Projections {
                 s.xp = 0.0;
             }
             let mut keep_items: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+            // Stock can make a potion eligible even before its recipe unlocks.
+            for recipe in catalog.herblore_recipes.values() {
+                for product in &recipe.products {
+                    if p.owned_pool.consumable_quantity(&product.item_id) > 0 {
+                        keep_items.insert(product.item_id.clone());
+                    }
+                }
+            }
             let mut keep_prayer = false;
             let active_lo = p.loadout_for_skill(skill);
             for lo in std::iter::once(&active_lo).chain(p.skill_loadouts.values()) {

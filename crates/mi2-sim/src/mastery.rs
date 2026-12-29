@@ -3164,6 +3164,99 @@ fn precompute_skill_activity_rates(
         }
     }
 
+    // Compare each unlocked brew against the same activity, seed and starting
+    // inventory. SelfSustain records consumption without truncating the pilot
+    // at the current bank count. The task estimator funds the actual batch.
+    if !specs.is_empty() {
+        let slot_skill = if matches!(specs[0].target, ChainTarget::Combat(_)) {
+            "MelvorBase:Combat"
+        } else {
+            skill_id
+        };
+        use crate::planner::upgrades::{UpgradeSlot, gear_requirements_met};
+        use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+        let mut potions = BTreeMap::new();
+        for recipe in catalog.herblore_recipes.values() {
+            for product in &recipe.products {
+                let Some(item) = catalog.items.get(&product.item_id) else {
+                    continue;
+                };
+                let Some(tool) = &item.capabilities.toolbelt else {
+                    continue;
+                };
+                if !catalog.toolbelt_slots.iter().any(|(id, slot)| {
+                    (slot.fits_type == tool.fits_in_slot || *id == tool.fits_in_slot)
+                        && (id.contains("Potion") || slot.fits_type.contains("Potion"))
+                        && gear_requirements_met(
+                            catalog,
+                            profile,
+                            slot_skill,
+                            item,
+                            &UpgradeSlot::Potion(id.clone()),
+                        )
+                }) || profile.owned_pool.consumable_quantity(&item.id) == 0
+                    && !evaluate_requirements_with_lookup(
+                        &catalog.effective_herblore_recipe_requirements(recipe),
+                        profile,
+                        lookup,
+                    )
+                    .is_unlocked()
+                {
+                    continue;
+                }
+                potions.insert(&item.id, &item.display_name);
+            }
+        }
+        let base = profile.loadout_for_skill(slot_skill);
+        for i in 0..specs.len() {
+            if token.is_cancelled() {
+                return Err(SimError::Cancelled);
+            }
+            match &specs[i].target {
+                ChainTarget::SkillAction(sa) if sa.skill_id() == skill_id => {}
+                ChainTarget::Passive(_) => {}
+                ChainTarget::Combat(CombatTarget::EnemyInArea { enemy_id, .. })
+                    if profile
+                        .slayer_preferences
+                        .enemy_loadouts
+                        .contains_key(enemy_id) =>
+                {
+                    continue;
+                }
+                ChainTarget::Combat(_) => {}
+                _ => continue,
+            }
+            let mut plain = specs[i].setup.clone().unwrap_or_else(|| base.clone());
+            let equipped = plain.potion.take();
+            crate::optimizer::strip_toolbelt_potion_slots(catalog, &mut plain);
+            if equipped.as_ref().is_some_and(|p| p.enabled) {
+                let mut alt = specs[i].clone();
+                alt.display_name.push_str(" · no potion");
+                alt.setup = Some(plain.clone());
+                specs.push(alt);
+            }
+            for (&id, name) in &potions {
+                if let ChainTarget::Combat(target) = &specs[i].target
+                    && !gear::potion_applies(catalog, &plain, target, id)
+                {
+                    continue;
+                }
+                if equipped.as_ref().is_some_and(|p| {
+                    p.enabled && p.item_id == *id && p.depletion_mode != DepletionMode::Deplete
+                }) {
+                    continue;
+                }
+                let mut alt = specs[i].clone();
+                let mut kit = plain.clone();
+                kit.potion = Some(ConsumableSlotConfig::new(id, DepletionMode::SelfSustain));
+                alt.display_name =
+                    format!("{} · {name}", alt.display_name.replace(" · potion off", ""));
+                alt.setup = Some(kit);
+                specs.push(alt);
+            }
+        }
+    }
+
     let results: Result<Vec<Option<ActivityRate>>, SimError> = specs
         .par_iter()
         .map(|spec| {
@@ -3180,7 +3273,7 @@ fn precompute_skill_activity_rates(
             let seed = h;
             match &spec.target {
                 ChainTarget::SkillAction(sa) => {
-                    let hunting = spec.setup.is_some();
+                    let hunting = matches!(sa, SkillActionTarget::Hunting { .. });
                     let raw_loadout = spec
                         .setup
                         .clone()
@@ -3440,6 +3533,7 @@ fn precompute_skill_activity_rates(
                     let minimum_hours = 24.0;
                     let demand = PassiveDemand {
                         demand_id: "mastery_rush".to_string(),
+                        loadout_override: spec.setup.clone(),
                         target: pt.clone(),
                         target_quantity: 0,
                         duration_hours_cap: Some(minimum_hours),
@@ -3525,8 +3619,8 @@ fn precompute_skill_activity_rates(
                         enemy_kills_per_hr: BTreeMap::new(),
                         other_xp_per_hr: BTreeMap::new(),
                         encounters: Vec::new(),
-                        action_setup: None,
-                        inputs: passive_inputs(&res, h),
+                        action_setup: spec.setup.clone(),
+                        inputs: passive_inputs(&res, h, spec.setup.as_ref()),
                         passive: Some(std::sync::Arc::new((plan, seed))),
                         passive_result: None,
                         batch_hours: None,
@@ -3565,6 +3659,7 @@ fn precompute_skill_activity_rates(
                     else {
                         return Ok(None);
                     };
+                    rate.inputs.require_potion(spec.setup.as_ref());
                     rate.action_setup = spec.setup.clone();
                     rate.target = spec.target.clone();
                     rate.target_id = spec.target_id.clone();
@@ -3742,7 +3837,11 @@ pub(crate) fn register_pen_updates(
     }
 }
 
-fn passive_inputs(res: &PassiveTrialOutcome, hours: f64) -> supplies::Inputs {
+fn passive_inputs(
+    res: &PassiveTrialOutcome,
+    hours: f64,
+    setup: Option<&SkillLoadout>,
+) -> supplies::Inputs {
     let mut inputs = supplies::Inputs::default();
     for costs in [
         &res.ingredients_consumed,
@@ -3755,6 +3854,7 @@ fn passive_inputs(res: &PassiveTrialOutcome, hours: f64) -> supplies::Inputs {
             *inputs.per_hour.entry(id.clone()).or_default() += qty as f64 / hours;
         }
     }
+    inputs.require_potion(setup);
     inputs
 }
 
@@ -4110,7 +4210,7 @@ fn passive_batch(
             res.ranching_pets as f64 / h,
         );
     }
-    batch.inputs = passive_inputs(&res, h);
+    batch.inputs = passive_inputs(&res, h, a.action_setup.as_ref());
     if matches!(
         a.target,
         ChainTarget::Passive(PassiveTarget::Ranching { .. })
@@ -4836,7 +4936,15 @@ fn match_task_to_best_activity_with_ceiling<'a>(
                 None => Some((cand, rate)),
                 Some((cur, cur_rate)) => {
                     let rel_diff = (rate - cur_rate).abs() / cur_rate.max(rate).max(1e-9);
-                    let better = if skill_id == "MelvorBase:Ranching" {
+                    let candidate_potion =
+                        cand.action_setup.as_ref().and_then(|lo| lo.potion.as_ref());
+                    let current_potion =
+                        cur.action_setup.as_ref().and_then(|lo| lo.potion.as_ref());
+                    // Spend no extra doses on a tie, even if the boosted method
+                    // yields more GP or happens to be evaluated first.
+                    let better = if candidate_potion != current_potion {
+                        rate > cur_rate || (rate == cur_rate && candidate_potion.is_none())
+                    } else if skill_id == "MelvorBase:Ranching" {
                         rate.total_cmp(&cur_rate)
                             .then_with(|| {
                                 ranching_treats(cur)
@@ -6871,7 +6979,10 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                 // The first committed batch forces a replan from its real
                 // counters. Treat choices affect its bill, not which
                 // parallel goals can receive its events.
-                Some(ChainTarget::Passive(target)) => format!("passive:{target:?}"),
+                Some(ChainTarget::Passive(target)) => format!(
+                    "passive:{target:?}:{:?}",
+                    r.supply_bill.setup.as_ref().map(|lo| &lo.potion)
+                ),
                 Some(other) => format!("{other:?}|{:?}", r.best_activity_name),
                 None => r
                     .linked_chain_root_id

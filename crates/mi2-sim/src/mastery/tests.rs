@@ -2838,3 +2838,229 @@ fn ingredient_growth_overlaps_only_the_remaining_unbanked_plots() {
         );
     }
 }
+
+#[test]
+fn mastery_potions_only_probe_eligible_woodcutting_brews() {
+    let Some(catalog) = crate::planner::guide::game::real_catalog() else {
+        return;
+    };
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Woodcutting", 5);
+    profile.set_skill_level("MelvorBase:Farming", 5);
+    profile.set_skill_level("MelvorBase:Crafting", 10);
+    let measure = |profile: &PlayerProfile| {
+        let rates = precompute_skill_activity_rates(
+            catalog,
+            profile,
+            "MelvorBase:Woodcutting",
+            0.,
+            &BTreeSet::new(),
+            None,
+            None,
+            &SimJobToken::new(),
+        )
+        .unwrap();
+        assert!(rates.iter().any(|r| r.action_setup.is_none()));
+        let mut seen = BTreeSet::new();
+        for rate in &rates {
+            if let Some(potion) = rate.action_setup.as_ref().and_then(|s| s.potion.as_ref()) {
+                seen.insert(potion.item_id.clone());
+                assert!(rate.inputs.per_hour[&potion.item_id] > 0.);
+            }
+        }
+        seen
+    };
+    assert!(measure(&profile).is_empty());
+    profile
+        .farming_recipe_statistics
+        .entry("MelvorBase:FarmingRecipeHarvested".into())
+        .or_default()
+        .insert("MelvorBase:PenrilHerb".into(), 1.);
+    assert_eq!(
+        measure(&profile),
+        BTreeSet::from(["MelvorBase:WoodcuttingPotionP1A".to_string()])
+    );
+}
+
+#[test]
+fn mastery_potions_combat_and_passive_pilots_charge_real_triggers() {
+    let Some(c) = crate::planner::guide::game::real_catalog() else {
+        return;
+    };
+    let mut p = PlayerProfile::default();
+    p.set_item_statistic("MelvorBase:SmithingItemGained", "MelvorBase:StoneSword", 1.);
+    p.set_item_statistic("MelvorBase:CookingItemGained", "MelvorBase:Shrimp", 10.);
+    p.set_item_statistic(
+        "MelvorBase:WoodcuttingItemGained",
+        "MelvorBase:BirdNest",
+        1.,
+    );
+    p.set_item_statistic("MelvorBase:BankItemFound", "MelvorBase:PotatoSeed", 3.);
+    p.set_item_statistic(
+        "MelvorBase:WoodcuttingItemGained",
+        "MelvorBase:NormalLog",
+        200.,
+    );
+    p.currency_statistics
+        .entry("MelvorBase:BankCurrencyFromSale".into())
+        .or_default()
+        .insert("MelvorBase:GoldPieces".into(), 20000.);
+    p.owned_pool.set_currency("MelvorBase:GoldPieces", 100000);
+    p.owned_pool.set_bank_quantity("MelvorBase:Shrimp", 10000);
+    p.owned_pool.set_bank_quantity("MelvorBase:StoneSword", 1);
+    p.set_skill_level("MelvorBase:Hitpoints", 99);
+    p.farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment1".into());
+    p.ranching.unlocked_lands.insert("MelvorBase:Land1".into());
+    p.ranching.enclosures.insert(
+        "MelvorBase:Land1".into(),
+        mi2_data::profile::RanchingEnclosureAssignment {
+            enclosure_id: "MelvorBase:CowSheepEnclosureI".into(),
+            active_upgrades: BTreeSet::new(),
+            animals: vec![],
+            auto_buy_animals: BTreeSet::new(),
+        },
+    );
+    let token = SimJobToken::new();
+    for (skill, potion) in [
+        ("MelvorBase:Farming", "MelvorBase:FarmingPotionP1A"),
+        ("MelvorBase:Ranching", "MelvorBase:RanchingPotionP1A"),
+        ("MelvorBase:Attack", "MelvorBase:MeleePotionP1A"),
+    ] {
+        p.owned_pool.set_bank_quantity(potion, 10000);
+        let rates =
+            precompute_skill_activity_rates(c, &p, skill, 0., &BTreeSet::new(), None, None, &token)
+                .unwrap();
+        let boosted = rates
+            .iter()
+            .find(|a| a.is_safe_combat && a.inputs.per_hour.get(potion).is_some_and(|n| *n > 0.))
+            .unwrap_or_else(|| panic!("No charged {skill} among {} options", rates.len()));
+        assert_eq!(
+            boosted
+                .action_setup
+                .as_ref()
+                .unwrap()
+                .potion
+                .as_ref()
+                .unwrap()
+                .item_id,
+            potion
+        );
+        assert!(
+            rates
+                .iter()
+                .any(|r| r.target == boosted.target && r.action_setup.is_none())
+        );
+        if boosted.passive.is_some() {
+            let batch = passive_batch(
+                c,
+                &Default::default(),
+                &p,
+                boosted,
+                None,
+                1.,
+                &token,
+                None,
+                0.,
+                None,
+            )
+            .unwrap();
+            assert_eq!(batch.inputs.minimum[potion], 1);
+            assert_eq!(
+                batch
+                    .passive_result
+                    .as_ref()
+                    .unwrap()
+                    .consumables_consumed
+                    .get(potion)
+                    .copied()
+                    .unwrap_or(0) as f64,
+                (batch.inputs.per_hour[potion] * batch.batch_hours.unwrap()).round()
+            );
+        }
+    }
+}
+
+#[test]
+fn combat_and_passive_potions_must_beat_total_time_and_be_funded() {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    let catalog = GameCatalog::default();
+    let mut profile = PlayerProfile::default();
+    profile.owned_pool.set_bank_quantity("dose", 1);
+    let token = SimJobToken::new();
+    for (skill, target) in [
+        (
+            "MelvorBase:Attack",
+            ChainTarget::Combat(CombatTarget::Enemy("enemy".into())),
+        ),
+        (
+            "MelvorBase:Farming",
+            ChainTarget::Passive(PassiveTarget::Farming {
+                recipe_id: "crop".into(),
+            }),
+        ),
+        (
+            "MelvorBase:Ranching",
+            ChainTarget::Passive(PassiveTarget::Ranching {
+                animal_id: "animal".into(),
+                target_item_id: None,
+            }),
+        ),
+    ] {
+        let task = MasteryGuildTask {
+            id: "reach_level".into(),
+            skill_id: Some(skill.into()),
+            category: "test".into(),
+            goal: None,
+            condition_goal: Some(
+                json!({"Type":"MelvorBase:Level","Data":{"Component":{"Entity":skill},"Level":2}}),
+            ),
+            custom_description: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        };
+        let normal = ActivityRate {
+            target,
+            xp_per_hr: standard_xp_for_level(2),
+            is_safe_combat: true,
+            ..Default::default()
+        };
+        for (hours, bank, safe, win) in [
+            (0.5, true, true, true),
+            (0.5, false, true, false),
+            (0.5, true, false, false),
+            (1.0, true, true, false),
+            (1.001, true, true, false),
+        ] {
+            let mut boost = normal.clone();
+            boost.is_safe_combat = safe;
+            boost.xp_per_hr /= hours;
+            boost.value_per_hr = 1000.;
+            boost.action_setup = Some(SkillLoadout {
+                potion: Some(ConsumableSlotConfig::new(
+                    "dose",
+                    DepletionMode::SelfSustain,
+                )),
+                ..Default::default()
+            });
+            boost.inputs.per_hour.insert("dose".into(), 0.5);
+            let rates = [boost, normal.clone()];
+            let mut prices = supplies::Estimator::new(&catalog, &profile, bank, None, &token);
+            let (_, best, _, _, _) = match_task_to_best_activity(
+                &catalog,
+                &profile,
+                skill,
+                &task,
+                1.,
+                &rates,
+                &mut prices,
+            );
+            assert_eq!(
+                best.unwrap().action_setup.is_some(),
+                win,
+                "{skill} {hours} bank={bank} safe={safe}"
+            );
+        }
+    }
+}

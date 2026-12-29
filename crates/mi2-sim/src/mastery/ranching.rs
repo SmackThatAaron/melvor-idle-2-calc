@@ -48,6 +48,9 @@ fn boundary(catalog: &GameCatalog, row: &MasteryRushTaskRow) -> bool {
 }
 
 fn compatible(earlier: &MasteryRushTaskRow, later: &MasteryRushTaskRow) -> bool {
+    if earlier.supply_bill.setup != later.supply_bill.setup {
+        return false;
+    }
     let (Some(a), Some(b)) = (&earlier.supply_bill.pens, &later.supply_bill.pens) else {
         return false;
     };

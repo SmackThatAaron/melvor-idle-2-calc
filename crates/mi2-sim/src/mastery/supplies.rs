@@ -21,6 +21,17 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
+    pub(super) fn require_potion(&mut self, setup: Option<&SkillLoadout>) {
+        // Even a pilot with no consumption proc needs one bottle to activate.
+        if let Some(potion) = setup
+            .and_then(|lo| lo.potion.as_ref())
+            .filter(|p| p.enabled && p.depletion_mode == DepletionMode::SelfSustain)
+        {
+            self.per_hour.entry(potion.item_id.clone()).or_default();
+            self.minimum.entry(potion.item_id.clone()).or_insert(1);
+        }
+    }
+
     pub fn from_trial(
         res: &SkillTrialOutcome,
         loadout: Option<&SkillLoadout>,
@@ -2698,6 +2709,117 @@ pub(super) mod batch_tests {
         catalog.artisan_recipes.insert(recipe.id.clone(), recipe);
         catalog.acquisition_index = AcquisitionIndex::build(&catalog);
         catalog
+    }
+
+    #[test]
+    fn mastery_potions_pay_for_whole_brews_and_ingredients_before_winning() {
+        let skill = "MelvorBase:Smithing";
+        let mut catalog = finite_boost_catalog("FlatInterval", -2000.);
+        catalog.toolbelt_slots.insert(
+            "SmithingPotion".into(),
+            mi2_data::ToolbeltSlot {
+                id: "SmithingPotion".into(),
+                display_name: "Potion".into(),
+                skill_id: Some(skill.into()),
+                fits_type: "potion".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        catalog.items.get_mut("potion").unwrap().display_name = "Speed Potion".into();
+        let mut herb = catalog.items["part"].clone();
+        herb.id = "herb".into();
+        catalog.items.insert("herb".into(), herb);
+        catalog.herblore_recipes.insert(
+            "brew".into(),
+            mi2_data::HerbloreRecipe {
+                id: "brew".into(),
+                display_name: "Brew".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                potion_group: None,
+                potency: None,
+                potion_class: None,
+                base_experience: 1.,
+                base_preparing_interval: 2500.,
+                base_heating_interval: 2500.,
+                base_stirring_interval: 2500.,
+                base_bottling_interval: 2500.,
+                ingredients: mi2_data::CostBundle {
+                    items: vec![mi2_data::ItemQty {
+                        item_id: "herb".into(),
+                        quantity: 1,
+                    }],
+                    ..Default::default()
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "potion".into(),
+                    quantity: 10,
+                    chance: 1.,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+        let token = SimJobToken::new();
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity("herb", 1);
+        let task = MasteryGuildTask {
+            id: "test".into(),
+            skill_id: Some(skill.into()),
+            category: "test".into(),
+            custom_description: None,
+            goal: Some(serde_json::json!({"Type":"MelvorBase:ArtisanCreateRecipe","Data":{}})),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        };
+        let rates = precompute_skill_activity_rates(
+            &catalog,
+            &profile,
+            skill,
+            0.,
+            &BTreeSet::new(),
+            None,
+            None,
+            &token,
+        )
+        .unwrap();
+        assert_eq!(rates.len(), 2);
+        for (actions, bank, boosted) in [
+            (1., true, false),
+            (10., true, true),
+            (10., false, false),
+            (20., true, false),
+        ] {
+            let mut prices = Estimator::new(&catalog, &profile, bank, None, &token);
+            let mut quote = None;
+            let (_, winner, _, _, _) = match_task_to_best_activity_with_ceiling(
+                &catalog,
+                &profile,
+                skill,
+                &task,
+                actions,
+                &rates,
+                &mut prices,
+                f64::INFINITY,
+                &mut quote,
+            );
+            let winner = winner.unwrap();
+            assert_eq!(
+                winner.display_name.contains("Speed Potion"),
+                boosted,
+                "actions={actions}, bank={bank}, winner={winner:?}"
+            );
+            if boosted {
+                let bill = quote.unwrap().bill;
+                assert_eq!(bill.stock.get("herb"), Some(&1));
+                assert!((bill.hours * 3600. - 10.).abs() < 1e-6);
+            }
+        }
+        assert_eq!(profile.owned_pool.bank_quantity("herb"), 1);
     }
 
     #[test]

@@ -129,6 +129,49 @@ fn stances<'a>(c: &'a GameCatalog, weapon: Option<&String>) -> &'a [String] {
     c.weapon_types.get(ty).map_or(&[], |w| &w.stances)
 }
 
+// Skip brews with no applicable modifiers before starting a full fight pilot.
+// A style-specific damage bonus may also grant protection to other styles.
+pub(super) fn potion_applies(
+    c: &GameCatalog,
+    kit: &SkillLoadout,
+    target: &super::CombatTarget,
+    id: &str,
+) -> bool {
+    let Some(bonus) = c.items[id]
+        .capabilities
+        .toolbelt
+        .as_ref()
+        .and_then(|t| t.bonuses.as_ref())
+    else {
+        return false;
+    };
+    if !bonus.global.is_empty() || !bonus.combat_effect.is_empty() {
+        return true;
+    }
+    let allowed = stances(c, kit.equipment.get(WEAPON));
+    let style = kit
+        .attack_stance
+        .as_ref()
+        .filter(|s| allowed.contains(s))
+        .or(allowed.first())
+        .and_then(|s| c.attack_stances.get(s))
+        .map(|s| s.combat_style.as_str());
+    bonus.component.iter().any(|m| {
+        if let Some(required) = m
+            .local_context
+            .as_ref()
+            .and_then(|ctx| ctx["CombatStyle"].as_str())
+            && style.is_some_and(|actual| actual != required)
+        {
+            return false;
+        }
+        !m.condition
+            .as_ref()
+            .is_some_and(|cond| cond.kind == "MelvorBase:FightingSlayerTask")
+            || matches!(target, super::CombatTarget::SlayerMaster(_))
+    })
+}
+
 fn label(c: &GameCatalog, base: &SkillLoadout, lo: &SkillLoadout) -> String {
     let name = |id: &str| {
         c.items

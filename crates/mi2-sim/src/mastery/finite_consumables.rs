@@ -1396,6 +1396,7 @@ pub(super) fn build_trial_inputs(
     h: f64,
 ) -> supplies::Inputs {
     let mut inputs = supplies::Inputs::from_trial(res, Some(loadout), hunting, hazardous, h);
+    inputs.require_potion(Some(loadout));
     if hazardous && let Some(food) = loadout.food.as_ref().filter(|s| s.enabled) {
         let id = &food.item_id;
         *inputs.per_hour.entry(id.clone()).or_default() += res.food_consumed as f64 / h;

@@ -267,15 +267,36 @@ pub(super) fn quote(
     };
     let major = goal_type(cond) == "MelvorBase:AstrologyMajorNodeUnlockCount"
         || goal_str(cond, "Statistic") == Some(MAJOR);
-    Some(nodes(
-        catalog,
-        profile,
-        single,
-        major,
-        need.ceil() as usize,
-        rates,
-        prices,
-    ))
+    // One constellation can unlock each node only once. Compare whole
+    // orders by setup instead of treating potion variants as extra nodes.
+    let mut by_setup: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for rate in rates {
+        let key = rate
+            .action_setup
+            .as_ref()
+            .map(|lo| lo.potion.as_ref().map(|p| &p.item_id));
+        by_setup.entry(key).or_default().push(rate);
+    }
+    let mut best = None;
+    for group in by_setup.values() {
+        let result = nodes(
+            catalog,
+            profile,
+            single,
+            major,
+            need.ceil() as usize,
+            group,
+            prices,
+        );
+        let time = |r: &Result<Quote, String>| {
+            r.as_ref()
+                .map_or(f64::INFINITY, |q| q.bill.active_hours + q.bill.hours)
+        };
+        if best.as_ref().is_none_or(|old| time(&result) < time(old)) {
+            best = Some(result);
+        }
+    }
+    Some(best.unwrap_or_else(|| Err("No eligible constellations".into())))
 }
 
 fn equip(
@@ -367,7 +388,7 @@ fn nodes(
     single: Option<&str>,
     major: bool,
     need: usize,
-    rates: &[ActivityRate],
+    rates: &[&ActivityRate],
     prices: &mut supplies::Estimator<'_>,
 ) -> Result<Quote, String> {
     let locked = || {
@@ -405,7 +426,7 @@ fn nodes(
         })
     };
     let mut groups = Vec::new();
-    for rate in rates {
+    for &rate in rates {
         let ChainTarget::SkillAction(
             target @ SkillActionTarget::Astrology {
                 constellation_id: id,
@@ -491,7 +512,7 @@ fn nodes(
             let label = if laps > 0 {
                 format!(
                     "Study {} ×{laps} to {required:.0} Knowledge, unlock {names}",
-                    c.display_name
+                    rate.display_name
                 )
             } else {
                 format!("Unlock {names} in {}", c.display_name)
@@ -499,7 +520,7 @@ fn nodes(
             group.push((
                 Leg {
                     target: target.clone(),
-                    setup: None,
+                    setup: rate.action_setup.clone(),
                     journal_xp: 0.,
                     stop: StopCondition::AstrologyKnowledge(required),
                     label,
@@ -1015,7 +1036,7 @@ fn techniques(
                     .map_or(short_id(tech), |t| t.display_name.as_str());
                 let leg = Leg {
                     target: (*target).clone(),
-                    setup: None,
+                    setup: rate.action_setup.clone(),
                     journal_xp: 0.,
                     stop: StopCondition::AgilityTechnique {
                         technique_id: tech.into(),

@@ -16,6 +16,7 @@ struct Key {
     animal: String,
     trap: Option<String>,
     bait: Option<String>,
+    potion: Option<(String, mi2_data::profile::DepletionMode)>,
     quantity: u64,
     first_attempt: bool,
 }
@@ -93,6 +94,11 @@ impl<'a> Batches<'a> {
             animal: animal_id.clone(),
             trap: setup.trap.as_ref().map(|s| s.item_id.clone()),
             bait: setup.bait.as_ref().map(|s| s.item_id.clone()),
+            potion: setup
+                .potion
+                .as_ref()
+                .filter(|s| s.enabled)
+                .map(|s| (s.item_id.clone(), s.depletion_mode)),
             quantity,
             first_attempt,
         };
