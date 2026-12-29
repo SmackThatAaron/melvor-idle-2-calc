@@ -3765,32 +3765,100 @@ fn ranching_treats(a: &ActivityRate) -> Option<&BTreeSet<String>> {
         .then_some(demand.supplied_treats.as_ref()?)
 }
 
+fn pilot_rate_for_passive_goal(a: &ActivityRate, goal: Option<&serde_json::Value>) -> f64 {
+    match goal.map_or("MelvorBase:Level", goal_type) {
+        "MelvorBase:Level" => a.xp_per_hr,
+        "MelvorBase:RanchingAnimalStatistic" => goal
+            .and_then(|g| goal_str(g, "Statistic"))
+            .and_then(|stat| a.ranching_stats_per_hr.get(stat).copied())
+            .unwrap_or(0.0),
+        "MelvorBase:ItemStatistic" => goal
+            .and_then(|g| goal_str(g, "Item"))
+            .and_then(|item| a.items_per_hr.get(item).copied())
+            .unwrap_or(0.0),
+        "MelvorBase:ActionGainItemValue" => a.value_per_hr,
+        "MelvorBase:FarmingHarvestRecipe" => a.actions_per_hr,
+        "MelvorBase:RanchingPetAnimal" => a
+            .ranching_stats_per_hr
+            .get("MelvorBase:RanchingPetAnimal")
+            .copied()
+            .unwrap_or(a.xp_per_hr),
+        _ => a.xp_per_hr,
+    }
+}
+
+/// Evaluates passive Farming/Ranching batches across all candidate activities and treat subsets
+/// in descending pilot-rate order using exact branch-and-bound pruning: once an affordable
+/// candidate finishes in `best_total_h` total hours (`active + supply`), any remaining candidate
+/// whose passive wall time alone exceeds `best_total_h / 0.995` cannot beat it (even inside
+/// Farming's 0.5% tie-break window), so its simulation caps cleanly at `best_total_h / 0.995 + 1e-3`.
 #[allow(clippy::too_many_arguments)]
-fn passive_batches(
+fn evaluate_passive_batches_bounded(
     catalog: &GameCatalog,
     ranching: &crate::passive::RanchContinuation,
     profile: &PlayerProfile,
-    a: &ActivityRate,
+    rates: &[ActivityRate],
     goal: Option<&serde_json::Value>,
     remaining: f64,
     token: &SimJobToken,
     elapsed_hours: f64,
     quote_limit: Option<f64>,
-) -> impl Iterator<Item = ActivityRate> {
-    let animal = catalog.ranching_animals.get(&a.target_id).filter(|_| {
+    max_total_hours: Option<f64>,
+    prices: &mut supplies::Estimator<'_>,
+) -> Vec<ActivityRate> {
+    let is_ranching = rates.first().is_some_and(|a| {
         matches!(
             a.target,
             ChainTarget::Passive(PassiveTarget::Ranching { .. })
-        ) && !goal.is_some_and(|g| goal_type(g) == "MelvorBase:RanchingSameAnimalCount")
+        )
     });
-    let enabled = animal
-        .into_iter()
-        .flat_map(|animal| &animal.treats)
-        .map(|t| &t.item_id)
-        .filter(|id| !profile.ranching.blacklisted_treats.contains(*id))
-        .collect::<BTreeSet<_>>();
-    let run = move |supplied| {
-        passive_batch(
+    let mut order: Vec<usize> = (0..rates.len()).collect();
+    if is_ranching {
+        order.sort_by(|&i, &j| {
+            let ri = pilot_rate_for_passive_goal(&rates[i], goal);
+            let rj = pilot_rate_for_passive_goal(&rates[j], goal);
+            rj.total_cmp(&ri).then_with(|| i.cmp(&j))
+        });
+    }
+    let mut best_total_h = max_total_hours.unwrap_or(f64::INFINITY);
+    let cap_for = |best_h: f64| -> Option<f64> {
+        // Ranching selects strictly minimum total hours (`rate.total_cmp`), so a small safety
+        // margin above `best_total_h` is exact. Farming breaks ties across a pairwise 0.5%
+        // GP/hr window that can chain across crops, so Farming only enforces the fixed outer
+        // `max_total_hours` ceiling (never tightening dynamically across crops).
+        let bound = best_h.is_finite().then_some(if is_ranching {
+            best_h * (1.0 + 1e-6) + 1e-3
+        } else {
+            best_h / 0.995 + 1e-3
+        });
+        match (quote_limit, bound) {
+            (Some(ql), Some(b)) => Some(ql.min(b)),
+            (Some(ql), None) => Some(ql),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    };
+
+    let mut out_indexed: Vec<(usize, ActivityRate)> = Vec::new();
+    for idx in order {
+        if token.is_cancelled() {
+            break;
+        }
+        let a = &rates[idx];
+        let animal = catalog.ranching_animals.get(&a.target_id).filter(|_| {
+            matches!(
+                a.target,
+                ChainTarget::Passive(PassiveTarget::Ranching { .. })
+            ) && !goal.is_some_and(|g| goal_type(g) == "MelvorBase:RanchingSameAnimalCount")
+        });
+        let enabled: BTreeSet<&String> = animal
+            .into_iter()
+            .flat_map(|animal| &animal.treats)
+            .map(|t| &t.item_id)
+            .filter(|id| !profile.ranching.blacklisted_treats.contains(*id))
+            .collect();
+
+        let baseline = passive_batch(
             catalog,
             ranching,
             profile,
@@ -3798,32 +3866,114 @@ fn passive_batches(
             goal,
             remaining,
             token,
-            supplied,
+            (!enabled.is_empty()).then(BTreeSet::new),
             elapsed_hours,
-            quote_limit,
-        )
-    };
-    // The bank-only run identifies shortages, including cooldowns after a
-    // partial stack runs out. Compare replenishment on the same seed.
-    let baseline = run((!enabled.is_empty()).then(BTreeSet::new));
-    let result = baseline.as_ref().and_then(|a| a.passive_result.as_ref());
-    let mut subsets = vec![BTreeSet::new()];
-    for id in enabled {
-        if result.is_some_and(|r| !r.missed_treats.values().any(|ids| ids.contains(id))) {
-            continue;
+            cap_for(best_total_h),
+        );
+
+        let mut subsets = vec![BTreeSet::new()];
+        {
+            let result = baseline.as_ref().and_then(|b| b.passive_result.as_ref());
+            for id in enabled {
+                if result.is_some_and(|r| !r.missed_treats.values().any(|ids| ids.contains(id))) {
+                    continue;
+                }
+                for i in 0..subsets.len() {
+                    let mut next = subsets[i].clone();
+                    next.insert(id.clone());
+                    subsets.push(next);
+                }
+            }
         }
-        for i in 0..subsets.len() {
-            let mut next = subsets[i].clone();
-            next.insert(id.clone());
-            subsets.push(next);
+
+        if let Some(b) = baseline {
+            if is_ranching
+                && let Some(h) = b.batch_hours
+                && h <= best_total_h * (1.0 + 1e-6) + 1e-3
+                && let Some(bill) = prices.quote(&b.inputs, h)
+            {
+                let total_h = h + bill.hours;
+                if total_h < best_total_h {
+                    best_total_h = total_h;
+                }
+            }
+            out_indexed.push((idx, b));
+        }
+
+        if subsets.len() > 2 && best_total_h > 500.0 {
+            let cap = cap_for(best_total_h);
+            let sub_batches: Vec<Option<ActivityRate>> = subsets
+                .into_par_iter()
+                .skip(1)
+                .map(|ids| {
+                    if token.is_cancelled() {
+                        return None;
+                    }
+                    passive_batch(
+                        catalog,
+                        ranching,
+                        profile,
+                        a,
+                        goal,
+                        remaining,
+                        token,
+                        Some(ids),
+                        elapsed_hours,
+                        cap,
+                    )
+                })
+                .collect();
+            for b in sub_batches.into_iter().flatten() {
+                if is_ranching
+                    && let Some(h) = b.batch_hours
+                    && h <= best_total_h * (1.0 + 1e-6) + 1e-3
+                    && let Some(bill) = prices.quote(&b.inputs, h)
+                {
+                    let total_h = h + bill.hours;
+                    if total_h < best_total_h {
+                        best_total_h = total_h;
+                    }
+                }
+                out_indexed.push((idx, b));
+            }
+        } else {
+            for ids in subsets.into_iter().skip(1) {
+                if token.is_cancelled() {
+                    break;
+                }
+                if let Some(b) = passive_batch(
+                    catalog,
+                    ranching,
+                    profile,
+                    a,
+                    goal,
+                    remaining,
+                    token,
+                    Some(ids),
+                    elapsed_hours,
+                    cap_for(best_total_h),
+                ) {
+                    if is_ranching
+                        && let Some(h) = b.batch_hours
+                        && h <= best_total_h * (1.0 + 1e-6) + 1e-3
+                        && let Some(bill) = prices.quote(&b.inputs, h)
+                    {
+                        let total_h = h + bill.hours;
+                        if total_h < best_total_h {
+                            best_total_h = total_h;
+                        }
+                    }
+                    out_indexed.push((idx, b));
+                }
+            }
         }
     }
-    baseline.into_iter().chain(
-        subsets
-            .into_iter()
-            .skip(1)
-            .filter_map(move |ids| run(Some(ids))),
-    )
+    if is_ranching {
+        // Restore original candidate order (stable sort preserves per-animal subset order)
+        // so equal-rate / equal-treat ties select the exact same winner as unbounded evaluation.
+        out_indexed.sort_by_key(|(idx, _)| *idx);
+    }
+    out_indexed.into_iter().map(|(_, b)| b).collect()
 }
 
 fn remaining_level_xp(profile: &PlayerProfile, skill: &str, level: u32) -> f64 {
@@ -6097,29 +6247,27 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                 };
 
                 let batches;
-                let eval_rates = if matches!(skill_id, "MelvorBase:Farming" | "MelvorBase:Ranching")
+                let eval_rates = if access.is_none()
+                    && matches!(skill_id, "MelvorBase:Farming" | "MelvorBase:Ranching")
                 {
                     let goal = task
                         .goal
                         .as_ref()
                         .or(task.condition_goal.as_ref())
                         .or_else(|| catalog.mastery_guild_triggers.get(&task.id));
-                    batches = eval_rates
-                        .iter()
-                        .flat_map(|a| {
-                            passive_batches(
-                                catalog,
-                                ranching,
-                                eval_profile,
-                                a,
-                                goal,
-                                remaining,
-                                token,
-                                elapsed_hours,
-                                quote_limit,
-                            )
-                        })
-                        .collect::<Vec<_>>();
+                    batches = evaluate_passive_batches_bounded(
+                        catalog,
+                        ranching,
+                        eval_profile,
+                        eval_rates,
+                        goal,
+                        remaining,
+                        token,
+                        elapsed_hours,
+                        quote_limit,
+                        ceiling.is_finite().then_some(ceiling),
+                        &mut prices,
+                    );
                     batches.as_slice()
                 } else {
                     eval_rates
@@ -7134,22 +7282,19 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                 let bridge_batches;
                 let bridge_rates: &[ActivityRate] =
                     if matches!(skill_id, "MelvorBase:Farming" | "MelvorBase:Ranching") {
-                        bridge_batches = working_rates
-                            .iter()
-                            .flat_map(|a| {
-                                passive_batches(
-                                    catalog,
-                                    &ranching,
-                                    &working_profile,
-                                    a,
-                                    None,
-                                    xp_needed,
-                                    token,
-                                    initial_hours + cum_h,
-                                    quote_limit,
-                                )
-                            })
-                            .collect::<Vec<_>>();
+                        bridge_batches = evaluate_passive_batches_bounded(
+                            catalog,
+                            &ranching,
+                            &working_profile,
+                            &working_rates,
+                            None,
+                            xp_needed,
+                            token,
+                            initial_hours + cum_h,
+                            quote_limit,
+                            Some(200.0),
+                            &mut prices,
+                        );
                         &bridge_batches
                     } else {
                         &working_rates

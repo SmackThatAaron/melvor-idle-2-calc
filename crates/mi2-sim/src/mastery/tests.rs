@@ -1710,3 +1710,815 @@ fn supplying_a_crop_and_logs_prices_the_longer_lane_and_credits_linked_xp_once()
         }
     }
 }
+
+#[test]
+fn evaluate_passive_batches_bounded_matches_unbounded_with_treats_and_pruning() {
+    let mut catalog = GameCatalog::default();
+    catalog.ranching_lands.insert(
+        "Land1".into(),
+        mi2_data::RanchingLand {
+            id: "Land1".into(),
+            display_name: "Land1".into(),
+            icon: String::new(),
+            costs: mi2_data::CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.ranching_land_order.push("Land1".into());
+    catalog.ranching_enclosures.insert(
+        "Pen1".into(),
+        mi2_data::RanchingEnclosure {
+            id: "Pen1".into(),
+            display_name: "Pen1".into(),
+            icon: String::new(),
+            category: None,
+            animal_limit: 2,
+            animals: vec!["FastBase".into(), "TreatBoosted".into()],
+            costs: mi2_data::CostBundle::default(),
+            upgrades_to: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    let mk_item = |id: &str| mi2_data::Item {
+        id: id.into(),
+        display_name: id.into(),
+        display_name_plural: None,
+        description: None,
+        icon: String::new(),
+        sells_for: mi2_data::CurrencyQty {
+            currency_id: "MelvorBase:GoldPieces".into(),
+            quantity: 1,
+        },
+        capabilities: mi2_data::ItemCapabilities::default(),
+        bank_tags: Vec::new(),
+        ignore_completion: false,
+    };
+    for id in ["SharedDrop", "MagicTreat"] {
+        catalog.items.insert(id.into(), mk_item(id));
+    }
+    // Animal 1 ("FastBase"): 5 SharedDrop/hr, no treats -> higher unbuffed pilot rate.
+    // Animal 2 ("TreatBoosted"): 4 SharedDrop/hr unbuffed (slower pilot!), but with
+    // MagicTreat (+0.5 satisfaction -> +50% yield -> 6 SharedDrop/hr) beats FastBase!
+    let mk_animal =
+        |id: &str, qty: i64, treats: Vec<mi2_data::RanchingTreat>| mi2_data::RanchingAnimal {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            icon: String::new(),
+            category: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            purchase_costs: mi2_data::CostBundle::default(),
+            base_experience: 10.0,
+            lifespan_interval: 360_000_000.0,
+            product_interval: 3_600_000.0,
+            base_variant: Some(format!("{id}Adult")),
+            base_variant_interval: 360_000_000.0,
+            variants: Vec::new(),
+            eats: Vec::new(),
+            products: vec![mi2_data::ItemQty {
+                item_id: "SharedDrop".into(),
+                quantity: qty,
+            }],
+            treats,
+            requires_pets: false,
+            pack_satisfaction_bonuses: Vec::new(),
+        };
+    catalog
+        .ranching_animals
+        .insert("FastBase".into(), mk_animal("FastBase", 5, Vec::new()));
+    catalog.ranching_animals.insert(
+        "TreatBoosted".into(),
+        mk_animal(
+            "TreatBoosted",
+            4,
+            vec![mi2_data::RanchingTreat {
+                item_id: "MagicTreat".into(),
+                quantity: 1,
+                satisfaction: 1.0,
+            }],
+        ),
+    );
+    // Supply MagicTreat from a fast renewable Woodcutting recipe with ZERO banked treats,
+    // so the bank-only baseline genuinely records `missed_treats` and forces the bounded
+    // evaluator to evaluate the supplied treat subset!
+    catalog.skills.insert(
+        "MelvorBase:Woodcutting".into(),
+        mi2_data::Skill {
+            id: "MelvorBase:Woodcutting".into(),
+            display_name: "Woodcutting".into(),
+            icon: String::new(),
+            category: None,
+            is_combat: false,
+            requirements: Vec::new(),
+        },
+    );
+    catalog.woodcutting_recipes.insert(
+        "test:TreatTree".into(),
+        mi2_data::WoodcuttingRecipe {
+            id: "test:TreatTree".into(),
+            display_name: "Treat Tree".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 1_000.0,
+            product: mi2_data::ItemQty {
+                item_id: "MagicTreat".into(),
+                quantity: 50,
+            },
+            base_max_health: 1,
+            random_products_per_hit: Vec::new(),
+            random_products_per_cut: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Ranching", 99);
+    profile.set_skill_level("MelvorBase:Woodcutting", 99);
+    profile.ranching.unlocked_lands.insert("Land1".into());
+    // Zero banked MagicTreat: baseline cannot consume treats from bank and must record
+    // `missed_treats`, exercising the supplied treat subset in evaluate_passive_batches_bounded!
+    profile.ranching.enclosures.insert(
+        "Land1".into(),
+        mi2_data::profile::RanchingEnclosureAssignment {
+            enclosure_id: "Pen1".into(),
+            active_upgrades: BTreeSet::new(),
+            animals: Vec::new(),
+            auto_buy_animals: BTreeSet::new(),
+        },
+    );
+
+    let mk_rate = |animal_id: &str, pilot_item_rate: f64| -> ActivityRate {
+        let mut d =
+            crate::passive::PassiveDemand::ranching(animal_id, Some("SharedDrop".into()), 1);
+        d.use_treats = false;
+        let plan = crate::passive::partition_passive_slots(
+            &catalog,
+            &profile,
+            &[d],
+            &mi2_data::profile::AfkSchedule::Continuous,
+            false,
+        );
+        let mut a = ActivityRate {
+            target_id: animal_id.into(),
+            display_name: animal_id.into(),
+            target: ChainTarget::Passive(PassiveTarget::Ranching {
+                animal_id: animal_id.into(),
+                target_item_id: Some("SharedDrop".into()),
+            }),
+            xp_per_hr: 20.0,
+            is_safe_combat: true,
+            passive: Some(std::sync::Arc::new((plan, 42))),
+            ..Default::default()
+        };
+        a.items_per_hr.insert("SharedDrop".into(), pilot_item_rate);
+        a
+    };
+
+    let rates = vec![mk_rate("FastBase", 10.0), mk_rate("TreatBoosted", 8.0)];
+    let goal = json!({
+        "Type": "MelvorBase:ItemStatistic",
+        "Data": { "Item": "SharedDrop", "Statistic": "MelvorBase:RanchingItemGained", "Value": 60 }
+    });
+    let task = MasteryGuildTask {
+        id: "test:RanchShared".into(),
+        skill_id: Some("MelvorBase:Ranching".into()),
+        category: "Test".into(),
+        custom_description: None,
+        goal: None,
+        condition_goal: Some(goal.clone()),
+        has_trigger_goal: false,
+        linked_task: None,
+    };
+    let ranching = crate::passive::RanchContinuation::default();
+    let token = SimJobToken::new();
+
+    // Bounded evaluation must still discover TreatBoosted (with treats) even though
+    // FastBase has a higher unbuffed pilot rate and sets an initial best_total_h cap
+    // that prunes TreatBoosted's slower unbuffed baseline!
+    let mut prices_bounded = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let bounded = evaluate_passive_batches_bounded(
+        &catalog,
+        &ranching,
+        &profile,
+        &rates,
+        Some(&goal),
+        60.0,
+        &token,
+        0.0,
+        None,
+        None,
+        &mut prices_bounded,
+    );
+    let (rate_b, best_b, status_b, _, _) = match_task_to_best_activity(
+        &catalog,
+        &profile,
+        "MelvorBase:Ranching",
+        &task,
+        60.0,
+        &bounded,
+        &mut prices_bounded,
+    );
+
+    // Compare against completely unbounded evaluation (manually running passive_batch with
+    // quote_limit = None for every animal & treat subset).
+    let mut unbounded = Vec::new();
+    for a in &rates {
+        if let Some(b) = passive_batch(
+            &catalog,
+            &ranching,
+            &profile,
+            a,
+            Some(&goal),
+            60.0,
+            &token,
+            (a.target_id == "TreatBoosted").then(BTreeSet::new),
+            0.0,
+            None,
+        ) {
+            unbounded.push(b);
+        }
+        if a.target_id == "TreatBoosted"
+            && let Some(b) = passive_batch(
+                &catalog,
+                &ranching,
+                &profile,
+                a,
+                Some(&goal),
+                60.0,
+                &token,
+                Some(BTreeSet::from(["MagicTreat".to_string()])),
+                0.0,
+                None,
+            )
+        {
+            unbounded.push(b);
+        }
+    }
+    let mut prices_unbounded = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let (rate_u, best_u, status_u, _, _) = match_task_to_best_activity(
+        &catalog,
+        &profile,
+        "MelvorBase:Ranching",
+        &task,
+        60.0,
+        &unbounded,
+        &mut prices_unbounded,
+    );
+
+    assert_eq!(status_b, MasteryTaskStatus::Ready);
+    assert_eq!(status_b, status_u);
+    assert_eq!(
+        best_b.map(|a| a.target_id.as_str()),
+        Some("TreatBoosted"),
+        "Bounded evaluator must still find TreatBoosted with treats beating FastBase"
+    );
+    assert_eq!(
+        best_b.map(|a| a.display_name.as_str()),
+        best_u.map(|a| a.display_name.as_str())
+    );
+    assert!(
+        best_b.is_some_and(|a| a.display_name.contains("(with treats)")),
+        "Winning TreatBoosted batch must come from the supplied-treat subset"
+    );
+    assert!(
+        bounded.iter().any(|b| {
+            b.target_id == "TreatBoosted"
+                && b.display_name.contains("(with treats)")
+                && b.inputs.per_hour.get("MagicTreat").copied().unwrap_or(0.0) > 0.0
+        }),
+        "Zero-bank fixture must require supplying MagicTreat via the renewable supplier"
+    );
+    assert!(
+        (rate_b - rate_u).abs() < 1e-9,
+        "Bounded rate {rate_b} must exactly match unbounded rate {rate_u}"
+    );
+
+    // Tight max_total_hours strictly below every candidate's true completion time must prune
+    // all candidates and return an empty batch list.
+    let best_hours = best_u.and_then(|a| a.batch_hours).unwrap();
+    assert!(
+        best_hours >= 2.0,
+        "expected multi-hour task, got {best_hours}"
+    );
+    let mut prices_pruned = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let pruned = evaluate_passive_batches_bounded(
+        &catalog,
+        &ranching,
+        &profile,
+        &rates,
+        Some(&goal),
+        60.0,
+        &token,
+        0.0,
+        None,
+        Some((best_hours - 1.5).max(0.1)),
+        &mut prices_pruned,
+    );
+    assert!(
+        pruned.is_empty(),
+        "All candidates slower than max_total_hours must be pruned, got {} batches",
+        pruned.len()
+    );
+
+    // Astra v3 P1: when two treat-free Ranching animals tie on completion time (1h) and treat
+    // count (0), with the second animal having a higher pilot rate than the first, restoring
+    // original candidate order must preserve the first animal as the tie-break winner.
+    catalog
+        .ranching_animals
+        .insert("TieA".into(), mk_animal("TieA", 4, Vec::new()));
+    catalog
+        .ranching_enclosures
+        .get_mut("Pen1")
+        .unwrap()
+        .animals
+        .push("TieA".into());
+    let mk_tie_rate = |animal_id: &str, pilot_item_rate: f64| -> ActivityRate {
+        let mut d =
+            crate::passive::PassiveDemand::ranching(animal_id, Some("SharedDrop".into()), 1);
+        d.use_treats = false;
+        let plan = crate::passive::partition_passive_slots(
+            &catalog,
+            &profile,
+            &[d],
+            &mi2_data::profile::AfkSchedule::Continuous,
+            false,
+        );
+        let mut a = ActivityRate {
+            target_id: animal_id.into(),
+            display_name: animal_id.into(),
+            target: ChainTarget::Passive(PassiveTarget::Ranching {
+                animal_id: animal_id.into(),
+                target_item_id: Some("SharedDrop".into()),
+            }),
+            xp_per_hr: 20.0,
+            is_safe_combat: true,
+            passive: Some(std::sync::Arc::new((plan, 42))),
+            ..Default::default()
+        };
+        a.items_per_hr.insert("SharedDrop".into(), pilot_item_rate);
+        a
+    };
+    let tie_rates = vec![mk_tie_rate("TieA", 8.0), mk_tie_rate("FastBase", 10.0)];
+    let tie_goal = json!({
+        "Type": "MelvorBase:ItemStatistic",
+        "Data": { "Item": "SharedDrop", "Statistic": "MelvorBase:RanchingItemGained", "Value": 1 }
+    });
+    let tie_task = MasteryGuildTask {
+        id: "test:RanchTie".into(),
+        skill_id: Some("MelvorBase:Ranching".into()),
+        category: "Test".into(),
+        custom_description: None,
+        goal: None,
+        condition_goal: Some(tie_goal.clone()),
+        has_trigger_goal: false,
+        linked_task: None,
+    };
+    let mut tie_prices = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let tie_batches = evaluate_passive_batches_bounded(
+        &catalog,
+        &ranching,
+        &profile,
+        &tie_rates,
+        Some(&tie_goal),
+        1.0,
+        &token,
+        0.0,
+        None,
+        None,
+        &mut tie_prices,
+    );
+    let (_, tie_best, tie_status, _, _) = match_task_to_best_activity(
+        &catalog,
+        &profile,
+        "MelvorBase:Ranching",
+        &tie_task,
+        1.0,
+        &tie_batches,
+        &mut tie_prices,
+    );
+    let tie_unbounded: Vec<ActivityRate> = tie_rates
+        .iter()
+        .filter_map(|a| {
+            passive_batch(
+                &catalog,
+                &ranching,
+                &profile,
+                a,
+                Some(&tie_goal),
+                1.0,
+                &token,
+                None,
+                0.0,
+                None,
+            )
+        })
+        .collect();
+    let mut tie_prices_u = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let (_, tie_best_u, _, _, _) = match_task_to_best_activity(
+        &catalog,
+        &profile,
+        "MelvorBase:Ranching",
+        &tie_task,
+        1.0,
+        &tie_unbounded,
+        &mut tie_prices_u,
+    );
+    assert_eq!(tie_status, MasteryTaskStatus::Ready);
+    assert_eq!(
+        tie_best.map(|a| a.target_id.as_str()),
+        Some("TieA"),
+        "Equal-hour / equal-treat Ranching tie must keep original candidate order (TieA before FastBase)"
+    );
+    assert_eq!(
+        tie_best.map(|a| a.target_id.as_str()),
+        tie_best_u.map(|a| a.target_id.as_str())
+    );
+}
+
+#[test]
+fn evaluate_passive_batches_bounded_preserves_farming_chained_tie_break() {
+    let mut catalog = GameCatalog::default();
+    catalog.farming_categories.insert(
+        "test:Allotment".into(),
+        mi2_data::FarmingCategory {
+            id: "test:Allotment".into(),
+            display_name: "Allotment".into(),
+            icon: String::new(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            can_water: false,
+            can_compost: false,
+            attracts_disease: false,
+            attracts_pests: false,
+            watering_modifier_template: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.farming_plots.insert(
+        "Plot1".into(),
+        mi2_data::FarmingPlot {
+            id: "Plot1".into(),
+            display_name: "Plot 1".into(),
+            category: "test:Allotment".into(),
+            costs: mi2_data::CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Three fully stocked crops completing in 3,600s, 3,615s, and 3,630s with successively
+    // higher GP/hr. Pairwise differences are < 0.5% (3615/3600 = 1.00417, 3630/3615 = 1.00415),
+    // while C vs A is 0.83% (> 0.5%). Unbounded Farming picks B over A, then C over B.
+    let specs = [
+        ("CropA", 3_600_000.0, 100i64),
+        ("CropB", 3_615_000.0, 200i64),
+        ("CropC", 3_630_000.0, 300i64),
+    ];
+    for &(name, interval_ms, gp) in &specs {
+        let seed_id = format!("test:{name}Seed");
+        let prod_id = format!("test:{name}Prod");
+        let mk_item = |id: &str, price: i64| mi2_data::Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: price,
+            },
+            capabilities: mi2_data::ItemCapabilities::default(),
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        };
+        catalog.items.insert(seed_id.clone(), mk_item(&seed_id, 1));
+        catalog.items.insert(prod_id.clone(), mk_item(&prod_id, gp));
+        catalog.farming_recipes.insert(
+            format!("test:{name}"),
+            mi2_data::FarmingRecipe {
+                id: format!("test:{name}"),
+                display_name: name.into(),
+                icon: String::new(),
+                category: "test:Allotment".into(),
+                base_experience: 100.0,
+                base_interval: interval_ms,
+                product: mi2_data::ItemQty {
+                    item_id: prod_id,
+                    quantity: 10,
+                },
+                ingredients: mi2_data::CostBundle {
+                    items: vec![mi2_data::ItemQty {
+                        item_id: seed_id,
+                        quantity: 1,
+                    }],
+                    currencies: Vec::new(),
+                },
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: mi2_data::CostBundle::default(),
+                automation_requirements: Vec::new(),
+                free_auto_watering_requirements: Vec::new(),
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: None,
+                can_water: Some(false),
+                can_compost: Some(false),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+    }
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Farming", 99);
+    profile.farming.unlocked_plots.insert("Plot1".into());
+    for &(name, _, _) in &specs {
+        profile
+            .owned_pool
+            .set_bank_quantity(format!("test:{name}Seed"), 100);
+    }
+
+    let rates: Vec<ActivityRate> = specs
+        .iter()
+        .map(|&(name, interval_ms, gp)| {
+            let rid = format!("test:{name}");
+            let d = crate::passive::PassiveDemand::farming(&rid, 1);
+            let plan = crate::passive::partition_passive_slots(
+                &catalog,
+                &profile,
+                &[d],
+                &mi2_data::profile::AfkSchedule::Continuous,
+                false,
+            );
+            let h = interval_ms / 3_600_000.0;
+            ActivityRate {
+                target_id: rid.clone(),
+                display_name: name.into(),
+                category: Some("test:Allotment".into()),
+                target: ChainTarget::Passive(PassiveTarget::Farming { recipe_id: rid }),
+                actions_per_hr: 1.0 / h,
+                xp_per_hr: 100.0 / h,
+                value_per_hr: (10.0 * gp as f64) / h,
+                is_safe_combat: true,
+                passive: Some(std::sync::Arc::new((plan, 11))),
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let goal = json!({
+        "Type": "MelvorBase:FarmingHarvestRecipe",
+        "Data": { "Category": "test:Allotment", "Value": 1 }
+    });
+    let task = MasteryGuildTask {
+        id: "test:FarmTieBreak".into(),
+        skill_id: Some("MelvorBase:Farming".into()),
+        category: "Test".into(),
+        custom_description: None,
+        goal: Some(goal.clone()),
+        condition_goal: None,
+        has_trigger_goal: false,
+        linked_task: None,
+    };
+    let ranching = crate::passive::RanchContinuation::default();
+    let token = SimJobToken::new();
+
+    let mut prices_b = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let bounded = evaluate_passive_batches_bounded(
+        &catalog,
+        &ranching,
+        &profile,
+        &rates,
+        Some(&goal),
+        1.0,
+        &token,
+        0.0,
+        None,
+        None,
+        &mut prices_b,
+    );
+    let (rate_b, best_b, status_b, _, _) = match_task_to_best_activity(
+        &catalog,
+        &profile,
+        "MelvorBase:Farming",
+        &task,
+        1.0,
+        &bounded,
+        &mut prices_b,
+    );
+
+    let unbounded: Vec<ActivityRate> = rates
+        .iter()
+        .filter_map(|a| {
+            passive_batch(
+                &catalog,
+                &ranching,
+                &profile,
+                a,
+                Some(&goal),
+                1.0,
+                &token,
+                None,
+                0.0,
+                None,
+            )
+        })
+        .collect();
+    let mut prices_u = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let (rate_u, best_u, status_u, _, _) = match_task_to_best_activity(
+        &catalog,
+        &profile,
+        "MelvorBase:Farming",
+        &task,
+        1.0,
+        &unbounded,
+        &mut prices_u,
+    );
+
+    assert_eq!(status_b, MasteryTaskStatus::Ready);
+    assert_eq!(status_b, status_u);
+    assert_eq!(
+        best_b.map(|a| a.target_id.as_str()),
+        Some("test:CropC"),
+        "Farming bounded evaluator must preserve chained 0.5% GP/hr tie-break to CropC"
+    );
+    assert_eq!(
+        best_b.map(|a| a.target_id.as_str()),
+        best_u.map(|a| a.target_id.as_str())
+    );
+    assert!((rate_b - rate_u).abs() < 1e-9);
+
+    // Also verify Astra v2 P1 #1: when three crops tie on harvest duration (3,600s) with
+    // ascending pilot XP/hr & GP/hr and ascending seed prep costs (0s / 15s / 30s), preserving
+    // original Farming evaluation order keeps the exact A -> B -> C chain winner (CropC).
+    let mut cat2 = catalog.clone();
+    cat2.skills.insert(
+        "MelvorBase:Woodcutting".into(),
+        mi2_data::Skill {
+            id: "MelvorBase:Woodcutting".into(),
+            display_name: "Woodcutting".into(),
+            icon: String::new(),
+            category: None,
+            is_combat: false,
+            requirements: Vec::new(),
+        },
+    );
+    for (name, interval_ms) in [("CropB", 15_000.0), ("CropC", 30_000.0)] {
+        cat2.woodcutting_recipes.insert(
+            format!("test:{name}SeedTree"),
+            mi2_data::WoodcuttingRecipe {
+                id: format!("test:{name}SeedTree"),
+                display_name: format!("{name} Seed Tree"),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 1.0,
+                base_interval: interval_ms,
+                product: mi2_data::ItemQty {
+                    item_id: format!("test:{name}Seed"),
+                    quantity: 1,
+                },
+                base_max_health: 1,
+                random_products_per_hit: Vec::new(),
+                random_products_per_cut: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+    }
+    for (name, xp) in [("CropA", 100.0), ("CropB", 120.0), ("CropC", 140.0)] {
+        let r = cat2
+            .farming_recipes
+            .get_mut(&format!("test:{name}"))
+            .unwrap();
+        r.base_interval = 3_600_000.0;
+        r.base_experience = xp;
+    }
+    cat2.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&cat2);
+
+    let mut prof2 = PlayerProfile::default();
+    prof2.set_skill_level("MelvorBase:Farming", 1);
+    prof2.set_skill_level("MelvorBase:Woodcutting", 99);
+    prof2.farming.unlocked_plots.insert("Plot1".into());
+    prof2.owned_pool.set_bank_quantity("test:CropASeed", 10);
+    // Zero banked seeds for B and C so seed prep costs are 15s and 30s respectively.
+
+    let rates2: Vec<ActivityRate> = [
+        ("CropA", 100.0, 100i64),
+        ("CropB", 120.0, 200),
+        ("CropC", 140.0, 300),
+    ]
+    .iter()
+    .map(|&(name, xp, gp)| {
+        let rid = format!("test:{name}");
+        let d = crate::passive::PassiveDemand::farming(&rid, 1);
+        let plan = crate::passive::partition_passive_slots(
+            &cat2,
+            &prof2,
+            &[d],
+            &mi2_data::profile::AfkSchedule::Continuous,
+            false,
+        );
+        ActivityRate {
+            target_id: rid.clone(),
+            display_name: name.into(),
+            category: Some("test:Allotment".into()),
+            target: ChainTarget::Passive(PassiveTarget::Farming { recipe_id: rid }),
+            actions_per_hr: 1.0,
+            xp_per_hr: xp,
+            value_per_hr: 10.0 * gp as f64,
+            is_safe_combat: true,
+            passive: Some(std::sync::Arc::new((plan, 11))),
+            ..Default::default()
+        }
+    })
+    .collect();
+    let lvl_goal = json!({
+        "Type": "MelvorBase:Level",
+        "Data": { "Component": { "Entity": "MelvorBase:Farming" }, "Level": 2 }
+    });
+    let lvl_task = MasteryGuildTask {
+        id: "test:FarmLevelTieBreak".into(),
+        skill_id: Some("MelvorBase:Farming".into()),
+        category: "Test".into(),
+        custom_description: None,
+        goal: None,
+        condition_goal: Some(lvl_goal.clone()),
+        has_trigger_goal: false,
+        linked_task: None,
+    };
+    let rem_xp = remaining_level_xp(&prof2, "MelvorBase:Farming", 2);
+    let mut pb2 = supplies::Estimator::new(&cat2, &prof2, true, None, &token);
+    let b2 = evaluate_passive_batches_bounded(
+        &cat2,
+        &ranching,
+        &prof2,
+        &rates2,
+        Some(&lvl_goal),
+        rem_xp,
+        &token,
+        0.0,
+        None,
+        None,
+        &mut pb2,
+    );
+    let (rb2, best_b2, st_b2, _, _) = match_task_to_best_activity(
+        &cat2,
+        &prof2,
+        "MelvorBase:Farming",
+        &lvl_task,
+        rem_xp,
+        &b2,
+        &mut pb2,
+    );
+    let u2: Vec<ActivityRate> = rates2
+        .iter()
+        .filter_map(|a| {
+            passive_batch(
+                &cat2,
+                &ranching,
+                &prof2,
+                a,
+                Some(&lvl_goal),
+                rem_xp,
+                &token,
+                None,
+                0.0,
+                None,
+            )
+        })
+        .collect();
+    let mut pu2 = supplies::Estimator::new(&cat2, &prof2, true, None, &token);
+    let (ru2, best_u2, st_u2, _, _) = match_task_to_best_activity(
+        &cat2,
+        &prof2,
+        "MelvorBase:Farming",
+        &lvl_task,
+        rem_xp,
+        &u2,
+        &mut pu2,
+    );
+    assert_eq!(st_b2, MasteryTaskStatus::Ready);
+    assert_eq!(st_b2, st_u2);
+    assert_eq!(
+        best_b2.map(|a| a.target_id.as_str()),
+        Some("test:CropC"),
+        "Preserving Farming order must keep A -> B -> C chained winner (CropC), not reverse to CropA"
+    );
+    assert_eq!(
+        best_b2.map(|a| a.target_id.as_str()),
+        best_u2.map(|a| a.target_id.as_str())
+    );
+    assert!((rb2 - ru2).abs() < 1e-9);
+}

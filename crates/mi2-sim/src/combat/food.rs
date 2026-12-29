@@ -4,11 +4,57 @@
 //! credits, while combat telemetry reports the gross amounts.
 use super::tick::{CombatSessionState, EncounterSample};
 use super::{CombatTrialOutcome, SlayerTaskOutcome};
-use mi2_data::GameCatalog;
 use mi2_data::profile::DepletionMode;
+use mi2_data::{GameCatalog, Item};
+use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
 
 type Items = BTreeMap<String, u64>;
+
+/// Precomputed O(1) lookup for items referenced as spell or imbuement rune costs,
+/// avoiding O(spells + imbuements) linear scans on every encounter loot drop and
+/// required-item check.
+pub(super) struct ReusableRunes<'a> {
+    spell_or_imbuement_runes: FxHashSet<&'a str>,
+}
+
+impl<'a> ReusableRunes<'a> {
+    pub(super) fn new(catalog: &'a GameCatalog) -> Self {
+        let mut set = FxHashSet::default();
+        for spell in catalog.magic_spells.values() {
+            for iq in &spell.rune_costs {
+                set.insert(iq.item_id.as_str());
+            }
+        }
+        for imb in catalog.imbuements.values() {
+            for iq in &imb.rune_costs {
+                set.insert(iq.item_id.as_str());
+            }
+        }
+        Self {
+            spell_or_imbuement_runes: set,
+        }
+    }
+
+    #[inline]
+    fn is_reusable_with_item(&self, item: Option<&Item>, item_id: &str) -> bool {
+        if self.spell_or_imbuement_runes.contains(item_id) {
+            return true;
+        }
+        item.is_some_and(|i| i.bank_tags.iter().any(|t| t.bank_tag.contains("Rune")))
+    }
+
+    #[inline]
+    fn is_reusable(&self, catalog: &GameCatalog, item_id: &str) -> bool {
+        if self.spell_or_imbuement_runes.contains(item_id) {
+            return true;
+        }
+        catalog
+            .items
+            .get(item_id)
+            .is_some_and(|i| i.bank_tags.iter().any(|t| t.bank_tag.contains("Rune")))
+    }
+}
 
 fn spend(items: &mut Items, id: &str, qty: u64) {
     if let Some(n) = items.get_mut(id) {
@@ -86,29 +132,32 @@ pub(super) fn settle_costs_borrowed(
 
 pub(super) fn settle_rune_costs(
     catalog: &GameCatalog,
+    runes: &ReusableRunes<'_>,
     sample: &mut EncounterSample,
     prior: &mut Items,
     reused: &mut Items,
 ) {
+    if prior.is_empty() {
+        return;
+    }
     // Offset `required_items` for every reusable rune present in `prior` before
     // debiting consumed quantities so preserved casts (0 consumed, >0 required)
     // do not overstate peak starting stock.
-    let required_runes: Vec<(String, u64)> = sample
-        .required_items
-        .keys()
-        .filter(|id| is_reusable_rune(catalog, id))
-        .filter_map(|id| {
-            prior
-                .get(id.as_str())
-                .copied()
-                .filter(|&avail| avail > 0)
-                .map(|avail| (id.clone(), avail))
-        })
-        .collect();
+    let mut required_runes: Vec<(String, u64)> = Vec::new();
+    for id in sample.required_items.keys() {
+        if let Some(&avail) = prior.get(id.as_str()).filter(|&&a| a > 0)
+            && runes.is_reusable(catalog, id)
+        {
+            required_runes.push((id.clone(), avail));
+        }
+    }
     for (id, available) in required_runes {
         spend(&mut sample.required_items, &id, available);
     }
 
+    if sample.runes_consumed.is_empty() {
+        return;
+    }
     let mut depleted_keys = Vec::new();
     for (id, consumed) in &mut sample.runes_consumed {
         if *consumed == 0 {
@@ -136,23 +185,36 @@ pub(super) fn settle_rune_costs(
 /// reused during a cached encounter.
 pub(super) fn settle_rune_costs_borrowed(
     catalog: &GameCatalog,
+    runes: &ReusableRunes<'_>,
     sample: &EncounterSample,
     prior: &mut Items,
     reused: &mut Items,
 ) -> Vec<(String, u64, u64)> {
+    if prior.is_empty() || (sample.runes_consumed.is_empty() && sample.required_items.is_empty()) {
+        return Vec::new();
+    }
     let mut deducts = Vec::new();
-    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for id in sample.runes_consumed.keys().chain(
-        sample
-            .required_items
-            .keys()
-            .filter(|id| is_reusable_rune(catalog, id)),
-    ) {
-        if !seen.insert(id.as_str()) {
+    let mut seen: Option<std::collections::BTreeSet<&str>> = None;
+    for (id, &consumed) in &sample.runes_consumed {
+        if let Some(&available) = prior.get(id.as_str()).filter(|&&a| a > 0) {
+            seen.get_or_insert_with(Default::default)
+                .insert(id.as_str());
+            let used = consumed.min(available);
+            if used > 0 {
+                *reused.entry(id.clone()).or_default() += used;
+                spend(prior, id, used);
+            }
+            deducts.push((id.clone(), available, used));
+        }
+    }
+    for id in sample.required_items.keys() {
+        if seen.as_ref().is_some_and(|s| s.contains(id.as_str())) {
             continue;
         }
-        let consumed = sample.runes_consumed.get(id).copied().unwrap_or(0);
-        if let Some(&available) = prior.get(id.as_str()).filter(|&&a| a > 0) {
+        if let Some(&available) = prior.get(id.as_str()).filter(|&&a| a > 0)
+            && runes.is_reusable(catalog, id)
+        {
+            let consumed = sample.runes_consumed.get(id).copied().unwrap_or(0);
             let used = consumed.min(available);
             if used > 0 {
                 *reused.entry(id.clone()).or_default() += used;
@@ -164,34 +226,18 @@ pub(super) fn settle_rune_costs_borrowed(
     deducts
 }
 
-fn is_reusable_rune(catalog: &GameCatalog, item_id: &str) -> bool {
-    if catalog
-        .items
-        .get(item_id)
-        .is_some_and(|i| i.bank_tags.iter().any(|t| t.bank_tag.contains("Rune")))
-    {
-        return true;
-    }
-    catalog
-        .magic_spells
-        .values()
-        .any(|s| s.rune_costs.iter().any(|iq| iq.item_id == item_id))
-        || catalog
-            .imbuements
-            .values()
-            .any(|imb| imb.rune_costs.iter().any(|iq| iq.item_id == item_id))
-}
-
 pub(super) fn deposit_loot(
     catalog: &GameCatalog,
+    runes: &ReusableRunes<'_>,
     session: &mut CombatSessionState,
     sample: &EncounterSample,
 ) {
-    deposit_loot_items(catalog, session, &sample.items_looted);
+    deposit_loot_items(catalog, runes, session, &sample.items_looted);
 }
 
 pub(super) fn deposit_loot_items(
     catalog: &GameCatalog,
+    runes: &ReusableRunes<'_>,
     session: &mut CombatSessionState,
     items_looted: &Items,
 ) {
@@ -207,10 +253,8 @@ pub(super) fn deposit_loot_items(
         if !session.initialized_override_items.contains(id) {
             session.initialized_override_items.insert(id.clone());
         }
-        let is_food = catalog
-            .items
-            .get(id)
-            .is_some_and(|i| i.capabilities.food.is_some());
+        let item = catalog.items.get(id);
+        let is_food = item.is_some_and(|i| i.capabilities.food.is_some());
         if is_food {
             let current = session
                 .base_loadout
@@ -232,7 +276,7 @@ pub(super) fn deposit_loot_items(
         // Per DLL `CombatLootComponent.ProvideDrops` -> `Inventory.AddQuantity` +
         // `MagicSpellsComponent.TryConsumeAttackRuneCosts`: looted runes immediately fund
         // subsequent casts in the same combat session.
-        if is_reusable_rune(catalog, id) {
+        if runes.is_reusable_with_item(item, id) {
             let total = session.stock_of(id).saturating_add(qty);
             session.sync_pool_stock(id, total);
         }
@@ -241,6 +285,7 @@ pub(super) fn deposit_loot_items(
 
 pub(super) fn settle(
     catalog: &GameCatalog,
+    runes: &ReusableRunes<'_>,
     session: &mut CombatSessionState,
     sample: &mut EncounterSample,
     prior: &mut Items,
@@ -248,8 +293,8 @@ pub(super) fn settle(
     reused_runes: &mut Items,
 ) -> bool {
     let emptied = settle_costs(session, sample, prior, reused_food);
-    settle_rune_costs(catalog, sample, prior, reused_runes);
-    deposit_loot(catalog, session, sample);
+    settle_rune_costs(catalog, runes, sample, prior, reused_runes);
+    deposit_loot(catalog, runes, session, sample);
     emptied
 }
 
@@ -673,13 +718,14 @@ mod tests {
                 ignore_completion: false,
             },
         );
+        let runes = ReusableRunes::new(&catalog);
         // Encounter 1 spent 2 AirRunes (prior consumed = 2) and looted 2 AirRunes (prior = 2).
         // Encounter 2 preserved the cast (runes_consumed empty, required_items = 2).
         let mut prior = BTreeMap::from([("MelvorBase:AirRune".to_string(), 2u64)]);
         let mut reused = BTreeMap::new();
         let mut sample = EncounterSample::default();
         sample.required_items.insert("MelvorBase:AirRune".into(), 2);
-        settle_rune_costs(&catalog, &mut sample, &mut prior, &mut reused);
+        settle_rune_costs(&catalog, &runes, &mut sample, &mut prior, &mut reused);
         assert_eq!(
             sample
                 .required_items
@@ -699,7 +745,135 @@ mod tests {
         sample_b
             .required_items
             .insert("MelvorBase:AirRune".into(), 2);
-        let deducts = settle_rune_costs_borrowed(&catalog, &sample_b, &mut prior_b, &mut reused_b);
+        let deducts =
+            settle_rune_costs_borrowed(&catalog, &runes, &sample_b, &mut prior_b, &mut reused_b);
         assert_eq!(deducts, vec![("MelvorBase:AirRune".to_string(), 2, 0)]);
+    }
+
+    #[test]
+    fn reusable_runes_matches_spells_imbuements_tags_and_fast_path_settlement() {
+        let mut catalog = GameCatalog::default();
+        let mk_item = |id: &str, tags: Vec<&str>| Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: ItemCapabilities::default(),
+            bank_tags: tags
+                .into_iter()
+                .map(|t| mi2_data::ItemBankTag {
+                    bank_tag: t.into(),
+                    is_product: false,
+                    is_ingredient: false,
+                })
+                .collect(),
+            ignore_completion: false,
+        };
+        catalog.items.insert(
+            "test:TagRune".into(),
+            mk_item("test:TagRune", vec!["MelvorBase:Rune"]),
+        );
+        catalog
+            .items
+            .insert("test:SpellRune".into(), mk_item("test:SpellRune", vec![]));
+        catalog
+            .items
+            .insert("test:ImbueRune".into(), mk_item("test:ImbueRune", vec![]));
+        catalog.items.insert(
+            "test:PlainOre".into(),
+            mk_item("test:PlainOre", vec!["MelvorBase:Ore"]),
+        );
+        catalog.magic_spells.insert(
+            "test:Spell".into(),
+            mi2_data::MagicSpell {
+                id: "test:Spell".into(),
+                display_name: "Spell".into(),
+                icon: String::new(),
+                book: "test:Book".into(),
+                element: "MelvorBase:Air".into(),
+                stats: mi2_data::CombatStatsBlock::default(),
+                rune_costs: vec![mi2_data::ItemQty {
+                    item_id: "test:SpellRune".into(),
+                    quantity: 3,
+                }],
+                unlock_requirements: vec![],
+                attack_override: None,
+            },
+        );
+        catalog.imbuements.insert(
+            "test:Imbue".into(),
+            mi2_data::Imbuement {
+                id: "test:Imbue".into(),
+                display_name: "Imbue".into(),
+                icon: String::new(),
+                element: "MelvorBase:Air".into(),
+                rune_costs: vec![mi2_data::ItemQty {
+                    item_id: "test:ImbueRune".into(),
+                    quantity: 2,
+                }],
+                unlock_requirements: vec![],
+                bonuses: None,
+            },
+        );
+
+        let runes = ReusableRunes::new(&catalog);
+        assert!(runes.is_reusable(&catalog, "test:TagRune"));
+        assert!(runes.is_reusable(&catalog, "test:SpellRune"));
+        assert!(runes.is_reusable(&catalog, "test:ImbueRune"));
+        assert!(!runes.is_reusable(&catalog, "test:PlainOre"));
+        assert!(!runes.is_reusable(&catalog, "test:UnknownItem"));
+
+        // Empty prior fast-path must leave sample untouched and return empty deducts.
+        let mut prior = BTreeMap::new();
+        let mut reused = BTreeMap::new();
+        let mut sample = EncounterSample::default();
+        sample.runes_consumed.insert("test:SpellRune".into(), 3);
+        sample.required_items.insert("test:SpellRune".into(), 3);
+        sample.required_items.insert("test:PlainOre".into(), 5);
+        let before = sample.clone();
+        settle_rune_costs(&catalog, &runes, &mut sample, &mut prior, &mut reused);
+        assert_eq!(sample.runes_consumed, before.runes_consumed);
+        assert_eq!(sample.required_items, before.required_items);
+        assert!(reused.is_empty());
+
+        let deducts =
+            settle_rune_costs_borrowed(&catalog, &runes, &sample, &mut prior, &mut reused);
+        assert!(deducts.is_empty());
+        assert!(reused.is_empty());
+
+        // Non-empty prior must settle spell/imbuement/tag runes and ignore non-runes.
+        let mut prior_full = BTreeMap::from([
+            ("test:SpellRune".to_string(), 2u64),
+            ("test:PlainOre".to_string(), 10u64),
+        ]);
+        let mut reused_full = BTreeMap::new();
+        let mut sample_full = before.clone();
+        settle_rune_costs(
+            &catalog,
+            &runes,
+            &mut sample_full,
+            &mut prior_full,
+            &mut reused_full,
+        );
+        assert_eq!(
+            sample_full.runes_consumed.get("test:SpellRune").copied(),
+            Some(1)
+        );
+        assert_eq!(
+            sample_full.required_items.get("test:SpellRune").copied(),
+            Some(1)
+        );
+        assert_eq!(
+            sample_full.required_items.get("test:PlainOre").copied(),
+            Some(5)
+        );
+        assert_eq!(reused_full.get("test:SpellRune").copied(), Some(2));
+        assert_eq!(prior_full.get("test:SpellRune").copied().unwrap_or(0), 0);
+        assert_eq!(prior_full.get("test:PlainOre").copied(), Some(10));
     }
 }

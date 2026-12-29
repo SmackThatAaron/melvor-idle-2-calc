@@ -966,6 +966,7 @@ fn simulate_from_start(
 
     let mut scratch_loot_items: BTreeMap<String, u64> = BTreeMap::new();
     let mut scratch_loot_currency: BTreeMap<String, u64> = BTreeMap::new();
+    let reusable_runes = food::ReusableRunes::new(catalog);
 
     match target {
         CombatTarget::Enemy(enemy_id) | CombatTarget::EnemyInArea { enemy_id, .. } => {
@@ -1064,11 +1065,12 @@ fn simulate_from_start(
                     );
                     let rune_deducts = food::settle_rune_costs_borrowed(
                         catalog,
+                        &reusable_runes,
                         drawn,
                         &mut out.items_looted,
                         &mut out.runes_from_loot,
                     );
-                    food::deposit_loot_items(catalog, &mut session, loot_items);
+                    food::deposit_loot_items(catalog, &reusable_runes, &mut session, loot_items);
                     out.food_exhausted |= emptied;
                     let food_deduct = if avail > 0 {
                         session
@@ -1128,6 +1130,7 @@ fn simulate_from_start(
                     out.direct_simulated_encounters += 1;
                     out.food_exhausted |= food::settle(
                         catalog,
+                        &reusable_runes,
                         &mut session,
                         &mut sample,
                         &mut out.items_looted,
@@ -1311,11 +1314,12 @@ fn simulate_from_start(
                     );
                     let rune_deducts = food::settle_rune_costs_borrowed(
                         catalog,
+                        &reusable_runes,
                         drawn,
                         &mut out.items_looted,
                         &mut out.runes_from_loot,
                     );
-                    food::deposit_loot_items(catalog, &mut session, loot_items);
+                    food::deposit_loot_items(catalog, &reusable_runes, &mut session, loot_items);
                     out.food_exhausted |= emptied;
                     let food_deduct = if avail > 0 {
                         session
@@ -1388,6 +1392,7 @@ fn simulate_from_start(
                     out.direct_simulated_encounters += 1;
                     out.food_exhausted |= food::settle(
                         catalog,
+                        &reusable_runes,
                         &mut session,
                         &mut sample,
                         &mut out.items_looted,

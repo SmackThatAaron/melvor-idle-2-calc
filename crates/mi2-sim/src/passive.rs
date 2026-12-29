@@ -8666,11 +8666,15 @@ fn repair_currencies(enc: &EnclosureSimState) -> Vec<(String, u64)> {
 
 fn sync_enclosure_final_stats(enc: &mut EnclosureSimState) {
     for a in &mut enc.animals {
-        a.applied_treats = a.active_treats.clone();
+        if a.applied_treats != a.active_treats {
+            a.applied_treats.clone_from(&a.active_treats);
+        }
     }
     for other in &mut enc.other_species {
         for oa in &mut other.instances {
-            oa.applied_treats = oa.active_treats.clone();
+            if oa.applied_treats != oa.active_treats {
+                oa.applied_treats.clone_from(&oa.active_treats);
+            }
         }
     }
 }
@@ -8770,33 +8774,117 @@ struct RanchGlobalTimers {
 const RANCHING_TICKS_PER_HOUR_I64: i64 = 216_000;
 const RANCHING_TICKS_PER_MINUTE_I64: i64 = 3_600;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct LandTimerKey {
-    land_id: String,
+    land_idx: u32,
     is_breed: bool,
 }
 
+const INLINE_STEP_CACHE_MAX_NODES: usize = 24;
+const INLINE_STEP_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone, Copy, Eq)]
+struct InlineStepKey {
+    delta: i64,
+    len: u8,
+    nodes: [(LandTimerKey, i64); INLINE_STEP_CACHE_MAX_NODES],
+}
+
+impl PartialEq for InlineStepKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.delta == other.delta
+            && self.len == other.len
+            && self.nodes[..usize::from(self.len)] == other.nodes[..usize::from(other.len)]
+    }
+}
+
+impl std::hash::Hash for InlineStepKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.delta.hash(state);
+        self.len.hash(state);
+        self.nodes[..usize::from(self.len)].hash(state);
+    }
+}
+
+#[derive(Clone)]
+struct CachedStepResult {
+    next_rel_nodes: [(LandTimerKey, i64); INLINE_STEP_CACHE_MAX_NODES],
+    next_len: u8,
+    fired: Vec<(u32, bool)>,
+}
+
 /// Exact replica of .NET `System.Collections.Generic.PriorityQueue<QueuedTimer, long>` (4-ary
-/// min-heap) backing DLL `RanchingPassiveComponent.LandTimerQueue`, with O(1) cycle skipping for
-/// long-horizon projections.
-#[derive(Default, Clone, Debug, PartialEq)]
+/// min-heap) backing DLL `RanchingPassiveComponent.LandTimerQueue`, with interned `Copy` keys,
+/// O(1) multi-hour cycle skipping, and an exact per-queue relative-step memo cache for repeated
+/// hourly transitions.
+#[derive(Default, Debug)]
 struct RanchLandTimerQueue {
     nodes: Vec<(LandTimerKey, i64)>,
+    land_ids: Vec<String>,
     registered_lands: BTreeSet<String>,
     current_tick: i64,
+    step_cache: Option<Box<rustc_hash::FxHashMap<InlineStepKey, CachedStepResult>>>,
+}
+
+impl Clone for RanchLandTimerQueue {
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            land_ids: self.land_ids.clone(),
+            registered_lands: self.registered_lands.clone(),
+            current_tick: self.current_tick,
+            step_cache: None,
+        }
+    }
+}
+
+impl PartialEq for RanchLandTimerQueue {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes
+            && self.land_ids == other.land_ids
+            && self.registered_lands == other.registered_lands
+            && self.current_tick == other.current_tick
+    }
+}
+
+impl std::fmt::Debug for CachedStepResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedStepResult")
+            .field("next_len", &self.next_len)
+            .field("fired", &self.fired)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for InlineStepKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineStepKey")
+            .field("delta", &self.delta)
+            .field("len", &self.len)
+            .finish()
+    }
 }
 
 impl RanchLandTimerQueue {
+    fn intern_land(&mut self, land_id: &str) -> u32 {
+        if let Some(idx) = self.land_ids.iter().position(|id| id == land_id) {
+            return idx as u32;
+        }
+        let idx = self.land_ids.len() as u32;
+        self.land_ids.push(land_id.to_owned());
+        idx
+    }
+
     fn enqueue(&mut self, key: LandTimerKey, priority: i64) {
         let mut idx = self.nodes.len();
-        self.nodes.push((key, priority));
-        let node = self.nodes[idx].clone();
+        let node = (key, priority);
+        self.nodes.push(node);
         while idx > 0 {
             let parent = (idx - 1) >> 2;
             if node.1 >= self.nodes[parent].1 {
                 break;
             }
-            self.nodes[idx] = self.nodes[parent].clone();
+            self.nodes[idx] = self.nodes[parent];
             idx = parent;
         }
         self.nodes[idx] = node;
@@ -8806,7 +8894,7 @@ impl RanchLandTimerQueue {
         if self.nodes.is_empty() {
             return None;
         }
-        let root = self.nodes[0].clone();
+        let root = self.nodes[0];
         let last = self.nodes.pop().unwrap();
         if !self.nodes.is_empty() {
             let size = self.nodes.len();
@@ -8826,7 +8914,7 @@ impl RanchLandTimerQueue {
                 if last.1 <= self.nodes[min_idx].1 {
                     break;
                 }
-                self.nodes[idx] = self.nodes[min_idx].clone();
+                self.nodes[idx] = self.nodes[min_idx];
                 idx = min_idx;
             }
             self.nodes[idx] = last;
@@ -8838,39 +8926,36 @@ impl RanchLandTimerQueue {
         if self.nodes.is_empty() {
             return;
         }
-        let mut seen: rustc_hash::FxHashMap<Vec<(LandTimerKey, i64)>, i64> =
-            rustc_hash::FxHashMap::default();
+        let mut seen: Option<rustc_hash::FxHashMap<Vec<(LandTimerKey, i64)>, i64>> = None;
         let mut last_cycle_check_hour = i64::MIN;
         while let Some(&(_, min_p)) = self.nodes.first() {
             if min_p >= limit_tick {
                 break;
             }
-            if limit_tick - min_p > RANCHING_TICKS_PER_HOUR_I64 * 4 {
+            let remaining = limit_tick - min_p;
+            if remaining > RANCHING_TICKS_PER_HOUR_I64 * 4 {
                 let hour_bucket = min_p.div_euclid(RANCHING_TICKS_PER_HOUR_I64);
                 if hour_bucket != last_cycle_check_hour {
                     last_cycle_check_hour = hour_bucket;
-                    let norm: Vec<(LandTimerKey, i64)> = self
-                        .nodes
-                        .iter()
-                        .map(|(k, p)| (k.clone(), *p - min_p))
-                        .collect();
-                    if let Some(&prev_tick) = seen.get(&norm) {
+                    let norm: Vec<(LandTimerKey, i64)> =
+                        self.nodes.iter().map(|&(k, p)| (k, p - min_p)).collect();
+                    let map = seen.get_or_insert_with(rustc_hash::FxHashMap::default);
+                    if let Some(&prev_tick) = map.get(&norm) {
                         let period = min_p - prev_tick;
                         if period > 0 {
-                            let rem = limit_tick - min_p;
-                            let jumps = (rem - 1) / period;
+                            let jumps = (remaining - 1) / period;
                             if jumps > 0 {
                                 let shift = jumps * period;
                                 for (_, p) in &mut self.nodes {
                                     *p += shift;
                                 }
                                 self.current_tick += shift;
-                                seen.clear();
+                                map.clear();
                                 continue;
                             }
                         }
                     } else {
-                        seen.insert(norm, min_p);
+                        map.insert(norm, min_p);
                     }
                 }
             }
@@ -8891,13 +8976,8 @@ impl RanchLandTimerQueue {
     }
 
     fn enqueue_timer(&mut self, land_id: &str, is_breed: bool, priority: i64) {
-        self.enqueue(
-            LandTimerKey {
-                land_id: land_id.to_owned(),
-                is_breed,
-            },
-            priority,
-        );
+        let land_idx = self.intern_land(land_id);
+        self.enqueue(LandTimerKey { land_idx, is_breed }, priority);
     }
 
     fn register_land(&mut self, land_id: &str, start_tick: i64, breed_tick: i64, custom_tick: i64) {
@@ -8906,18 +8986,19 @@ impl RanchLandTimerQueue {
         }
         self.advance_strictly_before(start_tick);
         self.registered_lands.insert(land_id.to_owned());
+        let land_idx = self.intern_land(land_id);
         // Exact DLL `ActiveRanchingEnclosure.Init()` & `ReadFrom()` order: BreedTimer first,
         // AnimalCustomTickTimer second.
         self.enqueue(
             LandTimerKey {
-                land_id: land_id.to_owned(),
+                land_idx,
                 is_breed: true,
             },
             breed_tick,
         );
         self.enqueue(
             LandTimerKey {
-                land_id: land_id.to_owned(),
+                land_idx,
                 is_breed: false,
             },
             custom_tick,
@@ -8925,6 +9006,75 @@ impl RanchLandTimerQueue {
     }
 
     fn advance_and_fire(&mut self, target_tick: i64) -> Vec<(String, bool)> {
+        if let Some(&(_, base)) = self.nodes.first()
+            && target_tick >= base
+            && self.nodes.len() <= INLINE_STEP_CACHE_MAX_NODES
+        {
+            let delta = target_tick - base;
+            if delta >= 10 * RANCHING_TICKS_PER_MINUTE_I64 {
+                let mut key = InlineStepKey {
+                    delta,
+                    len: self.nodes.len() as u8,
+                    nodes: [(LandTimerKey::default(), 0); INLINE_STEP_CACHE_MAX_NODES],
+                };
+                for (i, &(k, p)) in self.nodes.iter().enumerate() {
+                    key.nodes[i] = (k, p - base);
+                }
+                if let Some(hit) = self.step_cache.as_ref().and_then(|c| c.get(&key)) {
+                    let len = usize::from(hit.next_len);
+                    self.nodes.clear();
+                    for &(k, rel_p) in &hit.next_rel_nodes[..len] {
+                        self.nodes.push((k, target_tick + rel_p));
+                    }
+                    self.current_tick = self.current_tick.max(target_tick);
+                    return hit
+                        .fired
+                        .iter()
+                        .map(|&(idx, is_breed)| (self.land_ids[idx as usize].clone(), is_breed))
+                        .collect();
+                }
+                self.advance_strictly_before(target_tick);
+                let mut fired_idx: Vec<(u32, bool)> = Vec::new();
+                while let Some(&(_, p)) = self.nodes.first() {
+                    if p > target_tick {
+                        break;
+                    }
+                    let (k, _) = self.dequeue().unwrap();
+                    let iv = if k.is_breed {
+                        RANCHING_TICKS_PER_HOUR_I64
+                    } else {
+                        RANCHING_TICKS_PER_MINUTE_I64
+                    };
+                    self.enqueue(k, target_tick + iv);
+                    fired_idx.push((k.land_idx, k.is_breed));
+                }
+                self.current_tick = self.current_tick.max(target_tick);
+                if self.nodes.len() <= INLINE_STEP_CACHE_MAX_NODES {
+                    let cache = self
+                        .step_cache
+                        .get_or_insert_with(|| Box::new(rustc_hash::FxHashMap::default()));
+                    if cache.len() < INLINE_STEP_CACHE_MAX_ENTRIES {
+                        let mut next_rel_nodes =
+                            [(LandTimerKey::default(), 0); INLINE_STEP_CACHE_MAX_NODES];
+                        for (i, &(k, p)) in self.nodes.iter().enumerate() {
+                            next_rel_nodes[i] = (k, p - target_tick);
+                        }
+                        cache.insert(
+                            key,
+                            CachedStepResult {
+                                next_rel_nodes,
+                                next_len: self.nodes.len() as u8,
+                                fired: fired_idx.clone(),
+                            },
+                        );
+                    }
+                }
+                return fired_idx
+                    .into_iter()
+                    .map(|(idx, is_breed)| (self.land_ids[idx as usize].clone(), is_breed))
+                    .collect();
+            }
+        }
         self.advance_strictly_before(target_tick);
         let mut fired = Vec::new();
         while let Some(&(_, p)) = self.nodes.first() {
@@ -8937,8 +9087,8 @@ impl RanchLandTimerQueue {
             } else {
                 RANCHING_TICKS_PER_MINUTE_I64
             };
-            self.enqueue(key.clone(), target_tick + iv);
-            fired.push((key.land_id, key.is_breed));
+            self.enqueue(key, target_tick + iv);
+            fired.push((self.land_ids[key.land_idx as usize].clone(), key.is_breed));
         }
         self.current_tick = self.current_tick.max(target_tick);
         fired
@@ -12479,8 +12629,12 @@ fn simulate_ranching_group(
                 for other in &enc.other_species {
                     let cnt = other.instances.len() as u64;
                     if cnt > 0 {
-                        *out_map.entry(other.animal_id.clone()).or_default() +=
-                            minutes.saturating_mul(cnt);
+                        let delta = minutes.saturating_mul(cnt);
+                        if let Some(entry) = out_map.get_mut(other.animal_id.as_str()) {
+                            *entry += delta;
+                        } else {
+                            out_map.insert(other.animal_id.clone(), delta);
+                        }
                     }
                 }
             }
@@ -12508,7 +12662,11 @@ fn simulate_ranching_group(
                     continue;
                 }
                 for a in &u.animals {
-                    *out_map.entry(a.species_id.clone()).or_default() += mins;
+                    if let Some(entry) = out_map.get_mut(a.species_id.as_str()) {
+                        *entry += mins;
+                    } else {
+                        out_map.insert(a.species_id.clone(), mins);
+                    }
                 }
             }
         };
@@ -12871,12 +13029,26 @@ fn simulate_ranching_group(
                                             if roll_chance(rng, vstats.doubling_chance) {
                                                 amt *= 2.0;
                                             }
-                                            *tick_totals.entry(item_id.clone()).or_insert(0.0) +=
-                                                amt;
-                                            let tr_list =
-                                                item_trackers.entry(item_id.clone()).or_default();
-                                            if !tr_list.iter().any(|(ti, _)| *ti == owner_tracker) {
-                                                tr_list.push((owner_tracker, animal.id.clone()));
+                                            if let Some(v) = tick_totals.get_mut(item_id.as_str()) {
+                                                *v += amt;
+                                            } else {
+                                                tick_totals.insert(item_id.clone(), amt);
+                                            }
+                                            if let Some(tr_list) =
+                                                item_trackers.get_mut(item_id.as_str())
+                                            {
+                                                if !tr_list
+                                                    .iter()
+                                                    .any(|(ti, _)| *ti == owner_tracker)
+                                                {
+                                                    tr_list
+                                                        .push((owner_tracker, animal.id.clone()));
+                                                }
+                                            } else {
+                                                item_trackers.insert(
+                                                    item_id.clone(),
+                                                    vec![(owner_tracker, animal.id.clone())],
+                                                );
                                             }
                                         }
                                     }
@@ -12911,13 +13083,28 @@ fn simulate_ranching_group(
                                             if roll_chance(rng, vstats.doubling_chance) {
                                                 amt *= 2.0;
                                             }
-                                            *tick_totals.entry(item_id.clone()).or_insert(0.0) +=
-                                                amt;
-                                            let tr_list =
-                                                item_trackers.entry(item_id.clone()).or_default();
-                                            if !tr_list.iter().any(|(ti, _)| *ti == owner_tracker) {
-                                                tr_list
-                                                    .push((owner_tracker, other.animal_id.clone()));
+                                            if let Some(v) = tick_totals.get_mut(item_id.as_str()) {
+                                                *v += amt;
+                                            } else {
+                                                tick_totals.insert(item_id.clone(), amt);
+                                            }
+                                            if let Some(tr_list) =
+                                                item_trackers.get_mut(item_id.as_str())
+                                            {
+                                                if !tr_list
+                                                    .iter()
+                                                    .any(|(ti, _)| *ti == owner_tracker)
+                                                {
+                                                    tr_list.push((
+                                                        owner_tracker,
+                                                        other.animal_id.clone(),
+                                                    ));
+                                                }
+                                            } else {
+                                                item_trackers.insert(
+                                                    item_id.clone(),
+                                                    vec![(owner_tracker, other.animal_id.clone())],
+                                                );
                                             }
                                         }
                                     }
@@ -12971,12 +13158,23 @@ fn simulate_ranching_group(
                                     if roll_chance(rng, vstats.doubling_chance) {
                                         amt *= 2.0;
                                     }
-                                    *tick_totals.entry(item_id.clone()).or_insert(0.0) += amt;
+                                    if let Some(v) = tick_totals.get_mut(item_id.as_str()) {
+                                        *v += amt;
+                                    } else {
+                                        tick_totals.insert(item_id.clone(), amt);
+                                    }
                                     if let Some(ti_u) = u_tracker {
-                                        let tr_list =
-                                            item_trackers.entry(item_id.clone()).or_default();
-                                        if !tr_list.iter().any(|(ti, _)| *ti == ti_u) {
-                                            tr_list.push((ti_u, a.species_id.clone()));
+                                        if let Some(tr_list) =
+                                            item_trackers.get_mut(item_id.as_str())
+                                        {
+                                            if !tr_list.iter().any(|(ti, _)| *ti == ti_u) {
+                                                tr_list.push((ti_u, a.species_id.clone()));
+                                            }
+                                        } else {
+                                            item_trackers.insert(
+                                                item_id.clone(),
+                                                vec![(ti_u, a.species_id.clone())],
+                                            );
                                         }
                                     }
                                 }
@@ -13199,24 +13397,25 @@ fn simulate_ranching_group(
                             let (xp, species_id) = {
                                 let u = &unassigned_lands[u_idx];
                                 let a = &u.animals[a_idx];
-                                let (Some(sp_def), Some(meta)) = (
-                                    catalog.ranching_animals.get(&a.species_id),
-                                    u.species_meta.get(&a.species_id),
-                                ) else {
+                                let Some(meta) = u.species_meta.get(&a.species_id) else {
                                     continue;
                                 };
-                                let live_cnt = u
-                                    .animals
-                                    .iter()
-                                    .filter(|x| {
-                                        x.species_id == a.species_id
-                                            && x.death_time >= next_t - TIME_EPS
-                                    })
-                                    .count() as u32;
                                 let vstats = meta.stats_for(a.variant_id.as_deref(), a.is_child);
                                 let happiness = if !stats_dirty {
                                     cached_happiness
                                 } else {
+                                    let Some(sp_def) = catalog.ranching_animals.get(&a.species_id)
+                                    else {
+                                        continue;
+                                    };
+                                    let live_cnt =
+                                        u.animals
+                                            .iter()
+                                            .filter(|x| {
+                                                x.species_id == a.species_id
+                                                    && x.death_time >= next_t - TIME_EPS
+                                            })
+                                            .count() as u32;
                                     compute_ranching_happiness(
                                         sp_def,
                                         a.hunger,
@@ -13651,7 +13850,9 @@ fn simulate_ranching_group(
                             u.maintenance = (u.maintenance - 0.01).max(0.0);
                             for a in &mut u.animals {
                                 a.safety = None;
-                                a.applied_treats = a.active_treats.clone();
+                                if a.applied_treats != a.active_treats {
+                                    a.applied_treats.clone_from(&a.active_treats);
+                                }
                             }
                         }
                         let next_maint_deadline = if let Some(live) = global_timers.maint
@@ -14487,6 +14688,26 @@ fn simulate_ranching_group(
         //   (3) reserved replacements get exact post-Pass-1 & post-earlier-rebuy treat sets!
         macro_rules! compute_deferred_breed_context {
             () => {{
+                let has_any_pending_step5 = !any_active_past_t
+                    || enclosures.iter().any(|p_enc| {
+                        !p_enc.pending_auto_rebuys.is_empty()
+                            || p_enc.animals.iter().any(|a| a.pending_init_treat.is_some())
+                            || p_enc.other_species.iter().any(|o| {
+                                o.instances.iter().any(|oa| oa.pending_init_treat.is_some())
+                            })
+                    })
+                    || unassigned_lands.iter().any(|pu| {
+                        !pu.pending_auto_rebuys.is_empty()
+                            || pu.animals.iter().any(|a| a.pending_init_treat.is_some())
+                    });
+                if !has_any_pending_step5 {
+                    (
+                        Vec::<(Vec<BTreeSet<String>>, Vec<Vec<BTreeSet<String>>>)>::new(),
+                        Vec::<BTreeMap<String, Vec<BTreeSet<String>>>>::new(),
+                        BTreeMap::<(bool, usize, usize), BTreeSet<String>>::new(),
+                        BTreeMap::<usize, SkillLoadout>::new(),
+                    )
+                } else {
                 let mut sim_treats: BTreeMap<String, u64> = BTreeMap::new();
                 let mut take_sim_treat =
                     |provides: bool, treat_id: &str, qty: u64| -> bool {
@@ -15158,6 +15379,7 @@ fn simulate_ranching_group(
                     post_pass1_treats,
                     sim_post_depletion_loadouts,
                 )
+                }
             }};
         }
 
@@ -15182,7 +15404,13 @@ fn simulate_ranching_group(
                         treat_deferred_here || (at_horizon && has_earlier_pending_auto_rebuy);
                     let (reserved_assigned, _, post_pass1_treats, sim_post_depletion_loadouts) =
                         compute_deferred_breed_context!();
-                    let (reserved_target_treats, reserved_other_treats) = &reserved_assigned[e_idx];
+                    let (reserved_target_treats, reserved_other_treats): (
+                        &[BTreeSet<String>],
+                        &[Vec<BTreeSet<String>>],
+                    ) = match reserved_assigned.get(e_idx) {
+                        Some((t, o)) => (t.as_slice(), o.as_slice()),
+                        None => (&[], &[]),
+                    };
                     let reserved_target = reserved_target_treats.len();
                     let reserved_total: usize = reserved_target
                         + reserved_other_treats
@@ -15464,7 +15692,10 @@ fn simulate_ranching_group(
                                         .iter()
                                         .filter(|oa| other_is_alive(oa))
                                         .count();
-                                    let res_o_treats = &reserved_other_treats[o_idx];
+                                    let res_o_treats = reserved_other_treats
+                                        .get(o_idx)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]);
                                     let res_o = res_o_treats.len();
                                     let eff_other_alive = other_alive + res_o;
                                     if eff_other_alive < 2 || eff_other_alive >= limit {
@@ -15863,8 +16094,9 @@ fn simulate_ranching_group(
                             post_pass1_treats,
                             sim_post_depletion_loadouts,
                         ) = compute_deferred_breed_context!();
-                        let reserved_u_map = &reserved_unassigned[u_idx];
-                        let reserved_u_total: usize = reserved_u_map.values().map(Vec::len).sum();
+                        let reserved_u_map = reserved_unassigned.get(u_idx);
+                        let reserved_u_total: usize =
+                            reserved_u_map.map_or(0, |m| m.values().map(Vec::len).sum());
                         let can_breed_u_with_res = {
                             let u = &unassigned_lands[u_idx];
                             let limit = u.animal_limit as usize;
@@ -15873,7 +16105,9 @@ fn simulate_ranching_group(
                                     .iter()
                                     .filter(|a| &a.species_id == first_sid)
                                     .count()
-                                    + reserved_u_map.get(first_sid).map_or(0, Vec::len)
+                                    + reserved_u_map
+                                        .and_then(|m| m.get(first_sid))
+                                        .map_or(0, Vec::len)
                             });
                             first_with_res >= 2 && first_with_res < limit
                         };
@@ -15908,8 +16142,10 @@ fn simulate_ranching_group(
                                             }
                                     })
                                     .count();
-                                let res_sp_treats =
-                                    reserved_u_map.get(&sid).map(Vec::as_slice).unwrap_or(&[]);
+                                let res_sp_treats = reserved_u_map
+                                    .and_then(|m| m.get(&sid))
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
                                 let eff_alive = alive + res_sp_treats.len();
                                 if eff_alive < 2 || eff_alive >= limit {
                                     break;
@@ -25758,6 +25994,198 @@ mod phase_and_terminal_tests {
         let fast_200 = fast.advance_and_fire(target_200h);
         assert_eq!(fast_200, direct_200);
         assert_eq!(fast.nodes, direct.nodes);
+    }
+
+    #[test]
+    fn ranch_land_timer_queue_memoized_steps_match_naive_minute_ticking() {
+        // Independent uncached 4-ary heap reference matching .NET PriorityQueue<T, long>.
+        struct NaiveHeap {
+            nodes: Vec<((String, bool), i64)>,
+            current_tick: i64,
+        }
+        impl NaiveHeap {
+            fn new() -> Self {
+                Self {
+                    nodes: Vec::new(),
+                    current_tick: 0,
+                }
+            }
+            fn enqueue(&mut self, key: (String, bool), prio: i64) {
+                let mut idx = self.nodes.len();
+                let node = (key, prio);
+                self.nodes.push(node.clone());
+                while idx > 0 {
+                    let parent = (idx - 1) >> 2;
+                    if node.1 >= self.nodes[parent].1 {
+                        break;
+                    }
+                    self.nodes[idx] = self.nodes[parent].clone();
+                    idx = parent;
+                }
+                self.nodes[idx] = node;
+            }
+            fn dequeue(&mut self) -> Option<((String, bool), i64)> {
+                if self.nodes.is_empty() {
+                    return None;
+                }
+                let root = self.nodes[0].clone();
+                let last = self.nodes.pop().unwrap();
+                if !self.nodes.is_empty() {
+                    let size = self.nodes.len();
+                    let mut idx = 0usize;
+                    loop {
+                        let first_child = (idx << 2) + 1;
+                        if first_child >= size {
+                            break;
+                        }
+                        let mut min_idx = first_child;
+                        let end = (first_child + 4).min(size);
+                        for c in (first_child + 1)..end {
+                            if self.nodes[c].1 < self.nodes[min_idx].1 {
+                                min_idx = c;
+                            }
+                        }
+                        if last.1 <= self.nodes[min_idx].1 {
+                            break;
+                        }
+                        self.nodes[idx] = self.nodes[min_idx].clone();
+                        idx = min_idx;
+                    }
+                    self.nodes[idx] = last;
+                }
+                Some(root)
+            }
+            fn advance_strictly_before(&mut self, limit_tick: i64) {
+                while let Some(&(_, min_p)) = self.nodes.first() {
+                    if min_p >= limit_tick {
+                        break;
+                    }
+                    while let Some(&(_, p)) = self.nodes.first() {
+                        if p > min_p {
+                            break;
+                        }
+                        let (k, _) = self.dequeue().unwrap();
+                        let iv = if k.1 {
+                            RANCHING_TICKS_PER_HOUR_I64
+                        } else {
+                            RANCHING_TICKS_PER_MINUTE_I64
+                        };
+                        self.enqueue(k, min_p + iv);
+                    }
+                    self.current_tick = self.current_tick.max(min_p);
+                }
+            }
+            fn register(&mut self, land: &str, start: i64, breed: i64, custom: i64) {
+                self.advance_strictly_before(start);
+                self.enqueue((land.to_string(), true), breed);
+                self.enqueue((land.to_string(), false), custom);
+            }
+            fn advance_and_fire(&mut self, target_tick: i64) -> Vec<(String, bool)> {
+                self.advance_strictly_before(target_tick);
+                let mut fired = Vec::new();
+                while let Some(&(_, p)) = self.nodes.first() {
+                    if p > target_tick {
+                        break;
+                    }
+                    let (k, _) = self.dequeue().unwrap();
+                    let iv = if k.1 {
+                        RANCHING_TICKS_PER_HOUR_I64
+                    } else {
+                        RANCHING_TICKS_PER_MINUTE_I64
+                    };
+                    self.enqueue(k.clone(), target_tick + iv);
+                    fired.push(k);
+                }
+                self.current_tick = self.current_tick.max(target_tick);
+                fired
+            }
+            fn snapshot(&self) -> Vec<((String, bool), i64)> {
+                self.nodes.clone()
+            }
+        }
+        let fast_snapshot = |q: &RanchLandTimerQueue| -> Vec<((String, bool), i64)> {
+            q.nodes
+                .iter()
+                .map(|&(k, p)| ((q.land_ids[k.land_idx as usize].clone(), k.is_breed), p))
+                .collect()
+        };
+
+        // Cover 1, 3, 6, 10, and 12 lands (up to INLINE_STEP_CACHE_MAX_NODES = 24 nodes)
+        // plus 13 lands (26 nodes, exercising the uncached overflow path), with both
+        // synchronized and staggered timers plus mid-run land registration and large jumps.
+        for n_lands in [1usize, 3, 6, 10, 12, 13] {
+            for staggered in [false, true] {
+                let mut fast = RanchLandTimerQueue::default();
+                let mut naive = NaiveHeap::new();
+                let initial = n_lands.saturating_sub(1).max(1);
+                for i in 0..initial {
+                    let land = format!("Land{}", i + 1);
+                    let (b, c) = if staggered {
+                        (
+                            RANCHING_TICKS_PER_HOUR_I64 - (i as i64 * 7_200),
+                            RANCHING_TICKS_PER_MINUTE_I64 + (i as i64 * 300),
+                        )
+                    } else {
+                        (RANCHING_TICKS_PER_HOUR_I64, RANCHING_TICKS_PER_MINUTE_I64)
+                    };
+                    fast.register_land(&land, 0, b, c);
+                    naive.register(&land, 0, b, c);
+                }
+
+                let mut tick = 0i64;
+                for h in 1..=120i64 {
+                    tick = h * RANCHING_TICKS_PER_HOUR_I64;
+                    if h == 15 && initial < n_lands {
+                        let land = format!("Land{}", n_lands);
+                        let reg_tick = tick - 17 * RANCHING_TICKS_PER_MINUTE_I64;
+                        fast.register_land(
+                            &land,
+                            reg_tick,
+                            reg_tick + RANCHING_TICKS_PER_HOUR_I64,
+                            reg_tick + RANCHING_TICKS_PER_MINUTE_I64,
+                        );
+                        naive.register(
+                            &land,
+                            reg_tick,
+                            reg_tick + RANCHING_TICKS_PER_HOUR_I64,
+                            reg_tick + RANCHING_TICKS_PER_MINUTE_I64,
+                        );
+                    }
+                    let f = fast.advance_and_fire(tick);
+                    let n = naive.advance_and_fire(tick);
+                    assert_eq!(
+                        f, n,
+                        "fired mismatch at h={h}, n_lands={n_lands}, staggered={staggered}"
+                    );
+                    assert_eq!(
+                        fast_snapshot(&fast),
+                        naive.snapshot(),
+                        "heap mismatch at h={h}, n_lands={n_lands}, staggered={staggered}"
+                    );
+                    assert_eq!(fast.current_tick, naive.current_tick);
+                }
+
+                // Multi-hour jump exercising cycle-skipping + step_cache together.
+                let jump_tick = tick + 250 * RANCHING_TICKS_PER_HOUR_I64;
+                assert_eq!(
+                    fast.advance_and_fire(jump_tick),
+                    naive.advance_and_fire(jump_tick),
+                    "jump mismatch n_lands={n_lands}, staggered={staggered}"
+                );
+                assert_eq!(fast_snapshot(&fast), naive.snapshot());
+                assert_eq!(fast.current_tick, naive.current_tick);
+
+                // Clone must stay equal (PartialEq ignores step_cache) and produce identical steps.
+                let mut cloned = fast.clone();
+                assert_eq!(cloned, fast);
+                let next_tick = jump_tick + RANCHING_TICKS_PER_HOUR_I64;
+                assert_eq!(
+                    cloned.advance_and_fire(next_tick),
+                    fast.advance_and_fire(next_tick)
+                );
+                assert_eq!(cloned, fast);
+            }
+        }
     }
 
     #[test]

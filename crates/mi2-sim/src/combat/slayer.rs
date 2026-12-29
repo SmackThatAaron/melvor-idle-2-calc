@@ -801,6 +801,7 @@ pub(crate) fn run_slayer_with_debits(
 
     let mut scratch_loot_items: BTreeMap<String, u64> = BTreeMap::new();
     let mut scratch_loot_currency: BTreeMap<String, u64> = BTreeMap::new();
+    let reusable_runes = super::food::ReusableRunes::new(catalog);
     type CachedMasterStats = (
         SkillLoadout,
         Option<mi2_data::profile::ActiveAstrologyBonusEvent>,
@@ -1179,6 +1180,7 @@ pub(crate) fn run_slayer_with_debits(
                 );
                 let rune_deducts = super::food::settle_rune_costs_borrowed(
                     catalog,
+                    &reusable_runes,
                     drawn,
                     &mut out.items_looted,
                     &mut out.runes_from_loot,
@@ -1392,7 +1394,12 @@ pub(crate) fn run_slayer_with_debits(
                 }
 
                 if !drawn.survived {
-                    super::food::deposit_loot_items(catalog, &mut session, loot_items);
+                    super::food::deposit_loot_items(
+                        catalog,
+                        &reusable_runes,
+                        &mut session,
+                        loot_items,
+                    );
                     out.deaths += 1;
                     if drawn.food_exhaustion_death {
                         out.food_exhaustion_deaths += 1;
@@ -1413,13 +1420,23 @@ pub(crate) fn run_slayer_with_debits(
                     continue;
                 }
                 if drawn.stalled_cannot_attack {
-                    super::food::deposit_loot_items(catalog, &mut session, loot_items);
+                    super::food::deposit_loot_items(
+                        catalog,
+                        &reusable_runes,
+                        &mut session,
+                        loot_items,
+                    );
                     out.stop_reason = CombatStopReason::CannotAttackDepleted;
                     aborted_trial = true;
                     break;
                 }
                 if drawn.kills == 0 {
-                    super::food::deposit_loot_items(catalog, &mut session, loot_items);
+                    super::food::deposit_loot_items(
+                        catalog,
+                        &reusable_runes,
+                        &mut session,
+                        loot_items,
+                    );
                     continue;
                 }
 
@@ -1476,7 +1493,7 @@ pub(crate) fn run_slayer_with_debits(
                     b.slayer_coins_gross += total_coins;
                 }
 
-                super::food::deposit_loot_items(catalog, &mut session, loot_items);
+                super::food::deposit_loot_items(catalog, &reusable_runes, &mut session, loot_items);
 
                 if task_progress >= task_length {
                     task_completed = true;
@@ -1505,6 +1522,7 @@ pub(crate) fn run_slayer_with_debits(
             );
             super::food::settle_rune_costs(
                 catalog,
+                &reusable_runes,
                 &mut sample,
                 &mut out.items_looted,
                 &mut out.runes_from_loot,
@@ -1535,7 +1553,7 @@ pub(crate) fn run_slayer_with_debits(
             );
 
             if !sample.survived {
-                super::food::deposit_loot(catalog, &mut session, &sample);
+                super::food::deposit_loot(catalog, &reusable_runes, &mut session, &sample);
                 out.deaths += 1;
                 if sample.food_exhaustion_death {
                     out.food_exhaustion_deaths += 1;
@@ -1556,13 +1574,13 @@ pub(crate) fn run_slayer_with_debits(
                 continue;
             }
             if sample.stalled_cannot_attack {
-                super::food::deposit_loot(catalog, &mut session, &sample);
+                super::food::deposit_loot(catalog, &reusable_runes, &mut session, &sample);
                 out.stop_reason = CombatStopReason::CannotAttackDepleted;
                 aborted_trial = true;
                 break;
             }
             if sample.kills == 0 {
-                super::food::deposit_loot(catalog, &mut session, &sample);
+                super::food::deposit_loot(catalog, &reusable_runes, &mut session, &sample);
                 // Duration cap hit mid-fight
                 continue;
             }
@@ -1624,7 +1642,7 @@ pub(crate) fn run_slayer_with_debits(
 
             // Deposit this kill's food loot after kill-reward stats so Kill 1's own
             // reward calculation stays consistent with `prior_food_loot`.
-            super::food::deposit_loot(catalog, &mut session, &sample);
+            super::food::deposit_loot(catalog, &reusable_runes, &mut session, &sample);
 
             if task_progress >= task_length {
                 task_completed = true;
@@ -1721,6 +1739,7 @@ pub(crate) fn run_slayer_with_debits(
                         );
                         super::food::settle_rune_costs(
                             catalog,
+                            &reusable_runes,
                             &mut sample,
                             &mut out.items_looted,
                             &mut out.runes_from_loot,
@@ -1735,7 +1754,7 @@ pub(crate) fn run_slayer_with_debits(
                             &mut out,
                             &mut consumed_by_item,
                         );
-                        super::food::deposit_loot(catalog, &mut session, &sample);
+                        super::food::deposit_loot(catalog, &reusable_runes, &mut session, &sample);
                         if sample.kills > 0 {
                             out.total_kills += sample.kills;
                             if let Some(b) = out.per_enemy.get_mut(&assigned_enemy_id) {

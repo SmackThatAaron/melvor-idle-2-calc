@@ -4039,6 +4039,80 @@ fn run_campaign_trial(
                     collect_stat_provenance: false,
                     ..CombatSimConfig::default()
                 };
+                const FOOD_CALIB_SEED: u64 = 0x51A7_E2CA_11B0_9001;
+                let equipped_food_hp = |prof: &PlayerProfile, lo: &SkillLoadout| -> u64 {
+                    lo.food.as_ref().filter(|f| f.enabled).map_or(0, |f| {
+                        let qty = prof
+                            .owned_pool
+                            .bank_quantity(&f.item_id)
+                            .max(prof.owned_pool.consumable_quantity(&f.item_id));
+                        let heal = catalog
+                            .items
+                            .get(&f.item_id)
+                            .and_then(|it| it.capabilities.food.as_ref())
+                            .map_or(0, |fc| fc.base_healing.max(0) as u64);
+                        qty.saturating_mul(heal)
+                    })
+                };
+                let consumed_food_hp = |consumed: &BTreeMap<String, u64>| -> u64 {
+                    consumed
+                        .iter()
+                        .map(|(fid, &qty)| {
+                            let h = catalog
+                                .items
+                                .get(fid)
+                                .and_then(|it| it.capabilities.food.as_ref())
+                                .map_or(100, |f| f.base_healing.max(1) as u64);
+                            qty.saturating_mul(h)
+                        })
+                        .sum()
+                };
+                // Build a cloned calibration profile with `DepletionMode::Infinite` food so
+                // independent calibration seeds measure true HP/hr food burn without altering
+                // `ledger.profile` or touching the holdout validation trial's RNG.
+                let make_food_calib_profile = |prof: &PlayerProfile,
+                                               lo: &SkillLoadout|
+                 -> (PlayerProfile, SkillLoadout) {
+                    let fallback_food_id = lo
+                        .food
+                        .as_ref()
+                        .filter(|f| f.enabled)
+                        .map(|f| f.item_id.clone())
+                        .or_else(|| pick_best_stocked_food(catalog, prof))
+                        .or_else(|| {
+                            catalog
+                                .items
+                                .values()
+                                .filter(|it| {
+                                    it.capabilities
+                                        .food
+                                        .as_ref()
+                                        .is_some_and(|f| f.base_healing > 0)
+                                })
+                                .min_by(|a, b| a.id.cmp(&b.id))
+                                .map(|it| it.id.clone())
+                        });
+                    let mut cal_prof = prof.clone();
+                    let mut cal_lo = lo.clone();
+                    let set_inf = |slot: &mut Option<mi2_data::profile::ConsumableSlotConfig>| {
+                        if let Some(f) = slot.as_mut().filter(|f| f.enabled) {
+                            f.depletion_mode = mi2_data::profile::DepletionMode::Infinite;
+                        } else if let Some(fid) = &fallback_food_id {
+                            *slot = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                                fid,
+                                mi2_data::profile::DepletionMode::Infinite,
+                            ));
+                        }
+                    };
+                    set_inf(&mut cal_lo.food);
+                    cal_prof
+                        .skill_loadouts
+                        .insert(COMBAT.into(), cal_lo.clone());
+                    for elo in cal_prof.slayer_preferences.enemy_loadouts.values_mut() {
+                        set_inf(&mut elo.food);
+                    }
+                    (cal_prof, cal_lo)
+                };
                 match target {
                     CombatTarget::SlayerMaster(mid) => {
                         if !catalog.slayer_masters.get(mid).is_some_and(|m| {
@@ -4053,6 +4127,110 @@ fn run_campaign_trial(
                             );
                             continue;
                         }
+                        // Independent food calibration (fixed seeds disjoint from holdout `seed`)
+                        // so every validation trial stocks identical food before its untouched run.
+                        let (cal_prof, _) =
+                            make_food_calib_profile(&ledger.profile, &effective_combat_lo);
+                        let cal_hours = planned_hours.min(12.0);
+                        let cal_cfg = CombatSimConfig {
+                            observe_all_combat_guilds: false,
+                            cancel_token: Some(token.clone()),
+                            progression_mode: ProgressionMode::Dynamic,
+                            stop_on_death: true,
+                            max_duration_hours: cal_hours.max(1.0) * 1.1,
+                            time_weather: Some(cal_prof.time_weather.clone()),
+                            populate_bracket_cache: false,
+                            collect_stat_provenance: false,
+                            ..CombatSimConfig::default()
+                        };
+                        let mut peak_burn_hp_per_hr = 0.0_f64;
+                        for k in 0..3u64 {
+                            let mut cal_rng = Xoshiro256PlusPlus::seed_from_u64(
+                                FOOD_CALIB_SEED
+                                    .wrapping_add(alloc_idx as u64 * 0x9E37_79B9)
+                                    .wrapping_add(k.wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                            );
+                            let cal_out = simulate_slayer_master_trial_with_config(
+                                catalog,
+                                &cal_prof,
+                                mid,
+                                SlayerStopCondition::DurationHours(cal_hours),
+                                None,
+                                &cal_cfg,
+                                &mut cal_rng,
+                            )
+                            .into_inventory();
+                            if cal_out.stop_reason == CombatStopReason::Cancelled {
+                                return Err(SimError::Cancelled);
+                            }
+                            if cal_out.elapsed_hours > 1e-4 {
+                                let hp = consumed_food_hp(&cal_out.food_consumed_by_item);
+                                peak_burn_hp_per_hr =
+                                    peak_burn_hp_per_hr.max((hp as f64) / cal_out.elapsed_hours);
+                            }
+                        }
+                        let calib_hp = (peak_burn_hp_per_hr * planned_hours * 1.5).ceil() as u64;
+                        if calib_hp > equipped_food_hp(&ledger.profile, &effective_combat_lo) {
+                            ensure_stocked_food(
+                                runner,
+                                &plans,
+                                excluded_skills,
+                                use_earned_stock,
+                                &mut ledger,
+                                &mut newly_produced,
+                                COMBAT,
+                                &mut effective_combat_lo,
+                                FoodOrder::Healing(calib_hp),
+                                seed.wrapping_add(alloc_idx as u64 * 23 + 19),
+                                token,
+                            );
+                            effective_combat_lo = sanitize_loadout_for_ledger(
+                                catalog,
+                                &ledger.profile,
+                                COMBAT,
+                                excluded_skills,
+                                Some(&effective_combat_lo),
+                            );
+                            if !super::matrix::ensure_legal_combat_stance(
+                                catalog,
+                                excluded_skills,
+                                main_supply_style,
+                                &mut effective_combat_lo,
+                            ) {
+                                emit_support_phase_if_needed(
+                                    &mut macro_phases,
+                                    &ledger,
+                                    phase_start_step,
+                                    phase_start_h,
+                                    format!("Prepare Supplies ({})", col.label),
+                                );
+                                continue;
+                            }
+                            ledger
+                                .profile
+                                .skill_loadouts
+                                .insert(COMBAT.into(), effective_combat_lo.clone());
+                            sanitize_slayer_enemy_loadouts(
+                                catalog,
+                                &mut ledger.profile,
+                                excluded_skills,
+                                main_supply_style,
+                                want_prayer,
+                            );
+                            if !catalog.slayer_masters.get(mid).is_some_and(|m| {
+                                super::matrix::safe_slayer_pool(catalog, &ledger.profile, m)
+                            }) {
+                                emit_support_phase_if_needed(
+                                    &mut macro_phases,
+                                    &ledger,
+                                    phase_start_step,
+                                    phase_start_h,
+                                    format!("Prepare Supplies ({})", col.label),
+                                );
+                                continue;
+                            }
+                        }
+                        // Single untouched holdout validation trial (zero retries, zero RNG rewind).
                         let out = simulate_slayer_master_trial_with_config(
                             catalog,
                             &ledger.profile,
@@ -4080,6 +4258,9 @@ fn run_campaign_trial(
                             // Unsafe or trains excluded skill: never commit!
                         } else if out.stop_reason != CombatStopReason::Cancelled
                             && out.elapsed_hours > 1e-9
+                            && (out.stop_reason != CombatStopReason::CannotAttackDepleted
+                                || out.total_kills > 0
+                                || out.xp_gained.values().any(|&x| x > 0.0))
                         {
                             let mut inputs: BTreeMap<String, u64> = BTreeMap::new();
                             for (k, &v) in out
@@ -4121,6 +4302,8 @@ fn run_campaign_trial(
                                 currencies_spent,
                                 currencies_gained: out.currency_looted,
                                 xp_by_skill: out.xp_gained,
+                                setup_key: serde_json::to_string(&effective_combat_lo)
+                                    .unwrap_or_default(),
                                 complete: true,
                                 ..Default::default()
                             };
@@ -4146,6 +4329,127 @@ fn run_campaign_trial(
                         }
                     }
                     _ => {
+                        let enemy_safe_at_current =
+                            |prof: &PlayerProfile, lo: &SkillLoadout| -> bool {
+                                let (eid, area) = match target {
+                                    CombatTarget::Enemy(id) => (id.as_str(), None),
+                                    CombatTarget::EnemyInArea { enemy_id, area_id } => {
+                                        (enemy_id.as_str(), Some(area_id.as_str()))
+                                    }
+                                    _ => return true,
+                                };
+                                let safe_cfg = CombatSimConfig {
+                                    time_weather: Some(prof.time_weather.clone()),
+                                    collect_stat_provenance: false,
+                                    ..Default::default()
+                                };
+                                crate::combat::build_worst_snapshot_and_summary_with_cfg(
+                                    catalog, prof, lo, eid, area, &safe_cfg,
+                                )
+                                .is_some_and(|(_, summary)| !summary.lethal_oneshot_warning)
+                            };
+                        if !enemy_safe_at_current(&ledger.profile, &effective_combat_lo) {
+                            emit_support_phase_if_needed(
+                                &mut macro_phases,
+                                &ledger,
+                                phase_start_step,
+                                phase_start_h,
+                                format!("Prepare Supplies ({})", col.label),
+                            );
+                            continue;
+                        }
+                        // Independent food calibration (fixed seed disjoint from holdout `seed`)
+                        // before the single untouched validation trial.
+                        let (cal_prof, cal_lo) =
+                            make_food_calib_profile(&ledger.profile, &effective_combat_lo);
+                        let cal_hours = planned_hours.min(2.0);
+                        let cal_cfg = CombatSimConfig {
+                            observe_all_combat_guilds: false,
+                            cancel_token: Some(token.clone()),
+                            progression_mode: ProgressionMode::Dynamic,
+                            stop_on_death: true,
+                            max_duration_hours: cal_hours.max(1.0) * 1.1,
+                            time_weather: Some(cal_prof.time_weather.clone()),
+                            populate_bracket_cache: false,
+                            collect_stat_provenance: false,
+                            ..CombatSimConfig::default()
+                        };
+                        let mut cal_rng = Xoshiro256PlusPlus::seed_from_u64(
+                            FOOD_CALIB_SEED.wrapping_add(alloc_idx as u64 * 0x9E37_79B9),
+                        );
+                        let cal_out = simulate_combat_trial_with_config(
+                            catalog,
+                            &cal_prof,
+                            &cal_lo,
+                            target,
+                            CombatStopCondition::DurationHours(cal_hours),
+                            None,
+                            &cal_cfg,
+                            &mut cal_rng,
+                        )
+                        .into_inventory();
+                        if cal_out.stop_reason == CombatStopReason::Cancelled {
+                            return Err(SimError::Cancelled);
+                        }
+                        let calib_hp = if cal_out.elapsed_hours > 1e-4 {
+                            let hp = consumed_food_hp(&cal_out.food_consumed_by_item);
+                            let burn_hp_per_hr = (hp as f64) / cal_out.elapsed_hours;
+                            (burn_hp_per_hr * planned_hours * 1.4).ceil() as u64
+                        } else {
+                            0
+                        };
+                        if calib_hp > equipped_food_hp(&ledger.profile, &effective_combat_lo) {
+                            ensure_stocked_food(
+                                runner,
+                                &plans,
+                                excluded_skills,
+                                use_earned_stock,
+                                &mut ledger,
+                                &mut newly_produced,
+                                COMBAT,
+                                &mut effective_combat_lo,
+                                FoodOrder::Healing(calib_hp),
+                                seed.wrapping_add(alloc_idx as u64 * 23 + 19),
+                                token,
+                            );
+                            effective_combat_lo = sanitize_loadout_for_ledger(
+                                catalog,
+                                &ledger.profile,
+                                COMBAT,
+                                excluded_skills,
+                                Some(&effective_combat_lo),
+                            );
+                            if !super::matrix::ensure_legal_combat_stance(
+                                catalog,
+                                excluded_skills,
+                                main_supply_style,
+                                &mut effective_combat_lo,
+                            ) {
+                                emit_support_phase_if_needed(
+                                    &mut macro_phases,
+                                    &ledger,
+                                    phase_start_step,
+                                    phase_start_h,
+                                    format!("Prepare Supplies ({})", col.label),
+                                );
+                                continue;
+                            }
+                            ledger
+                                .profile
+                                .skill_loadouts
+                                .insert(COMBAT.into(), effective_combat_lo.clone());
+                            if !enemy_safe_at_current(&ledger.profile, &effective_combat_lo) {
+                                emit_support_phase_if_needed(
+                                    &mut macro_phases,
+                                    &ledger,
+                                    phase_start_step,
+                                    phase_start_h,
+                                    format!("Prepare Supplies ({})", col.label),
+                                );
+                                continue;
+                            }
+                        }
+                        // Single untouched holdout validation trial (zero retries, zero RNG rewind).
                         let out = simulate_combat_trial_with_config(
                             catalog,
                             &ledger.profile,
@@ -4174,6 +4478,9 @@ fn run_campaign_trial(
                             // Unsafe or trains excluded skill: never commit!
                         } else if out.stop_reason != CombatStopReason::Cancelled
                             && out.elapsed_hours > 1e-9
+                            && (out.stop_reason != CombatStopReason::CannotAttackDepleted
+                                || out.kills > 0
+                                || out.xp_gained.values().any(|&x| x > 0.0))
                         {
                             if collect_combat_details {
                                 let block_req = combat::CombatBlockRequest {
@@ -4237,6 +4544,8 @@ fn run_campaign_trial(
                                 currencies_spent,
                                 currencies_gained: out.currency_looted,
                                 xp_by_skill: out.xp_gained,
+                                setup_key: serde_json::to_string(&effective_combat_lo)
+                                    .unwrap_or_default(),
                                 complete: true,
                                 ..Default::default()
                             };
@@ -7152,6 +7461,467 @@ mod tests {
             ledger.profile.owned_pool.currency(PRAYER_POINTS),
             100,
             "4 bones at 20 * 1.25 = 25 PP each must grant 100 PP"
+        );
+    }
+
+    #[test]
+    fn combat_chunk_food_restock_survives_underestimated_probe_while_oneshot_rejects() {
+        use mi2_data::{
+            Attack, AttackChance, ComponentModifier, DropPool, Enemy, FishingLocation,
+            FishingRecipe, FoodCapability, MasteryGuildBonus, MasteryGuildBonusRewards,
+            ModifierBundle, StatKey, WeightedItemDrop,
+        };
+        use serde_json::json;
+
+        const HP: &str = "MelvorBase:Hitpoints";
+        const ATK: &str = "MelvorBase:Attack";
+        const STR: &str = "MelvorBase:Strength";
+        const DEF: &str = "MelvorBase:Defence";
+        const FISH: &str = "MelvorBase:Fishing";
+
+        let mut catalog = GameCatalog::default();
+        for (id, name, is_combat) in [
+            (COMBAT, "Combat", true),
+            (HP, "Hitpoints", true),
+            (ATK, "Attack", true),
+            (STR, "Strength", true),
+            (DEF, "Defence", true),
+            (FISH, "Fishing", false),
+        ] {
+            catalog.skills.insert(
+                id.into(),
+                mi2_data::Skill {
+                    id: id.into(),
+                    display_name: name.into(),
+                    icon: String::new(),
+                    category: None,
+                    is_combat,
+                    requirements: vec![],
+                },
+            );
+        }
+        catalog.attack_stances.insert(
+            "test:Slash".into(),
+            AttackStance {
+                id: "test:Slash".into(),
+                display_name: "Slash".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Melee".into(),
+                evasion_stat: String::new(),
+                accuracy_stat: String::new(),
+                experience_gain: vec![
+                    DamageExperienceGain {
+                        skill_id: ATK.into(),
+                        experience_per_damage: 0.4,
+                    },
+                    DamageExperienceGain {
+                        skill_id: HP.into(),
+                        experience_per_damage: 0.133,
+                    },
+                ],
+                bonuses: None,
+            },
+        );
+        catalog.items.insert(
+            "test:FastFish".into(),
+            Item {
+                id: "test:FastFish".into(),
+                display_name: "Fast Fish".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: GOLD.into(),
+                    quantity: 5,
+                },
+                capabilities: ItemCapabilities {
+                    food: Some(FoodCapability {
+                        base_healing: 50,
+                        bonuses_component: None,
+                        bonuses: None,
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.fishing_locations.insert(
+            "test:Pond".into(),
+            FishingLocation {
+                id: "test:Pond".into(),
+                display_name: "Pond".into(),
+                icon: String::new(),
+                requirements: vec![],
+                display_requirements: vec![],
+                priority_requirements: vec![],
+            },
+        );
+        catalog.fishing_recipes.insert(
+            "test:FastFishRecipe".into(),
+            FishingRecipe {
+                id: "test:FastFishRecipe".into(),
+                display_name: "Fast Fish".into(),
+                icon: String::new(),
+                location: "test:Pond".into(),
+                subcategory: None,
+                base_experience: 10.0,
+                base_min_interval: 1_500.0,
+                base_max_interval: 2_000.0,
+                fish_chance: 1.0,
+                junk_item: None,
+                random_products: vec![WeightedItemDrop {
+                    item_id: "test:FastFish".into(),
+                    min_quantity: 5,
+                    max_quantity: 5,
+                    weight: 100.0,
+                }],
+                special_products: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+
+        let mk_attack = |id: &str, dmg: u64| Attack {
+            id: id.into(),
+            display_name: id.into(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 100,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": dmg } }
+                }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: vec![],
+            on_hit_effects: vec![],
+        };
+        catalog
+            .attacks
+            .insert("test:SafeHit".into(), mk_attack("test:SafeHit", 40));
+        catalog
+            .attacks
+            .insert("test:OneshotHit".into(), mk_attack("test:OneshotHit", 900));
+
+        let mk_enemy = |id: &str, attack_id: &str| Enemy {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            levels: BTreeMap::from([
+                (HP.into(), 30),
+                (ATK.into(), 10),
+                (STR.into(), 10),
+                (DEF.into(), 1),
+            ]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 2_400.0)]),
+                ..Default::default()
+            },
+            damage_type: None,
+            element: None,
+            stances: vec![],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: attack_id.into(),
+                chance: 1.0,
+            }],
+            passives: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+            ignore_completion: false,
+        };
+        catalog.enemies.insert(
+            "test:SustainedDummy".into(),
+            mk_enemy("test:SustainedDummy", "test:SafeHit"),
+        );
+        catalog.enemies.insert(
+            "test:OneshotBoss".into(),
+            mk_enemy("test:OneshotBoss", "test:OneshotHit"),
+        );
+        catalog.mastery_guild_bonuses.insert(
+            "test:AutoEat".into(),
+            MasteryGuildBonus {
+                id: "test:AutoEat".into(),
+                skill_id: Some(COMBAT.into()),
+                display_name: "Auto Eat".into(),
+                requirements: vec![],
+                custom_description: None,
+                rewards: MasteryGuildBonusRewards {
+                    items: vec![],
+                    currencies: vec![],
+                    bonuses: Some(ModifierBundle {
+                        component: vec![
+                            ComponentModifier {
+                                stat: StatKey {
+                                    stats_type: "MelvorBase:CombatFood".into(),
+                                    name: "AutoEatThreshold".into(),
+                                },
+                                value: 0.4,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            },
+                            ComponentModifier {
+                                stat: StatKey {
+                                    stats_type: "MelvorBase:CombatFood".into(),
+                                    name: "AutoEatLimit".into(),
+                                },
+                                value: 0.8,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            },
+                            ComponentModifier {
+                                stat: StatKey {
+                                    stats_type: "MelvorBase:CombatFood".into(),
+                                    name: "AutoEatEfficiency".into(),
+                                },
+                                value: 1.0,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                },
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.mastery_guild_bonuses.insert("test:AutoEat".into());
+        profile.set_skill_level(HP, 50); // 500 max HP, auto-eat threshold = 200 HP (> 40, < 900)
+        profile.set_skill_level(ATK, 50);
+        profile.set_skill_level(STR, 50);
+        profile.set_skill_level(DEF, 50);
+        profile.set_skill_level(FISH, 50);
+        profile.owned_pool.set_bank_quantity("test:FastFish", 2); // tiny initial stock!
+        let lo = SkillLoadout {
+            attack_stance: Some("test:Slash".into()),
+            food: Some(ConsumableSlotConfig::new(
+                "test:FastFish",
+                DepletionMode::Deplete,
+            )),
+            ..Default::default()
+        };
+        profile.skill_loadouts.insert(COMBAT.into(), lo.clone());
+
+        let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+        let token = SimJobToken::new();
+
+        // 1. Safe sustained enemy with a severely underestimated LP food burn over 12h:
+        //    chunked refill + food-exhaustion retry must legally fish more FastFish and finish
+        //    with zero deaths across ~12h of combat.
+        let safe_col = super::super::matrix::ActivityColumn {
+            id: "combat:test:SustainedDummy".into(),
+            label: "Sustained Dummy".into(),
+            primary_skill_id: Some(COMBAT.into()),
+            action: ColumnAction::Combat {
+                target: CombatTarget::Enemy("test:SustainedDummy".into()),
+                stance_skill: ATK.into(),
+                loadout: Some(lo.clone()),
+            },
+            inputs_per_unit: BTreeMap::from([("test:FastFish".into(), 0.05)]), // 100x underestimate!
+            ..Default::default()
+        };
+        let safe_campaign = CampaignState {
+            setup_budget: Default::default(),
+            access: vec![],
+            training: vec![],
+            profile: profile.clone(),
+            matrix: super::super::matrix::ActivityMatrix {
+                columns: vec![safe_col],
+                use_bank_stock: true,
+                target_levels: BTreeMap::from([(ATK.into(), 50)]),
+                ..Default::default()
+            },
+            overlay: super::super::lp::LpOverlay::default(),
+            lp: super::super::lp::LpSolution {
+                column_allocations: vec![(0, 12.0)],
+                ..Default::default()
+            },
+            unlocks: vec![],
+            applied_ids: BTreeSet::new(),
+        };
+        let res = run_campaign_trial(
+            &runner,
+            &profile,
+            &safe_campaign,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &mastery::Policy::default(),
+            7,
+            false,
+            &token,
+        )
+        .expect("safe multi-hour combat must restock food across chunks instead of failing");
+        let combat_steps: Vec<_> = res
+            .steps
+            .iter()
+            .filter(|s| s.step.activity_id == "combat:test:SustainedDummy")
+            .collect();
+        assert_eq!(
+            combat_steps.len(),
+            1,
+            "safe 12h combat must execute as ONE continuous session (no artificial chunk splits)"
+        );
+        assert!(
+            !combat_steps[0].step.setup_key.is_empty(),
+            "combat step must record serialized loadout setup_key for AFK switch accounting"
+        );
+        let combat_hours: f64 = combat_steps.iter().map(|s| s.step.active_hours).sum();
+        assert!(
+            combat_hours >= 11.9,
+            "expected ~12h of continuous safe combat, got {combat_hours:.3}h"
+        );
+        assert!(
+            res.steps.iter().any(|s| s.step.skill_id == FISH),
+            "expected legal Fishing restock step(s) to supply food before continuous combat"
+        );
+
+        // 2. Multi-hit attrition without Auto-Eat (no healing, 40 dmg/hit vs 100 HP):
+        //    pre-fight safety blocks it so zero combat steps are committed.
+        let mut no_autoeat_profile = profile.clone();
+        no_autoeat_profile.mastery_guild_bonuses.clear();
+        no_autoeat_profile.set_skill_level(HP, 10); // 100 max HP
+        no_autoeat_profile
+            .owned_pool
+            .set_bank_quantity("test:FastFish", 0);
+        let no_autoeat_lo = SkillLoadout {
+            attack_stance: Some("test:Slash".into()),
+            ..Default::default()
+        };
+        no_autoeat_profile
+            .skill_loadouts
+            .insert(COMBAT.into(), no_autoeat_lo.clone());
+        let attrition_col = super::super::matrix::ActivityColumn {
+            id: "combat:test:SustainedDummy".into(),
+            label: "Sustained Dummy".into(),
+            primary_skill_id: Some(COMBAT.into()),
+            action: ColumnAction::Combat {
+                target: CombatTarget::Enemy("test:SustainedDummy".into()),
+                stance_skill: ATK.into(),
+                loadout: Some(no_autoeat_lo),
+            },
+            ..Default::default()
+        };
+        let attrition_campaign = CampaignState {
+            setup_budget: Default::default(),
+            access: vec![],
+            training: vec![],
+            profile: no_autoeat_profile.clone(),
+            matrix: super::super::matrix::ActivityMatrix {
+                columns: vec![attrition_col],
+                use_bank_stock: false,
+                target_levels: BTreeMap::from([(ATK.into(), 50)]),
+                ..Default::default()
+            },
+            overlay: super::super::lp::LpOverlay::default(),
+            lp: super::super::lp::LpSolution {
+                column_allocations: vec![(0, 12.0)],
+                ..Default::default()
+            },
+            unlocks: vec![],
+            applied_ids: BTreeSet::new(),
+        };
+        let no_autoeat_res = run_campaign_trial(
+            &runner,
+            &no_autoeat_profile,
+            &attrition_campaign,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &mastery::Policy::default(),
+            7,
+            false,
+            &token,
+        )
+        .expect("unsafe no-Auto-Eat column must skip cleanly without committing lethal combat");
+        assert!(
+            !no_autoeat_res
+                .steps
+                .iter()
+                .any(|s| s.step.activity_id == "combat:test:SustainedDummy"),
+            "no-Auto-Eat attrition fight must never commit combat"
+        );
+
+        // 3. Auto-Eat enabled (passes pre-fight one-shot check) with finite food that cannot be
+        //    replenished (Fishing excluded): continuous replay runs out of food, retry observes
+        //    after_hp <= before_hp, and returns Err(SimError::UnsafeRoute) with zero free healing.
+        let excluded_fish = BTreeSet::from([FISH.to_string()]);
+        let starved_res = run_campaign_trial(
+            &runner,
+            &profile,
+            &safe_campaign,
+            &excluded_fish,
+            &BTreeMap::new(),
+            &mastery::Policy::default(),
+            7,
+            false,
+            &token,
+        );
+        assert!(
+            matches!(starved_res, Err(SimError::UnsafeRoute(_))),
+            "unreplenishable food exhaustion must fail with UnsafeRoute, got {:?}",
+            starved_res.err()
+        );
+
+        // 4. Genuinely one-shot lethal enemy (900 dmg vs 500 HP): pre-fight worst-case safety
+        //    check must block any combat step from executing against OneshotBoss.
+        let unsafe_col = super::super::matrix::ActivityColumn {
+            id: "combat:test:OneshotBoss".into(),
+            label: "Oneshot Boss".into(),
+            primary_skill_id: Some(COMBAT.into()),
+            action: ColumnAction::Combat {
+                target: CombatTarget::Enemy("test:OneshotBoss".into()),
+                stance_skill: ATK.into(),
+                loadout: Some(lo),
+            },
+            inputs_per_unit: BTreeMap::from([("test:FastFish".into(), 10.0)]),
+            ..Default::default()
+        };
+        let unsafe_campaign = CampaignState {
+            setup_budget: Default::default(),
+            access: vec![],
+            training: vec![],
+            profile: profile.clone(),
+            matrix: super::super::matrix::ActivityMatrix {
+                columns: vec![unsafe_col],
+                use_bank_stock: true,
+                target_levels: BTreeMap::from([(ATK.into(), 50)]),
+                ..Default::default()
+            },
+            overlay: super::super::lp::LpOverlay::default(),
+            lp: super::super::lp::LpSolution {
+                column_allocations: vec![(0, 4.0)],
+                ..Default::default()
+            },
+            unlocks: vec![],
+            applied_ids: BTreeSet::new(),
+        };
+        let unsafe_res = run_campaign_trial(
+            &runner,
+            &profile,
+            &unsafe_campaign,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &mastery::Policy::default(),
+            7,
+            false,
+            &token,
+        )
+        .expect("unsafe future-epoch column should skip cleanly without committing lethal combat");
+        assert!(
+            !unsafe_res
+                .steps
+                .iter()
+                .any(|s| s.step.activity_id == "combat:test:OneshotBoss"),
+            "oneshot-lethal enemy must never be fought or committed"
         );
     }
 }
