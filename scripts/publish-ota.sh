@@ -2,13 +2,11 @@
 set -euo pipefail
 
 # Build & publish cryptographically signed Tauri v2 OTA + first-time download artifacts
-# for Windows (x86_64 NSIS .exe), macOS (universal/aarch64/x86_64 .dmg + .app.tar.gz),
-# and Linux (x86_64 .AppImage) to:
+# for Windows (x86_64 NSIS .exe) and Linux (x86_64 .AppImage) to:
 #   - https://melvor.ardynt.net/                   (public download landing page)
 #   - https://melvor.ardynt.net/download/windows   (stable Windows installer redirect)
-#   - https://melvor.ardynt.net/download/macos     (stable macOS DMG redirect)
 #   - https://melvor.ardynt.net/download/linux     (stable Linux AppImage redirect)
-#   - https://melvor.ardynt.net/latest.json        (tri-platform Tauri v2 OTA manifest)
+#   - https://melvor.ardynt.net/latest.json        (Windows & Linux Tauri v2 OTA manifest)
 #   - https://melvor.ardynt.net/releases/v<ver>/   (versioned signed artifacts + SHA-256)
 #
 # Zero personal saves or user profiles are ever bundled; each user syncs their own
@@ -20,9 +18,7 @@ set -euo pipefail
 # Options:
 #   --with-windows        Trigger & download Windows NSIS build via GitHub Actions (build-windows.yml)
 #   --windows-dir <dir>   Use pre-downloaded Windows *-setup.exe + .sig from <dir>
-#   --with-macos          Trigger & download macOS universal build via GitHub Actions (build-macos.yml)
-#   --macos-dir <dir>     Use pre-downloaded macOS *.dmg + *.app.tar.gz + .sig from <dir>
-#   --allow-partial-platforms  Allow publishing without all three platforms (omits unbuilt platforms from latest.json unless remote already serves the same version)
+#   --allow-partial-platforms  Allow publishing without Windows (omits unbuilt Windows from latest.json unless remote already serves the same version)
 #   --allow-linux-only         Alias for --allow-partial-platforms
 #   --linux-dir <dir>     Use pre-downloaded Linux *.AppImage + .sig from <dir> (skips rebuild & local key)
 #   --skip-linux-build    Reuse existing target/release/bundle/appimage/*.AppImage (skip rebuild)
@@ -85,8 +81,6 @@ fi
 
 WITH_WINDOWS=0
 WINDOWS_DIR=""
-WITH_MACOS=0
-MACOS_DIR=""
 ALLOW_LINUX_ONLY=0
 LINUX_DIR=""
 SKIP_LINUX_BUILD=0
@@ -109,15 +103,6 @@ while [[ $# -gt 0 ]]; do
     --windows-dir)
       [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 1; }
       WINDOWS_DIR="$2"
-      shift 2
-      ;;
-    --with-macos)
-      WITH_MACOS=1
-      shift
-      ;;
-    --macos-dir)
-      [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 1; }
-      MACOS_DIR="$2"
       shift 2
       ;;
     --allow-linux-only|--allow-partial-platforms)
@@ -144,10 +129,10 @@ done
 NEW_VERSION="${POSITIONAL[0]:-}"
 RELEASE_NOTES="${POSITIONAL[1]:-}"
 
-if [[ ("$WITH_WINDOWS" -eq 0 && -z "$WINDOWS_DIR") || ("$WITH_MACOS" -eq 0 && -z "$MACOS_DIR") ]]; then
+if [[ "$WITH_WINDOWS" -eq 0 && -z "$WINDOWS_DIR" ]]; then
   if [[ "$ALLOW_LINUX_ONLY" -eq 0 ]]; then
-    echo "ERROR: Refusing to publish partial OTA manifest without both Windows and macOS artifacts." >&2
-    echo "       Pass --with-windows/--windows-dir and --with-macos/--macos-dir, or explicitly --allow-partial-platforms." >&2
+    echo "ERROR: Refusing to publish partial OTA manifest without Windows artifacts." >&2
+    echo "       Pass --with-windows/--windows-dir, or explicitly --allow-partial-platforms." >&2
     exit 1
   fi
 fi
@@ -161,25 +146,25 @@ cd "$REPO_ROOT"
 
 verify_git_clean_and_pushed() {
   if [[ -n "$(git status --porcelain)" ]]; then
-    echo "ERROR: Working tree has uncommitted changes; commit and push before using --with-windows / --with-macos." >&2
+    echo "ERROR: Working tree has uncommitted changes; commit and push before using --with-windows." >&2
     exit 1
   fi
   local local_head upstream_head
   local_head="$(git rev-parse HEAD)"
   upstream_head="$(git rev-parse '@{u}' 2>/dev/null || true)"
   if [[ -z "$upstream_head" ]]; then
-    echo "ERROR: Current branch has no upstream tracking branch; push before using --with-windows / --with-macos." >&2
+    echo "ERROR: Current branch has no upstream tracking branch; push before using --with-windows." >&2
     exit 1
   fi
   if [[ "$local_head" != "$upstream_head" ]]; then
-    echo "ERROR: Local HEAD (${local_head}) does not match upstream (${upstream_head}). Push before using --with-windows / --with-macos." >&2
+    echo "ERROR: Local HEAD (${local_head}) does not match upstream (${upstream_head}). Push before using --with-windows." >&2
     exit 1
   fi
 }
 
-if [[ ("$WITH_WINDOWS" -eq 1 && -z "$WINDOWS_DIR") || ("$WITH_MACOS" -eq 1 && -z "$MACOS_DIR") ]]; then
+if [[ "$WITH_WINDOWS" -eq 1 && -z "$WINDOWS_DIR" ]]; then
   if [[ -n "$NEW_VERSION" ]]; then
-    echo "ERROR: Cannot combine positional version bump ('${NEW_VERSION}') with --with-windows / --with-macos." >&2
+    echo "ERROR: Cannot combine positional version bump ('${NEW_VERSION}') with --with-windows." >&2
     echo "       Bump, commit, and push the version first so GitHub Actions builds the matching commit." >&2
     exit 1
   fi
@@ -324,147 +309,9 @@ if [[ -n "$WINDOWS_DIR" ]]; then
   WIN_URL="${OTA_BASE_URL}${WIN_REL_PATH}"
 fi
 
-# 2b. macOS DMG + signed updater bundle (.app.tar.gz + .sig)
-MACOS_LOCAL_UPLOAD=0
-MACOS_DMG_ARTIFACT=""
-MACOS_UPDATER_ARTIFACT=""
-MACOS_SIG_PATH=""
-MACOS_SHA256=""
-MACOS_UPDATER_SHA256=""
-MACOS_SIZE_MIB=""
-MACOS_DMG_REL_PATH=""
-MACOS_UPDATER_REL_PATH=""
-MACOS_DMG_URL=""
-MACOS_UPDATER_URL=""
-MACOS_PLATFORMS=""
-
-if [[ "$WITH_MACOS" -eq 1 && -z "$MACOS_DIR" ]]; then
-  verify_git_clean_and_pushed
-  LOCAL_HEAD="$(git rev-parse HEAD)"
-  BRANCH_NAME="$(git rev-parse --abbrev-ref HEAD)"
-  DISPATCH_UTC="$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
-  echo "==> Triggering GitHub Actions build-macos.yml for v${VERSION} (${LOCAL_HEAD} on ${BRANCH_NAME})..."
-  gh workflow run build-macos.yml --ref "$BRANCH_NAME"
-  MAC_RUN_ID=""
-  for _attempt in $(seq 1 30); do
-    MAC_RUN_ID="$(gh run list --workflow=build-macos.yml --branch "$BRANCH_NAME" --limit 10 \
-      --json databaseId,headSha,createdAt \
-      --jq "[.[] | select(.headSha == \"${LOCAL_HEAD}\" and .createdAt >= \"${DISPATCH_UTC}\")] | sort_by(.createdAt) | last | .databaseId // empty")"
-    if [[ -n "$MAC_RUN_ID" ]]; then
-      break
-    fi
-    sleep 2
-  done
-  if [[ -z "$MAC_RUN_ID" ]]; then
-    echo "ERROR: Could not locate dispatched build-macos.yml run for commit ${LOCAL_HEAD} (>= ${DISPATCH_UTC})." >&2
-    exit 1
-  fi
-  echo "==> Watching GitHub Actions run #${MAC_RUN_ID}..."
-  gh run watch "$MAC_RUN_ID" --exit-status
-  MACOS_DIR="$TMP_DIR/gh-macos"
-  mkdir -p "$MACOS_DIR"
-  gh run download "$MAC_RUN_ID" -n macos-universal-installer -D "$MACOS_DIR"
-fi
-
-if [[ -n "$MACOS_DIR" ]]; then
-  MAC_DMG_MATCHES=()
-  while IFS= read -r -d '' _match; do
-    MAC_DMG_MATCHES+=("$_match")
-  done < <(find "$MACOS_DIR" -maxdepth 2 -type f -name "*_${VERSION}_*.dmg" -print0)
-  if [[ "${#MAC_DMG_MATCHES[@]}" -eq 0 ]]; then
-    echo "ERROR: Signed macOS DMG (*_${VERSION}_*.dmg) not found in $MACOS_DIR" >&2
-    exit 1
-  fi
-  if [[ "${#MAC_DMG_MATCHES[@]}" -gt 1 ]]; then
-    echo "ERROR: Multiple matching macOS DMGs (*_${VERSION}_*.dmg) found in $MACOS_DIR (${#MAC_DMG_MATCHES[@]}); narrow --macos-dir." >&2
-    exit 1
-  fi
-  MAC_DMG_SRC="${MAC_DMG_MATCHES[0]}"
-  MAC_DMG_BASE="$(basename "$MAC_DMG_SRC")"
-  if [[ "$MAC_DMG_BASE" == *universal* ]]; then
-    MAC_ARCH="universal"
-    MACOS_PLATFORMS="darwin-aarch64,darwin-x86_64"
-  elif [[ "$MAC_DMG_BASE" == *aarch64* || "$MAC_DMG_BASE" == *arm64* ]]; then
-    MAC_ARCH="aarch64"
-    MACOS_PLATFORMS="darwin-aarch64"
-  else
-    MAC_ARCH="x86_64"
-    MACOS_PLATFORMS="darwin-x86_64"
-  fi
-  MAC_DMG_STEM="${MAC_DMG_BASE%.dmg}"
-  MAC_UPDATER_MATCHES=()
-  while IFS= read -r -d '' _match; do
-    MAC_UPDATER_MATCHES+=("$_match")
-  done < <(
-    find "$MACOS_DIR" -maxdepth 2 -type f \
-      \( -name "${MAC_DMG_STEM}.app.tar.gz" -o -name "*_${VERSION}_*${MAC_ARCH}*.app.tar.gz" \) \
-      -print0
-  )
-  if [[ "${#MAC_UPDATER_MATCHES[@]}" -eq 0 ]]; then
-    MAC_UPDATER_MATCHES=()
-    while IFS= read -r -d '' _match; do
-      MAC_UPDATER_MATCHES+=("$_match")
-    done < <(find "$MACOS_DIR" -maxdepth 2 -type f -name "*.app.tar.gz" -print0)
-    if [[ "${#MAC_UPDATER_MATCHES[@]}" -eq 1 ]]; then
-      MAC_UPDATER_BASE="$(basename "${MAC_UPDATER_MATCHES[0]}")"
-      if [[ "$MAC_UPDATER_BASE" =~ _[0-9]+\.[0-9]+\.[0-9]+ && "$MAC_UPDATER_BASE" != *"_${VERSION}_"* ]]; then
-        echo "ERROR: macOS updater bundle '${MAC_UPDATER_BASE}' does not match v${VERSION} in $MACOS_DIR" >&2
-        exit 1
-      fi
-      MAC_UPDATER_LOWER="$(printf '%s' "$MAC_UPDATER_BASE" | tr '[:upper:]' '[:lower:]')"
-      MAC_UPDATER_ARCH=""
-      if [[ "$MAC_UPDATER_LOWER" =~ (^|[._-])universal([._-]|$) ]]; then
-        MAC_UPDATER_ARCH="universal"
-      elif [[ "$MAC_UPDATER_LOWER" =~ (^|[._-])(aarch64|arm64)([._-]|$) ]]; then
-        MAC_UPDATER_ARCH="aarch64"
-      elif [[ "$MAC_UPDATER_LOWER" =~ (^|[._-])(x86_64|x64)([._-]|$) ]]; then
-        MAC_UPDATER_ARCH="x86_64"
-      fi
-      if [[ -n "$MAC_UPDATER_ARCH" && "$MAC_UPDATER_ARCH" != "$MAC_ARCH" ]]; then
-        echo "ERROR: macOS updater bundle '${MAC_UPDATER_BASE}' architecture '${MAC_UPDATER_ARCH}' does not match DMG architecture '${MAC_ARCH}' in $MACOS_DIR" >&2
-        exit 1
-      fi
-    fi
-  fi
-  if [[ "${#MAC_UPDATER_MATCHES[@]}" -eq 0 ]]; then
-    echo "ERROR: Signed macOS updater bundle (*.app.tar.gz) not found in $MACOS_DIR" >&2
-    exit 1
-  fi
-  if [[ "${#MAC_UPDATER_MATCHES[@]}" -gt 1 ]]; then
-    echo "ERROR: Multiple matching macOS updater bundles (*.app.tar.gz) found in $MACOS_DIR (${#MAC_UPDATER_MATCHES[@]}); narrow --macos-dir." >&2
-    exit 1
-  fi
-  MAC_UPDATER_SRC="${MAC_UPDATER_MATCHES[0]}"
-  MAC_SIG_SRC="${MAC_UPDATER_SRC}.sig"
-  if [[ -z "$MAC_DMG_SRC" || ! -f "$MAC_DMG_SRC" || -z "$MAC_UPDATER_SRC" || ! -f "$MAC_UPDATER_SRC" || ! -f "$MAC_SIG_SRC" ]]; then
-    echo "ERROR: Signed macOS artifacts (*.dmg + *.app.tar.gz + .sig) not found in $MACOS_DIR" >&2
-    exit 1
-  fi
-  MACOS_LOCAL_UPLOAD=1
-  MACOS_DMG_ARTIFACT="MelvorIdle2Calculator_${VERSION}_${MAC_ARCH}.dmg"
-  MACOS_UPDATER_ARTIFACT="MelvorIdle2Calculator_${VERSION}_${MAC_ARCH}.app.tar.gz"
-  cp "$MAC_DMG_SRC" "$TMP_DIR/$MACOS_DMG_ARTIFACT"
-  cp "$MAC_UPDATER_SRC" "$TMP_DIR/$MACOS_UPDATER_ARTIFACT"
-  cp "$MAC_SIG_SRC" "$TMP_DIR/${MACOS_UPDATER_ARTIFACT}.sig"
-  MACOS_SIG_PATH="$TMP_DIR/${MACOS_UPDATER_ARTIFACT}.sig"
-  MACOS_SHA256="$(calc_sha256 "$TMP_DIR/$MACOS_DMG_ARTIFACT")"
-  echo "${MACOS_SHA256}  ${MACOS_DMG_ARTIFACT}" > "$TMP_DIR/${MACOS_DMG_ARTIFACT}.sha256"
-  MACOS_UPDATER_SHA256="$(calc_sha256 "$TMP_DIR/$MACOS_UPDATER_ARTIFACT")"
-  echo "${MACOS_UPDATER_SHA256}  ${MACOS_UPDATER_ARTIFACT}" > "$TMP_DIR/${MACOS_UPDATER_ARTIFACT}.sha256"
-  MACOS_SIZE_MIB="$(python3 -c 'import os, sys; print(f"{os.path.getsize(sys.argv[1]) / (1024*1024):.1f} MiB")' "$TMP_DIR/$MACOS_DMG_ARTIFACT")"
-  MACOS_DMG_REL_PATH="/releases/v${VERSION}/${MACOS_DMG_ARTIFACT}"
-  MACOS_UPDATER_REL_PATH="/releases/v${VERSION}/${MACOS_UPDATER_ARTIFACT}"
-  MACOS_DMG_URL="${OTA_BASE_URL}${MACOS_DMG_REL_PATH}"
-  MACOS_UPDATER_URL="${OTA_BASE_URL}${MACOS_UPDATER_REL_PATH}"
-fi
-
 REMOTE_LATEST_PATH=""
-if [[ -z "$WIN_URL" || -z "$MACOS_UPDATER_URL" ]]; then
-  WIN_PRESENT="no"
-  [[ -n "$WIN_URL" ]] && WIN_PRESENT="yes"
-  MAC_PRESENT="no"
-  [[ -n "$MACOS_UPDATER_URL" ]] && MAC_PRESENT="yes"
-  echo "WARNING: Partial-platform publish active (Windows=${WIN_PRESENT}, macOS=${MAC_PRESENT})." >&2
+if [[ -z "$WIN_URL" ]]; then
+  echo "WARNING: Partial-platform publish active (Windows=no)." >&2
   if ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "test -f '${OTA_REMOTE_DIR}/latest.json' && cat '${OTA_REMOTE_DIR}/latest.json'" > "$TMP_DIR/remote-latest.json" 2>/dev/null; then
     REMOTE_LATEST_PATH="$TMP_DIR/remote-latest.json"
   else
@@ -474,14 +321,13 @@ fi
 
 PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
-# 3. Generate Tauri v2 tri-platform OTA manifest (latest.json)
-python3 - "$TMP_DIR/latest.json" "$VERSION" "$RELEASE_NOTES" "$PUB_DATE" "$LINUX_URL" "$TMP_DIR/${LINUX_ARTIFACT}.sig" "$WIN_URL" "$WIN_SIG_PATH" "$MACOS_UPDATER_URL" "$MACOS_SIG_PATH" "$MACOS_PLATFORMS" "$REMOTE_LATEST_PATH" <<'PY'
+# 3. Generate Tauri v2 Windows & Linux OTA manifest (latest.json)
+python3 - "$TMP_DIR/latest.json" "$VERSION" "$RELEASE_NOTES" "$PUB_DATE" "$LINUX_URL" "$TMP_DIR/${LINUX_ARTIFACT}.sig" "$WIN_URL" "$WIN_SIG_PATH" "$REMOTE_LATEST_PATH" <<'PY'
 import json, pathlib, sys
 (
     out_path, version, notes, pub_date,
     linux_url, linux_sig_path,
     win_url, win_sig_path,
-    mac_url, mac_sig_path, mac_platforms,
     remote_latest_path,
 ) = sys.argv[1:]
 platforms = {
@@ -512,24 +358,6 @@ else:
     else:
         print(f"WARNING: Omitting windows-x86_64 from v{version} latest.json (avoiding stale-version update loop).", file=sys.stderr)
 
-if mac_url and mac_sig_path and mac_platforms:
-    mac_sig = pathlib.Path(mac_sig_path).read_text().strip()
-    for plat in [p.strip() for p in mac_platforms.split(",") if p.strip()]:
-        platforms[plat] = {
-            "signature": mac_sig,
-            "url": mac_url,
-        }
-else:
-    preserved_any_mac = False
-    for plat in ("darwin-aarch64", "darwin-x86_64"):
-        prev_mac = same_version_remote_platforms.get(plat)
-        if isinstance(prev_mac, dict) and prev_mac.get("signature") and prev_mac.get("url"):
-            platforms[plat] = prev_mac
-            preserved_any_mac = True
-            print(f"WARNING: Preserved same-version (v{version}) {plat} entry in latest.json.", file=sys.stderr)
-    if not preserved_any_mac:
-        print(f"WARNING: Omitting macOS entries from v{version} latest.json (avoiding stale-version update loop).", file=sys.stderr)
-
 manifest = {
     "version": version,
     "notes": notes,
@@ -554,13 +382,8 @@ if [ -n "$CANDIDATE" ] && [ -f "$RELEASE_DIR/$CANDIDATE" ]; then
 elif [ -n "$FALLBACK_GLOB" ]; then
   for p in "$RELEASE_DIR"/$FALLBACK_GLOB; do
     if [ -f "$p" ]; then
-      base="${p##*/}"
-      case "$base" in
-        *universal*) TARGET="$base"; break ;;
-      esac
-      if [ -z "$TARGET" ]; then
-        TARGET="$base"
-      fi
+      TARGET="${p##*/}"
+      break
     fi
   done
 fi
@@ -588,32 +411,15 @@ REMOTE_SH
 
 SKIP_INDEX_UPLOAD=0
 PRESERVED_WIN_URL=""
-PRESERVED_MAC_UPDATER_URL=""
-if [[ -z "$WIN_ARTIFACT" || -z "$MACOS_DMG_ARTIFACT" ]]; then
-  {
-    IFS= read -r PRESERVED_WIN_URL || true
-    IFS= read -r PRESERVED_MAC_UPDATER_URL || true
-  } < <(python3 - "$TMP_DIR/latest.json" "$WIN_ARTIFACT" "$MACOS_DMG_ARTIFACT" <<'PY'
+if [[ -z "$WIN_ARTIFACT" ]]; then
+  PRESERVED_WIN_URL="$(python3 - "$TMP_DIR/latest.json" <<'PY'
 import json, pathlib, sys
-latest_path, win_art, mac_art = sys.argv[1:]
-manifest = json.loads(pathlib.Path(latest_path).read_text())
-plats = manifest.get("platforms") or {}
-win_url = ""
-if not win_art:
-    entry = plats.get("windows-x86_64")
-    if isinstance(entry, dict) and isinstance(entry.get("url"), str):
-        win_url = entry["url"].strip()
-mac_url = ""
-if not mac_art:
-    for plat in ("darwin-aarch64", "darwin-x86_64"):
-        entry = plats.get(plat)
-        if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].strip():
-            mac_url = entry["url"].strip()
-            break
-print(win_url)
-print(mac_url)
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+entry = (manifest.get("platforms") or {}).get("windows-x86_64")
+if isinstance(entry, dict) and isinstance(entry.get("url"), str):
+    print(entry["url"].strip())
 PY
-  )
+  )"
 fi
 
 if [[ -z "$WIN_ARTIFACT" && -n "$PRESERVED_WIN_URL" ]]; then
@@ -645,69 +451,27 @@ PY
   fi
 fi
 
-if [[ -z "$MACOS_DMG_ARTIFACT" && -n "$PRESERVED_MAC_UPDATER_URL" ]]; then
-  CANDIDATE_MAC_UPDATER="$(python3 - "$PRESERVED_MAC_UPDATER_URL" <<'PY'
-import posixpath, sys, urllib.parse
-print(posixpath.basename(urllib.parse.urlparse(sys.argv[1]).path))
-PY
-  )"
-  CANDIDATE_MAC_DMG=""
-  if [[ "$CANDIDATE_MAC_UPDATER" == *.app.tar.gz ]]; then
-    CANDIDATE_MAC_DMG="${CANDIDATE_MAC_UPDATER%.app.tar.gz}.dmg"
-  fi
-  HYDRATED_NAME=""
-  HYDRATED_BYTES=""
-  HYDRATED_SHA256=""
-  if [[ "$CANDIDATE_MAC_UPDATER" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    {
-      IFS= read -r HYDRATED_NAME || true
-      IFS= read -r HYDRATED_BYTES || true
-      IFS= read -r HYDRATED_SHA256 || true
-    } < <(hydrate_remote_artifact "${OTA_REMOTE_DIR}/releases/v${VERSION}" "$CANDIDATE_MAC_DMG" "*.dmg")
-  fi
-  if [[ "$HYDRATED_NAME" =~ ^[A-Za-z0-9._-]+\.dmg$ && "$HYDRATED_BYTES" =~ ^[0-9]+$ && "$HYDRATED_BYTES" -gt 0 && "$HYDRATED_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
-    MACOS_DMG_ARTIFACT="$HYDRATED_NAME"
-    MACOS_UPDATER_ARTIFACT="$CANDIDATE_MAC_UPDATER"
-    MACOS_SHA256="$HYDRATED_SHA256"
-    MACOS_SIZE_MIB="$(python3 -c 'import sys; print(f"{int(sys.argv[1]) / (1024*1024):.1f} MiB")' "$HYDRATED_BYTES")"
-    MACOS_DMG_REL_PATH="/releases/v${VERSION}/${MACOS_DMG_ARTIFACT}"
-    MACOS_UPDATER_REL_PATH="/releases/v${VERSION}/${MACOS_UPDATER_ARTIFACT}"
-    MACOS_DMG_URL="${OTA_BASE_URL}${MACOS_DMG_REL_PATH}"
-    MACOS_UPDATER_URL="${OTA_BASE_URL}${MACOS_UPDATER_REL_PATH}"
-    echo "INFO: Hydrated preserved same-version macOS artifact (${MACOS_DMG_ARTIFACT}, ${MACOS_SIZE_MIB}) for index.html." >&2
-  else
-    SKIP_INDEX_UPLOAD=1
-    echo "WARNING: Failed to hydrate preserved macOS artifact metadata from remote; will skip index.html upload." >&2
-  fi
-fi
-
-if [[ -z "$WIN_ARTIFACT" || -z "$MACOS_DMG_ARTIFACT" ]]; then
+if [[ -z "$WIN_ARTIFACT" ]]; then
   SKIP_INDEX_UPLOAD=1
-  echo "WARNING: Partial-platform publish missing Windows or macOS artifact metadata; skipping index.html upload to preserve existing platform cards." >&2
+  echo "WARNING: Partial-platform publish missing Windows artifact metadata; skipping index.html upload to preserve existing platform cards." >&2
 fi
 
-# 4. Generate direct download redirect files for nginx (/download/linux, /download/windows, /download/macos)
+# 4. Generate direct download redirect files for nginx (/download/linux, /download/windows)
 echo "return 302 ${LINUX_URL};" > "$TMP_DIR/download-linux.conf"
 if [[ -n "$WIN_URL" ]]; then
   echo "return 302 ${WIN_URL};" > "$TMP_DIR/download-windows.conf"
-fi
-if [[ -n "$MACOS_DMG_URL" ]]; then
-  echo "return 302 ${MACOS_DMG_URL};" > "$TMP_DIR/download-macos.conf"
 fi
 
 # 5. Generate public Download Landing Page (index.html)
 if [[ "$SKIP_INDEX_UPLOAD" -eq 0 ]]; then
 python3 - "$TMP_DIR/index.html" "$VERSION" "$RELEASE_NOTES" "$PUB_DATE" \
   "$LINUX_ARTIFACT" "$LINUX_REL_PATH" "$LINUX_SIZE_MIB" "$LINUX_SHA256" \
-  "$WIN_ARTIFACT" "$WIN_REL_PATH" "$WIN_SIZE_MIB" "$WIN_SHA256" \
-  "$MACOS_DMG_ARTIFACT" "$MACOS_DMG_REL_PATH" "$MACOS_SIZE_MIB" "$MACOS_SHA256" \
-  "$MACOS_UPDATER_REL_PATH" <<'PY'
+  "$WIN_ARTIFACT" "$WIN_REL_PATH" "$WIN_SIZE_MIB" "$WIN_SHA256" <<'PY'
 import html, pathlib, sys
 (
     out_path, version, notes, pub_date,
     linux_art, linux_rel, linux_size, linux_sha,
     win_art, win_rel, win_size, win_sha,
-    mac_art, mac_rel, mac_size, mac_sha, mac_upd_rel,
 ) = sys.argv[1:]
 
 v_esc = html.escape(version)
@@ -715,10 +479,9 @@ notes_esc = html.escape(notes)
 date_esc = html.escape(pub_date.replace("T", " ").replace("Z", " UTC"))
 la_esc, lr_esc, ls_esc, lsha_esc = map(html.escape, (linux_art, linux_rel, linux_size, linux_sha))
 wa_esc, wr_esc, ws_esc, wsha_esc = map(html.escape, (win_art, win_rel, win_size, win_sha))
-ma_esc, mr_esc, ms_esc, msha_esc, mu_esc = map(html.escape, (mac_art, mac_rel, mac_size, mac_sha, mac_upd_rel))
 
 rendered_platforms = [
-    label for label, present in (("Windows", win_art), ("macOS", mac_art), ("Linux", linux_art)) if present
+    label for label, present in (("Windows", win_art), ("Linux", linux_art)) if present
 ]
 if len(rendered_platforms) > 1:
     platform_badge = ", ".join(rendered_platforms[:-1]) + " &amp; " + rendered_platforms[-1]
@@ -747,31 +510,6 @@ if win_art:
       <div class="links">
         <a href="{wr_esc}.sig">Windows Minisign Signature (.sig)</a>
         <a href="{wr_esc}.sha256">Windows SHA-256</a>
-      </div>
-    </section>
-"""
-
-mac_card = ""
-if mac_art:
-    mac_label = "macOS (Apple Silicon &amp; Intel Universal)" if "universal" in mac_art else "macOS (Disk Image)"
-    mac_card = f"""
-    <section class="card" aria-label="Download for macOS">
-      <div class="download-row">
-        <div>
-          <div class="card-title">{mac_label}</div>
-          <div class="meta mono">{ma_esc} &middot; {ms_esc} &middot; {date_esc}</div>
-        </div>
-        <a class="btn-secondary" href="/download/macos" download="{ma_esc}">
-          Download for macOS (.dmg)
-        </a>
-      </div>
-      <div class="notes">
-        Open the <code>.dmg</code> and drag <strong>Melvor Idle 2 Calculator</strong> to <strong>Applications</strong>. If macOS Gatekeeper warns that the app is unverified (not Apple notarized), run: <code>xattr -cr "/Applications/Melvor Idle 2 Calculator.app"</code>
-      </div>
-      <div class="checksum mono">SHA-256: {msha_esc}</div>
-      <div class="links">
-        <a href="{mu_esc}.sig">macOS Updater Signature (.sig)</a>
-        <a href="{mr_esc}.sha256">macOS DMG SHA-256</a>
       </div>
     </section>
 """
@@ -1006,8 +744,6 @@ page = f"""<!doctype html>
 
     {win_card}
 
-    {mac_card}
-
     <section class="card" aria-label="Download for Linux">
       <div class="download-row">
         <div>
@@ -1080,15 +816,6 @@ if [[ "$WIN_LOCAL_UPLOAD" -eq 1 ]]; then
     "$TMP_DIR/${WIN_ARTIFACT}.sha256"
   )
 fi
-if [[ "$MACOS_LOCAL_UPLOAD" -eq 1 ]]; then
-  UPLOAD_FILES+=(
-    "$TMP_DIR/$MACOS_DMG_ARTIFACT"
-    "$TMP_DIR/${MACOS_DMG_ARTIFACT}.sha256"
-    "$TMP_DIR/$MACOS_UPDATER_ARTIFACT"
-    "$TMP_DIR/${MACOS_UPDATER_ARTIFACT}.sig"
-    "$TMP_DIR/${MACOS_UPDATER_ARTIFACT}.sha256"
-  )
-fi
 scp -q "${UPLOAD_FILES[@]}" "${OTA_SSH_HOST}:${REMOTE_STAGE}/releases/"
 
 # 3b. Generate cumulative changelog.json from src/lib/changelog.ts so OTA clients see all patch notes since their last installed version
@@ -1139,9 +866,6 @@ fi
 if [[ -f "$TMP_DIR/download-windows.conf" ]]; then
   ROOT_FILES+=("$TMP_DIR/download-windows.conf")
 fi
-if [[ -f "$TMP_DIR/download-macos.conf" ]]; then
-  ROOT_FILES+=("$TMP_DIR/download-macos.conf")
-fi
 scp -q "${ROOT_FILES[@]}" "${OTA_SSH_HOST}:${REMOTE_STAGE}/root/"
 
 ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "
@@ -1161,8 +885,4 @@ echo "==> Published v${VERSION} to ${OTA_BASE_URL}!"
 echo "    Linux:   ${LINUX_URL}"
 if [[ -n "$WIN_URL" ]]; then
   echo "    Windows: ${WIN_URL}"
-fi
-if [[ -n "$MACOS_DMG_URL" ]]; then
-  echo "    macOS:   ${MACOS_DMG_URL}"
-  echo "    macOS OTA: ${MACOS_UPDATER_URL}"
 fi

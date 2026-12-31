@@ -96,9 +96,6 @@ jobs:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             bundles: nsis
-          - platform: macos-latest
-            target: universal-apple-darwin
-            bundles: app,dmg
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout repository
@@ -126,8 +123,6 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin, x86_64-apple-darwin' || '' }}
 
       - name: Cache Rust workspace
         uses: Swatinem/rust-cache@v2
@@ -145,7 +140,7 @@ jobs:
           NO_STRIP: ${{ matrix.platform == 'ubuntu-22.04' && 'true' || '' }}
           APPIMAGE_EXTRACT_AND_RUN: ${{ matrix.platform == 'ubuntu-22.04' && '1' || '' }}
         with:
-          args: ${{ matrix.platform == 'macos-latest' && '--target universal-apple-darwin --bundles app,dmg' || format('--bundles {0}', matrix.bundles) }}
+          args: ${{ format('--bundles {0}', matrix.bundles) }}
 
       - name: Package standalone Linux portable binary tarball
         if: matrix.platform == 'ubuntu-22.04'
@@ -231,34 +226,6 @@ jobs:
           path: dist-release/*
           if-no-files-found: error
 
-      - name: Stage and verify macOS universal artifacts
-        if: matrix.platform == 'macos-latest'
-        shell: bash
-        run: |
-          rm -rf dist-release && mkdir -p dist-release
-          for src in target/universal-apple-darwin/release/bundle/dmg src-tauri/target/universal-apple-darwin/release/bundle/dmg; do
-            if [ -d "$src" ]; then
-              find "$src" -maxdepth 1 -type f -name '*.dmg' -exec cp -v {} dist-release/ \;
-            fi
-          done
-          for src in target/universal-apple-darwin/release/bundle/macos src-tauri/target/universal-apple-darwin/release/bundle/macos; do
-            if [ -d "$src" ]; then
-              find "$src" -maxdepth 1 -type f \( -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \) -exec cp -v {} dist-release/ \;
-            fi
-          done
-          ls -lh dist-release/
-          test -n "$(find dist-release -maxdepth 1 -type f -name '*.dmg' -print -quit)"
-          test -n "$(find dist-release -maxdepth 1 -type f -name '*.app.tar.gz' -print -quit)"
-          test -n "$(find dist-release -maxdepth 1 -type f -name '*.app.tar.gz.sig' -print -quit)"
-
-      - name: Upload macOS universal artifacts
-        if: matrix.platform == 'macos-latest'
-        uses: actions/upload-artifact@v4
-        with:
-          name: melvor-idle-2-calc-macos-universal
-          path: dist-release/*
-          if-no-files-found: error
-
   publish-release:
     name: Publish GitHub Release
     needs: build-portable
@@ -279,12 +246,6 @@ jobs:
           name: melvor-idle-2-calc-windows-x86_64
           path: release-artifacts/windows
 
-      - name: Download macOS artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: melvor-idle-2-calc-macos-universal
-          path: release-artifacts/macos
-
       - name: Collect release assets
         run: |
           mkdir -p release-assets
@@ -298,7 +259,7 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: "Melvor Idle 2 Calculator ${{ github.ref_name }}"
-          body: "Portable Linux (AppImage, .deb, standalone binary), Windows (NSIS installer + portable .zip), and macOS (universal Apple Silicon + Intel .dmg & signed updater bundle) desktop builds for Melvor Idle 2 Calculator."
+          body: "Portable Linux (AppImage, .deb, standalone binary) and Windows (NSIS installer + portable .zip) desktop builds for Melvor Idle 2 Calculator."
           draft: true
           prerelease: false
           fail_on_unmatched_files: true
