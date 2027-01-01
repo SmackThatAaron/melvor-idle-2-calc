@@ -126,6 +126,62 @@ function makeStrategy(): GuideStrategy {
 }
 
 describe("guideSync", () => {
+  it("advances past completed guild tasks and ranks inside a partially finished mastery phase", () => {
+    const strategy = makeStrategy();
+    const sid = "MelvorBase:Mining";
+    const profile = createDefaultProfile("guild-progress", "Test");
+    const phase = strategy.macro_phases[0];
+    phase.kind = "Mastery";
+    phase.active_step_end = 2;
+    phase.duration_hours = 12;
+    phase.unlocks_gained = ["Apprentice", "Master"].map(name => ({
+      ...phase.unlocks_gained[0], kind: "MasteryGuild", id: "guild:" + name, label: name,
+    }));
+    strategy.macro_phases = [phase];
+    strategy.route.steps[0].label = "Mine · Get Copper + Get Tin";
+    strategy.route.steps[0].mastery = {
+      skill_id: sid, task_ids: ["Copper", "Tin"], bundle_titles: ["Get Copper", "Get Tin"],
+    };
+    strategy.route.steps[1].mastery = { skill_id: sid, task_ids: ["Coal"] };
+    profile.mastery_guild_ranks[sid] = ["Apprentice"];
+    const done = { progress: 1, completed: true, trigger_met: false };
+    profile.mastery_guild_task_progress = { [sid]: { Copper: done } };
+    const sync = () => syncGuideWithProfile(strategy, {}, profile, null, { [sid]: "Master" });
+    expect(sync().liveNextAction?.step_index).toBe(0);
+    expect(sync().liveNextAction?.active_label).toBe("Mine · Get Tin");
+    profile.mastery_guild_task_progress[sid].Tin = done;
+    expect(sync().liveNextAction?.step_index).toBe(1);
+    expect(sync().liveNextAction?.upcoming_unlock).toBe("Master");
+    expect(sync().remainingHours).toBeCloseTo(11.9);
+    profile.mastery_guild_task_progress[sid].Coal = done;
+    expect(sync().liveNextAction).toBeNull();
+    expect(sync().driftReasons[0]).toContain("rank is still pending");
+    expect(sync().allTargetsReached).toBe(false);
+    profile.mastery_guild_ranks[sid].push("Master");
+    expect(sync().allTargetsReached).toBe(true);
+  });
+
+  it("uses XP for earlier legs without treating XP alone as task completion", () => {
+    const strategy = makeStrategy();
+    const sid = "MelvorBase:Mining";
+    const profile = createDefaultProfile("guild-legs", "Test");
+    const phase = strategy.macro_phases[0];
+    phase.kind = "Mastery";
+    phase.active_step_end = 2;
+    phase.skills_advanced = { [sid]: [1, 10] };
+    phase.unlocks_gained[0].id = "guild:Master";
+    strategy.macro_phases = [phase];
+    for (const step of strategy.route.steps) {
+      step.mastery = { skill_id: sid, task_ids: ["Coal"] };
+      step.xp_by_skill = { [sid]: 100 };
+    }
+    profile.skills[sid] = { level: 5, xp: 500 };
+    const sync = syncGuideWithProfile(strategy, {}, profile, null, { [sid]: "Master" });
+    expect(sync.liveNextAction?.step_index).toBe(1);
+    expect(sync.liveNextAction?.active_actions).toBe(5000);
+    expect(sync.allTargetsReached).toBe(false);
+  });
+
   it("auto-checks off completed shop & level phases and advances live next action", () => {
     const strategy = makeStrategy();
     const targets = { "MelvorBase:Mining": 50 };

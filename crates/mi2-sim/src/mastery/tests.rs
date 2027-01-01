@@ -343,6 +343,64 @@ fn trees() -> GameCatalog {
 }
 
 #[test]
+fn sparse_saved_counters_do_not_reset_earlier_ranks_or_double_count_the_floor() {
+    let skill = "MelvorBase:Woodcutting";
+    let mut catalog = trees();
+    let mut middle = catalog.mastery_guild_ranks["first"].clone();
+    middle.id = "middle".into();
+    middle.point_percent_required = 0.6;
+    catalog
+        .mastery_guild_ranks
+        .insert(middle.id.clone(), middle);
+    add_task(
+        &mut catalog,
+        skill,
+        "C",
+        json!({
+            "Type":"MelvorBase:WoodcuttingCutTree","Data":{"Recipe":"A","MaxProgress":10}
+        }),
+    );
+    catalog
+        .mastery_guild_ranks
+        .get_mut("first")
+        .unwrap()
+        .point_percent_required = 0.3;
+    let mut profile = PlayerProfile::default();
+    profile.unlock_mastery_guild_rank(skill, "middle");
+    let tasks = profile
+        .mastery_guild_task_progress
+        .entry(skill.into())
+        .or_default();
+    tasks.entry("B".into()).or_default().progress = 1.;
+    let req = MasteryRushRequest {
+        profile,
+        skill_id: skill.into(),
+        target_rank_id: None,
+        use_bank_stock: true,
+        include_locked: true,
+        min_thieving_success_chance: None,
+    };
+    let report = plan_mastery_rush(&catalog, &req, None, &SimJobToken::new()).unwrap();
+    assert_eq!(report.target_rank.unwrap().id, "final");
+    assert_eq!((report.earned_points, report.points_needed), (2, 1));
+    assert_eq!(report.completed_task_count, 0);
+    assert_eq!(report.rush_points_gained, 1);
+    assert!(report.can_reach_target);
+    let earlier = plan_mastery_rush(
+        &catalog,
+        &MasteryRushRequest {
+            target_rank_id: Some("first".into()),
+            ..req
+        },
+        None,
+        &SimJobToken::new(),
+    )
+    .unwrap();
+    assert!(earlier.recommended_steps.is_empty());
+    assert_eq!(earlier.points_needed, 0);
+}
+
+#[test]
 fn rank_unlock_refreshes_activities_and_supply_routes_without_leveling() {
     let skill = "MelvorBase:Woodcutting";
     let catalog = trees();

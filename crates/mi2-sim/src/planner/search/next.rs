@@ -293,6 +293,7 @@ fn active_options(
                 label: p.label.clone(),
                 buffer: None,
                 item_statistic: None,
+                mastery: None,
                 guard_hours: Some(window * 2. + 0.1),
             }));
             // A handful of banked crafts must not screen out every chain

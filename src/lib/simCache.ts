@@ -274,7 +274,7 @@ function roiReqSig(req: UpgradeRoiRequest): string {
 function masteryRushReqSig(req: MasteryRushRequest): string {
   return stableHash({
     skill_id: req.skill_id,
-    mastery_model: 9,
+    mastery_model: 10,
     // Toggling schedules must not evict the last compatible estimate.
     // Bank and XP changes still replace the corresponding schedule's slot.
     schedule: req.profile.afk_schedule,
@@ -307,9 +307,9 @@ function plannerReqSig(req: PlannerRequest, catalog: CatalogIndexDto): string {
       "Guide" in req.goal
         ? GUIDE_MODEL
         : "Next" in req.goal
-          ? 14
+          ? 15
           : "Mastery" in req.goal
-            ? 12
+            ? 13
             : 11,
     warnings: catalog.unmodeled_schema_warnings,
     profileSchema: req.profile.schema_version,

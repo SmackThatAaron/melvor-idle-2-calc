@@ -1048,6 +1048,7 @@ impl Context<'_> {
                         stop: StopCondition::Actions(qty.max(1)),
                         buffer: None,
                         item_statistic: None,
+                        mastery: None,
                         guard_hours: None,
                     };
                     let trial = batch

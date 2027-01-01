@@ -231,6 +231,7 @@ fn measure(
                 stop: StopCondition::DurationHours(hours),
                 buffer: None,
                 item_statistic: None,
+                mastery: None,
                 guard_hours: Some(hours + 0.5),
             };
             let Some(b) = batch.measure(ctx, profile, mode, seed)? else {

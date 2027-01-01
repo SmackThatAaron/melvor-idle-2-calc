@@ -90,6 +90,7 @@ pub(super) struct Batch {
     /// Absolute item goals may be specific to the producing action.
     /// Unscoped item goals use the general bank discovery counter.
     pub item_statistic: Option<String>,
+    pub mastery: Option<ledger::MasteryStep>,
     pub guard_hours: Option<f64>,
 }
 fn optional_slots(
@@ -1402,6 +1403,7 @@ impl Context<'_> {
         };
         let setup = serde_json::to_string(&b.setup).unwrap_or_default();
         apply_skill(&mut p.ledger, self.catalog(), out, &label, setup, restock)?;
+        p.ledger.steps[start].mastery.clone_from(&b.mastery);
         p.ledger
             .profile
             .skill_loadouts
@@ -1809,6 +1811,7 @@ mod tests {
             stop: StopCondition::Actions(4),
             label: "Hunt".into(),
             item_statistic: None,
+            mastery: None,
             guard_hours: None,
             buffer: None,
         };

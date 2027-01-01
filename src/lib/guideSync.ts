@@ -350,6 +350,24 @@ function isPhaseDone(
   return false;
 }
 
+export function masteryStepDone(step: PlanStep, profile: PlayerProfile): boolean {
+  const guild = step.mastery;
+  if (!guild?.task_ids.length) return false;
+  const saved = profile.mastery_guild_task_progress?.[guild.skill_id];
+  return guild.task_ids.every(id => saved?.[id]?.completed);
+}
+
+export function liveMasteryLabel(step: PlanStep, profile: PlayerProfile): string {
+  const guild = step.mastery;
+  const titles = guild?.bundle_titles;
+  if (!guild || !titles?.length || titles.length !== guild.task_ids.length) return step.label;
+  const saved = profile.mastery_guild_task_progress?.[guild.skill_id];
+  const pending = titles.filter((_, i) => !saved?.[guild.task_ids[i]]?.completed);
+  if (!pending.length || pending.length === titles.length) return step.label;
+  // Keep activity, loadout and resupply instructions around the exact title list.
+  return step.label.replace(titles.join(" + "), () => pending.join(" + "));
+}
+
 interface ActivePhaseProgress {
   stepIndex: number | null;
   step: PlanStep | null;
@@ -421,8 +439,18 @@ function evaluateActivePhaseProgress(
   // Back-propagate completion for untimed/0-XP prep steps preceding a step with live XP progress.
   const effectiveFracs: number[] = new Array(count).fill(0);
   let seenLaterProgress = false;
+  const laterTasks = new Set<string>();
   for (let k = count - 1; k >= 0; k--) {
-    const rf = rawFracs[k];
+    const step = steps[start + k];
+    const guild = step.mastery;
+    let rf = rawFracs[k];
+    if (guild?.task_ids.length) {
+      // Completion can precede expected XP. XP alone cannot finish the last
+      // leg, but can still advance earlier training and resupply segments.
+      if (masteryStepDone(step, profile)) rf = 1;
+      else if (!guild.task_ids.every(id => laterTasks.has(id))) rf = 0;
+      for (const id of guild.task_ids) laterTasks.add(id);
+    }
     if (rf !== null) {
       effectiveFracs[k] = rf;
       if (rf > 1e-6) seenLaterProgress = true;
@@ -438,12 +466,16 @@ function evaluateActivePhaseProgress(
     }
   }
 
-  let selectedOffset: number;
+  let selectedOffset: number | null;
   if (incompleteIndices.length > 0) {
     const timedOffset = incompleteIndices.find(
       (k) => steps[start + k].active_hours > 0,
     );
     selectedOffset = timedOffset ?? incompleteIndices[0];
+  } else if (steps.slice(start, end).some(step => step.mastery?.task_ids.length)) {
+    // A missing rank may require a different task. Don't repeat the last
+    // confirmed task or go back to its preparation step.
+    selectedOffset = null;
   } else {
     let lastTimed = count - 1;
     for (let k = count - 1; k >= 0; k--) {
@@ -469,9 +501,9 @@ function evaluateActivePhaseProgress(
   }
 
   return {
-    stepIndex: start + selectedOffset,
-    step: steps[start + selectedOffset],
-    stepProgress: effectiveFracs[selectedOffset],
+    stepIndex: selectedOffset === null ? null : start + selectedOffset,
+    step: selectedOffset === null ? null : steps[start + selectedOffset],
+    stepProgress: selectedOffset === null ? 0 : effectiveFracs[selectedOffset],
     remainingHours: Math.max(0, phase.duration_hours - credited),
   };
 }
@@ -568,12 +600,19 @@ export function syncGuideWithProfile(
   // Build live "What to do next" anchored to the active phase's current step (or instant
   // unlock/mastery claim / passive growth directive when the active phase has 0 timed steps).
   let liveNextAction: NextActionCard | null = null;
+  const pendingUnlock = strategy.macro_phases
+    .filter(p => phaseStatus[p.id] !== "done")
+    .flatMap(p => p.unlocks_gained)
+    .find(u => !satisfied(u));
+  const exhaustedMastery = activePhase && activeProgress?.stepIndex === null &&
+    strategy.route.steps.slice(activePhase.active_step_start, activePhase.active_step_end)
+      .some(step => step.mastery?.task_ids.length);
   if (allTargetsReached) {
     completedPhases = strategy.macro_phases.length;
     remainingHours = 0;
     activePhase = null;
     liveNextAction = null;
-  } else if (activePhase) {
+  } else if (activePhase && !exhaustedMastery) {
     const activeStep = activeProgress?.step ?? null;
     const activeStepIndex = activeProgress?.stepIndex ?? activePhase.active_step_start;
     const baseNext = strategy.what_to_do_next ?? null;
@@ -588,6 +627,7 @@ export function syncGuideWithProfile(
       const cardStep = strategy.route.steps[baseNext.step_index];
       liveNextAction = {
         ...baseNext,
+        upcoming_unlock: pendingUnlock?.label ?? null,
         next_interaction_hours: cardStep
           ? Math.max(0, cardStep.next_interaction_hours - cardStep.start_hours)
           : baseNext.next_interaction_hours,
@@ -628,9 +668,6 @@ export function syncGuideWithProfile(
         }
       }
 
-      const nextUnlockPhase = strategy.macro_phases.find(
-        (p) => phaseStatus[p.id] !== "done" && p.unlocks_gained.length > 0,
-      );
       liveNextAction = {
         phase_id: activePhase.id,
         step_index: activeStepIndex,
@@ -645,10 +682,7 @@ export function syncGuideWithProfile(
         collect_targets: collectTargets,
         collect_required: collectRequired,
         passive_directives: activePhase.passive_directives.slice(0, 4),
-        upcoming_unlock:
-          nextUnlockPhase?.unlocks_gained[0]?.label ??
-          strategy.what_to_do_next?.upcoming_unlock ??
-          null,
+        upcoming_unlock: pendingUnlock?.label ?? null,
         reason:
           completedPhases > 0
             ? `Synced with your save (${completedPhases}/${strategy.macro_phases.length} phases complete).`
@@ -667,7 +701,7 @@ export function syncGuideWithProfile(
         collect_targets: {},
         collect_required: {},
         passive_directives: activePhase.passive_directives.slice(0, 4),
-        upcoming_unlock: activePhase.unlocks_gained[0]?.label ?? null,
+        upcoming_unlock: pendingUnlock?.label ?? null,
         reason: `Synced with your save (${completedPhases}/${strategy.macro_phases.length} phases complete) — claim ready milestone.`,
       };
     } else if (activePhase.passive_directives.length > 0) {
@@ -684,9 +718,6 @@ export function syncGuideWithProfile(
         activePhase.duration_hours,
         ...activePhase.passive_directives.map((d) => d.duration_hours),
       );
-      const nextUnlockPhase = strategy.macro_phases.find(
-        (p) => phaseStatus[p.id] !== "done" && p.unlocks_gained.length > 0,
-      );
       liveNextAction = {
         phase_id: activePhase.id,
         step_index: -1,
@@ -699,7 +730,7 @@ export function syncGuideWithProfile(
         collect_targets: {},
         collect_required: {},
         passive_directives: activePhase.passive_directives,
-        upcoming_unlock: nextUnlockPhase?.unlocks_gained[0]?.label ?? null,
+        upcoming_unlock: pendingUnlock?.label ?? null,
         reason:
           completedPhases > 0
             ? `Synced with your save (${completedPhases}/${strategy.macro_phases.length} phases complete) — maintain passive lanes while they grow.`
@@ -710,6 +741,9 @@ export function syncGuideWithProfile(
     liveNextAction = strategy.what_to_do_next ?? null;
   }
 
+  if (liveNextAction && activeProgress?.step?.mastery?.bundle_titles) {
+    liveNextAction.active_label = liveMasteryLabel(activeProgress.step, profile);
+  }
   if (liveNextAction && activeProgress?.step && activeProgress.stepProgress > 0) {
     const done = activeProgress.stepProgress;
     const card = liveNextAction;
@@ -722,6 +756,9 @@ export function syncGuideWithProfile(
 
   // Detect meaningful drift relative to the baseline snapshot when the guide was pinned.
   const driftReasons: string[] = [];
+  if (exhaustedMastery) {
+    driftReasons.push("The planned tasks are complete but the rank is still pending. Recalculate from your latest save.");
+  }
   if (pinnedRecord && !allTargetsReached) {
     if (!pinnedRecord.conditions || !pinnedRecord.baselineXp) {
       driftReasons.push("This older guide has no exact starting XP or simulation settings. Recalculate to update its estimates.");

@@ -12,7 +12,7 @@ import {
 import { GameIcon } from "../../components/GameIcon";
 import { ItemStats } from "../../components/ItemStats";
 import { formatHours, formatNumber, shortEntityId } from "../../lib/format";
-import { isMasteryRankSatisfied, syncGuideWithProfile } from "../../lib/guideSync";
+import { isMasteryRankSatisfied, liveMasteryLabel, masteryStepDone, syncGuideWithProfile } from "../../lib/guideSync";
 import type {
   GuidePhase,
   GuideReport,
@@ -424,6 +424,9 @@ export function GuideResults({
                 )}
 
                 {phaseSteps.map((s, sIdx) => {
+                  if (status !== "done" && masteryStepDone(s, profile)) {
+                    return <p className="route-ok" key={sIdx}><CheckCircle2 size={14} /> Done · {s.label}</p>;
+                  }
                   const icon =
                     skills.get(s.skill_id)?.icon_url ??
                     items.get(Object.keys(s.outputs)[0])?.icon_url;
@@ -442,7 +445,7 @@ export function GuideResults({
                             decorative
                           />
                         )}
-                        <strong>{s.label}</strong>
+                        <strong>{liveMasteryLabel(s, profile)}</strong>
                         {s.setup_key && (
                           <span className="route-tag">{s.setup_key}</span>
                         )}

@@ -947,6 +947,19 @@ impl Context<'_> {
         } else {
             labels.remove(0)
         };
+        for step in &mut p.ledger.steps[start..] {
+            // Parallel pens can serve different tasks in the same batch.
+            let goals = if grouped {
+                let Some((_, row)) = rows.iter().find(|(_, row)| matches!(
+                    &row.best_activity_target,
+                    Some(ChainTarget::Passive(target)) if target.target_id() == step.step.activity_id
+                )) else { continue };
+                std::slice::from_ref(*row)
+            } else {
+                &t.rows
+            };
+            step.mastery = super::step_goals(&t.skill, goals);
+        }
         p.phase(start, "Execute", label);
         Ok(())
     }

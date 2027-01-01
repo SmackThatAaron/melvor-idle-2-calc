@@ -843,6 +843,7 @@ impl Context<'_> {
                 &self.plans.probes.excluded_skills,
             );
         }
+        p.ledger.steps[start].mastery = super::step_goals(&t.skill, &t.rows);
         p.phase(start, "Execute", adjusted.label);
         Ok(())
     }

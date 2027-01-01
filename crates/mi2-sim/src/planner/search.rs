@@ -221,6 +221,7 @@ fn cover_guild_level_gap(
     prior.item_statistic = None;
     prior.buffer = None;
     prior.guard_hours = None;
+    prior.mastery = None;
     prior.label = format!("Continue {previous_label} to level {level} for {next_label}");
     prior.calibrate(ctx, profile)?;
     let action = Op::Gate {
@@ -408,6 +409,7 @@ fn method(
             label,
             buffer: None,
             item_statistic: None,
+            mastery: None,
             guard_hours: None,
         })),
         other => Op::Chain {

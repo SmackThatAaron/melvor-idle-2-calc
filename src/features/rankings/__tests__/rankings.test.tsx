@@ -1913,6 +1913,29 @@ describe("MasteryRushPanel background prewarm handoff", () => {
     expect(hasActiveForegroundSim()).toBe(false);
   });
 
+  it("does not offer an already earned rank while refreshing the next mastery", async () => {
+    const catalog = buildMockCatalog();
+    const profile = createDefaultProfile("earned-rank", "Miner", catalog);
+    const skill = "MelvorBase:Mining";
+    const req = {
+      profile, skill_id: skill, target_rank_id: null, use_bank_stock: true,
+      include_locked: true, min_thieving_success_chance: null,
+    };
+    const prior = makeMasteryReport(skill, "Already Earned Miner");
+    setCachedMasteryRush(buildMasteryRushCacheKey(req, catalog), profile.id, prior);
+    profile.mastery_guild_ranks[skill] = [prior.target_rank!.id];
+    const key = buildMasteryRushCacheKey(req, catalog);
+    const release = beginBackgroundSim(key);
+    const view = render(<MasteryRushPanel catalog={catalog} profile={profile} lockedSkillId={skill} />);
+    try {
+      expect(await screen.findByTestId("mastery-rush-progress")).toBeInTheDocument();
+      expect(screen.queryAllByText(/Already Earned Miner/)).toHaveLength(0);
+    } finally {
+      view.unmount();
+      release();
+    }
+  });
+
   it("adopts cached mastery report from background prewarm without spawning a duplicate foreground call", async () => {
     const catalog = buildMockCatalog();
     const profile = createDefaultProfile("hero-mastery-cached", "Mastery Cached", catalog);

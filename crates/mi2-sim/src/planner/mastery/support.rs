@@ -1232,6 +1232,7 @@ mod tests {
                 label: "Cut logs".into(),
                 buffer: None,
                 item_statistic: None,
+                mastery: None,
                 guard_hours: None,
             }))
         };

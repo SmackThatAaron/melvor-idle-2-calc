@@ -229,7 +229,7 @@ pub(crate) fn resolve_mastery_targets(
     let mut pending = BTreeMap::new();
     let mut complete = BTreeMap::new();
     for (sid, rank_id) in resolved {
-        if profile.has_mastery_guild_rank(&sid, &rank_id) {
+        if crate::mastery::owns_rank(catalog, profile, &sid, &rank_id) {
             complete.insert(sid, rank_id);
         } else {
             pending.insert(sid, rank_id);
@@ -936,6 +936,7 @@ pub(super) fn strategy_from_lp(
 
         let step_idx = steps.len();
         steps.push(PlanStep {
+            mastery: None,
             passive_slots: 0,
             step: TimedStep {
                 activity_id: col.id.clone(),

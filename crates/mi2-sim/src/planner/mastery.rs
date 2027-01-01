@@ -16,6 +16,21 @@ pub(super) struct Task {
     milestone: Option<Milestone>,
     combat: Option<Box<fight::Order>>,
 }
+fn step_goals(skill: &str, rows: &[MasteryRushTaskRow]) -> Option<ledger::MasteryStep> {
+    if rows.is_empty() || rows.iter().any(|r| r.category_id == "LevelBridge") {
+        return None;
+    }
+    Some(ledger::MasteryStep {
+        skill_id: skill.into(),
+        task_ids: rows.iter().map(|r| r.task_id.clone()).collect(),
+        bundle_titles: if rows.len() > 1 {
+            rows.iter().map(|r| r.title.clone()).collect()
+        } else {
+            Vec::new()
+        },
+    })
+}
+
 #[derive(Clone)]
 struct Milestone {
     ranks: Vec<String>,
@@ -601,6 +616,7 @@ impl Context<'_> {
             label: t.label.clone(),
             buffer: None,
             item_statistic: None,
+            mastery: step_goals(&t.skill, &t.rows),
             guard_hours: Some(guard),
         };
         batch.calibrate(self, profile)?;
@@ -1069,6 +1085,9 @@ impl Context<'_> {
                 fight_count.max(finished_fights + planned_combat_blocks(self.catalog(), &rows));
             let mut start = 0;
             let mut restart = false;
+            // Compare completed tasks on both sides. A saved rank can put
+            // the displayed points ahead of the counters available for replay.
+            let confirmed_before = milestone.points(self.catalog(), &path.ledger.profile, skill);
             let mut earned_in_replay = false;
             while start < rows.len() {
                 self.check()?;
@@ -1206,6 +1225,7 @@ impl Context<'_> {
                                 )
                             )
                             .then(|| "MelvorBase:HerbloreItemGained".into()),
+                            mastery: step_goals(skill, bundle),
                             guard_hours: Some((leg.hours * 12.).clamp(8., 10_000.)),
                         }));
                         run_batch(&mut path, op)?;
@@ -1277,6 +1297,7 @@ impl Context<'_> {
                             item_statistic: item_goal
                                 .and_then(|c| c["Data"]["Statistic"].as_str())
                                 .map(str::to_owned),
+                            mastery: step_goals(skill, bundle),
                             // Incidental event credit can reduce the projected
                             // time to zero even when this seed observed none.
                             // Apply the normal batch ceiling to the actual wait.
@@ -1319,6 +1340,7 @@ impl Context<'_> {
                             )
                         {
                             let mut first = batch.clone();
+                            first.mastery = None;
                             first.stop = StopCondition::TargetLevel {
                                 skill_id: Some(skill.into()),
                                 target_level: level,
@@ -1352,7 +1374,7 @@ impl Context<'_> {
                 let op = Op::Task(Box::new(task));
                 self.advance(&mut path, &op, seed)?;
                 let points = milestone.points(self.catalog(), &path.ledger.profile, skill);
-                earned_in_replay |= points > report.earned_points;
+                earned_in_replay |= points > confirmed_before;
                 for rank in report
                     .all_ranks
                     .iter()
@@ -1564,6 +1586,7 @@ mod tests {
             label: "Make rings".into(),
             buffer: None,
             item_statistic: None,
+            mastery: None,
             guard_hours: None,
         };
         let mut path = Path::new(&req);
@@ -1998,6 +2021,9 @@ mod tests {
                 .linked_task = Some("task0".into());
         });
         assert_eq!(path.ledger.profile.owned_pool.bank_quantity(LOG), 5);
+        let step = path.ledger.steps[0].mastery.as_ref().unwrap();
+        assert_eq!(step.skill_id, SKILL);
+        assert_eq!(step.task_ids, ["task1"]);
     }
 
     #[test]

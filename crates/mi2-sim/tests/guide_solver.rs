@@ -952,6 +952,43 @@ fn guide_completes_max_mastery_guild_targets_alongside_levels() {
         },
     );
 
+    // Profiles can contain only the highest rank, alongside partial task counters.
+    let mut owned = PlayerProfile::default();
+    owned.unlock_mastery_guild_rank(MINING, "MelvorBase:MasterMiner");
+    owned
+        .mastery_guild_task_progress
+        .entry(MINING.into())
+        .or_default()
+        .entry("MelvorBase:MineCoalTask".into())
+        .or_default()
+        .progress = 2.;
+    let runner = SimRunner::new(Arc::new(catalog.clone()), owned.clone());
+    let earlier = BTreeMap::from([(MINING.into(), "MelvorBase:ApprenticeMiner".into())]);
+    let guide = plan_route(
+        &runner,
+        &PlannerRequest {
+            profile: owned,
+            goal: Goal::Guide {
+                targets: BTreeMap::from([(MINING.into(), 1)]),
+                mastery_targets: earlier.clone(),
+                max_all_masteries: false,
+                allow_sell_surplus: false,
+                use_bank_stock: true,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
+        },
+        &SimJobToken::new(),
+    )
+    .unwrap()
+    .guide
+    .unwrap();
+    assert_eq!(guide.already_complete_masteries, earlier);
+    assert!(guide.mastery_targets.is_empty());
+    assert!(guide.fastest.is_none());
+
     // 1. Combined level + max_all_masteries guide reaches both target level and highest Mastery rank!
     let mut profile = PlayerProfile::default();
     profile.set_skill_progress(MINING, 1, 0.0);
@@ -1014,6 +1051,14 @@ fn guide_completes_max_mastery_guild_targets_alongside_levels() {
         Some("MelvorBase:MasterMiner")
     );
     let fastest2 = guide2.fastest.expect("fastest2 strategy");
+    let tasks = fastest2
+        .route
+        .steps
+        .iter()
+        .find_map(|step| step.mastery.as_ref())
+        .unwrap();
+    assert_eq!(tasks.skill_id, MINING);
+    assert_eq!(tasks.task_ids, ["MelvorBase:MineCoalTask"]);
     assert_eq!(fastest2.route.completed, fastest2.route.trials);
     assert!(
         fastest2

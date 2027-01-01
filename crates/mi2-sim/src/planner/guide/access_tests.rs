@@ -1838,6 +1838,7 @@ fn brew_history_restocks_only_the_missing_bottles_in_guide_and_rank_orders() {
         },
         label: "Mining P1 prerequisite".into(),
         item_statistic: Some(stat.into()),
+        mastery: None,
         guard_hours: Some(8.),
         buffer: Some(Buffer {
             label: "Short pilot".into(),

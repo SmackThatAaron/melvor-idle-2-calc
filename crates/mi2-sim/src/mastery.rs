@@ -6092,6 +6092,41 @@ pub(crate) fn rank_points(total: i64, rank: &mi2_data::MasteryGuildRank) -> i64 
     (total as f64 * rank.point_percent_required).ceil() as i64
 }
 
+/// An imported or manually selected rank also covers earlier ranks of that guild.
+/// Use the current catalog, including when constructing a guide before replay.
+pub(crate) fn owns_rank(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+    id: &str,
+) -> bool {
+    let Some(target) = catalog
+        .mastery_guild_ranks
+        .get(id)
+        .filter(|r| r.skill_id.as_deref() == Some(skill))
+    else {
+        return false;
+    };
+    let threshold = target.point_percent_required;
+    if !threshold.is_finite() || threshold < 0. {
+        return false;
+    }
+    if threshold == 0. || profile.has_mastery_guild_rank(skill, id) {
+        return true;
+    }
+    profile
+        .mastery_guild_ranks
+        .get(skill)
+        .into_iter()
+        .flatten()
+        .filter_map(|key| catalog.mastery_guild_ranks.get(key))
+        .any(|r| {
+            r.skill_id.as_deref() == Some(skill)
+                && r.point_percent_required.is_finite()
+                && r.point_percent_required >= threshold
+        })
+}
+
 pub(crate) fn guild_progress<'a>(
     catalog: &'a GameCatalog,
     profile: &PlayerProfile,
@@ -6211,13 +6246,11 @@ pub(crate) fn guild_progress<'a>(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    // If profile has unlocked ranks recorded (e.g. from older save before per-task progress was stored),
-    // ensure `earned_points` reflects at least the highest unlocked rank floor!
-    if !has_saved_task_progress
-        && let Some(unlocked_set) = profile.mastery_guild_ranks.get(skill_id)
-    {
+    // A partial task map is not proof that earlier ranks were lost. Keep
+    // confirmed_points separate so replay cannot spend the same points twice.
+    if let Some(unlocked_set) = profile.mastery_guild_ranks.get(skill_id) {
         for r in &raw_ranks {
-            if unlocked_set.contains(&r.id) {
+            if unlocked_set.contains(&r.id) && r.point_percent_required.is_finite() {
                 let req_pts = rank_points(total_points, r);
                 earned_points = earned_points.max(req_pts);
             }

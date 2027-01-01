@@ -50,6 +50,7 @@ export interface PlannerRequest extends PlannerSettings {
 }
 type Stock = Record<string, number>;
 export interface PlanStep {
+  mastery?: { skill_id: string; task_ids: string[]; bundle_titles?: string[] };
   activity_id: string;
   skill_id: string;
   label: string;
@@ -540,7 +541,7 @@ export function initialSpecificRoute(
     : previous;
 }
 
-export const GUIDE_MODEL = 16;
+export const GUIDE_MODEL = 17;
 
 export function guideConditions(profile: PlayerProfile, fingerprint?: CatalogIndexDto["fingerprint"]) {
   return stableHash({

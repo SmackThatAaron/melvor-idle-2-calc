@@ -640,6 +640,7 @@ mod tests {
         let mut best = initial.clone();
         for (aid, hours) in [("animal:S1", 10.0), ("animal:S2", 2.0)] {
             best.ledger.steps.push(PlanStep {
+                mastery: None,
                 passive_slots: 0,
                 step: TimedStep {
                     activity_id: aid.into(),

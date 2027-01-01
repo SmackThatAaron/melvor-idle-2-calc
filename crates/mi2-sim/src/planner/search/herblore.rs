@@ -136,6 +136,7 @@ fn open<'a>(
                     ),
                     buffer: None,
                     item_statistic: Some(GAINED.into()),
+                    mastery: None,
                     guard_hours: None,
                 }));
                 ctx.advance(&mut p, &op, SEED)?;

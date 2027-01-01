@@ -593,7 +593,7 @@ fn discover(ctx: &Context<'_>, skills: &BTreeSet<String>) -> Vec<Offer> {
                 };
                 if !skills.contains(skill_id)
                     || upgrades::excludes_training(catalog, &req.excluded_skills, skill_id)
-                    || req.profile.has_mastery_guild_rank(skill_id, rank_id)
+                    || crate::mastery::owns_rank(catalog, &req.profile, skill_id, rank_id)
                     || !catalog.mastery_guild_ranks.contains_key(rank_id)
                     // A distant rank may involve a whole guild campaign.
                     // Price the immediate promotion and reconsider later
@@ -601,7 +601,7 @@ fn discover(ctx: &Context<'_>, skills: &BTreeSet<String>) -> Vec<Offer> {
                     || catalog.mastery_guild_ranks.values().any(|r|
                         r.skill_id.as_ref() == Some(skill_id)
                         && r.point_percent_required < catalog.mastery_guild_ranks[rank_id].point_percent_required
-                        && !req.profile.has_mastery_guild_rank(skill_id, &r.id))
+                        && !crate::mastery::owns_rank(catalog, &req.profile, skill_id, &r.id))
                     || !seen.insert(rank_id)
                 {
                     continue;

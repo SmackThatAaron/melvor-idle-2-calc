@@ -52,8 +52,21 @@ pub struct TimedStep {
     pub complete: bool,
 }
 
+/// Explicit task stops for live guide sync. A skill or an activity alone
+/// cannot identify which tier of a guild task the player was working on.
+#[derive(Clone, Debug, Serialize)]
+pub struct MasteryStep {
+    pub skill_id: String,
+    pub task_ids: Vec<String>,
+    /// Titles in task order for steps with more than one goal.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bundle_titles: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PlanStep {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mastery: Option<MasteryStep>,
     #[serde(flatten)]
     pub step: TimedStep,
     pub start_hours: f64,
@@ -1896,6 +1909,7 @@ impl Ledger {
                 }
                 result.started_at.insert(index, time);
                 working.steps.push(PlanStep {
+                    mastery: None,
                     step,
                     start_hours: time,
                     finish_hours: finish,

@@ -1278,7 +1278,12 @@ fn run_mastery_on_ledger_seeded(
                                 && (r.unlocked || report.earned_points >= r.required_points)
                             {
                                 let already_unlocked =
-                                    out.ledger.profile.has_mastery_guild_rank(skill_id, &r.id);
+                                    crate::mastery::owns_rank(
+                                        runner.catalog(),
+                                        &ledger.profile,
+                                        skill_id,
+                                        &r.id,
+                                    ) || out.ledger.profile.has_mastery_guild_rank(skill_id, &r.id);
                                 out.ledger
                                     .profile
                                     .unlock_mastery_guild_rank(skill_id, &r.id);

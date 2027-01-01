@@ -14,6 +14,7 @@ fn tree(name: &str) -> Op {
         stop: StopCondition::Actions(1),
         buffer: None,
         item_statistic: None,
+        mastery: None,
         guard_hours: None,
     }))
 }

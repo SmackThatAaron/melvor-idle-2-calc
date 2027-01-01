@@ -96,6 +96,7 @@ fn guild_steps_require_completed_and_paid_crafts() {
         ])),
         label: "Hat".into(),
         item_statistic: None,
+        mastery: None,
         guard_hours: None,
         buffer: None,
     };

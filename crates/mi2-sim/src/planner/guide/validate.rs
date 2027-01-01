@@ -6622,7 +6622,7 @@ fn complete_unfinished_targets(
                         .filter(|r| {
                             r.skill_id.as_deref() == Some(sid.as_str())
                                 && r.point_percent_required <= target_rank.point_percent_required
-                                && !ledger.profile.has_mastery_guild_rank(&sid, &r.id)
+                                && !crate::mastery::owns_rank(catalog, &ledger.profile, &sid, &r.id)
                         })
                         .map(|r| (&r.id, r.point_percent_required))
                         .collect();
@@ -6673,8 +6673,11 @@ fn complete_unfinished_targets(
                 .get(&sid)
                 .cloned()
                 .unwrap_or_default();
-            let newly_unlocked: Vec<String> =
-                ranks_after.difference(&ranks_before).cloned().collect();
+            let newly_unlocked: Vec<String> = ranks_after
+                .difference(&ranks_before)
+                .filter(|rid| !crate::mastery::owns_rank(catalog, &phase_window.before, &sid, rid))
+                .cloned()
+                .collect();
             if ledger.steps.len() > phase_start_step || !newly_unlocked.is_empty() {
                 // Record consumed & newly produced items from Mastery steps so downstream phases see them.
                 sync_newly_produced_steps(&ledger.steps, phase_start_step, newly_produced);
