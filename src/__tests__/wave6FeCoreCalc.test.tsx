@@ -4,6 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../App";
 import { GlobalHeader, type GlobalHeaderProps } from "../components/GlobalHeader";
+import { ThievingMinSuccessFilterBar } from "../components/ThievingAdvisoryCard";
+import { WhatsNewModal } from "../components/WhatsNewModal";
+import { WidgetGrid } from "../components/WidgetGrid";
 import { HistogramDrawer } from "../features/calculator/HistogramDrawer";
 import { TargetPicker } from "../features/calculator/TargetPicker";
 import { TrainingMethods } from "../features/calculator/TrainingMethods";
@@ -832,5 +835,114 @@ describe("Wave 6 Frontend Core & Calculator P2 fixes", () => {
     for (const bar of Array.from(container.querySelectorAll<HTMLElement>(".training-rate i"))) {
       expect(bar.style.width).not.toContain("NaN");
     }
+  });
+
+  it("UI/a11y P2 #1: WhatsNewModal backdrop pointerdown -> pointerup -> click fires onClose exactly once", () => {
+    const onClose = vi.fn();
+    render(
+      <WhatsNewModal
+        open={true}
+        fromVersion="0.1.8"
+        toVersion="0.1.9"
+        entries={[
+          {
+            version: "0.1.9",
+            title: "Wave 6 Release",
+            date: "2027-01-02",
+            highlights: ["Single-close backdrop dismiss"],
+          },
+        ]}
+        onClose={onClose}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "Release Patch Notes" }) as HTMLDialogElement;
+    vi.spyOn(dialog, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: 100,
+      right: 500,
+      bottom: 500,
+      width: 400,
+      height: 400,
+      x: 100,
+      y: 100,
+      toJSON: () => ({}),
+    });
+
+    // Simulate full browser backdrop click sequence (WebKitGTK fallback closes on pointerup, then click fires).
+    // Use MouseEvent for pointerdown/pointerup so clientX/clientY are populated in jsdom.
+    fireEvent(dialog, new MouseEvent("pointerdown", { bubbles: true, clientX: 10, clientY: 10 }));
+    fireEvent(dialog, new MouseEvent("pointerup", { bubbles: true, clientX: 10, clientY: 10 }));
+    fireEvent.click(dialog, { clientX: 10, clientY: 10 });
+
+    expect(dialog.open).toBe(false);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // A subsequent synthetic click on the already-closed dialog must not re-fire onClose.
+    fireEvent.click(dialog);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("UI/a11y P2 #2: WidgetGrid resize separators preserve keyboard focus visibility and emit valid aria-valuenow/aria-valuetext", () => {
+    render(
+      <WidgetGrid
+        layout={{
+          preset: "custom",
+          widgets: [
+            { id: "methods", span: 7 },
+            { id: "chain", span: 5, heightPx: 420 },
+          ],
+        }}
+        editMode={false}
+        onChangeLayout={vi.fn()}
+        onDoneEdit={vi.fn()}
+        renderWidget={(id) => <div data-testid={`widget-${id}`}>{id}</div>}
+      />,
+    );
+
+    const widthHandle = screen.getByRole("separator", { name: "Resize Skill Methods Table width" });
+    const autoHeightHandle = screen.getByRole("separator", {
+      name: "Resize Skill Methods Table height",
+    });
+    const fixedHeightHandle = screen.getByRole("separator", {
+      name: "Resize Supply Chain height",
+    });
+
+    for (const handle of [widthHandle, autoHeightHandle, fixedHeightHandle]) {
+      expect(handle.className).not.toContain("focus-visible:outline-none");
+      expect(handle.className).toContain("group/handle");
+      const innerBar = handle.querySelector("span");
+      expect(innerBar).not.toBeNull();
+      expect(innerBar!.className).toContain("group-focus-visible/handle:opacity-100");
+      expect(innerBar!.className).toContain("group-focus-visible/handle:bg-[var(--mi2-gold)]");
+    }
+
+    // Auto height must omit out-of-range aria-valuenow (0 < 220) and announce "Auto".
+    expect(autoHeightHandle).not.toHaveAttribute("aria-valuenow");
+    expect(autoHeightHandle).toHaveAttribute("aria-valuetext", "Auto");
+
+    // Explicit height must expose matching numeric aria-valuenow and px aria-valuetext.
+    expect(fixedHeightHandle).toHaveAttribute("aria-valuenow", "420");
+    expect(fixedHeightHandle).toHaveAttribute("aria-valuetext", "420px");
+  });
+
+  it("UI/a11y P2 #3: ThievingMinSuccessFilterBar exposes role=group, aria-pressed on presets, and focus-within ring on custom input wrapper", () => {
+    render(<ThievingMinSuccessFilterBar value={0.85} onChange={vi.fn()} />);
+
+    const group = screen.getByRole("group", { name: "Minimum Thieving Success Chance Filter" });
+    expect(group).toBeInTheDocument();
+
+    expect(screen.getByRole("button", { name: "85%" })).toHaveAttribute("aria-pressed", "true");
+    for (const label of ["Any", "50%", "75%", "95%", "100%"]) {
+      expect(screen.getByRole("button", { name: label })).toHaveAttribute("aria-pressed", "false");
+    }
+
+    const input = screen.getByLabelText("Custom minimum Thieving success percent");
+    const wrapper = input.parentElement;
+    expect(wrapper).not.toBeNull();
+    expect(wrapper!.className).toContain("focus-within:outline");
+    expect(wrapper!.className).toContain("focus-within:outline-2");
+    expect(wrapper!.className).toContain("focus-within:outline-offset-2");
+    expect(wrapper!.className).toContain("focus-within:outline-[var(--mi2-gold)]");
   });
 });

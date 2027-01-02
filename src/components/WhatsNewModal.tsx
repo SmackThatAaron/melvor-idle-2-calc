@@ -114,12 +114,8 @@ export function WhatsNewModal({
           pressedInsideRef.current = false;
           return;
         }
-        if (event.target === event.currentTarget) {
-          if (dialogRef.current?.open) {
-            dialogRef.current.close();
-          } else {
-            onClose();
-          }
+        if (event.target === event.currentTarget && dialogRef.current?.open) {
+          dialogRef.current.close();
         }
       }}
       className="w-full max-w-2xl overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900 p-0 text-slate-100 shadow-2xl"

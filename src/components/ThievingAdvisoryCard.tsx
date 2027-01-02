@@ -20,6 +20,7 @@ export function ThievingMinSuccessFilterBar({
     : 0;
   return (
     <div
+      role="group"
       className={`flex flex-wrap items-center gap-1.5 ${compact ? "text-[11px]" : "text-xs"}`}
       aria-label="Minimum Thieving Success Chance Filter"
     >
@@ -31,6 +32,7 @@ export function ThievingMinSuccessFilterBar({
             <button
               key={preset}
               type="button"
+              aria-pressed={active}
               onClick={() => onChange(preset)}
               className={`rounded-md px-2 py-0.5 font-medium transition ${
                 active
@@ -43,7 +45,7 @@ export function ThievingMinSuccessFilterBar({
           );
         })}
       </div>
-      <div className="inline-flex items-center gap-1 rounded-md border border-slate-700/70 bg-slate-900/70 px-1.5 py-0.5">
+      <div className="inline-flex items-center gap-1 rounded-md border border-slate-700/70 bg-slate-900/70 px-1.5 py-0.5 focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[var(--mi2-gold)]">
         <input
           type="number"
           min={0}

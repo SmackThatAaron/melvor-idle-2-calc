@@ -455,7 +455,7 @@ export function WidgetGrid({
                     setWidgetSpan(slot.id, meta?.defaultSpan ?? 6);
                   }
                 }}
-                className={`absolute inset-y-3 -right-1.5 z-20 hidden w-3 cursor-ew-resize items-center justify-center select-none focus-visible:outline-none xl:flex`}
+                className="group/handle absolute inset-y-3 -right-1.5 z-20 hidden w-3 cursor-ew-resize items-center justify-center select-none xl:flex"
               >
                 <span
                   aria-hidden="true"
@@ -465,7 +465,7 @@ export function WidgetGrid({
                       : editMode
                         ? "bg-[var(--mi2-gold)]/55 opacity-90 hover:bg-[var(--mi2-gold)]"
                         : "bg-[var(--mi2-gold)]/55 opacity-0 group-hover/widget:opacity-75 hover:!opacity-100"
-                  }`}
+                  } group-focus-visible/handle:opacity-100 group-focus-visible/handle:bg-[var(--mi2-gold)]`}
                 />
               </div>
 
@@ -477,7 +477,8 @@ export function WidgetGrid({
                 aria-label={`Resize ${meta?.label ?? slot.id} height`}
                 aria-valuemin={WIDGET_HEIGHT_MIN}
                 aria-valuemax={WIDGET_HEIGHT_MAX}
-                aria-valuenow={slot.heightPx ?? 0}
+                aria-valuenow={slot.heightPx}
+                aria-valuetext={slot.heightPx !== undefined ? `${slot.heightPx}px` : "Auto"}
                 title="Drag to resize height (double-click to reset to auto)"
                 onPointerDown={(e) => startWidgetResize(e, slot, "height")}
                 onDoubleClick={(e) => {
@@ -500,7 +501,7 @@ export function WidgetGrid({
                     updateWidgetSize(slot.id, { heightPx: undefined });
                   }
                 }}
-                className="absolute inset-x-4 -bottom-1.5 z-20 flex h-3 cursor-ns-resize items-center justify-center select-none focus-visible:outline-none"
+                className="group/handle absolute inset-x-4 -bottom-1.5 z-20 flex h-3 cursor-ns-resize items-center justify-center select-none"
               >
                 <span
                   aria-hidden="true"
@@ -510,7 +511,7 @@ export function WidgetGrid({
                       : editMode
                         ? "bg-[var(--mi2-gold)]/55 opacity-90 hover:bg-[var(--mi2-gold)]"
                         : "bg-[var(--mi2-gold)]/55 opacity-0 group-hover/widget:opacity-75 hover:!opacity-100"
-                  }`}
+                  } group-focus-visible/handle:opacity-100 group-focus-visible/handle:bg-[var(--mi2-gold)]`}
                 />
               </div>
 
