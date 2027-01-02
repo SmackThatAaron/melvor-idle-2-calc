@@ -545,7 +545,8 @@ fn is_halting_deplete_consumable(
     {
         return true;
     }
-    if loadout.rune_depletion_mode == DepletionMode::Deplete
+    if matches!(target, ChainTarget::Combat(_))
+        && loadout.rune_depletion_mode == DepletionMode::Deplete
         && crate::combat::resolved_loadout_spell_id(
             catalog,
             profile,
@@ -632,7 +633,9 @@ fn any_deplete_consumable_exhausted(
             return true;
         }
     }
-    if loadout.rune_depletion_mode == DepletionMode::Deplete {
+    if matches!(target, ChainTarget::Combat(_))
+        && loadout.rune_depletion_mode == DepletionMode::Deplete
+    {
         if let Some(sp) = crate::combat::resolved_loadout_spell_id(
             catalog,
             profile,
@@ -1858,7 +1861,8 @@ pub(crate) fn extract_schedule_candidates(
         let ammo_bounded = matches!(&target, ChainTarget::Combat(_))
             && resolved_ammo_item_id(catalog, &norm_lo)
                 .is_some_and(|aid| is_ammo_deplete(catalog, &norm_lo, &aid));
-        let rune_bounded = norm_lo.rune_depletion_mode == DepletionMode::Deplete
+        let rune_bounded = matches!(&target, ChainTarget::Combat(_))
+            && norm_lo.rune_depletion_mode == DepletionMode::Deplete
             && crate::combat::resolved_loadout_spell_id(
                 catalog,
                 Some(&plan.active_working_profile),

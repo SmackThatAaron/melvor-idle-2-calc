@@ -875,60 +875,100 @@ impl<'a> QuestPlanCache<'a> {
             .map(|(style, (_, name))| (style, name))
             .collect();
 
-        let mut item_best_target: rustc_hash::FxHashMap<&'a str, ChainTarget> =
+        let item_best_target: rustc_hash::FxHashMap<&'a str, ChainTarget> =
             rustc_hash::FxHashMap::default();
-        let mut item_targets_by_skill: SkillTargetMap<'a> = rustc_hash::FxHashMap::default();
-        let mut step_scoped_targets: rustc_hash::FxHashMap<
+        let item_targets_by_skill: SkillTargetMap<'a> = rustc_hash::FxHashMap::default();
+        let step_scoped_targets: rustc_hash::FxHashMap<
             (String, u32),
             rustc_hash::FxHashMap<&'a str, ChainTarget>,
         > = rustc_hash::FxHashMap::default();
-        let mut step_scoped_targets_by_skill: rustc_hash::FxHashMap<
+        let step_scoped_targets_by_skill: rustc_hash::FxHashMap<
             (String, u32),
             SkillTargetMap<'a>,
         > = rustc_hash::FxHashMap::default();
 
-        let mut register_source = |reqs: &[mi2_data::requirements::Requirement],
-                                   items: &[&'a str],
-                                   target: &ChainTarget| {
-            if items.is_empty() {
-                return;
-            }
-            let target_skill = chain_target_skill_id(target).map(str::to_owned);
-            if evaluate_requirements(reqs, profile, catalog).is_unlocked() {
-                for &iid in items {
-                    item_best_target
-                        .entry(iid)
-                        .or_insert_with(|| target.clone());
-                    if let Some(ref sid) = target_skill {
-                        item_targets_by_skill
-                            .entry(iid)
-                            .or_default()
-                            .entry(sid.clone())
-                            .or_insert_with(|| target.clone());
-                    }
+        struct SourceRegistrar<'a, 'p> {
+            catalog: &'a GameCatalog,
+            profile: &'p PlayerProfile,
+            item_best_target: rustc_hash::FxHashMap<&'a str, ChainTarget>,
+            item_targets_by_skill: SkillTargetMap<'a>,
+            step_scoped_targets:
+                rustc_hash::FxHashMap<(String, u32), rustc_hash::FxHashMap<&'a str, ChainTarget>>,
+            step_scoped_targets_by_skill: rustc_hash::FxHashMap<(String, u32), SkillTargetMap<'a>>,
+        }
+        impl<'a, 'p> SourceRegistrar<'a, 'p> {
+            fn register_with(
+                &mut self,
+                reqs: &[mi2_data::requirements::Requirement],
+                items: &[&'a str],
+                make_target: impl Fn(&PlayerProfile) -> ChainTarget,
+            ) {
+                if items.is_empty() {
+                    return;
                 }
-                return;
-            }
-            let gates = collect_quest_step_gates(reqs);
-            for (qid, step) in gates {
-                let mut step_profile = profile.clone();
-                step_profile.active_quest_steps.insert(qid.clone(), step);
-                step_profile.active_quest_step_progress.remove(&qid);
-                if evaluate_requirements(reqs, &step_profile, catalog).is_unlocked() {
-                    let map = step_scoped_targets.entry((qid.clone(), step)).or_default();
-                    let skill_map = step_scoped_targets_by_skill.entry((qid, step)).or_default();
+                if evaluate_requirements(reqs, self.profile, self.catalog).is_unlocked() {
+                    let target = make_target(self.profile);
+                    let target_skill = chain_target_skill_id(&target).map(str::to_owned);
                     for &iid in items {
-                        map.entry(iid).or_insert_with(|| target.clone());
+                        self.item_best_target
+                            .entry(iid)
+                            .or_insert_with(|| target.clone());
                         if let Some(ref sid) = target_skill {
-                            skill_map
+                            self.item_targets_by_skill
                                 .entry(iid)
                                 .or_default()
                                 .entry(sid.clone())
                                 .or_insert_with(|| target.clone());
                         }
                     }
+                    return;
+                }
+                let gates = collect_quest_step_gates(reqs);
+                for (qid, step) in gates {
+                    let mut step_profile = self.profile.clone();
+                    step_profile.active_quest_steps.insert(qid.clone(), step);
+                    step_profile.active_quest_step_progress.remove(&qid);
+                    if evaluate_requirements(reqs, &step_profile, self.catalog).is_unlocked() {
+                        let target = make_target(&step_profile);
+                        let target_skill = chain_target_skill_id(&target).map(str::to_owned);
+                        let map = self
+                            .step_scoped_targets
+                            .entry((qid.clone(), step))
+                            .or_default();
+                        let skill_map = self
+                            .step_scoped_targets_by_skill
+                            .entry((qid, step))
+                            .or_default();
+                        for &iid in items {
+                            map.entry(iid).or_insert_with(|| target.clone());
+                            if let Some(ref sid) = target_skill {
+                                skill_map
+                                    .entry(iid)
+                                    .or_default()
+                                    .entry(sid.clone())
+                                    .or_insert_with(|| target.clone());
+                            }
+                        }
+                    }
                 }
             }
+
+            fn register(
+                &mut self,
+                reqs: &[mi2_data::requirements::Requirement],
+                items: &[&'a str],
+                target: &ChainTarget,
+            ) {
+                self.register_with(reqs, items, |_| target.clone());
+            }
+        }
+        let mut reg = SourceRegistrar {
+            catalog,
+            profile,
+            item_best_target,
+            item_targets_by_skill,
+            step_scoped_targets,
+            step_scoped_targets_by_skill,
         };
 
         // Pass 1: Primary/direct crafting, gathering, farming, and fixed combat drop sources.
@@ -940,7 +980,7 @@ impl<'a> QuestPlanCache<'a> {
                 recipe_id: r.id.clone(),
                 alternative_reward_mode_id: None,
             });
-            register_source(&reqs, &items, &target);
+            reg.register(&reqs, &items, &target);
         }
         for r in catalog.herblore_recipes.values() {
             let reqs = catalog.effective_herblore_recipe_requirements(r);
@@ -948,7 +988,7 @@ impl<'a> QuestPlanCache<'a> {
             let target = ChainTarget::SkillAction(SkillActionTarget::Herblore {
                 recipe_id: r.id.clone(),
             });
-            register_source(&reqs, &items, &target);
+            reg.register(&reqs, &items, &target);
         }
         for r in catalog.cooking_recipes.values() {
             let reqs = catalog.effective_cooking_recipe_requirements(r);
@@ -956,37 +996,48 @@ impl<'a> QuestPlanCache<'a> {
             let target = ChainTarget::SkillAction(SkillActionTarget::Cooking {
                 recipe_id: r.id.clone(),
             });
-            register_source(&reqs, &items, &target);
+            reg.register(&reqs, &items, &target);
         }
         for r in catalog.woodcutting_recipes.values() {
             let reqs = catalog.effective_woodcutting_recipe_requirements(r);
             let target = ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
                 recipe_id: r.id.clone(),
             });
-            register_source(&reqs, &[r.product.item_id.as_str()], &target);
+            reg.register(&reqs, &[r.product.item_id.as_str()], &target);
         }
         for r in catalog.mining_recipes.values() {
             let reqs = catalog.effective_mining_recipe_requirements(r);
             let target = ChainTarget::SkillAction(SkillActionTarget::Mining {
                 recipe_id: r.id.clone(),
             });
-            register_source(&reqs, &[r.product.item_id.as_str()], &target);
+            reg.register(&reqs, &[r.product.item_id.as_str()], &target);
         }
         for r in catalog.farming_recipes.values() {
             let reqs = catalog.effective_farming_recipe_requirements(r);
             let target = ChainTarget::Passive(PassiveTarget::Farming {
                 recipe_id: r.id.clone(),
             });
-            register_source(&reqs, &[r.product.item_id.as_str()], &target);
+            reg.register(&reqs, &[r.product.item_id.as_str()], &target);
         }
         for r in catalog.fishing_recipes.values() {
             let reqs = catalog.effective_fishing_recipe_requirements(r);
+            let loc = catalog.fishing_locations.get(&r.location);
             for p in &r.random_products {
-                let target = ChainTarget::SkillAction(SkillActionTarget::Fishing {
-                    recipe_id: r.id.clone(),
-                    priority_product_id: Some(p.item_id.clone()),
+                reg.register_with(&reqs, &[p.item_id.as_str()], |eval_profile| {
+                    let priority_unlocked = loc.is_none_or(|l| {
+                        l.priority_requirements.is_empty()
+                            || evaluate_requirements(
+                                &l.priority_requirements,
+                                eval_profile,
+                                catalog,
+                            )
+                            .is_unlocked()
+                    });
+                    ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                        recipe_id: r.id.clone(),
+                        priority_product_id: priority_unlocked.then(|| p.item_id.clone()),
+                    })
                 });
-                register_source(&reqs, &[p.item_id.as_str()], &target);
             }
         }
         for a in catalog.hunting_animals.values() {
@@ -995,7 +1046,7 @@ impl<'a> QuestPlanCache<'a> {
             let target = ChainTarget::SkillAction(SkillActionTarget::Hunting {
                 animal_id: a.id.clone(),
             });
-            register_source(&reqs, &items, &target);
+            reg.register(&reqs, &items, &target);
         }
         for r in catalog.firemaking_recipes.values() {
             let reqs = catalog.effective_firemaking_recipe_requirements(r);
@@ -1003,7 +1054,7 @@ impl<'a> QuestPlanCache<'a> {
             let target = ChainTarget::SkillAction(SkillActionTarget::Firemaking {
                 recipe_id: r.id.clone(),
             });
-            register_source(&reqs, &items, &target);
+            reg.register(&reqs, &items, &target);
         }
         for r in catalog.thieving_recipes.values() {
             let reqs = catalog.effective_thieving_recipe_requirements(r);
@@ -1016,7 +1067,7 @@ impl<'a> QuestPlanCache<'a> {
             let target = ChainTarget::SkillAction(SkillActionTarget::Thieving {
                 recipe_id: r.id.clone(),
             });
-            register_source(&reqs, &items, &target);
+            reg.register(&reqs, &items, &target);
         }
         for area in catalog.combat_areas.values() {
             let area_reqs = catalog.effective_combat_area_requirements(area);
@@ -1039,7 +1090,7 @@ impl<'a> QuestPlanCache<'a> {
                     enemy_id: enemy.id.clone(),
                     area_id: area.id.clone(),
                 });
-                register_source(&combined, &items, &target);
+                reg.register(&combined, &items, &target);
             }
         }
 
@@ -1055,7 +1106,7 @@ impl<'a> QuestPlanCache<'a> {
             let target = ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
                 recipe_id: r.id.clone(),
             });
-            register_source(&reqs, &items, &target);
+            reg.register(&reqs, &items, &target);
         }
         for r in catalog.mining_recipes.values() {
             let reqs = catalog.effective_mining_recipe_requirements(r);
@@ -1076,7 +1127,7 @@ impl<'a> QuestPlanCache<'a> {
             let target = ChainTarget::SkillAction(SkillActionTarget::Mining {
                 recipe_id: r.id.clone(),
             });
-            register_source(&reqs, &items, &target);
+            reg.register(&reqs, &items, &target);
         }
         for r in catalog.fishing_recipes.values() {
             let reqs = catalog.effective_fishing_recipe_requirements(r);
@@ -1092,7 +1143,7 @@ impl<'a> QuestPlanCache<'a> {
                 recipe_id: r.id.clone(),
                 priority_product_id: None,
             });
-            register_source(&reqs, &items, &target);
+            reg.register(&reqs, &items, &target);
         }
         for a in catalog.hunting_animals.values() {
             let reqs = catalog.effective_hunting_animal_requirements(a);
@@ -1104,7 +1155,7 @@ impl<'a> QuestPlanCache<'a> {
             let target = ChainTarget::SkillAction(SkillActionTarget::Hunting {
                 animal_id: a.id.clone(),
             });
-            register_source(&reqs, &items, &target);
+            reg.register(&reqs, &items, &target);
         }
         for r in catalog.thieving_recipes.values() {
             let reqs = catalog.effective_thieving_recipe_requirements(r);
@@ -1116,7 +1167,7 @@ impl<'a> QuestPlanCache<'a> {
             let target = ChainTarget::SkillAction(SkillActionTarget::Thieving {
                 recipe_id: r.id.clone(),
             });
-            register_source(&reqs, &items, &target);
+            reg.register(&reqs, &items, &target);
         }
         for area in catalog.combat_areas.values() {
             let area_reqs = catalog.effective_combat_area_requirements(area);
@@ -1142,34 +1193,60 @@ impl<'a> QuestPlanCache<'a> {
                     enemy_id: enemy.id.clone(),
                     area_id: area.id.clone(),
                 });
-                register_source(&combined, &items, &target);
+                reg.register(&combined, &items, &target);
             }
         }
 
         Self {
             best_weapon_by_style,
-            item_best_target,
-            item_targets_by_skill,
-            step_scoped_targets,
-            step_scoped_targets_by_skill,
+            item_best_target: reg.item_best_target,
+            item_targets_by_skill: reg.item_targets_by_skill,
+            step_scoped_targets: reg.step_scoped_targets,
+            step_scoped_targets_by_skill: reg.step_scoped_targets_by_skill,
             eta_cache: std::sync::Mutex::new(rustc_hash::FxHashMap::default()),
         }
     }
 
     fn resolve_item_target_for_step(
         &self,
+        catalog: &GameCatalog,
+        eval_profile: &PlayerProfile,
         item_id: &str,
         quest_id: &str,
         step_idx: u32,
         required_skill: Option<&str>,
     ) -> ChainTarget {
+        let gate_fishing_priority = |mut target: ChainTarget| -> ChainTarget {
+            if let ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                ref recipe_id,
+                ref mut priority_product_id,
+            }) = target
+                && let Some(r) = catalog.fishing_recipes.get(recipe_id)
+                && r.random_products.iter().any(|p| p.item_id == item_id)
+            {
+                let priority_unlocked = catalog
+                    .fishing_locations
+                    .get(&r.location)
+                    .is_none_or(|loc| {
+                        loc.priority_requirements.is_empty()
+                            || evaluate_requirements(
+                                &loc.priority_requirements,
+                                eval_profile,
+                                catalog,
+                            )
+                            .is_unlocked()
+                    });
+                *priority_product_id = priority_unlocked.then(|| item_id.to_string());
+            }
+            target
+        };
         if let Some(req_skill) = required_skill {
             if let Some(t) = self
                 .item_targets_by_skill
                 .get(item_id)
                 .and_then(|by_skill| by_skill.get(req_skill))
             {
-                return t.clone();
+                return gate_fishing_priority(t.clone());
             }
             if let Some(t) = self
                 .step_scoped_targets_by_skill
@@ -1177,21 +1254,21 @@ impl<'a> QuestPlanCache<'a> {
                 .and_then(|m| m.get(item_id))
                 .and_then(|by_skill| by_skill.get(req_skill))
             {
-                return t.clone();
+                return gate_fishing_priority(t.clone());
             }
             return ChainTarget::Item {
                 item_id: item_id.to_string(),
             };
         }
         if let Some(t) = self.item_best_target.get(item_id) {
-            return t.clone();
+            return gate_fishing_priority(t.clone());
         }
         if let Some(t) = self
             .step_scoped_targets
             .get(&(quest_id.to_string(), step_idx))
             .and_then(|m| m.get(item_id))
         {
-            return t.clone();
+            return gate_fishing_priority(t.clone());
         }
         ChainTarget::Item {
             item_id: item_id.to_string(),
@@ -1329,7 +1406,12 @@ impl<'a> QuestPlanCache<'a> {
                 let Some(r) = catalog.firemaking_recipes.get(recipe_id) else {
                     return Some(total_h);
                 };
-                (&r.ingredients.items, 1.0)
+                let per = item_filter
+                    .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
+                    .map_or(1.0, |p| {
+                        (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
+                    });
+                (&r.ingredients.items, per)
             }
             _ => return Some(total_h),
         };
@@ -1345,6 +1427,7 @@ impl<'a> QuestPlanCache<'a> {
             qty
         };
         let (qid, step_u32) = step_scope.unwrap_or(("", 0));
+        let bank_snapshot = remaining_bank.clone();
         for ing in ingredients {
             if ing.quantity <= 0 {
                 continue;
@@ -1363,11 +1446,19 @@ impl<'a> QuestPlanCache<'a> {
             } else {
                 need
             };
-            if shortfall == 0 || !visited.insert(ing.item_id.clone()) {
+            if shortfall == 0 {
                 continue;
             }
-            let ing_target = self.resolve_item_target_for_step(&ing.item_id, qid, step_u32, None);
-            if let Some(ing_h) = self.eta_hours_with_ingredients_opt(
+            if !visited.insert(ing.item_id.clone()) {
+                if has_unlocked_gp_only_shop_source(catalog, profile, &ing.item_id, shortfall) {
+                    continue;
+                }
+                *remaining_bank = bank_snapshot;
+                return None;
+            }
+            let ing_target =
+                self.resolve_item_target_for_step(catalog, profile, &ing.item_id, qid, step_u32, None);
+            let ing_h_opt = self.eta_hours_with_ingredients_opt(
                 catalog,
                 profile,
                 &ing_target,
@@ -1378,13 +1469,65 @@ impl<'a> QuestPlanCache<'a> {
                 remaining_bank,
                 depth + 1,
                 visited,
-            ) {
-                total_h += ing_h;
-            }
+            );
             visited.remove(&ing.item_id);
+            match ing_h_opt {
+                Some(ing_h) => total_h += ing_h,
+                None if has_unlocked_gp_only_shop_source(
+                    catalog,
+                    profile,
+                    &ing.item_id,
+                    shortfall,
+                ) => {}
+                None => {
+                    *remaining_bank = bank_snapshot;
+                    return None;
+                }
+            }
         }
         Some(total_h)
     }
+}
+
+fn has_unlocked_gp_only_shop_source(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    item_id: &str,
+    qty_needed: u64,
+) -> bool {
+    catalog.shop_purchases.values().any(|sp| {
+        let yield_each = sp
+            .provides
+            .items
+            .iter()
+            .filter(|p| p.item_id == item_id && p.quantity > 0)
+            .fold(0u64, |acc, p| acc.saturating_add(p.quantity as u64));
+        if yield_each == 0 {
+            return false;
+        }
+        let gp_only = sp.costs.items.iter().all(|i| i.quantity <= 0)
+            && sp
+                .costs
+                .currencies
+                .iter()
+                .all(|c| c.quantity <= 0 || c.currency_id == "MelvorBase:GoldPieces");
+        if !gp_only {
+            return false;
+        }
+        if sp.default_buy_limit > 0 {
+            let bought = u64::from(profile.shop_purchases.get(&sp.id).copied().unwrap_or(0));
+            let rem_buys = (sp.default_buy_limit as u64).saturating_sub(bought);
+            if rem_buys.saturating_mul(yield_each) < qty_needed {
+                return false;
+            }
+        }
+        evaluate_requirements(
+            &catalog.effective_shop_purchase_requirements(sp),
+            profile,
+            catalog,
+        )
+        .is_unlocked()
+    })
 }
 
 #[cfg(test)]
@@ -1931,6 +2074,7 @@ pub fn plan_quest_progression(
             .iter()
             .chain(q.visual_recommended.conditions.iter())
             .chain(q.requirements.iter())
+            .chain(q.display_requirements.iter())
         {
             if let RequirementKind::Level { skill_id, level } = &r.kind
                 && profile.skill_level(skill_id) < *level
@@ -2308,6 +2452,8 @@ pub fn plan_quest_progression(
                         let uncharged_rem = need_after_covered.saturating_sub(used_bank);
                         let (iname, icon) = item_name_and_icon(catalog, &ci.item_id);
                         let target = plan_cache.resolve_item_target_for_step(
+                            catalog,
+                            step_profile,
                             &ci.item_id,
                             &q.id,
                             step_u32,
@@ -2704,6 +2850,8 @@ pub fn plan_quest_progression(
                                         .map(short_id)
                                         .unwrap_or("Skill");
                                     let target = plan_cache.resolve_item_target_for_step(
+                                        catalog,
+                                        step_profile,
                                         iid,
                                         &q.id,
                                         step_u32,

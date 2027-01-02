@@ -372,15 +372,21 @@ impl DemandRows {
             let currency = self.currencies.contains(id);
             let ingredient = self.ingredients.contains(id);
             let kit_uses_rune = |prof: &PlayerProfile, kit: &SkillLoadout| -> bool {
-                crate::combat::resolved_loadout_spell_id(catalog, Some(prof), kit, preview_locked)
+                matches!(&step.target, ChainTarget::Combat(_))
+                    && (crate::combat::resolved_loadout_spell_id(
+                        catalog,
+                        Some(prof),
+                        kit,
+                        preview_locked,
+                    )
                     .as_deref()
                     .and_then(|sid| catalog.magic_spells.get(sid))
                     .is_some_and(|sp| sp.rune_costs.iter().any(|rc| rc.item_id == *id))
-                    || kit
-                        .magic_imbuement
-                        .as_deref()
-                        .and_then(|iid| catalog.imbuements.get(iid))
-                        .is_some_and(|im| im.rune_costs.iter().any(|rc| rc.item_id == *id))
+                        || kit
+                            .magic_imbuement
+                            .as_deref()
+                            .and_then(|iid| catalog.imbuements.get(iid))
+                            .is_some_and(|im| im.rune_costs.iter().any(|rc| rc.item_id == *id)))
             };
             let state_eval: Vec<(bool, bool)> = ledgers
                 .states

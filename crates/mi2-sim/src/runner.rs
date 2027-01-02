@@ -4825,20 +4825,8 @@ impl SimRunner {
                             .is_unlocked()
                 });
             if priority_unlocked && !recipe.random_products.is_empty() {
-                let (mut best, mut all_bi) = self.evaluate_ranking_variant(
-                    probes,
-                    profile,
-                    cand,
-                    cand.target.clone(),
-                    owned_loadout_override.clone(),
-                    merge_badge(None),
-                    objective,
-                    use_schedule,
-                    eval_schedule,
-                    options,
-                    no_bank_loadouts_unchanged,
-                    token,
-                )?;
+                let mut targets: Vec<(ChainTarget, Option<String>)> =
+                    vec![(cand.target.clone(), None)];
                 let mut seen_fish: BTreeSet<&str> = BTreeSet::new();
                 for prod in &recipe.random_products {
                     if !seen_fish.insert(prod.item_id.as_str()) {
@@ -4854,13 +4842,18 @@ impl SimRunner {
                         .get(&prod.item_id)
                         .map(|it| it.display_name.as_str())
                         .unwrap_or(&prod.item_id);
+                    targets.push((target_variant, Some(format!("Priority: {fish_name}"))));
+                }
+                let mut best: Option<SkillRankingRow> = None;
+                let mut all_bi = true;
+                for (target_variant, extra_badge) in targets {
                     let (row, bi) = self.evaluate_ranking_variant(
                         probes,
                         profile,
                         cand,
-                        target_variant,
+                        target_variant.clone(),
                         owned_loadout_override.clone(),
-                        merge_badge(Some(format!("Priority: {fish_name}"))),
+                        merge_badge(extra_badge.clone()),
                         objective,
                         use_schedule,
                         eval_schedule,
@@ -4869,11 +4862,39 @@ impl SimRunner {
                         token,
                     )?;
                     all_bi &= bi;
-                    if compare_rankings(&row, &best, objective).is_gt() {
-                        best = row;
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| compare_rankings(&row, b, objective).is_gt())
+                    {
+                        best = Some(row);
+                    }
+                    if owned_loadout_override.is_some() {
+                        let (base_row, base_bi) = self.evaluate_ranking_variant(
+                            probes,
+                            profile,
+                            cand,
+                            target_variant,
+                            None,
+                            extra_badge,
+                            objective,
+                            use_schedule,
+                            eval_schedule,
+                            options,
+                            no_bank_loadouts_unchanged,
+                            token,
+                        )?;
+                        all_bi &= base_bi;
+                        if best
+                            .as_ref()
+                            .is_none_or(|b| compare_rankings(&base_row, b, objective).is_gt())
+                        {
+                            best = Some(base_row);
+                        }
                     }
                 }
-                return Ok((best, all_bi));
+                if let Some(best) = best {
+                    return Ok((best, all_bi));
+                }
             }
         }
 
@@ -4928,33 +4949,26 @@ impl SimRunner {
             }
 
             if !alt_modes.is_empty() {
-                let (mut best, mut all_bi) = self.evaluate_ranking_variant(
-                    probes,
-                    profile,
-                    cand,
-                    cand.target.clone(),
-                    owned_loadout_override.clone(),
-                    merge_badge(None),
-                    objective,
-                    use_schedule,
-                    eval_schedule,
-                    options,
-                    no_bank_loadouts_unchanged,
-                    token,
-                )?;
+                let mut targets: Vec<(ChainTarget, Option<String>)> =
+                    vec![(cand.target.clone(), None)];
                 for (mode_id, mode_name) in alt_modes {
                     let alt_target = ChainTarget::SkillAction(SkillActionTarget::Artisan {
                         skill_id: skill_id.clone(),
                         recipe_id: recipe_id.clone(),
                         alternative_reward_mode_id: Some(mode_id),
                     });
+                    targets.push((alt_target, Some(mode_name)));
+                }
+                let mut best: Option<SkillRankingRow> = None;
+                let mut all_bi = true;
+                for (target_variant, extra_badge) in targets {
                     let (row, bi) = self.evaluate_ranking_variant(
                         probes,
                         profile,
                         cand,
-                        alt_target,
+                        target_variant.clone(),
                         owned_loadout_override.clone(),
-                        merge_badge(Some(mode_name)),
+                        merge_badge(extra_badge.clone()),
                         objective,
                         use_schedule,
                         eval_schedule,
@@ -4963,11 +4977,39 @@ impl SimRunner {
                         token,
                     )?;
                     all_bi &= bi;
-                    if compare_rankings(&row, &best, objective).is_gt() {
-                        best = row;
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| compare_rankings(&row, b, objective).is_gt())
+                    {
+                        best = Some(row);
+                    }
+                    if owned_loadout_override.is_some() {
+                        let (base_row, base_bi) = self.evaluate_ranking_variant(
+                            probes,
+                            profile,
+                            cand,
+                            target_variant,
+                            None,
+                            extra_badge,
+                            objective,
+                            use_schedule,
+                            eval_schedule,
+                            options,
+                            no_bank_loadouts_unchanged,
+                            token,
+                        )?;
+                        all_bi &= base_bi;
+                        if best
+                            .as_ref()
+                            .is_none_or(|b| compare_rankings(&base_row, b, objective).is_gt())
+                        {
+                            best = Some(base_row);
+                        }
                     }
                 }
-                return Ok((best, all_bi));
+                if let Some(best) = best {
+                    return Ok((best, all_bi));
+                }
             }
         }
 
@@ -4975,9 +5017,7 @@ impl SimRunner {
         if let ChainTarget::SkillAction(SkillActionTarget::Hunting { animal_id }) = &cand.target
             && let Some(animal) = self.catalog.hunting_animals.get(animal_id)
         {
-            let base_loadout = owned_loadout_override
-                .clone()
-                .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Hunting"));
+            let profile_base_loadout = profile.loadout_for_skill("MelvorBase:Hunting");
             let trapless_unlocked = animal.enable_trapless
                 && (animal.trapless_requirements.is_empty()
                     || evaluate_requirements(
@@ -4987,98 +5027,126 @@ impl SimRunner {
                     )
                     .is_unlocked());
 
+            // Precompute compatible traps once so both owned-override and baseline fallback
+            // variants share the same sorted list.
+            let compat_traps: Vec<(&mi2_data::Item, u64)> =
+                if let Some(req_trap_type) = animal.trap_type.as_deref() {
+                    let mut list: Vec<(&mi2_data::Item, u64)> = self
+                        .catalog
+                        .items
+                        .values()
+                        .filter(|it| {
+                            it.capabilities
+                                .hunting_trap
+                                .as_ref()
+                                .is_some_and(|ht| ht.trap_type == req_trap_type)
+                        })
+                        .map(|it| (it, profile.owned_pool.consumable_quantity(&it.id)))
+                        .collect();
+                    list.sort_by(|a, b| {
+                        b.1.cmp(&a.1)
+                            .then_with(|| b.0.sells_for.quantity.cmp(&a.0.sells_for.quantity))
+                            .then_with(|| a.0.id.cmp(&b.0.id))
+                    });
+                    list
+                } else {
+                    Vec::new()
+                };
+
             let mut variants: Vec<(Option<SkillLoadout>, Option<String>)> = Vec::new();
-            let mut seen_traps: BTreeSet<String> = BTreeSet::new();
-
-            if trapless_unlocked {
-                let mut tl = base_loadout.clone();
-                tl.trapless_enabled = true;
-                tl.trap = None;
-                variants.push((Some(tl), merge_badge(Some("Trapless".to_string()))));
-            }
-
-            if let Some(req_trap_type) = animal.trap_type.as_deref() {
-                // Keep currently configured compatible trap if enabled and valid
-                if let Some(cur_trap) = base_loadout.trap.as_ref().filter(|t| t.enabled)
-                    && let Some(it) = self.catalog.items.get(&cur_trap.item_id)
-                    && it
-                        .capabilities
-                        .hunting_trap
-                        .as_ref()
-                        .is_some_and(|ht| ht.trap_type == req_trap_type)
-                {
-                    let has_stock = cur_trap.depletion_mode != DepletionMode::Deplete
-                        || (use_bank_stock
-                            && cur_trap.quantity_override.unwrap_or_else(|| {
-                                profile.owned_pool.consumable_quantity(&cur_trap.item_id)
-                            }) > 0);
-                    if has_stock {
-                        seen_traps.insert(cur_trap.item_id.clone());
-                        let mut tl = base_loadout.clone();
-                        tl.trapless_enabled = false;
-                        variants.push((Some(tl), merge_badge(Some(it.display_name.clone()))));
-                    }
-                }
-
-                // Use banked traps first. Price missing traps through the supply chain in either mode.
-                let mut compat_traps: Vec<(&mi2_data::Item, u64)> = self
-                    .catalog
-                    .items
-                    .values()
-                    .filter(|it| {
-                        it.capabilities
-                            .hunting_trap
-                            .as_ref()
-                            .is_some_and(|ht| ht.trap_type == req_trap_type)
-                    })
-                    .map(|it| (it, profile.owned_pool.consumable_quantity(&it.id)))
-                    .collect();
-                compat_traps.sort_by(|a, b| {
-                    b.1.cmp(&a.1)
-                        .then_with(|| b.0.sells_for.quantity.cmp(&a.0.sells_for.quantity))
-                        .then_with(|| a.0.id.cmp(&b.0.id))
-                });
-
-                for (it, qty) in compat_traps {
-                    if seen_traps.contains(&it.id) {
-                        continue;
-                    }
-                    if use_bank_stock && qty > 0 {
-                        seen_traps.insert(it.id.clone());
-                        let mut tl = base_loadout.clone();
-                        tl.trapless_enabled = false;
-                        tl.trap = Some(mi2_data::profile::ConsumableSlotConfig::new(
-                            it.id.clone(),
-                            DepletionMode::Deplete,
-                        ));
-                        variants.push((Some(tl), merge_badge(Some(it.display_name.clone()))));
-                    } else {
-                        let has_endless_src = self
-                            .catalog
-                            .acquisition_index
-                            .sources_for_item(&it.id, profile, preview_locked)
-                            .iter()
-                            .any(|s| {
-                                (preview_locked || s.status.is_unlocked())
-                                    && !matches!(s.kind, SourceKind::UseBankStock)
-                            });
-                        if has_endless_src {
-                            seen_traps.insert(it.id.clone());
-                            let mut tl = base_loadout.clone();
-                            tl.trapless_enabled = false;
-                            tl.trap = Some(mi2_data::profile::ConsumableSlotConfig::new(
-                                it.id.clone(),
-                                DepletionMode::SelfSustain,
-                            ));
-                            variants.push((
-                                Some(tl),
-                                merge_badge(Some(format!("{} (Restock)", it.display_name))),
-                            ));
+            let push_hunting_variants =
+                |variants: &mut Vec<(Option<SkillLoadout>, Option<String>)>,
+                 base_loadout: &SkillLoadout,
+                 no_trap_override: Option<SkillLoadout>,
+                 use_owned_prefix: bool| {
+                    let fmt_badge = |extra: Option<String>| -> Option<String> {
+                        if use_owned_prefix {
+                            merge_badge(extra)
+                        } else {
+                            extra
                         }
+                    };
+                    let mut seen_traps: BTreeSet<String> = BTreeSet::new();
+
+                    if trapless_unlocked {
+                        let mut tl = base_loadout.clone();
+                        tl.trapless_enabled = true;
+                        tl.trap = None;
+                        variants.push((Some(tl), fmt_badge(Some("Trapless".to_string()))));
                     }
-                }
+
+                    if let Some(req_trap_type) = animal.trap_type.as_deref() {
+                        // Keep currently configured compatible trap if enabled and valid
+                        if let Some(cur_trap) = base_loadout.trap.as_ref().filter(|t| t.enabled)
+                            && let Some(it) = self.catalog.items.get(&cur_trap.item_id)
+                            && it
+                                .capabilities
+                                .hunting_trap
+                                .as_ref()
+                                .is_some_and(|ht| ht.trap_type == req_trap_type)
+                        {
+                            let has_stock = cur_trap.depletion_mode != DepletionMode::Deplete
+                                || (use_bank_stock
+                                    && cur_trap.quantity_override.unwrap_or_else(|| {
+                                        profile.owned_pool.consumable_quantity(&cur_trap.item_id)
+                                    }) > 0);
+                            if has_stock {
+                                seen_traps.insert(cur_trap.item_id.clone());
+                                let mut tl = base_loadout.clone();
+                                tl.trapless_enabled = false;
+                                variants.push((Some(tl), fmt_badge(Some(it.display_name.clone()))));
+                            }
+                        }
+
+                        // Use banked traps first. Price missing traps through the supply chain in either mode.
+                        for &(it, qty) in &compat_traps {
+                            if seen_traps.contains(&it.id) {
+                                continue;
+                            }
+                            if use_bank_stock && qty > 0 {
+                                seen_traps.insert(it.id.clone());
+                                let mut tl = base_loadout.clone();
+                                tl.trapless_enabled = false;
+                                tl.trap = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                                    it.id.clone(),
+                                    DepletionMode::Deplete,
+                                ));
+                                variants.push((Some(tl), fmt_badge(Some(it.display_name.clone()))));
+                            } else {
+                                let has_endless_src = self
+                                    .catalog
+                                    .acquisition_index
+                                    .sources_for_item(&it.id, profile, preview_locked)
+                                    .iter()
+                                    .any(|s| {
+                                        (preview_locked || s.status.is_unlocked())
+                                            && !matches!(s.kind, SourceKind::UseBankStock)
+                                    });
+                                if has_endless_src {
+                                    seen_traps.insert(it.id.clone());
+                                    let mut tl = base_loadout.clone();
+                                    tl.trapless_enabled = false;
+                                    tl.trap = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                                        it.id.clone(),
+                                        DepletionMode::SelfSustain,
+                                    ));
+                                    variants.push((
+                                        Some(tl),
+                                        fmt_badge(Some(format!("{} (Restock)", it.display_name))),
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        variants.push((no_trap_override, fmt_badge(None)));
+                    }
+                };
+
+            if let Some(ref owned_lo) = owned_loadout_override {
+                push_hunting_variants(&mut variants, owned_lo, Some(owned_lo.clone()), true);
+                push_hunting_variants(&mut variants, &profile_base_loadout, None, false);
             } else {
-                variants.push((owned_loadout_override.clone(), merge_badge(None)));
+                push_hunting_variants(&mut variants, &profile_base_loadout, None, false);
             }
 
             if !variants.is_empty() {

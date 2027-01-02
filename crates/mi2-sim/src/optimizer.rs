@@ -4019,6 +4019,8 @@ impl<'a> CombatPresetInventory<'a> {
                         > 0)
         });
 
+        let runes_infinite = base_loadout.rune_depletion_mode == DepletionMode::Infinite;
+        let runes_self_sustain = base_loadout.rune_depletion_mode == DepletionMode::SelfSustain;
         let mut spells: Vec<&'a mi2_data::MagicSpell> = catalog
             .magic_spells
             .values()
@@ -4031,9 +4033,11 @@ impl<'a> CombatPresetInventory<'a> {
                 .is_unlocked()
                     && sp.rune_costs.iter().all(|rc| {
                         rc.quantity <= 0
+                            || runes_infinite
                             || profile.owned_pool.consumable_quantity(&rc.item_id)
                                 >= rc.quantity as u64
-                            || (price_refills && has_refill(catalog, profile, &rc.item_id))
+                            || ((price_refills || runes_self_sustain)
+                                && has_refill(catalog, profile, &rc.item_id))
                     })
             })
             .collect();
