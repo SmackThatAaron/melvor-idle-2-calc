@@ -566,7 +566,7 @@ impl CampaignUnlock {
                 bonus_ids,
                 ..
             } => {
-                if !profile.has_mastery_guild_rank(skill_id, rank_id) {
+                if !crate::mastery::owns_rank(catalog, profile, skill_id, rank_id) {
                     return false;
                 }
                 for bid in bonus_ids {
@@ -3618,6 +3618,67 @@ mod tests {
             profile.skill_level("MelvorBase:Mining"),
             10,
             "failed MasteryGuild preview must restore profile.skills"
+        );
+    }
+
+    #[test]
+    fn mastery_guild_verified_unlock_accepts_subsumed_higher_rank() {
+        let mut catalog = GameCatalog::default();
+        catalog.mastery_guild_ranks.insert(
+            "MelvorBase:ApprenticeAngler".into(),
+            mi2_data::MasteryGuildRank {
+                id: "MelvorBase:ApprenticeAngler".into(),
+                display_name: "Apprentice Angler".into(),
+                skill_id: Some("MelvorBase:Fishing".into()),
+                point_percent_required: 0.05,
+            },
+        );
+        catalog.mastery_guild_ranks.insert(
+            "MelvorBase:SkilledAngler".into(),
+            mi2_data::MasteryGuildRank {
+                id: "MelvorBase:SkilledAngler".into(),
+                display_name: "Skilled Angler".into(),
+                skill_id: Some("MelvorBase:Fishing".into()),
+                point_percent_required: 0.20,
+            },
+        );
+        // Save contains ONLY the higher rank ID (20%) without the lower rank ID (5%).
+        let mut profile = PlayerProfile::default();
+        profile.unlock_mastery_guild_rank("MelvorBase:Fishing", "MelvorBase:SkilledAngler");
+        assert!(
+            !profile.has_mastery_guild_rank("MelvorBase:Fishing", "MelvorBase:ApprenticeAngler")
+        );
+        assert!(crate::mastery::owns_rank(
+            &catalog,
+            &profile,
+            "MelvorBase:Fishing",
+            "MelvorBase:ApprenticeAngler"
+        ));
+
+        let unlock = CampaignUnlock {
+            id: "guild:MelvorBase:Fishing:MelvorBase:ApprenticeAngler".into(),
+            kind: UnlockKind::MasteryGuild,
+            label: "Apprentice Angler".into(),
+            affected_skills: BTreeSet::from(["MelvorBase:Fishing".into()]),
+            item_costs: BTreeMap::new(),
+            currency_costs: BTreeMap::new(),
+            prereq_levels: BTreeMap::new(),
+            direct_setup_hours: 0.0,
+            extra_passive_slots: BTreeMap::new(),
+            extra_passive_bucket_slots: BTreeMap::new(),
+            enables_columns: BTreeSet::new(),
+            unblocks_deficit: false,
+            effect: UnlockEffect::MasteryGuild {
+                skill_id: "MelvorBase:Fishing".into(),
+                rank_id: "MelvorBase:ApprenticeAngler".into(),
+                bonus_ids: Vec::new(),
+                points_needed: 0,
+                opens_access: false,
+            },
+        };
+        assert!(
+            unlock.apply_verified_to_profile(&catalog, &mut profile),
+            "subsumed lower MasteryGuild rank must be accepted by apply_verified_to_profile"
         );
     }
 }

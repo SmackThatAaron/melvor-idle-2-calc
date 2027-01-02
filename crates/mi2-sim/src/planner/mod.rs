@@ -1043,7 +1043,7 @@ impl Context<'_> {
                 if !nested {
                     p.setup_hours += (p.ready() - before).max(0.);
                 }
-                if !p.ledger.profile.has_mastery_guild_rank(skill, rank)
+                if !crate::mastery::owns_rank(self.catalog(), &p.ledger.profile, skill, rank)
                     || !p.upgrades.insert(key)
                     || p.upgrade_count() > self.req.max_upgrades
                     || p.current_setup_hours() > self.req.setup_hours + 1e-9
@@ -1246,7 +1246,12 @@ fn run_mastery_on_ledger_seeded(
                 // `rank_id` (`points_needed == 0`), `mastery_path` returns immediately without
                 // writing the rank ID into `mastery_guild_ranks`. Verify via the authoritative
                 // mastery evaluator and claim every honestly earned rank up to `rank_id`!
-                if !out.ledger.profile.has_mastery_guild_rank(skill_id, rank_id) {
+                if !crate::mastery::owns_rank(
+                    runner.catalog(),
+                    &out.ledger.profile,
+                    skill_id,
+                    rank_id,
+                ) {
                     let report = match crate::mastery::plan_mastery_with_handoff_cost(
                         runner.catalog(),
                         &crate::mastery::MasteryRushRequest {
@@ -1334,7 +1339,12 @@ fn run_mastery_on_ledger_seeded(
                         }
                     }
                 }
-                let rank_met = out.ledger.profile.has_mastery_guild_rank(skill_id, rank_id);
+                let rank_met = crate::mastery::owns_rank(
+                    runner.catalog(),
+                    &out.ledger.profile,
+                    skill_id,
+                    rank_id,
+                );
                 let new_steps = &out.ledger.steps[start_step_len..];
                 let all_complete = new_steps.iter().all(|s| s.step.complete);
                 let trains_excluded = new_steps.iter().any(|s| {

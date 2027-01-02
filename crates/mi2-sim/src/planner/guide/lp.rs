@@ -481,11 +481,11 @@ fn solve_internal(
                         .or_default()
                         .push((var, net));
                 }
-                if out_r > 0.0 {
+                if out_r > in_r {
                     item_prod_terms
                         .entry(id.as_str())
                         .or_default()
-                        .push((var, out_r * col_scale / scale));
+                        .push((var, (out_r - in_r) * col_scale / scale));
                 }
             }
         }
@@ -940,5 +940,54 @@ mod tests {
         let seeds_prod = sol.produced_items.get("Seed").copied().unwrap_or(0.0);
         let seeds_cons = sol.consumed_items.get("Seed").copied().unwrap_or(0.0);
         assert!(seeds_prod + 1e-4 >= seeds_cons && seeds_cons > 1.0);
+    }
+
+    #[test]
+    fn lp_never_liquidates_starting_bank_via_gross_pass_through_column() {
+        let mut matrix = ActivityMatrix {
+            active_schedule_efficiency: 1.0,
+            allow_sell_surplus: true,
+            use_bank_stock: true,
+            ..Default::default()
+        };
+        matrix.starting_bank.insert("ItemX".into(), 10.0);
+        matrix.item_sell_prices_gp.insert("ItemX".into(), 100.0);
+        // Pass-through column consumes 10 ItemX and outputs 10 ItemX (net 0 newly produced).
+        matrix.columns.push(ActivityColumn {
+            id: "passthrough".into(),
+            label: "Pass-through".into(),
+            kind: ActivityKind::Active,
+            inputs_per_unit: BTreeMap::from([("ItemX".into(), 10.0)]),
+            outputs_per_unit: BTreeMap::from([("ItemX".into(), 10.0)]),
+            ..Default::default()
+        });
+        // Real GP earning column so strict solve succeeds only by actually earning GP.
+        matrix.columns.push(ActivityColumn {
+            id: "earn_gp".into(),
+            label: "Earn GP".into(),
+            kind: ActivityKind::Active,
+            currency_net_per_unit: BTreeMap::from([(GOLD.into(), 100.0)]),
+            ..Default::default()
+        });
+        let overlay = LpOverlay {
+            extra_currency_costs: BTreeMap::from([(GOLD.into(), 1_000.0)]),
+            ..Default::default()
+        };
+        let sol = solve_macro_lp(&matrix, &overlay, false).expect("LP solves");
+        assert!(
+            sol.surplus_sales.get("ItemX").copied().unwrap_or(0.0) <= 1e-6,
+            "Zero-net pass-through column must not authorize selling starting-bank ItemX: {:?}",
+            sol.surplus_sales
+        );
+        let earn_h = sol
+            .column_allocations
+            .iter()
+            .find(|(idx, _)| *idx == 1)
+            .map(|(_, h)| *h)
+            .unwrap_or(0.0);
+        assert!(
+            (earn_h - 10.0).abs() < 1e-3,
+            "Must earn 1000 GP honestly (10h), got {earn_h}h"
+        );
     }
 }

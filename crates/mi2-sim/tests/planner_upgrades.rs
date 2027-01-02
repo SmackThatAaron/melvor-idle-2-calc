@@ -1502,3 +1502,109 @@ fn mastery_without_upgrade_budget_does_not_distort_task_choice_for_unbudgeted_po
             .any(|s| s.step.activity_id == "test:CookBeef")
     );
 }
+
+#[test]
+fn level_paid_potion_upgrade_sizes_full_stack_across_multi_tier_batches() {
+    use mi2_sim::planner::{Goal, PlannerRequest, plan_route};
+    use mi2_sim::runner::{SimJobToken, SimRunner};
+
+    const COOKING: &str = "MelvorBase:Cooking";
+    const COOK_POT: &str = "MelvorBase:TestCookingPotion";
+    // Multi-tier Level goal (Cooking 1 -> 5):
+    // - Tier 1: CookChicken (req Cooking 1, 10 XP/action, 10s -> 3s with potion) trains Lv 1 -> 3.
+    // - Tier 2: CookBeef (req Cooking 3, 25 XP/action, 10s -> 3s with potion) trains Lv 3 -> 5.
+    // Previously `plan_potion_stock` simulated ONLY the final batch (CookBeef, req Lv 3) from the
+    // starting Lv 1 profile, failing requirements (0 actions -> PotionPlan::Unused) and silently
+    // dropping the valid paid potion upgrade.
+    let mut catalog = cooking_mastery_potion_catalog(
+        "MelvorBase:BasicRecipes",
+        "MelvorBase:BasicRecipes",
+        3,
+        10_000.0,
+        -7_000.0,
+        0.0,
+    );
+    let chicken = catalog.cooking_recipes.get_mut("test:CookChicken").unwrap();
+    chicken.base_experience = 10.0;
+    let beef = catalog.cooking_recipes.get_mut("test:CookBeef").unwrap();
+    beef.base_experience = 25.0;
+    beef.requirements = vec![level_requirement(COOKING, 3)];
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+    let runner = SimRunner::new(std::sync::Arc::new(catalog), PlayerProfile::default());
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level(HERBLORE, 3);
+    profile.owned_pool.set_bank_quantity("test:RawChicken", 500);
+    profile.owned_pool.set_bank_quantity("test:RawBeef", 500);
+
+    let req = PlannerRequest {
+        profile,
+        goal: Goal::Level {
+            skill_id: COOKING.into(),
+            level: 5,
+            pin: None,
+        },
+        max_upgrades: 1,
+        setup_hours: 1.0,
+        excluded_skills: BTreeSet::new(),
+        deep: true,
+    };
+    let report = plan_route(&runner, &req, &SimJobToken::new()).unwrap();
+    let fastest = report
+        .fastest
+        .unwrap_or_else(|| panic!("rejected: {:?}", report.rejected));
+    let cooking_actions: u64 = fastest
+        .steps
+        .iter()
+        .filter(|s| s.step.skill_id == COOKING)
+        .map(|s| s.step.actions)
+        .sum();
+    let brewed: u64 = fastest
+        .steps
+        .iter()
+        .filter(|s| s.step.skill_id == HERBLORE)
+        .filter_map(|s| s.step.outputs.get(COOK_POT).copied())
+        .sum();
+    let used: u64 = fastest
+        .steps
+        .iter()
+        .filter_map(|s| s.step.inputs.get(COOK_POT).copied())
+        .sum();
+    assert!(
+        fastest
+            .steps
+            .iter()
+            .any(|s| s.step.activity_id == "test:CookChicken")
+            && fastest
+                .steps
+                .iter()
+                .any(|s| s.step.activity_id == "test:CookBeef"),
+        "Expected multi-tier Cooking route across both Chicken and Beef: {:?}",
+        fastest
+            .steps
+            .iter()
+            .map(|s| (&s.step.activity_id, s.step.actions))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        brewed >= cooking_actions && used == cooking_actions && cooking_actions > 10,
+        "Expected full-stack potion covering both Level tiers: actions={cooking_actions}, brewed={brewed}, used={used}, upgrades={:?}",
+        fastest.upgrades
+    );
+    assert!(!fastest.upgrades.is_empty());
+
+    // Tight budget (4s) allows 1 craft (2s) but NOT the full multi-tier stack -> must reject stub!
+    let tight = plan_route(
+        &runner,
+        &PlannerRequest {
+            setup_hours: 4.0 / 3600.0,
+            ..req
+        },
+        &SimJobToken::new(),
+    )
+    .unwrap()
+    .fastest
+    .expect("tight route");
+    assert!(tight.steps.iter().all(|s| s.step.skill_id != HERBLORE));
+    assert!(tight.upgrades.is_empty());
+}

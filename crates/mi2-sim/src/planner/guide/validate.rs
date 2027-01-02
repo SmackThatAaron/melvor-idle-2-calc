@@ -784,6 +784,7 @@ fn ensure_stocked_food(
             req.fund_gp = true;
             req.mode = CalcMode::TargetQuantity(want);
             req.progression_mode = Some(ProgressionMode::Dynamic);
+            let before_steps = ledger.steps.len();
             if let Some(exec) = try_apply_cached_chain_tx(
                 ledger,
                 opt_plans,
@@ -792,10 +793,11 @@ fn ensure_stocked_food(
                 Some(runner.cache()),
                 seed.wrapping_add(i as u64 * 13 + 5),
                 token,
-            ) && exec.output_quantity > 0
-            {
-                *newly_produced.entry(food_id).or_default() += exec.output_quantity;
-                break;
+            ) {
+                sync_newly_produced_steps(&ledger.steps, before_steps, newly_produced);
+                if exec.output_quantity > 0 {
+                    break;
+                }
             }
         }
     }
@@ -918,7 +920,12 @@ fn gather_prayer_points(
             complete: true,
             ..Default::default()
         };
-        let _ = ledger.apply_timed(catalog, step);
+        if ledger.apply_timed(catalog, step).unwrap_or(false) {
+            debit_newly_produced(
+                newly_produced,
+                &BTreeMap::from([(bone_id.clone(), bury_cnt)]),
+            );
+        }
     }
 
     let have_pts = ledger.profile.owned_pool.currency(PRAYER_POINTS).max(0) as u64;
@@ -1011,6 +1018,7 @@ fn gather_prayer_points(
             req.fund_gp = true;
             req.mode = CalcMode::TargetQuantity(want_bones);
             req.progression_mode = Some(ProgressionMode::Dynamic);
+            let before_steps = ledger.steps.len();
             if let Some(exec) = try_apply_cached_chain_tx(
                 ledger,
                 opt_plans,
@@ -1019,37 +1027,38 @@ fn gather_prayer_points(
                 Some(runner.cache()),
                 seed.wrapping_add((i * 29 + b_idx * 13 + 17) as u64),
                 token,
-            ) && exec.output_quantity > 0
-            {
-                *newly_produced.entry(bone_id.clone()).or_default() += exec.output_quantity;
-                let avail = ledger.profile.owned_pool.bank_quantity(&bone_id);
-                let bury_cnt = avail
-                    .min(exec.output_quantity)
-                    .min(need_pts.div_ceil(per_bone));
-                if bury_cnt > 0 {
-                    let name = catalog
-                        .items
-                        .get(&bone_id)
-                        .map_or(bone_id.as_str(), |i| i.display_name.as_str());
-                    let step = TimedStep {
-                        activity_id: format!("bury:{bone_id}"),
-                        skill_id: PRAYER.into(),
-                        label: format!("Bury {name}"),
-                        actions: bury_cnt,
-                        inputs: BTreeMap::from([(bone_id.clone(), bury_cnt)]),
-                        currencies_gained: BTreeMap::from([(
-                            PRAYER_POINTS.into(),
-                            bury_cnt * per_bone,
-                        )]),
-                        complete: true,
-                        ..Default::default()
-                    };
-                    if ledger.apply_timed(catalog, step).unwrap_or(false) {
-                        debit_newly_produced(
-                            newly_produced,
-                            &BTreeMap::from([(bone_id.clone(), bury_cnt)]),
-                        );
-                        break 'bone_loop;
+            ) {
+                sync_newly_produced_steps(&ledger.steps, before_steps, newly_produced);
+                if exec.output_quantity > 0 {
+                    let avail = ledger.profile.owned_pool.bank_quantity(&bone_id);
+                    let bury_cnt = avail
+                        .min(exec.output_quantity)
+                        .min(need_pts.div_ceil(per_bone));
+                    if bury_cnt > 0 {
+                        let name = catalog
+                            .items
+                            .get(&bone_id)
+                            .map_or(bone_id.as_str(), |i| i.display_name.as_str());
+                        let step = TimedStep {
+                            activity_id: format!("bury:{bone_id}"),
+                            skill_id: PRAYER.into(),
+                            label: format!("Bury {name}"),
+                            actions: bury_cnt,
+                            inputs: BTreeMap::from([(bone_id.clone(), bury_cnt)]),
+                            currencies_gained: BTreeMap::from([(
+                                PRAYER_POINTS.into(),
+                                bury_cnt * per_bone,
+                            )]),
+                            complete: true,
+                            ..Default::default()
+                        };
+                        if ledger.apply_timed(catalog, step).unwrap_or(false) {
+                            debit_newly_produced(
+                                newly_produced,
+                                &BTreeMap::from([(bone_id.clone(), bury_cnt)]),
+                            );
+                            break 'bone_loop;
+                        }
                     }
                 }
             }
@@ -1511,6 +1520,7 @@ fn ensure_combat_style_supplies(
                 req.fund_gp = true;
                 req.mode = CalcMode::TargetQuantity(1);
                 req.progression_mode = Some(ProgressionMode::Dynamic);
+                let before_steps = ledger.steps.len();
                 if let Some(exec) = try_apply_cached_chain_tx(
                     ledger,
                     opt_plans,
@@ -1519,18 +1529,19 @@ fn ensure_combat_style_supplies(
                     Some(runner.cache()),
                     seed.wrapping_add(i as u64 * 19 + 3),
                     token,
-                ) && exec.output_quantity >= 1
-                {
-                    *newly_produced.entry(wid.clone()).or_default() += exec.output_quantity;
-                    let base_snapshot = lo.clone();
-                    crate::optimizer::equip_item_safely(
-                        catalog,
-                        lo,
-                        WEAPON_SLOT,
-                        &wid,
-                        &base_snapshot,
-                    );
-                    break;
+                ) {
+                    sync_newly_produced_steps(&ledger.steps, before_steps, newly_produced);
+                    if exec.output_quantity >= 1 {
+                        let base_snapshot = lo.clone();
+                        crate::optimizer::equip_item_safely(
+                            catalog,
+                            lo,
+                            WEAPON_SLOT,
+                            &wid,
+                            &base_snapshot,
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -1584,7 +1595,8 @@ fn ensure_combat_style_supplies(
             req.fund_gp = true;
             req.mode = CalcMode::TargetQuantity(min_consumables - have);
             req.progression_mode = Some(ProgressionMode::Dynamic);
-            if let Some(exec) = try_apply_cached_chain_tx(
+            let before_steps = ledger.steps.len();
+            if try_apply_cached_chain_tx(
                 ledger,
                 opt_plans,
                 catalog,
@@ -1592,9 +1604,10 @@ fn ensure_combat_style_supplies(
                 Some(runner.cache()),
                 seed.wrapping_add(55),
                 token,
-            ) && exec.output_quantity > 0
+            )
+            .is_some()
             {
-                *newly_produced.entry(w.id.clone()).or_default() += exec.output_quantity;
+                sync_newly_produced_steps(&ledger.steps, before_steps, newly_produced);
             }
         }
     }
@@ -1685,6 +1698,7 @@ fn ensure_combat_style_supplies(
                     req.fund_gp = true;
                     req.mode = CalcMode::TargetQuantity(want);
                     req.progression_mode = Some(ProgressionMode::Dynamic);
+                    let before_steps = ledger.steps.len();
                     if let Some(exec) = try_apply_cached_chain_tx(
                         ledger,
                         opt_plans,
@@ -1693,16 +1707,17 @@ fn ensure_combat_style_supplies(
                         Some(runner.cache()),
                         seed.wrapping_add(i as u64 * 37 + 9),
                         token,
-                    ) && exec.output_quantity > 0
-                    {
-                        *newly_produced.entry(cand_id.clone()).or_default() += exec.output_quantity;
-                        lo.ammo = Some(mi2_data::profile::ConsumableSlotConfig::new(
-                            cand_id,
-                            mi2_data::profile::DepletionMode::Deplete,
-                        ));
-                        lo.equipment.insert(AMMO_SLOT.into(), cand_id.clone());
-                        refilled = true;
-                        break;
+                    ) {
+                        sync_newly_produced_steps(&ledger.steps, before_steps, newly_produced);
+                        if exec.output_quantity > 0 {
+                            lo.ammo = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                                cand_id,
+                                mi2_data::profile::DepletionMode::Deplete,
+                            ));
+                            lo.equipment.insert(AMMO_SLOT.into(), cand_id.clone());
+                            refilled = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -2680,7 +2695,7 @@ fn replay_unlock_prep(
         UnlockEffect::MasteryGuild {
             skill_id, rank_id, ..
         } => {
-            if ledger.profile.has_mastery_guild_rank(skill_id, rank_id) {
+            if crate::mastery::owns_rank(catalog, &ledger.profile, skill_id, rank_id) {
                 return true;
             }
             let before_steps = ledger.steps.len();
@@ -2695,7 +2710,9 @@ fn replay_unlock_prep(
                 Some(seed),
                 None,
             ) {
-                Ok(updated) if updated.profile.has_mastery_guild_rank(skill_id, rank_id) => {
+                Ok(updated)
+                    if crate::mastery::owns_rank(catalog, &updated.profile, skill_id, rank_id) =>
+                {
                     sync_newly_produced_steps(&updated.steps, before_steps, newly_produced);
                     *ledger = updated;
                     true
@@ -3676,7 +3693,8 @@ fn run_campaign_trial(
             req.fund_gp = true;
             req.mode = CalcMode::TargetQuantity(missing_qty);
             req.progression_mode = Some(ProgressionMode::Dynamic);
-            if let Some(exec) = try_apply_cached_chain_tx(
+            let before_steps = ledger.steps.len();
+            if try_apply_cached_chain_tx(
                 &mut ledger,
                 opt_plans,
                 catalog,
@@ -3684,8 +3702,10 @@ fn run_campaign_trial(
                 Some(runner.cache()),
                 seed.wrapping_add(alloc_idx as u64 * 17 + 3),
                 token,
-            ) {
-                *newly_produced.entry(supply_id).or_default() += exec.output_quantity;
+            )
+            .is_some()
+            {
+                sync_newly_produced_steps(&ledger.steps, before_steps, &mut newly_produced);
             }
         }
 
@@ -3819,7 +3839,8 @@ fn run_campaign_trial(
                             req.fund_gp = true;
                             req.mode = CalcMode::TargetQuantity(want - have);
                             req.progression_mode = Some(ProgressionMode::Dynamic);
-                            if let Some(exec) = try_apply_cached_chain_tx(
+                            let before_steps = ledger.steps.len();
+                            if try_apply_cached_chain_tx(
                                 &mut ledger,
                                 opt_plans,
                                 catalog,
@@ -3827,9 +3848,14 @@ fn run_campaign_trial(
                                 Some(runner.cache()),
                                 seed.wrapping_add(alloc_idx as u64 * 31 + 7),
                                 token,
-                            ) {
-                                *newly_produced.entry(iid.clone()).or_default() +=
-                                    exec.output_quantity;
+                            )
+                            .is_some()
+                            {
+                                sync_newly_produced_steps(
+                                    &ledger.steps,
+                                    before_steps,
+                                    &mut newly_produced,
+                                );
                                 refilled_any = true;
                             }
                         }
@@ -5008,13 +5034,9 @@ fn run_campaign_trial(
         .target_levels
         .iter()
         .all(|(sid, &tgt)| ledger.profile.skill_level(sid) >= tgt);
-    let all_masteries_satisfied = mastery_targets.iter().all(|(sid, rank_id)| {
-        ledger
-            .profile
-            .mastery_guild_ranks
-            .get(sid)
-            .is_some_and(|ranks| ranks.contains(rank_id))
-    });
+    let all_masteries_satisfied = mastery_targets
+        .iter()
+        .all(|(sid, rank_id)| crate::mastery::owns_rank(catalog, &ledger.profile, sid, rank_id));
     if !(all_levels_satisfied && all_masteries_satisfied) {
         let inst_start = ledger.steps.len();
         let inst_h = ledger.elapsed_hours;
@@ -5112,7 +5134,7 @@ fn run_campaign_trial(
         }
     }
     for (sid, rank_id) in mastery_targets {
-        if !ledger.profile.has_mastery_guild_rank(sid, rank_id) {
+        if !crate::mastery::owns_rank(catalog, &ledger.profile, sid, rank_id) {
             let skill_name = catalog
                 .skills
                 .get(sid)
@@ -5134,7 +5156,7 @@ fn run_campaign_trial(
         .all(|(sid, &lvl)| ledger.profile.skill_level(sid) >= lvl);
     let all_masteries_met = mastery_targets
         .iter()
-        .all(|(sid, rid)| ledger.profile.has_mastery_guild_rank(sid, rid));
+        .all(|(sid, rid)| crate::mastery::owns_rank(catalog, &ledger.profile, sid, rid));
     let all_steps_complete = ledger.steps.iter().all(|s| s.step.complete);
     let completed = all_targets_met && all_masteries_met && all_steps_complete;
     if !completed && campaign.lp.had_deficit {
@@ -5582,6 +5604,7 @@ fn complete_unfinished_targets(
                             req.fund_gp = true;
                             req.mode = CalcMode::TargetQuantity(want - have);
                             req.progression_mode = Some(ProgressionMode::Dynamic);
+                            let before_steps = ledger.steps.len();
                             match try_apply_cached_chain_tx(
                                 ledger,
                                 opt_plans,
@@ -5592,10 +5615,20 @@ fn complete_unfinished_targets(
                                 token,
                             ) {
                                 Some(exec) if exec.output_quantity > 0 => {
-                                    *newly_produced.entry(iid.clone()).or_default() +=
-                                        exec.output_quantity;
+                                    sync_newly_produced_steps(
+                                        &ledger.steps,
+                                        before_steps,
+                                        newly_produced,
+                                    );
                                 }
-                                _ => {
+                                other => {
+                                    if other.is_some() {
+                                        sync_newly_produced_steps(
+                                            &ledger.steps,
+                                            before_steps,
+                                            newly_produced,
+                                        );
+                                    }
                                     // Retry with progressively smaller batches (1,500 -> 250 -> 50) so
                                     // high-rate artisan & Farming-fed herb chains succeed cleanly!
                                     let mut small_ok = false;
@@ -5608,6 +5641,7 @@ fn complete_unfinished_targets(
                                             continue;
                                         }
                                         req.mode = CalcMode::TargetQuantity(small_want);
+                                        let before_small = ledger.steps.len();
                                         if let Some(exec) = try_apply_cached_chain_tx(
                                             ledger,
                                             opt_plans,
@@ -5622,12 +5656,16 @@ fn complete_unfinished_targets(
                                                     as u64,
                                             ),
                                             token,
-                                        ) && exec.output_quantity > 0
-                                        {
-                                            *newly_produced.entry(iid.clone()).or_default() +=
-                                                exec.output_quantity;
-                                            small_ok = true;
-                                            break;
+                                        ) {
+                                            sync_newly_produced_steps(
+                                                &ledger.steps,
+                                                before_small,
+                                                newly_produced,
+                                            );
+                                            if exec.output_quantity > 0 {
+                                                small_ok = true;
+                                                break;
+                                            }
                                         }
                                     }
                                     // If `apply_cached_chain` failed for a Farming-produced item
@@ -5910,6 +5948,12 @@ fn complete_unfinished_targets(
                                                 ..Default::default()
                                             };
                                             if ledger.apply_timed(catalog, pstep).unwrap_or(false) {
+                                                if let Some(last) = ledger.steps.last() {
+                                                    debit_newly_produced(
+                                                        newly_produced,
+                                                        &last.step.inputs,
+                                                    );
+                                                }
                                                 for (k, v) in poutputs {
                                                     *newly_produced.entry(k).or_default() += v;
                                                 }
@@ -5934,6 +5978,10 @@ fn complete_unfinished_targets(
                                                     &phase_passives,
                                                 );
                                                 for d in &phase_passives {
+                                                    debit_newly_produced(
+                                                        newly_produced,
+                                                        &d.supplies_needed,
+                                                    );
                                                     for (oi, &q) in &d.expected_outputs {
                                                         if q > 0 {
                                                             *newly_produced
@@ -6360,6 +6408,7 @@ fn complete_unfinished_targets(
                     req.fund_gp = true;
                     req.mode = CalcMode::TargetQuantity(missing_qty);
                     req.progression_mode = Some(ProgressionMode::Dynamic);
+                    let before_steps = ledger.steps.len();
                     match try_apply_cached_chain_tx(
                         ledger,
                         opt_plans,
@@ -6370,9 +6419,16 @@ fn complete_unfinished_targets(
                         token,
                     ) {
                         Some(exec) if exec.output_quantity > 0 => {
-                            *newly_produced.entry(supply_id).or_default() += exec.output_quantity;
+                            sync_newly_produced_steps(&ledger.steps, before_steps, newly_produced);
                         }
-                        _ => {
+                        other => {
+                            if other.is_some() {
+                                sync_newly_produced_steps(
+                                    &ledger.steps,
+                                    before_steps,
+                                    newly_produced,
+                                );
+                            }
                             // A required crop missing from the active supply
                             // chain can still be paid for through Farming.
                             let farmed = grow_farming_item_honestly(
@@ -6415,6 +6471,7 @@ fn complete_unfinished_targets(
                 gp_req.fund_gp = true;
                 gp_req.mode = CalcMode::TargetQuantity(deficit);
                 gp_req.progression_mode = Some(ProgressionMode::Dynamic);
+                let before_gp = ledger.steps.len();
                 if try_apply_cached_chain_tx(
                     ledger,
                     opt_plans,
@@ -6424,8 +6481,10 @@ fn complete_unfinished_targets(
                     seed.wrapping_add((chunk * 43 + 17) as u64),
                     token,
                 )
-                .is_none()
+                .is_some()
                 {
+                    sync_newly_produced_steps(&ledger.steps, before_gp, newly_produced);
+                } else {
                     gp_fund_failed = true;
                 }
             }
@@ -6554,7 +6613,7 @@ fn complete_unfinished_targets(
             .iter()
             .filter_map(|sid| {
                 let rid = mastery_targets.get(sid)?;
-                (!ledger.profile.has_mastery_guild_rank(sid, rid))
+                (!crate::mastery::owns_rank(catalog, &ledger.profile, sid, rid))
                     .then(|| (sid.clone(), rid.clone()))
             })
             .collect();
@@ -6565,7 +6624,7 @@ fn complete_unfinished_targets(
             if token.is_cancelled() {
                 return Err(SimError::Cancelled);
             }
-            if ledger.profile.has_mastery_guild_rank(&sid, &target_rank_id)
+            if crate::mastery::owns_rank(catalog, &ledger.profile, &sid, &target_rank_id)
                 || upgrades::excludes_training(catalog, excluded_skills, &sid)
             {
                 continue;
@@ -6633,7 +6692,7 @@ fn complete_unfinished_targets(
                         }
                         // Don't retry the failed goal from an unchanged
                         // ledger. An earlier promotion can enable a new route.
-                        if ledger.profile.has_mastery_guild_rank(&sid, rank_id)
+                        if crate::mastery::owns_rank(catalog, &ledger.profile, &sid, rank_id)
                             || (rank_id == &target_rank_id
                                 && ledger.steps.len() == phase_start_step
                                 && ledger
@@ -6661,7 +6720,7 @@ fn complete_unfinished_targets(
                             Err(_) => break,
                         }
                     }
-                    if !ledger.profile.has_mastery_guild_rank(&sid, &target_rank_id) {
+                    if !crate::mastery::owns_rank(catalog, &ledger.profile, &sid, &target_rank_id) {
                         warnings.push(format!("{} · {err}", target_rank.display_name));
                     }
                 }
@@ -8628,5 +8687,113 @@ mod tests {
                 .any(|s| s.step.activity_id == "combat:test:OneshotBoss"),
             "oneshot-lethal enemy must never be fought or committed"
         );
+    }
+
+    #[test]
+    fn subsumed_higher_mastery_rank_satisfies_guide_trial_without_extra_work() {
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Fishing".into(),
+            mi2_data::Skill {
+                id: "MelvorBase:Fishing".into(),
+                display_name: "Fishing".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        catalog.mastery_guild_ranks.insert(
+            "MelvorBase:ApprenticeAngler".into(),
+            mi2_data::MasteryGuildRank {
+                id: "MelvorBase:ApprenticeAngler".into(),
+                display_name: "Apprentice Angler".into(),
+                skill_id: Some("MelvorBase:Fishing".into()),
+                point_percent_required: 0.05,
+            },
+        );
+        catalog.mastery_guild_ranks.insert(
+            "MelvorBase:SkilledAngler".into(),
+            mi2_data::MasteryGuildRank {
+                id: "MelvorBase:SkilledAngler".into(),
+                display_name: "Skilled Angler".into(),
+                skill_id: Some("MelvorBase:Fishing".into()),
+                point_percent_required: 0.20,
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile.unlock_mastery_guild_rank("MelvorBase:Fishing", "MelvorBase:SkilledAngler");
+
+        let runner = SimRunner::new(std::sync::Arc::new(catalog), profile.clone());
+        let campaign = CampaignState {
+            setup_budget: Default::default(),
+            access: vec![],
+            training: vec![],
+            profile: profile.clone(),
+            matrix: super::super::matrix::ActivityMatrix {
+                use_bank_stock: true,
+                ..Default::default()
+            },
+            overlay: super::super::lp::LpOverlay::default(),
+            lp: super::super::lp::LpSolution::default(),
+            unlocks: vec![],
+            applied_ids: BTreeSet::new(),
+        };
+        let mastery_targets = BTreeMap::from([(
+            "MelvorBase:Fishing".into(),
+            "MelvorBase:ApprenticeAngler".into(),
+        )]);
+        let policy = mastery::Policy {
+            order: vec!["MelvorBase:Fishing".into()],
+            ..Default::default()
+        };
+        let out = run_campaign_trial(
+            &runner,
+            &profile,
+            &campaign,
+            &BTreeSet::new(),
+            &mastery_targets,
+            &policy,
+            11,
+            false,
+            &SimJobToken::new(),
+        )
+        .expect("subsumed mastery rank trial succeeds");
+        assert!(
+            out.completed,
+            "higher owned rank must satisfy lower target rank, warnings={:?}",
+            out.warnings
+        );
+        assert!(out.steps.is_empty(), "must not run extra mastery steps");
+        assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn sync_newly_produced_steps_debits_consumed_inputs_before_surplus_sale() {
+        let mut newly_produced = BTreeMap::from([("test:Ore".into(), 100u64)]);
+        let steps = vec![PlanStep {
+            mastery: None,
+            step: TimedStep {
+                inputs: BTreeMap::from([("test:Ore".into(), 100u64)]),
+                outputs: BTreeMap::from([("test:Bar".into(), 50u64)]),
+                complete: true,
+                ..Default::default()
+            },
+            start_hours: 0.0,
+            finish_hours: 1.0,
+            wait_hours: 0.0,
+            next_interaction_hours: 0.0,
+            bank_withdrawals: BTreeMap::new(),
+            passive_slots: 0,
+            leftovers: BTreeMap::new(),
+            required_outputs: BTreeMap::new(),
+        }];
+        sync_newly_produced_steps(&steps, 0, &mut newly_produced);
+        assert_eq!(
+            newly_produced.get("test:Ore").copied().unwrap_or(0),
+            0,
+            "consumed inputs must be debited so starting bank stock cannot be sold"
+        );
+        assert_eq!(newly_produced.get("test:Bar").copied().unwrap_or(0), 50);
     }
 }

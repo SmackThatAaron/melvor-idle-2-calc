@@ -976,7 +976,7 @@ impl PassiveLaneEngine {
             let Some(rid) = targets.get(sid) else {
                 continue;
             };
-            if before.has_mastery_guild_rank(sid, rid)
+            if crate::mastery::owns_rank(catalog, &before, sid, rid)
                 || !slots
                     .iter()
                     .any(|(bucket, n)| *n > 0. && Self::lane_skill_id(bucket.lane()) == sid)

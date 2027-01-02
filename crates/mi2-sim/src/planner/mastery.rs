@@ -1141,7 +1141,7 @@ impl Context<'_> {
         let progress = crate::mastery::guild_progress(self.catalog(), &path.ledger.profile, skill);
         if let Some(goal) = progress.raw_ranks.iter().find(|r| {
             rank.is_none_or(|id| r.id == id)
-                && !path.ledger.profile.has_mastery_guild_rank(skill, &r.id)
+                && !crate::mastery::owns_rank(self.catalog(), &path.ledger.profile, skill, &r.id)
                 && crate::mastery::rank_points(progress.total_points, r) > progress.earned_points
         }) {
             let required = crate::mastery::rank_points(progress.total_points, goal);
