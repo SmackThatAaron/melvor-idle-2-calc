@@ -4,18 +4,20 @@
 use super::{BTreeMap, CampaignState, PassiveDirective, PlayerProfile, elapsed_union};
 use crate::skills::standard_xp_for_level;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct TrainingCost {
     goal: BTreeMap<String, u32>,
     covered: BTreeMap<String, u32>,
     batches: Vec<Batch>,
 }
 
+#[derive(Clone)]
 struct Batch {
     hours: f64,
     gains: Vec<Gain>,
 }
 
+#[derive(Clone)]
 struct Gain {
     skill: String,
     start: f64,

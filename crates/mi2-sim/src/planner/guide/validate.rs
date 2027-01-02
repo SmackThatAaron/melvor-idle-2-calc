@@ -2335,13 +2335,13 @@ fn execute_ready_instants(
                         affordable = affordable.min(have / (it.quantity as u64));
                     }
                 }
-                let mut gp = 0;
+                let mut gp = 0u64;
                 for cur in &shop.costs.currencies {
                     if cur.quantity <= 0 {
                         continue;
                     }
-                    if cur.currency_id == GOLD {
-                        gp = cur.quantity as u64;
+                    if crate::chain::is_gp_currency(&cur.currency_id) {
+                        gp = gp.saturating_add(cur.quantity as u64);
                     } else {
                         affordable = affordable.min(
                             ledger.profile.owned_pool.currency(&cur.currency_id).max(0) as u64
@@ -3359,7 +3359,8 @@ fn run_campaign_trial(
                     ledger.profile.owned_pool.bank_quantity(iid) as f64 + 1e-6 >= q
                 });
                 let non_gp_curr_ok = au.unlock.currency_costs.iter().all(|(cid, &q)| {
-                    cid == GOLD || ledger.profile.owned_pool.currency(cid).max(0) as f64 + 1e-6 >= q
+                    crate::chain::is_gp_currency(cid)
+                        || ledger.profile.owned_pool.currency(cid).max(0) as f64 + 1e-6 >= q
                 });
                 if !items_ok || !non_gp_curr_ok {
                     continue;
@@ -3374,9 +3375,10 @@ fn run_campaign_trial(
                 let need_gp = au
                     .unlock
                     .currency_costs
-                    .get(GOLD)
-                    .copied()
-                    .unwrap_or(0.0)
+                    .iter()
+                    .filter(|(cid, _)| crate::chain::is_gp_currency(cid))
+                    .map(|(_, &q)| q)
+                    .sum::<f64>()
                     .ceil() as u64;
                 if need_gp > 0 {
                     sell_surplus_for_gp(
@@ -3443,18 +3445,37 @@ fn run_campaign_trial(
             };
             // Only charge direct_setup_hours if prep didn't already replay active time,
             // while preserving non-kill quest hours when quest kill steps ran.
-            // The rush quote only screens candidates. An incidentally earned
-            // rank can be claimed with zero remaining actions.
-            let extra_hours = if matches!(au.unlock.effect, UnlockEffect::MasteryGuild { .. }) {
-                0.0
-            } else if trial_ledger.steps.len() > ledger.steps.len() {
-                if let UnlockEffect::Quest { non_kill_hours, .. } = &au.unlock.effect {
-                    *non_kill_hours
-                } else {
-                    0.0
+            // MasteryGuild, GearEquip, GearSet, and Upgrade replay all real work in
+            // `replay_unlock_prep` and verify ownership in `apply_verified_to_profile`,
+            // so incidentally earned unlocks charge zero phantom setup hours.
+            let extra_hours = match &au.unlock.effect {
+                UnlockEffect::MasteryGuild { .. }
+                | UnlockEffect::GearEquip { .. }
+                | UnlockEffect::GearSet { .. }
+                | UnlockEffect::Upgrade(_) => 0.0,
+                UnlockEffect::Quest {
+                    quest_id,
+                    claimable_only,
+                    non_kill_hours,
+                    ..
+                } => {
+                    if *claimable_only
+                        || trial_ledger.profile.has_completed_quest(quest_id)
+                        || (trial_ledger.steps.len() == ledger.steps.len()
+                            && ledger.profile.claimable_quests.contains(quest_id))
+                    {
+                        0.0
+                    } else {
+                        *non_kill_hours
+                    }
                 }
-            } else {
-                au.unlock.direct_setup_hours
+                _ => {
+                    if trial_ledger.steps.len() > ledger.steps.len() {
+                        0.0
+                    } else {
+                        au.unlock.direct_setup_hours
+                    }
+                }
             };
             let step = TimedStep {
                 activity_id: au.unlock.id.clone(),
@@ -3490,6 +3511,14 @@ fn run_campaign_trial(
                 .apply_verified_to_profile(catalog, &mut trial_ledger.profile)
             {
                 continue;
+            }
+            if let UnlockEffect::Ranching(inv) = &au.unlock.effect
+                && inv.keeps_animals()
+                && let Some(assignment) = trial_ledger.profile.ranching.enclosures.get(&inv.land)
+            {
+                trial_ledger
+                    .ranching
+                    .upgrade_pen(&inv.land, &assignment.enclosure_id);
             }
             // Commit the setup, sales, and unlock as one transaction.
             // The replay may span additional batches or scheduled check-ins.
@@ -3660,6 +3689,9 @@ fn run_campaign_trial(
         }
 
         let col = &campaign.matrix.columns[col_idx];
+        if !column_synergy_unlocked(catalog, col, &campaign.overlay, &ledger.profile) {
+            continue;
+        }
         if matches!(col.action, ColumnAction::Combat { .. })
             && redundant_bone_fight(campaign, &ledger.profile, col)
         {
@@ -5501,14 +5533,17 @@ fn complete_unfinished_targets(
                     let live_stock = &mut *newly_produced;
                     let live_lane = &mut *passive_lane;
                     let live_summary = &mut *passive_summary;
+                    let live_cost = &mut *training_cost;
                     let mut trial = live_ledger.clone();
                     let mut stock = live_stock.clone();
                     let mut lane = live_lane.clone();
                     let mut directives = Vec::new();
+                    let mut cost = live_cost.clone();
                     let ledger = &mut trial;
                     let newly_produced = &mut stock;
                     let passive_lane = &mut lane;
                     let passive_summary = &mut directives;
+                    let training_cost = &mut cost;
 
                     // Ensure food for Thieving / Agility, and strip optional save-equipped
                     // consumable potions while preserving required `ToolbeltItemEquipped` access items!
@@ -6049,6 +6084,27 @@ fn complete_unfinished_targets(
                     let active_window = PassiveWindow::start(ledger);
                     let lvl_before = ledger.profile.skill_level(&sid);
 
+                    let max_duration_hours =
+                        if matches!(sid.as_str(), THIEVING | AGILITY) {
+                            let food_rate = effective_lo
+                                .food
+                                .as_ref()
+                                .and_then(|f| col.inputs_per_unit.get(&f.item_id).copied())
+                                .filter(|r| *r > 0.0);
+                            let food_stock =
+                                effective_lo.food.as_ref().map_or(0, |f| {
+                                    ledger.profile.owned_pool.bank_quantity(&f.item_id).max(
+                                        ledger.profile.owned_pool.consumable_quantity(&f.item_id),
+                                    )
+                                });
+                            match food_rate {
+                                Some(rate) => ((food_stock as f64) / (rate * 1.5))
+                                    .clamp(0.25, chunk_h.min(16.0)),
+                                None => chunk_h.clamp(0.25, 6.0),
+                            }
+                        } else {
+                            (chunk_h * 1.5).max(50.0)
+                        };
                     let cfg = SkillSimConfig {
                         cancel_token: Some(token.clone()),
                         stop_condition: StopCondition::TargetLevel {
@@ -6058,7 +6114,7 @@ fn complete_unfinished_targets(
                         progression_mode: ProgressionMode::Dynamic,
                         enforce_ingredient_stock: true,
                         time_weather: Some(ledger.profile.time_weather.clone()),
-                        max_duration_hours: (chunk_h * 1.5).max(50.0),
+                        max_duration_hours,
                         ..Default::default()
                     };
                     let out = simulate_skill_trial(
@@ -6162,6 +6218,7 @@ fn complete_unfinished_targets(
                         *live_ledger = trial;
                         *live_stock = stock;
                         *live_lane = lane;
+                        *live_cost = cost;
                         live_summary.extend(directives);
                         made_progress = true;
                         break;
@@ -8795,5 +8852,185 @@ mod tests {
             "consumed inputs must be debited so starting bank stock cannot be sold"
         );
         assert_eq!(newly_produced.get("test:Bar").copied().unwrap_or(0), 50);
+    }
+
+    #[test]
+    fn main_lp_loop_skips_unowned_synergy_column_and_gear_unlock_charges_zero_phantom_hours() {
+        use super::super::beam::AcceptedUnlock;
+        use super::super::unlocks::{CampaignUnlock, UnlockKind};
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Mining".into(),
+            mi2_data::Skill {
+                id: "MelvorBase:Mining".into(),
+                display_name: "Mining".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        catalog.toolbelt_slots.insert(
+            "MelvorBase:Pickaxe".into(),
+            mi2_data::ToolbeltSlot {
+                id: "MelvorBase:Pickaxe".into(),
+                display_name: "Pickaxe".into(),
+                skill_id: Some("MelvorBase:Mining".into()),
+                fits_type: "MelvorBase:Pickaxe".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        let mk_item = |id: &str, name: &str| mi2_data::Item {
+            id: id.into(),
+            display_name: name.into(),
+            display_name_plural: None,
+            icon: String::new(),
+            description: None,
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: GOLD.into(),
+                quantity: 0,
+            },
+            bank_tags: vec![],
+            capabilities: mi2_data::ItemCapabilities {
+                toolbelt: Some(mi2_data::ToolbeltCapability {
+                    fits_in_slot: "MelvorBase:Pickaxe".into(),
+                    requirements: vec![],
+                    bonuses: None,
+                    can_equip_quantity: false,
+                    consumes_on: vec![],
+                }),
+                ..Default::default()
+            },
+            ignore_completion: false,
+        };
+        catalog.items.insert(
+            "test:SynergyPick".into(),
+            mk_item("test:SynergyPick", "Synergy Pick"),
+        );
+        catalog.items.insert(
+            "test:OwnedPick".into(),
+            mk_item("test:OwnedPick", "Owned Pick"),
+        );
+        catalog.mining_recipes.insert(
+            "test:Copper".into(),
+            mi2_data::MiningRecipe {
+                id: "test:Copper".into(),
+                display_name: "Copper".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 2_000.0,
+                base_product_chance: 1.0,
+                product: mi2_data::ItemQty {
+                    item_id: "test:CopperOre".into(),
+                    quantity: 1,
+                },
+                random_products_per_hit: vec![],
+                bar_item: None,
+                stone_item: None,
+                essence_item: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        // Owns OwnedPick (for GearEquip test), does NOT own SynergyPick!
+        profile.owned_pool.set_bank_quantity("test:OwnedPick", 1);
+
+        let runner = SimRunner::new(std::sync::Arc::new(catalog), profile.clone());
+        let syn_uid = "gear|MelvorBase:Mining|MelvorBase:Pickaxe|test:SynergyPick".to_string();
+        let syn_col = super::super::matrix::ActivityColumn {
+            id: "mine:copper:synergy".into(),
+            label: "Mine Copper · Synergy Pick".into(),
+            primary_skill_id: Some("MelvorBase:Mining".into()),
+            requires_unlock_id: Some(syn_uid.clone()),
+            synergy_tag: Some("Synergy Pick".into()),
+            action: ColumnAction::Skill {
+                target: crate::skills::SkillActionTarget::Mining {
+                    recipe_id: "test:Copper".into(),
+                },
+                loadout: SkillLoadout::default(),
+                variant_label: "Synergy Pick".into(),
+            },
+            ..Default::default()
+        };
+        let gear_unlock = AcceptedUnlock {
+            unlock: CampaignUnlock {
+                id: "gear:owned_pick".into(),
+                kind: UnlockKind::Gear,
+                label: "Equip Owned Pick".into(),
+                affected_skills: BTreeSet::from(["MelvorBase:Mining".into()]),
+                item_costs: BTreeMap::new(),
+                currency_costs: BTreeMap::new(),
+                prereq_levels: BTreeMap::new(),
+                // Stage 2 heuristic setup estimate that must NOT be charged when already owned!
+                direct_setup_hours: 10.0,
+                extra_passive_slots: BTreeMap::new(),
+                extra_passive_bucket_slots: BTreeMap::new(),
+                enables_columns: BTreeSet::new(),
+                unblocks_deficit: false,
+                effect: UnlockEffect::GearEquip {
+                    skill_id: "MelvorBase:Mining".into(),
+                    item_id: "test:OwnedPick".into(),
+                    slot_id: "MelvorBase:Pickaxe".into(),
+                    is_toolbelt: true,
+                    is_food: false,
+                },
+            },
+            required: false,
+            setup_hours: 0.0,
+            saved_hours: 20.0,
+            net_hours: 20.0,
+        };
+        let mut overlay = super::super::lp::LpOverlay::default();
+        overlay.enabled_unlocks.insert(syn_uid);
+        let campaign = CampaignState {
+            setup_budget: super::super::access::SetupBudget {
+                count: 1,
+                hours: 1.0,
+            },
+            access: vec![],
+            training: vec![],
+            profile: profile.clone(),
+            matrix: super::super::matrix::ActivityMatrix {
+                columns: vec![syn_col],
+                use_bank_stock: true,
+                target_levels: BTreeMap::from([("MelvorBase:Mining".into(), 1)]),
+                ..Default::default()
+            },
+            overlay,
+            lp: super::super::lp::LpSolution {
+                column_allocations: vec![(0, 1.0)],
+                ..Default::default()
+            },
+            unlocks: vec![gear_unlock],
+            applied_ids: BTreeSet::from(["gear:owned_pick".into()]),
+        };
+        let out = run_campaign_trial(
+            &runner,
+            &profile,
+            &campaign,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &mastery::Policy::default(),
+            17,
+            false,
+            &SimJobToken::new(),
+        )
+        .expect("trial succeeds");
+        assert!(
+            !out.steps
+                .iter()
+                .any(|s| s.step.label.contains("Synergy Pick")),
+            "main LP loop must skip unowned synergy column instead of mislabeling steps: {:?}",
+            out.steps.iter().map(|s| &s.step.label).collect::<Vec<_>>()
+        );
+        assert!(out.synergy_highlights.is_empty());
+        assert!(
+            out.active_hours < 0.01,
+            "owned GearEquip unlock must charge 0.0 phantom hours (not direct_setup_hours=10.0), got {}h",
+            out.active_hours
+        );
     }
 }

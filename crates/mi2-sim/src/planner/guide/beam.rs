@@ -28,7 +28,7 @@ pub struct AcceptedUnlock {
     pub unlock: CampaignUnlock,
     /// A candidate tagged as a possible unblock must actually reduce
     /// the deficit before it may bypass the optional limits.
-    required: bool,
+    pub(super) required: bool,
     pub setup_hours: f64,
     pub saved_hours: f64,
     pub net_hours: f64,
@@ -364,10 +364,12 @@ fn evaluate_unlock_step(
             }
             for cur in &q.rewards.currencies {
                 if cur.quantity > 0 {
-                    *rebuilt
-                        .starting_currencies
-                        .entry(cur.currency_id.clone())
-                        .or_default() += cur.quantity as f64;
+                    let key = if crate::chain::is_gp_currency(&cur.currency_id) {
+                        "MelvorBase:GoldPieces".to_string()
+                    } else {
+                        cur.currency_id.clone()
+                    };
+                    *rebuilt.starting_currencies.entry(key).or_default() += cur.quantity as f64;
                 }
             }
         }

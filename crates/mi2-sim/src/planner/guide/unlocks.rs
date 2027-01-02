@@ -718,6 +718,14 @@ pub(crate) struct ScreenedUnlock {
     pub priority_score: f64,
 }
 
+fn canonical_currency_id(id: &str) -> String {
+    if crate::chain::is_gp_currency(id) {
+        "MelvorBase:GoldPieces".to_string()
+    } else {
+        id.to_string()
+    }
+}
+
 fn add_cost_bundle(
     costs: &CostBundle,
     items: &mut BTreeMap<String, f64>,
@@ -730,7 +738,9 @@ fn add_cost_bundle(
     }
     for cur in &costs.currencies {
         if cur.quantity > 0 {
-            *currencies.entry(cur.currency_id.clone()).or_default() += cur.quantity as f64;
+            *currencies
+                .entry(canonical_currency_id(&cur.currency_id))
+                .or_default() += cur.quantity as f64;
         }
     }
 }
@@ -774,7 +784,9 @@ fn add_scaled_cost_bundle(
     }
     for cur in &costs.currencies {
         if cur.quantity > 0 {
-            *currencies.entry(cur.currency_id.clone()).or_default() += cur.quantity as f64 * qty;
+            *currencies
+                .entry(canonical_currency_id(&cur.currency_id))
+                .or_default() += cur.quantity as f64 * qty;
         }
     }
 }
@@ -1445,10 +1457,11 @@ pub(crate) fn discover_campaign_unlocks(
         if !extract_level_prereqs(&reqs, profile, &mut prereq_levels) {
             continue;
         }
-        // Recursively expand prerequisite ShopPurchase chain so multi-tier chains
-        // (e.g. Copper -> Iron -> Steel -> ... -> Dragon Pickaxe Head) carry full
-        // cumulative costs and skill-level prerequisites (prevents Epoch-0 ROI inflation).
-        let mut chain_steps: Vec<(String, u32)> = Vec::new();
+        // Recursively expand prerequisite ShopPurchase DAG so multi-tier & diamond
+        // chains (e.g. D -> [C, B], C -> [B], B -> [A]) purchase every transitive
+        // prerequisite before its dependents and carry the maximum required count.
+        let mut max_req: BTreeMap<String, u32> = BTreeMap::new();
+        let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut visited_shop = BTreeSet::from([shop.id.clone()]);
         let mut queue: Vec<String> = vec![shop.id.clone()];
         let mut impossible = false;
@@ -1470,7 +1483,13 @@ pub(crate) fn discover_campaign_unlocks(
                         if let (Some(pid), Some(req_cnt)) = (&unmet.target_id, unmet.required) {
                             let req_u32 = req_cnt.ceil() as u32;
                             if profile.shop_purchase_count(pid) < req_u32 {
-                                chain_steps.push((pid.clone(), req_u32));
+                                if pid == &cur_pid {
+                                    impossible = true;
+                                    break;
+                                }
+                                let entry = max_req.entry(pid.clone()).or_default();
+                                *entry = (*entry).max(req_u32);
+                                deps.entry(cur_pid.clone()).or_default().push(pid.clone());
                                 if visited_shop.insert(pid.clone()) {
                                     queue.push(pid.clone());
                                 }
@@ -1489,16 +1508,56 @@ pub(crate) fn discover_campaign_unlocks(
         if impossible {
             continue;
         }
-        // Reverse chain_steps so prerequisites are purchased deepest-first (Copper -> Iron -> ...).
-        chain_steps.reverse();
-        let mut dedup_chain = Vec::new();
-        let mut seen_chain = BTreeSet::new();
-        for step in chain_steps {
-            if seen_chain.insert(step.0.clone()) {
-                dedup_chain.push(step);
+        // Emit prerequisites in strict topological order (post-order DFS with cycle guard).
+        let mut chain_steps: Vec<(String, u32)> = Vec::new();
+        let mut emitted = BTreeSet::new();
+        let mut visiting = BTreeSet::new();
+        fn topo_visit(
+            pid: &str,
+            deps: &BTreeMap<String, Vec<String>>,
+            max_req: &BTreeMap<String, u32>,
+            visiting: &mut BTreeSet<String>,
+            emitted: &mut BTreeSet<String>,
+            out: &mut Vec<(String, u32)>,
+        ) -> bool {
+            if emitted.contains(pid) {
+                return true;
+            }
+            if !visiting.insert(pid.to_string()) {
+                return false;
+            }
+            if let Some(children) = deps.get(pid) {
+                for child in children {
+                    if !topo_visit(child, deps, max_req, visiting, emitted, out) {
+                        return false;
+                    }
+                }
+            }
+            visiting.remove(pid);
+            emitted.insert(pid.to_string());
+            if let Some(&cnt) = max_req.get(pid) {
+                out.push((pid.to_string(), cnt));
+            }
+            true
+        }
+        if let Some(root_deps) = deps.get(&shop.id) {
+            for child in root_deps {
+                if !topo_visit(
+                    child,
+                    &deps,
+                    &max_req,
+                    &mut visiting,
+                    &mut emitted,
+                    &mut chain_steps,
+                ) {
+                    impossible = true;
+                    break;
+                }
             }
         }
-        let chain_steps = dedup_chain;
+        if impossible {
+            continue;
+        }
 
         let mut item_costs = BTreeMap::new();
         let mut currency_costs = BTreeMap::new();
@@ -3680,5 +3739,161 @@ mod tests {
             unlock.apply_verified_to_profile(&catalog, &mut profile),
             "subsumed lower MasteryGuild rank must be accepted by apply_verified_to_profile"
         );
+    }
+
+    #[test]
+    fn add_cost_bundle_canonicalizes_gp_alias_and_shop_diamond_dag_orders_topologically() {
+        // 1. GP alias canonicalization in add_cost_bundle & add_scaled_cost_bundle.
+        let bundle = CostBundle {
+            items: vec![],
+            currencies: vec![
+                mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GP".into(),
+                    quantity: 250,
+                },
+                mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 100,
+                },
+            ],
+        };
+        let mut items = BTreeMap::new();
+        let mut currs = BTreeMap::new();
+        add_cost_bundle(&bundle, &mut items, &mut currs);
+        assert_eq!(currs.get("MelvorBase:GoldPieces").copied(), Some(350.0));
+        assert!(!currs.contains_key("MelvorBase:GP"));
+        currs.clear();
+        add_scaled_cost_bundle(&bundle, 2.0, &mut items, &mut currs);
+        assert_eq!(currs.get("MelvorBase:GoldPieces").copied(), Some(700.0));
+        assert!(!currs.contains_key("MelvorBase:GP"));
+
+        // 2. Diamond DAG + multi-count shop prerequisites:
+        //    D -> [(C, 1), (B, 1), (A, 2)], C -> [(B, 1), (A, 1)], B -> [(A, 1)].
+        let mut catalog = GameCatalog::default();
+        let mk_shop = |id: &str,
+                       buy_limit: i64,
+                       reqs: Vec<(&str, u32)>,
+                       bonus: bool|
+         -> mi2_data::ShopPurchase {
+            mi2_data::ShopPurchase {
+                id: id.into(),
+                display_name: id.into(),
+                icon: String::new(),
+                description: None,
+                subcategory: String::new(),
+                costs: CostBundle {
+                    items: vec![],
+                    currencies: vec![mi2_data::CurrencyQty {
+                        currency_id: "MelvorBase:GP".into(),
+                        quantity: 10,
+                    }],
+                },
+                provides: mi2_data::ShopProvides {
+                    bonuses: bonus.then(|| mi2_data::ModifierBundle {
+                        global: vec![mi2_data::GlobalModifier {
+                            stat_group: "GlobalPercentXpGained".into(),
+                            value: 0.1,
+                            condition: None,
+                            scaling: None,
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                allow_bulk_purchase: false,
+                default_buy_limit: buy_limit,
+                requirements: reqs
+                    .into_iter()
+                    .map(|(pid, amount)| mi2_data::requirements::Requirement {
+                        is_or: false,
+                        kind: RequirementKind::ShopPurchase {
+                            purchase_id: pid.into(),
+                            amount,
+                        },
+                    })
+                    .collect(),
+                display_requirements: vec![],
+            }
+        };
+        catalog
+            .shop_purchases
+            .insert("test:A".into(), mk_shop("test:A", 2, vec![], false));
+        catalog.shop_purchases.insert(
+            "test:B".into(),
+            mk_shop("test:B", 1, vec![("test:A", 1)], false),
+        );
+        catalog.shop_purchases.insert(
+            "test:C".into(),
+            mk_shop("test:C", 1, vec![("test:B", 1), ("test:A", 1)], false),
+        );
+        catalog.shop_purchases.insert(
+            "test:D".into(),
+            mk_shop(
+                "test:D",
+                1,
+                vec![("test:C", 1), ("test:B", 1), ("test:A", 2)],
+                true,
+            ),
+        );
+
+        let profile = PlayerProfile::default();
+        let runner = SimRunner::new(std::sync::Arc::new(catalog.clone()), profile.clone());
+        let matrix = ActivityMatrix {
+            target_levels: BTreeMap::from([("MelvorBase:Woodcutting".into(), 10)]),
+            ..Default::default()
+        };
+        let sol = LpSolution::default();
+        let found = discover_campaign_unlocks(
+            &runner,
+            &profile,
+            &matrix,
+            &sol,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &SimJobToken::new(),
+            |_| {},
+        )
+        .expect("unlock discovery succeeds");
+        let d_unlock = found
+            .iter()
+            .find(|u| u.id == "shop:test:D:1")
+            .expect("must discover D");
+        let UnlockEffect::ShopPurchase { chain_steps, .. } = &d_unlock.effect else {
+            panic!("expected ShopPurchase");
+        };
+        let pos = |id: &str| {
+            chain_steps
+                .iter()
+                .position(|(p, _)| p == id)
+                .unwrap_or_else(|| panic!("missing {id} in {chain_steps:?}"))
+        };
+        assert!(
+            pos("test:A") < pos("test:B") && pos("test:B") < pos("test:C"),
+            "diamond DAG must be topologically ordered A < B < C, got {chain_steps:?}"
+        );
+        let a_count = chain_steps
+            .iter()
+            .find(|(p, _)| p == "test:A")
+            .map(|(_, c)| *c);
+        assert_eq!(
+            a_count,
+            Some(2),
+            "must preserve maximum required count (2) for test:A, got {chain_steps:?}"
+        );
+        assert_eq!(
+            d_unlock
+                .currency_costs
+                .get("MelvorBase:GoldPieces")
+                .copied(),
+            Some(50.0),
+            "D(10) + 2*A(20) + B(10) + C(10) = 50 GP canonicalized"
+        );
+        // Verify apply_verified_to_profile succeeds sequentially on the topological chain.
+        let mut p = profile;
+        assert!(d_unlock.apply_verified_to_profile(&catalog, &mut p));
+        assert_eq!(p.shop_purchase_count("test:A"), 2);
+        assert_eq!(p.shop_purchase_count("test:B"), 1);
+        assert_eq!(p.shop_purchase_count("test:C"), 1);
+        assert_eq!(p.shop_purchase_count("test:D"), 1);
     }
 }

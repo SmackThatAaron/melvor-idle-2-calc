@@ -1179,8 +1179,37 @@ impl Ledger {
         }) {
             return Ok(false);
         }
+        let after = self.elapsed_hours;
         self.advance_elapsed(catalog, finish);
+        let new_plots: BTreeSet<String> = pending
+            .entry
+            .progress
+            .as_ref()
+            .into_iter()
+            .flat_map(|prog| prog.passive.iter())
+            .flat_map(|res| res.successor_plots.keys().cloned())
+            .collect();
         self.credit_completion(catalog, report, &mut pending.entry)?;
+        if after > finish && !new_plots.is_empty() {
+            // Age only the newly credited plot assignments across `[finish, after]`
+            // without re-aging pre-existing plots that already aged to `after`.
+            let mut other_plots = BTreeMap::new();
+            for plot_id in self
+                .profile
+                .farming
+                .plot_assignments
+                .keys()
+                .filter(|id| !new_plots.contains(*id))
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                if let Some(a) = self.profile.farming.plot_assignments.remove(&plot_id) {
+                    other_plots.insert(plot_id, a);
+                }
+            }
+            crate::passive::age_farming_bonuses(catalog, &mut self.profile, finish, after);
+            self.profile.farming.plot_assignments.extend(other_plots);
+        }
         self.next_interaction_hours = self
             .next_interaction_hours
             .max(self.steps[report].next_interaction_hours);
@@ -4621,5 +4650,116 @@ mod tests {
             .unwrap();
         assert_ne!(cached_a, 9999);
         assert_ne!(cached_b, 9999);
+    }
+
+    #[test]
+    fn finish_planting_ages_newly_credited_plot_bonuses_when_active_prep_outlasts_harvest() {
+        use mi2_data::profile::FarmingPlotAssignment;
+        let mut catalog = GameCatalog::default();
+        catalog.farming_recipes.insert(
+            "test:BonusCrop".into(),
+            mi2_data::FarmingRecipe {
+                id: "test:BonusCrop".into(),
+                display_name: "Bonus Crop".into(),
+                icon: String::new(),
+                category: "MelvorBase:Allotment".into(),
+                base_experience: 10.0,
+                base_interval: 3_600_000.0,
+                product: mi2_data::ItemQty {
+                    item_id: "test:Crop".into(),
+                    quantity: 1,
+                },
+                ingredients: mi2_data::CostBundle::default(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: mi2_data::CostBundle::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 5_400_000.0, // 1.5 hours of grown bonuses
+                bonuses_when_grown: Some(mi2_data::ModifierBundle::default()),
+                can_water: None,
+                can_compost: None,
+                attracts_disease: None,
+                attracts_pests: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        // Pre-existing plot already aged to t=3.0 with 1.0h (216_000 ticks) remaining.
+        profile.farming.plot_assignments.insert(
+            "plot:existing".into(),
+            FarmingPlotAssignment {
+                recipe_id: Some("test:BonusCrop".into()),
+                providing_bonuses: true,
+                is_growing: Some(false),
+                ..Default::default()
+            },
+        );
+        profile
+            .farming
+            .bonus_ticks_left
+            .insert("plot:existing".into(), 216_000);
+
+        let mut ledger = Ledger::new(profile, Default::default());
+        // Step 0: passive crop finishing at t=1.0h.
+        ledger.steps.push(PlanStep {
+            mastery: None,
+            step: TimedStep {
+                activity_id: "test:BonusCrop".into(),
+                skill_id: "MelvorBase:Farming".into(),
+                label: "Grow Bonus Crop".into(),
+                passive_hours: 1.0,
+                complete: true,
+                ..Default::default()
+            },
+            start_hours: 0.0,
+            finish_hours: 1.0,
+            wait_hours: 0.0,
+            next_interaction_hours: 1.0,
+            bank_withdrawals: Stock::new(),
+            passive_slots: 1,
+            leftovers: Stock::new(),
+            required_outputs: Stock::new(),
+        });
+        // Concurrent active prep outlasted the harvest until t=3.0h.
+        ledger.elapsed_hours = 3.0;
+
+        let mut res = crate::passive::PassiveTrialOutcome::default();
+        res.successor_plots.insert(
+            "plot:new".into(),
+            FarmingPlotAssignment {
+                recipe_id: Some("test:BonusCrop".into()),
+                providing_bonuses: true,
+                is_growing: Some(false),
+                ..Default::default()
+            },
+        );
+        let pending = PendingHarvest {
+            report: 0,
+            entry: QueuedStep {
+                progress: Some(Box::new(ChainSkillProgress {
+                    passive: vec![res],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        };
+        assert!(ledger.finish_planting(&catalog, pending).unwrap());
+        // Newly credited plot had 1.5h bonus at t=1.0; aged across [1.0, 3.0] (2.0h) -> expired!
+        let new_plot = &ledger.profile.farming.plot_assignments["plot:new"];
+        assert!(
+            !new_plot.providing_bonuses,
+            "newly credited plot bonus must be aged across [1.0, 3.0] and expire"
+        );
+        // Pre-existing plot must NOT be double-aged!
+        assert!(ledger.profile.farming.plot_assignments["plot:existing"].providing_bonuses);
+        assert_eq!(
+            ledger.profile.farming.bonus_ticks_left.get("plot:existing"),
+            Some(&216_000),
+            "pre-existing plot bonus ticks must not be double-aged"
+        );
     }
 }

@@ -698,7 +698,32 @@ impl Context<'_> {
                         *count = count.saturating_add(n);
                     }
                 }
-                for (row, _, _, _) in &quoted {
+                // Recompute bank_only from the unified `combined_res` rather than
+                // the discarded independent per-job quotes so neither underflow nor
+                // spurious procurement of bank-only treats/Deplete potions can occur.
+                bank_only.clear();
+                let mut required_feed_or_cost: BTreeSet<&str> = BTreeSet::new();
+                let mut supplied_treats: BTreeSet<&str> = BTreeSet::new();
+                let mut non_supplied_treats: BTreeSet<&str> = BTreeSet::new();
+                for (row, plan, _, _) in &quoted {
+                    if let Some(animal) = catalog
+                        .ranching_animals
+                        .get(plan.allocations[0].demand.target.target_id())
+                    {
+                        for item in animal.eats.iter().chain(&animal.purchase_costs.items) {
+                            required_feed_or_cost.insert(item.item_id.as_str());
+                        }
+                        if let Some(supplied) = &row.supply_bill.supplied_treats {
+                            for id in supplied {
+                                supplied_treats.insert(id.as_str());
+                            }
+                            for treat in &animal.treats {
+                                if !supplied.contains(&treat.item_id) {
+                                    non_supplied_treats.insert(treat.item_id.as_str());
+                                }
+                            }
+                        }
+                    }
                     let effective_potion = row.supply_bill.setup.as_ref().map_or_else(
                         || profile.loadout_for_skill(skill).potion,
                         |lo| lo.potion.clone(),
@@ -712,6 +737,15 @@ impl Context<'_> {
                             .copied()
                             .unwrap_or(0);
                         bank_only.insert(potion.item_id.clone(), spent);
+                    }
+                }
+                for id in non_supplied_treats {
+                    if !supplied_treats.contains(id)
+                        && !required_feed_or_cost.contains(id)
+                        && let Some(&spent) = combined_res.ingredients_consumed.get(id)
+                        && spent > 0
+                    {
+                        bank_only.insert(id.to_owned(), spent);
                     }
                 }
                 // Attach the unified component-wide settlement to the longest-finishing job so
@@ -805,7 +839,9 @@ impl Context<'_> {
                 // A byproduct from an earlier preparation pass may be
                 // used, but must never become a new procurement target.
                 let finite = bank_only.get(&id).copied().unwrap_or(0).min(n);
-                let n = n - finite + finite.min(self.balance(&p.ledger.profile, &id));
+                let n = n
+                    .saturating_sub(finite)
+                    .saturating_add(finite.min(self.balance(&p.ledger.profile, &id)));
                 let held = order.entry(id).or_default();
                 *held = (*held).max(n);
             }

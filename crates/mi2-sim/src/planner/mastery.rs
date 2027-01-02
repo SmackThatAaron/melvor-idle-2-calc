@@ -1212,7 +1212,30 @@ impl Context<'_> {
                 return Err(invalid("Guild rank does not belong to this skill"));
             }
             wanted = Some(goal.id.clone());
+            if crate::mastery::owns_rank(self.catalog(), &path.ledger.profile, skill, &goal.id) {
+                return Ok(path);
+            }
             if goal.unlocked || report.points_needed == 0 {
+                let mut milestone = Milestone::new(self.catalog(), &path.ledger.profile, skill);
+                milestone.required = goal.required_points;
+                for rank in report.all_ranks.iter().filter(|r| {
+                    !crate::mastery::owns_rank(self.catalog(), &path.ledger.profile, skill, &r.id)
+                        && r.point_percent_required <= goal.point_percent_required + 1e-9
+                }) {
+                    milestone.required = milestone.required.max(rank.required_points);
+                    milestone.ranks.push(rank.id.clone());
+                }
+                if !milestone.ranks.is_empty() {
+                    let op = Op::Task(Box::new(Task {
+                        skill: skill.into(),
+                        label: String::new(),
+                        rows: vec![],
+                        milestone: Some(milestone),
+                        combat: None,
+                    }));
+                    let seed = base.wrapping_add(path.ops.len() as u64);
+                    self.advance(&mut path, &op, seed)?;
+                }
                 return Ok(path);
             }
             let (initial_points, mut milestone) = baseline
@@ -3443,6 +3466,100 @@ mod tests {
             "legacy toolbelt potion slot must be restored even when setup.potion == base.potion == None"
         );
         assert_eq!(label, "Beef");
+    }
+
+    #[test]
+    fn mastery_path_emits_milestone_op_and_unlocks_rank_when_points_already_earned() {
+        let mut catalog = GameCatalog::default();
+        catalog.mastery_guild_categories.insert(
+            "test:Novice".into(),
+            mi2_data::MasteryGuildCategory {
+                id: "test:Novice".into(),
+                display_name: "Novice".into(),
+                icon: String::new(),
+                base_points: 100,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.mastery_guild_tasks.insert(
+            "test:Task1".into(),
+            MasteryGuildTask {
+                id: "test:Task1".into(),
+                skill_id: Some(SKILL.into()),
+                category: "test:Novice".into(),
+                custom_description: None,
+                goal: Some(json!({
+                    "Type": "MelvorBase:WoodcuttingCutTree",
+                    "Data": { "MaxProgress": 10 }
+                })),
+                condition_goal: None,
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+        catalog.mastery_guild_ranks.insert(
+            "test:Rank1".into(),
+            MasteryGuildRank {
+                id: "test:Rank1".into(),
+                skill_id: Some(SKILL.into()),
+                display_name: "Rank 1".into(),
+                point_percent_required: 1.0,
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile
+            .mastery_guild_task_progress
+            .entry(SKILL.into())
+            .or_default()
+            .insert(
+                "test:Task1".into(),
+                mi2_data::profile::MasteryTaskProgress {
+                    progress: 10.0,
+                    completed: true,
+                    trigger_met: true,
+                },
+            );
+        let runner = SimRunner::new(catalog.into(), profile.clone());
+        let req = PlannerRequest {
+            profile,
+            goal: Goal::Mastery {
+                skill_id: SKILL.into(),
+                rank_id: Some("test:Rank1".into()),
+                min_thieving_success_chance: None,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.0,
+            excluded_skills: Default::default(),
+            deep: false,
+        };
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: Default::default(),
+        };
+        let out = ctx
+            .mastery_path(Path::new(&req), SKILL, Some("test:Rank1"), None, 0.0)
+            .expect("mastery_path succeeds");
+        assert!(
+            out.ledger
+                .profile
+                .has_mastery_guild_rank(SKILL, "test:Rank1"),
+            "must unlock rank when points_needed == 0 and !goal.unlocked"
+        );
+        assert!(
+            out.ops
+                .iter()
+                .any(|op| matches!(op, Op::Task(t) if t.milestone.is_some())),
+            "must emit milestone Op::Task so holdout validation verifies rank points"
+        );
+        assert!(
+            out.phases
+                .iter()
+                .any(|p| p.kind == "Milestone" && p.label.contains("Rank 1")),
+            "must record Reach Rank 1 milestone phase"
+        );
     }
 }
 

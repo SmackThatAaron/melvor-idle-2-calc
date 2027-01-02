@@ -212,12 +212,21 @@ fn solve_internal(
             *entry = entry.max(cost);
         }
     }
+    let mut extra_currency_costs: BTreeMap<&str, f64> = BTreeMap::new();
     for (id, &cost) in &overlay.extra_currency_costs {
         if cost > 0.0 {
-            currency_ids.insert(id.clone());
-            let entry = curr_max_coeff.entry(id.clone()).or_default();
-            *entry = entry.max(cost);
+            let key = if crate::chain::is_gp_currency(id) {
+                GOLD
+            } else {
+                id.as_str()
+            };
+            *extra_currency_costs.entry(key).or_default() += cost;
         }
+    }
+    for (&id, &cost) in &extra_currency_costs {
+        currency_ids.insert(id.to_string());
+        let entry = curr_max_coeff.entry(id.to_string()).or_default();
+        *entry = entry.max(cost);
     }
     if matrix.allow_sell_surplus {
         currency_ids.insert(GOLD.into());
@@ -549,7 +558,10 @@ fn solve_internal(
     for id in &currency_ids {
         let scale = curr_scales[id];
         let bank = matrix.starting_currencies.get(id).copied().unwrap_or(0.0);
-        let fixed_cost = overlay.extra_currency_costs.get(id).copied().unwrap_or(0.0);
+        let fixed_cost = extra_currency_costs
+            .get(id.as_str())
+            .copied()
+            .unwrap_or(0.0);
         let mut expr: Vec<(Variable, f64)> = curr_net_terms.remove(id.as_str()).unwrap_or_default();
         if id == GOLD && matrix.allow_sell_surplus {
             for (item_id, &(sell_var, item_scale)) in &sell_vars {
@@ -989,5 +1001,23 @@ mod tests {
             (earn_h - 10.0).abs() < 1e-3,
             "Must earn 1000 GP honestly (10h), got {earn_h}h"
         );
+    }
+
+    #[test]
+    fn lp_canonicalizes_legacy_gp_currency_alias_in_overlay() {
+        let mut matrix = ActivityMatrix {
+            active_schedule_efficiency: 1.0,
+            use_bank_stock: true,
+            ..Default::default()
+        };
+        matrix.starting_currencies.insert(GOLD.into(), 500.0);
+        let overlay = LpOverlay {
+            extra_currency_costs: BTreeMap::from([("MelvorBase:GP".into(), 500.0)]),
+            ..Default::default()
+        };
+        let sol = solve_macro_lp(&matrix, &overlay, false)
+            .expect("legacy MelvorBase:GP alias must match starting GoldPieces bank");
+        assert!(!sol.had_deficit);
+        assert!(sol.total_hours <= 1e-6);
     }
 }
