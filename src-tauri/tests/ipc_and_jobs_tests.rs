@@ -3094,3 +3094,41 @@ fn test_icon_protocol_cache_serves_hits_preserves_head_len_and_bounds_entries() 
     assert!(byte_cache.try_fast_response(&req_get(big_icon)).is_none());
     assert!(byte_cache.try_fast_response(&req_get(icon3)).is_some());
 }
+
+#[cfg(unix)]
+#[test]
+fn test_icon_protocol_rejects_symlinked_icons_dir() {
+    let tmp = TempDir::new().unwrap();
+    let real_dir = tmp.path().join("outside_real");
+    fs::create_dir_all(&real_dir).unwrap();
+    let valid_icon = "11111111111111111111111111111111.webp";
+    fs::write(real_dir.join(valid_icon), b"RIFF\x10\x00\x00\x00WEBPVP8 ").unwrap();
+
+    let symlink_icons_dir = tmp.path().join("icons_link");
+    std::os::unix::fs::symlink(&real_dir, &symlink_icons_dir).unwrap();
+
+    let resp = resolve_icon_response(&symlink_icons_dir, &format_icon_url(valid_icon));
+    assert_eq!(
+        resp.status, 403,
+        "Symlinked icons_dir root must be rejected with 403"
+    );
+    assert!(resp.body != b"RIFF\x10\x00\x00\x00WEBPVP8 ");
+}
+
+#[test]
+fn test_emit_latest_sync_status_reflects_authoritative_state() {
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_app_paths(&tmp);
+    let catalog = Arc::new(make_synthetic_catalog(Some(&paths.icons_dir())));
+    let state = AppState::with_catalog(paths, catalog);
+
+    let mut emitted_synced = None;
+    let returned = state.emit_latest_sync_status(|latest| {
+        emitted_synced = Some((latest.synced, latest.message.clone()));
+    });
+    assert!(returned.synced);
+    assert_eq!(
+        emitted_synced,
+        Some((true, "Loaded in-memory catalog".to_string()))
+    );
+}

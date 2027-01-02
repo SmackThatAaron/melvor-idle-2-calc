@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::Builder as TempFileBuilder;
 
 use crate::catalog_dto::{CatalogIndexDto, build_catalog_index};
+use crate::icon_protocol::is_safe_resolved_icon_url;
 use crate::jobs::{
     CancelSimDto, JobCoordinator, JobStartedDto, RankingRequest, SimChannel, SimEventSink,
     StartedJob, TauriEventSink,
@@ -158,10 +159,6 @@ struct SyncedCatalogState {
     sync_status: SyncStatusDto,
 }
 
-fn is_safe_resolved_icon_url(icon: &str) -> bool {
-    icon.starts_with("mi2icon://") && !icon.to_ascii_lowercase().contains("missing_artwork")
-}
-
 fn rewrite_icon_str(icon_manifest: &std::collections::HashMap<String, PathBuf>, icon: &mut String) {
     if let Some(url) = crate::icon_protocol::resolve_icon_url(icon_manifest, icon) {
         *icon = url;
@@ -262,6 +259,7 @@ fn build_background_pool() -> Arc<rayon::ThreadPool> {
 pub struct AppState {
     paths: AppPaths,
     sync_mutex: Mutex<()>,
+    sync_emit_lock: Mutex<()>,
     profile_mutex: Mutex<()>,
     // Startup can read independent JSON buckets together. Writes and cache clears stay exclusive.
     sim_cache_lock: RwLock<()>,
@@ -285,6 +283,7 @@ impl AppState {
         Self {
             paths,
             sync_mutex: Mutex::new(()),
+            sync_emit_lock: Mutex::new(()),
             profile_mutex: Mutex::new(()),
             sim_cache_lock: RwLock::new(()),
             synced_state: RwLock::new(SyncedCatalogState {
@@ -491,8 +490,13 @@ impl AppState {
         }
 
         // Atomically swap (catalog, fresh micro-bracket cache, sync_status) under one lock so
-        // readers never observe a mismatched catalog/cache/fingerprint triple.
+        // readers never observe a mismatched catalog/cache/fingerprint triple, serialized with
+        // startup `sync:status` event emission via `sync_emit_lock`.
         {
+            let _emit_guard = self
+                .sync_emit_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut guard = self.synced_state.write().unwrap_or_else(|e| e.into_inner());
             if let Some((_, old_cache)) = guard.catalog.as_ref() {
                 old_cache.retire_and_drain();
@@ -543,6 +547,10 @@ impl AppState {
         match self.sync_steam_data_locked(custom_path) {
             Ok(status) => status,
             Err(err) => {
+                let _emit_guard = self
+                    .sync_emit_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let mut guard = self.synced_state.write().unwrap_or_else(|e| e.into_inner());
                 if guard.catalog.is_some() {
                     return guard.sync_status.clone();
@@ -558,6 +566,10 @@ impl AppState {
     /// Atomically persists a startup panic failure into `synced_state` when no catalog is loaded.
     /// If a concurrent manual sync already populated `catalog`, leaves `sync_status` intact.
     pub fn record_startup_sync_panic(&self, reason: &str) -> SyncStatusDto {
+        let _emit_guard = self
+            .sync_emit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut guard = self.synced_state.write().unwrap_or_else(|e| e.into_inner());
         if guard.catalog.is_some() {
             return guard.sync_status.clone();
@@ -566,6 +578,22 @@ impl AppState {
         guard.sync_status.patch_updated = false;
         guard.sync_status.message = format!("Startup Steam sync failed unexpectedly: {reason}");
         guard.sync_status.clone()
+    }
+
+    /// Reads the latest `SyncStatusDto` and invokes `emit` while holding `sync_emit_lock`,
+    /// guaranteeing a delayed startup `sync:status` emission cannot emit a stale `synced: false`
+    /// snapshot after a newer manual `sync_steam_data` has swapped in a synced catalog.
+    pub fn emit_latest_sync_status<F>(&self, emit: F) -> SyncStatusDto
+    where
+        F: FnOnce(&SyncStatusDto),
+    {
+        let _emit_guard = self
+            .sync_emit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let latest = self.get_sync_status_core();
+        emit(&latest);
+        latest
     }
 
     pub fn get_catalog_index_core(&self) -> Result<CatalogIndexDto, String> {

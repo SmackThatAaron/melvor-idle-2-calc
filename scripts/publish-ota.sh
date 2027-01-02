@@ -457,9 +457,13 @@ if [[ -z "$WIN_ARTIFACT" ]]; then
 fi
 
 # 4. Generate direct download redirect files for nginx (/download/linux, /download/windows)
-echo "return 302 ${LINUX_URL};" > "$TMP_DIR/download-linux.conf"
-if [[ -n "$WIN_URL" ]]; then
-  echo "return 302 ${WIN_URL};" > "$TMP_DIR/download-windows.conf"
+# Only generate/upload redirect configs when index.html is also being updated so landing page
+# filenames, SHA-256 checksums, and /download/* redirects never drift out of sync.
+if [[ "$SKIP_INDEX_UPLOAD" -eq 0 ]]; then
+  echo "return 302 ${LINUX_URL};" > "$TMP_DIR/download-linux.conf"
+  if [[ -n "$WIN_URL" ]]; then
+    echo "return 302 ${WIN_URL};" > "$TMP_DIR/download-windows.conf"
+  fi
 fi
 
 # 5. Generate public Download Landing Page (index.html)
@@ -786,7 +790,7 @@ PY
 fi
 
 echo "==> Publishing v${VERSION} to ${OTA_SSH_HOST}:${OTA_REMOTE_DIR}..."
-_RAW_REMOTE_STAGE="$(ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "mkdir -p '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && chmod 755 '${OTA_REMOTE_DIR}/releases' '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && d=\$(mktemp -d '${OTA_REMOTE_DIR}/.stage-v${VERSION}.XXXXXX') && mkdir -p \"\$d/releases\" \"\$d/root\" \"\$d/assets\" && printf '%s\n' \"\$d\"")"
+_RAW_REMOTE_STAGE="$(ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "mkdir -p '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && chmod 755 '${OTA_REMOTE_DIR}/releases' '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && d=\$(mktemp -d '${OTA_REMOTE_DIR}/.stage-v${VERSION}.XXXXXX') && mkdir -p \"\$d/releases\" \"\$d/root\" \"\$d/assets\" \"\$d/conf\" && printf '%s\n' \"\$d\"")"
 if ! python3 - "$_RAW_REMOTE_STAGE" "$OTA_REMOTE_DIR" "$VERSION" <<'PY'
 import re, sys
 stage, remote_dir, version = sys.argv[1:4]
@@ -856,29 +860,65 @@ PY
 ROOT_FILES=(
   "$TMP_DIR/latest.json"
   "$TMP_DIR/changelog.json"
-  "$TMP_DIR/download-linux.conf"
 )
+CONF_FILES=()
 if [[ "$SKIP_INDEX_UPLOAD" -eq 0 ]]; then
   ROOT_FILES+=("$TMP_DIR/index.html")
+  CONF_FILES+=("$TMP_DIR/download-linux.conf")
+  if [[ -f "$TMP_DIR/download-windows.conf" ]]; then
+    CONF_FILES+=("$TMP_DIR/download-windows.conf")
+  fi
 else
-  echo "WARNING: Skipping index.html upload to preserve existing remote download page." >&2
-fi
-if [[ -f "$TMP_DIR/download-windows.conf" ]]; then
-  ROOT_FILES+=("$TMP_DIR/download-windows.conf")
+  echo "WARNING: Skipping index.html and download-*.conf upload to preserve existing remote download page and matching redirects." >&2
 fi
 scp -q "${ROOT_FILES[@]}" "${OTA_SSH_HOST}:${REMOTE_STAGE}/root/"
+if [[ "${#CONF_FILES[@]}" -gt 0 ]]; then
+  scp -q "${CONF_FILES[@]}" "${OTA_SSH_HOST}:${REMOTE_STAGE}/conf/"
+fi
 
-ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "
-  set -eu
-  chmod 644 '${REMOTE_STAGE}/assets/icon.png' \
-            '${REMOTE_STAGE}/releases/'* \
-            '${REMOTE_STAGE}/root/'*
-  mv -f '${REMOTE_STAGE}/assets/icon.png' '${OTA_REMOTE_DIR}/assets/icon.png'
-  mv -f '${REMOTE_STAGE}/releases/'* '${OTA_REMOTE_DIR}/releases/v${VERSION}/'
-  mv -f '${REMOTE_STAGE}/root/'* '${OTA_REMOTE_DIR}/'
-  rm -rf '${REMOTE_STAGE}'
-  docker exec '${OTA_CONTAINER}' nginx -s reload
-"
+ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" \
+  "REMOTE_STAGE='${REMOTE_STAGE}' OTA_REMOTE_DIR='${OTA_REMOTE_DIR}' VERSION='${VERSION}' OTA_CONTAINER='${OTA_CONTAINER}' sh -eu" <<'REMOTE_DEPLOY'
+chmod 644 "$REMOTE_STAGE/assets/icon.png" \
+          "$REMOTE_STAGE/releases/"* \
+          "$REMOTE_STAGE/root/"*
+mv -f "$REMOTE_STAGE/assets/icon.png" "$OTA_REMOTE_DIR/assets/icon.png"
+mv -f "$REMOTE_STAGE/releases/"* "$OTA_REMOTE_DIR/releases/v${VERSION}/"
+
+BACKUP_DIR="$REMOTE_STAGE/backup-conf"
+mkdir -p "$BACKUP_DIR"
+TOUCHED=""
+for f in download-linux.conf download-windows.conf; do
+  if [ -f "$REMOTE_STAGE/conf/$f" ]; then
+    chmod 644 "$REMOTE_STAGE/conf/$f"
+    if [ -f "$OTA_REMOTE_DIR/$f" ]; then
+      cp -p "$OTA_REMOTE_DIR/$f" "$BACKUP_DIR/$f"
+    fi
+    mv -f "$REMOTE_STAGE/conf/$f" "$OTA_REMOTE_DIR/$f"
+    TOUCHED="$TOUCHED $f"
+  fi
+done
+
+if [ -n "$TOUCHED" ]; then
+  if ! (docker exec "$OTA_CONTAINER" nginx -t && docker exec "$OTA_CONTAINER" nginx -s reload); then
+    for f in $TOUCHED; do
+      if [ -f "$BACKUP_DIR/$f" ]; then
+        mv -f "$BACKUP_DIR/$f" "$OTA_REMOTE_DIR/$f" || true
+      else
+        rm -f "$OTA_REMOTE_DIR/$f" || true
+      fi
+    done
+    docker exec "$OTA_CONTAINER" nginx -s reload >/dev/null 2>&1 || true
+    exit 1
+  fi
+fi
+
+for f in changelog.json index.html latest.json; do
+  if [ -f "$REMOTE_STAGE/root/$f" ]; then
+    mv -f "$REMOTE_STAGE/root/$f" "$OTA_REMOTE_DIR/$f"
+  fi
+done
+rm -rf "$REMOTE_STAGE"
+REMOTE_DEPLOY
 REMOTE_STAGE=""
 
 echo "==> Published v${VERSION} to ${OTA_BASE_URL}!"

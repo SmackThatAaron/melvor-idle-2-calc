@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
@@ -14,7 +15,6 @@ const FORBIDDEN_ARTWORK_SUBSTR: &str = "missing_artwork";
 const DEFAULT_ICON_CACHE_MAX_ENTRIES: usize = 512;
 const DEFAULT_ICON_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 const ICON_IO_WORKERS: usize = 2;
-const ICON_IO_QUEUE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IconResponse {
@@ -47,6 +47,12 @@ impl IconResponse {
 /// Formats a flat cached icon filename as a `mi2icon://localhost/<filename>` URL.
 pub fn format_icon_url(filename: &str) -> String {
     format!("{ICON_SCHEME}://{ICON_HOST}/{filename}")
+}
+
+/// Returns `true` if `icon` is already a safe resolved `mi2icon://` URL and does not
+/// reference placeholder `missing_artwork`.
+pub fn is_safe_resolved_icon_url(icon: &str) -> bool {
+    icon.starts_with("mi2icon://") && !icon.to_ascii_lowercase().contains(FORBIDDEN_ARTWORK_SUBSTR)
 }
 
 /// Resolves a Godot `res://...` icon path against `icon_manifest` into a safe
@@ -84,6 +90,17 @@ pub fn resolve_icon_response(icons_dir: &Path, request_uri_or_path: &str) -> Ico
         Some(ct) => ct,
         None => return IconResponse::forbidden("unsupported icon extension"),
     };
+
+    let root_meta = match fs::symlink_metadata(icons_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return IconResponse::not_found("icon cache directory not initialized");
+        }
+        Err(_) => return IconResponse::forbidden("icon cache directory access denied"),
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return IconResponse::forbidden("invalid icon cache directory");
+    }
 
     let canonical_root = match fs::canonicalize(icons_dir) {
         Ok(p) if p.is_dir() => p,
@@ -184,6 +201,18 @@ fn method_not_allowed_response() -> Response<Vec<u8>> {
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
+fn service_unavailable_response() -> Response<Vec<u8>> {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(b"icon worker unavailable".to_vec())
+        .unwrap_or_else(|_| {
+            let mut fallback = Response::new(Vec::new());
+            *fallback.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            fallback
+        })
+}
+
 /// Tauri v2 custom URI scheme handler for `mi2icon://localhost/<hash>.<ext>` (Linux/macOS)
 /// and `http(s)://mi2icon.localhost/<hash>.<ext>` (Windows WebView2).
 pub fn handle_tauri_icon_request(icons_dir: &Path, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
@@ -267,11 +296,10 @@ impl IconProtocolCache {
             }
         };
 
-        let cached = self
-            .state
-            .read()
-            .ok()
-            .and_then(|guard| guard.entries.get(&filename).cloned());
+        let cached = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            guard.entries.get(&filename).cloned()
+        };
         cached.map(|entry| {
             let body_len = entry.body.len();
             let body = if *method == Method::HEAD {
@@ -315,9 +343,8 @@ impl IconProtocolCache {
         let icon_resp = resolve_icon_response(&self.icons_dir, &raw_uri);
         if icon_resp.status == 200 && icon_resp.body.len() <= self.max_bytes {
             let entry_len = icon_resp.body.len();
-            if let Ok(mut guard) = self.state.write()
-                && !guard.entries.contains_key(&filename)
-            {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if !guard.entries.contains_key(&filename) {
                 while guard.entries.len() >= self.max_entries
                     || guard.total_bytes.saturating_add(entry_len) > self.max_bytes
                 {
@@ -344,23 +371,28 @@ impl IconProtocolCache {
     }
 
     pub fn cached_count(&self) -> usize {
-        self.state.read().map(|g| g.entries.len()).unwrap_or(0)
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 }
 
 type AsyncIconJob = (Request<Vec<u8>>, tauri::UriSchemeResponder);
 
-/// Serves cached icons immediately and dispatches cold disk reads to a tiny bounded worker pool
-/// so lazy icons scrolling into view never stall the GTK/WebKit main thread on Linux.
+/// Serves cached icons immediately and dispatches cold disk reads to a small worker pool
+/// over an unbounded channel so lazy icons scrolling into view never fall back to synchronous
+/// disk I/O on the GTK/WebKit main thread.
 pub struct AsyncIconProtocol {
     cache: Arc<IconProtocolCache>,
-    sender: Mutex<mpsc::SyncSender<AsyncIconJob>>,
+    sender: Mutex<mpsc::Sender<AsyncIconJob>>,
 }
 
 impl AsyncIconProtocol {
     pub fn new(icons_dir: PathBuf) -> Self {
         let cache = Arc::new(IconProtocolCache::new(icons_dir));
-        let (sender, receiver) = mpsc::sync_channel::<AsyncIconJob>(ICON_IO_QUEUE_CAPACITY);
+        let (sender, receiver) = mpsc::channel::<AsyncIconJob>();
         let shared_rx = Arc::new(Mutex::new(receiver));
 
         for worker_idx in 0..ICON_IO_WORKERS {
@@ -371,14 +403,26 @@ impl AsyncIconProtocol {
                 .spawn(move || {
                     loop {
                         let job = {
-                            let Ok(guard) = rx.lock() else {
-                                break;
-                            };
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
                             guard.recv()
                         };
                         match job {
                             Ok((request, responder)) => {
-                                let response = worker_cache.handle_request(request);
+                                let response = match catch_unwind(AssertUnwindSafe(|| {
+                                    worker_cache.handle_request(request)
+                                })) {
+                                    Ok(resp) => resp,
+                                    Err(_) => Response::builder()
+                                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                                        .body(b"internal icon protocol error".to_vec())
+                                        .unwrap_or_else(|_| {
+                                            let mut fallback = Response::new(Vec::new());
+                                            *fallback.status_mut() =
+                                                StatusCode::INTERNAL_SERVER_ERROR;
+                                            fallback
+                                        }),
+                                };
                                 responder.respond(response);
                             }
                             Err(_) => break,
@@ -398,21 +442,12 @@ impl AsyncIconProtocol {
             responder.respond(fast);
             return;
         }
-        let send_result = match self.sender.lock() {
-            Ok(tx) => tx.try_send((request, responder)),
-            Err(_) => {
-                let response = self.cache.handle_request(request);
-                responder.respond(response);
-                return;
-            }
+        let send_result = {
+            let tx = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+            tx.send((request, responder))
         };
-        match send_result {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full((req, resp)))
-            | Err(mpsc::TrySendError::Disconnected((req, resp))) => {
-                let response = self.cache.handle_request(req);
-                resp.respond(response);
-            }
+        if let Err(mpsc::SendError((_, resp))) = send_result {
+            resp.respond(service_unavailable_response());
         }
     }
 }

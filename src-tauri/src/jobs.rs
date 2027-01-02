@@ -15,7 +15,7 @@ use mi2_sim::runner::{
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 
-use crate::icon_protocol::resolve_icon_url;
+use crate::icon_protocol::{is_safe_resolved_icon_url, resolve_icon_url};
 
 pub const EVENT_SIM_STAGE1: &str = "sim:stage1";
 pub const EVENT_SIM_PROGRESS: &str = "sim:progress";
@@ -792,7 +792,7 @@ fn format_panic_payload(payload: Box<dyn Any + Send>) -> String {
 fn rewrite_icon_field(catalog: &GameCatalog, icon: &mut String) {
     if let Some(url) = resolve_icon_url(&catalog.icon_manifest, icon) {
         *icon = url;
-    } else if !icon.starts_with("mi2icon://") {
+    } else if !is_safe_resolved_icon_url(icon) {
         icon.clear();
     }
 }
@@ -814,7 +814,7 @@ pub(crate) fn rewrite_ranking_icons(catalog: &GameCatalog, rows: &mut [SkillRank
                 if let Some(icon) = sug.icon.take() {
                     if let Some(url) = resolve_icon_url(&catalog.icon_manifest, &icon) {
                         sug.icon = Some(url);
-                    } else if icon.starts_with("mi2icon://") {
+                    } else if is_safe_resolved_icon_url(&icon) {
                         sug.icon = Some(icon);
                     }
                 }
@@ -899,5 +899,36 @@ mod tests {
             assert_eq!(serde_json::to_string(&ch).unwrap(), wire);
             assert_eq!(serde_json::from_str::<SimChannel>(wire).unwrap(), ch);
         }
+    }
+
+    #[test]
+    fn rewrite_icon_field_strips_missing_artwork_and_unresolved_paths() {
+        let mut catalog = GameCatalog::default();
+        catalog.icon_manifest.insert(
+            "res://Assets/Icons/ok.png".to_string(),
+            std::path::PathBuf::from("/tmp/icons/11111111111111111111111111111111.png"),
+        );
+
+        let mut ok_res = "res://Assets/Icons/ok.png".to_string();
+        rewrite_icon_field(&catalog, &mut ok_res);
+        assert_eq!(
+            ok_res,
+            "mi2icon://localhost/11111111111111111111111111111111.png"
+        );
+
+        let mut ok_url = "mi2icon://localhost/11111111111111111111111111111111.png".to_string();
+        rewrite_icon_field(&catalog, &mut ok_url);
+        assert_eq!(
+            ok_url,
+            "mi2icon://localhost/11111111111111111111111111111111.png"
+        );
+
+        let mut bad_missing = "mi2icon://localhost/missing_artwork.png".to_string();
+        rewrite_icon_field(&catalog, &mut bad_missing);
+        assert!(bad_missing.is_empty());
+
+        let mut bad_unresolved = "res://Assets/Icons/unknown.png".to_string();
+        rewrite_icon_field(&catalog, &mut bad_unresolved);
+        assert!(bad_unresolved.is_empty());
     }
 }

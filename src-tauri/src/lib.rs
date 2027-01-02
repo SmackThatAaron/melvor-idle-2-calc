@@ -66,8 +66,10 @@ pub fn run() {
                 .name("mi2-startup-sync".to_string())
                 .stack_size(WORKER_STACK_SIZE)
                 .spawn(move || {
-                    let latest = run_startup_sync_contained(&state, |s| s.initialize_on_startup());
-                    let _ = handle.emit(jobs::EVENT_SYNC_STATUS, &latest);
+                    let _ = run_startup_sync_contained(&state, |s| s.initialize_on_startup());
+                    let _ = state.emit_latest_sync_status(|latest| {
+                        let _ = handle.emit(jobs::EVENT_SYNC_STATUS, latest);
+                    });
                 });
             Ok(())
         })
