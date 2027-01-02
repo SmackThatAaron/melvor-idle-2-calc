@@ -89,6 +89,7 @@ impl DagOptimizer<'_> {
                     &mut vec![item.clone()],
                     &mut Vec::new(),
                     0,
+                    true,
                     demand,
                     None,
                 );

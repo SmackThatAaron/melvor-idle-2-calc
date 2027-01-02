@@ -2887,21 +2887,35 @@ fn partition_slots(
                     .clone()
                     .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Farming"));
                 // A charge can expire on planting or on a sibling's harvest.
-                let expiring = loadout
+                let expiring: BTreeSet<String> = loadout
                     .toolbelt
                     .values()
                     .chain(loadout.potion.iter().map(|p| &p.item_id))
                     .chain(loadout.extra_consumables.values().map(|c| &c.item_id))
                     .filter(|id| {
-                        catalog
-                            .items
-                            .get(*id)
-                            .and_then(|i| i.capabilities.toolbelt.as_ref())
-                            .is_some_and(|tb| !tb.consumes_on.is_empty())
+                        catalog.items.get(*id).is_some_and(|i| {
+                            i.capabilities
+                                .toolbelt
+                                .as_ref()
+                                .is_some_and(|tb| !tb.consumes_on.is_empty())
+                                || i.capabilities
+                                    .equipment
+                                    .as_ref()
+                                    .is_some_and(|eq| !eq.consumes_on.is_empty())
+                        })
                     })
                     .cloned()
                     .collect();
-                PassiveConsumableTracker::strip_items(&mut loadout, &expiring);
+                let expiring_eq_slots: BTreeSet<String> = loadout
+                    .extra_consumables
+                    .iter()
+                    .filter(|(slot, c)| {
+                        loadout.equipment.get(*slot) == Some(&c.item_id)
+                            && expiring.contains(&c.item_id)
+                    })
+                    .map(|(slot, _)| slot.clone())
+                    .collect();
+                PassiveConsumableTracker::strip_items(&mut loadout, &expiring, &expiring_eq_slots);
                 loadout
             });
             let finite = !demand.assume_infinite_inputs || banked_extras;
@@ -3624,6 +3638,11 @@ enum PassiveStock<'a> {
     Overlay {
         pool: &'a mi2_data::profile::OwnedPool,
         overrides: BTreeMap<String, u64>,
+        /// Items placed into `overrides` solely by debiting non-bank `consumable_quantities`
+        /// (absent from `pool.bank_quantities` and never credited into bank). Excluded from
+        /// `BankCapacity::accepts_after` so equipped toolbelt/potion charges never steal phantom
+        /// bank slots.
+        non_bank_debits: BTreeSet<String>,
     },
 }
 
@@ -3638,10 +3657,21 @@ impl<'a> PassiveStock<'a> {
     }
 
     #[inline]
+    fn overlay(pool: &'a mi2_data::profile::OwnedPool) -> Self {
+        Self::Overlay {
+            pool,
+            overrides: BTreeMap::new(),
+            non_bank_debits: BTreeSet::new(),
+        }
+    }
+
+    #[inline]
     fn get(&self, id: &str) -> u64 {
         match self {
             Self::Owned { map, .. } => map.get(id).copied().unwrap_or(0),
-            Self::Overlay { pool, overrides } => overrides
+            Self::Overlay {
+                pool, overrides, ..
+            } => overrides
                 .get(id)
                 .copied()
                 .unwrap_or_else(|| pool.consumable_quantity(id)),
@@ -3649,14 +3679,34 @@ impl<'a> PassiveStock<'a> {
     }
 
     fn accepts(&self, catalog: &GameCatalog, profile: &PlayerProfile, id: &str) -> bool {
-        let overrides = match self {
-            Self::Owned { map, .. } => &**map,
-            Self::Overlay { overrides, .. } => overrides,
-        };
-        if overrides.get(id).is_some_and(|&q| q > 0) {
-            return true;
+        match self {
+            Self::Owned { map, .. } => {
+                if map.get(id).is_some_and(|&q| q > 0) {
+                    return true;
+                }
+                crate::stats::BankCapacity::new(catalog, profile).accepts_after(id, map)
+            }
+            Self::Overlay {
+                overrides,
+                non_bank_debits,
+                ..
+            } => {
+                if !non_bank_debits.contains(id) && overrides.get(id).is_some_and(|&q| q > 0) {
+                    return true;
+                }
+                if non_bank_debits.is_empty() {
+                    crate::stats::BankCapacity::new(catalog, profile).accepts_after(id, overrides)
+                } else {
+                    let bank_overrides: BTreeMap<String, u64> = overrides
+                        .iter()
+                        .filter(|(k, _)| !non_bank_debits.contains(k.as_str()))
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect();
+                    crate::stats::BankCapacity::new(catalog, profile)
+                        .accepts_after(id, &bank_overrides)
+                }
+            }
         }
-        crate::stats::BankCapacity::new(catalog, profile).accepts_after(id, overrides)
     }
 
     /// Nontransactional passive awards (ranch and mill) still consume inputs
@@ -3702,12 +3752,57 @@ impl<'a> PassiveStock<'a> {
                     *v = v.saturating_sub(qty);
                 }
             }
-            Self::Overlay { pool, overrides } => {
+            Self::Overlay {
+                pool,
+                overrides,
+                non_bank_debits,
+            } => {
                 if let Some(v) = overrides.get_mut(id) {
                     *v = v.saturating_sub(qty);
                 } else {
+                    if pool.bank_quantity(id) == 0 {
+                        non_bank_debits.insert(id.to_owned());
+                    }
                     let cur = pool.consumable_quantity(id);
                     overrides.insert(id.to_owned(), cur.saturating_sub(qty));
+                }
+            }
+        }
+    }
+
+    /// Reverses a prior debit (e.g., Farming seed preservation/auto-plant fallback or unmilled
+    /// Grain Mill hopper return). In `Owned` mode, restores `consumed_from_produced` /
+    /// `unconsumed_produced` so refunded mid-run production does not leak into `t = 0` inventory
+    /// while disappearing from `timeline.arrivals`.
+    #[inline]
+    fn refund(&mut self, id: String, qty: u64) {
+        if qty == 0 {
+            return;
+        }
+        match self {
+            Self::Owned {
+                map,
+                unconsumed_produced,
+                consumed_from_produced,
+            } => {
+                if let Some(consumed) = consumed_from_produced.get_mut(&id) {
+                    let restore = qty.min(*consumed);
+                    if restore > 0 {
+                        *consumed -= restore;
+                        *unconsumed_produced.entry(id.clone()).or_insert(0) += restore;
+                    }
+                }
+                let e = map.entry(id).or_insert(0);
+                *e = e.saturating_add(qty);
+            }
+            Self::Overlay {
+                pool, overrides, ..
+            } => {
+                if let Some(v) = overrides.get_mut(&id) {
+                    *v = v.saturating_add(qty);
+                } else {
+                    let cur = pool.consumable_quantity(&id);
+                    overrides.insert(id, cur.saturating_add(qty));
                 }
             }
         }
@@ -3723,7 +3818,12 @@ impl<'a> PassiveStock<'a> {
                 let e = map.entry(id).or_insert(0);
                 *e = e.saturating_add(qty);
             }
-            Self::Overlay { pool, overrides } => {
+            Self::Overlay {
+                pool,
+                overrides,
+                non_bank_debits,
+            } => {
+                non_bank_debits.remove(&id);
                 if let Some(v) = overrides.get_mut(&id) {
                     *v = v.saturating_add(qty);
                 } else {
@@ -3750,7 +3850,12 @@ impl<'a> PassiveStock<'a> {
                 let u = unconsumed_produced.entry(id).or_insert(0);
                 *u = u.saturating_add(qty);
             }
-            Self::Overlay { pool, overrides } => {
+            Self::Overlay {
+                pool,
+                overrides,
+                non_bank_debits,
+            } => {
+                non_bank_debits.remove(&id);
                 if let Some(v) = overrides.get_mut(&id) {
                     *v = v.saturating_add(qty);
                 } else {
@@ -3878,10 +3983,7 @@ pub fn simulate_passive_trial_at(
     rng: &mut Xoshiro256PlusPlus,
     elapsed_hours: f64,
 ) -> PassiveTrialOutcome {
-    let mut stock = PassiveStock::Overlay {
-        pool: &profile.owned_pool,
-        overrides: BTreeMap::new(),
-    };
+    let mut stock = PassiveStock::overlay(&profile.owned_pool);
     let stop = PassiveStop {
         token: None,
         banked_extras: false,
@@ -3942,10 +4044,7 @@ pub(crate) fn simulate_passive_order_at_with_budget(
     demand_starts: Option<&BTreeMap<String, f64>>,
     wall_clock_budget_hours: Option<f64>,
 ) -> PassiveTrialOutcome {
-    let mut stock = PassiveStock::Overlay {
-        pool: &profile.owned_pool,
-        overrides: BTreeMap::new(),
-    };
+    let mut stock = PassiveStock::overlay(&profile.owned_pool);
     let stop = PassiveStop {
         token,
         banked_extras,
@@ -4180,10 +4279,7 @@ pub(crate) fn simulate_passive_window(
     goal: Option<PassiveGoal<'_>>,
     elapsed_hours: f64,
 ) -> Option<PassiveTrialOutcome> {
-    let mut stock = PassiveStock::Overlay {
-        pool: &profile.owned_pool,
-        overrides: BTreeMap::new(),
-    };
+    let mut stock = PassiveStock::overlay(&profile.owned_pool);
     let stop = PassiveStop {
         token: Some(token),
         goal,
@@ -5020,334 +5116,339 @@ fn simulate_passive_trial_inner(
             // isolated cloned state & RNG (never mutating real RNG or state), with bounded step
             // limits and conservative unknown-result fallback on truncation/cancellation.
             let parent_has_timeline = timeline.is_some();
-            let mut probe_non_ranching = |cur_stock: &PassiveStock<'_>,
-                                          cur_funds: &BTreeMap<String, u64>,
-                                          cur_trackers: &[(
-                String,
-                SkillLoadout,
-                PassiveConsumableTracker,
-            )],
-                                          max_probe_horizon: f64|
-             -> BTreeMap<String, Vec<(f64, u64)>> {
-                let probe_limit =
-                    timeline_horizon.map_or(max_probe_horizon, |th| max_probe_horizon.min(th));
-                let mut tracked_items: BTreeSet<String> = BTreeSet::new();
-                let mut has_any_non_ranch = false;
-                for &j in &order {
-                    if finished[j].is_some()
-                        || !is_effective_alloc(j)
-                        || plan.allocations[j].assigned_slots.is_empty()
-                    {
-                        continue;
-                    }
-                    match &plan.allocations[j].demand.target {
-                        PassiveTarget::Farming { recipe_id } => {
-                            has_any_non_ranch = true;
-                            if let Some(r) = catalog.farming_recipes.get(recipe_id)
-                                && r.product.quantity > 0
-                            {
-                                tracked_items.insert(r.product.item_id.clone());
-                            }
+            let mut probe_non_ranching =
+                |cur_stock: &PassiveStock<'_>,
+                 cur_funds: &BTreeMap<String, u64>,
+                 cur_trackers: &[(String, SkillLoadout, PassiveConsumableTracker)],
+                 max_probe_horizon: f64|
+                 -> BTreeMap<String, Vec<(f64, u64)>> {
+                    let probe_limit =
+                        timeline_horizon.map_or(max_probe_horizon, |th| max_probe_horizon.min(th));
+                    let mut tracked_items: BTreeSet<String> = BTreeSet::new();
+                    let mut has_any_non_ranch = false;
+                    for &j in &order {
+                        if finished[j].is_some()
+                            || !is_effective_alloc(j)
+                            || plan.allocations[j].assigned_slots.is_empty()
+                        {
+                            continue;
                         }
-                        PassiveTarget::GrainMill { recipe_id } => {
-                            has_any_non_ranch = true;
-                            if let Some(r) = catalog.grain_mill_recipes.get(recipe_id)
-                                && r.product.quantity > 0
-                            {
-                                tracked_items.insert(r.product.item_id.clone());
-                            }
-                            if let Some(mp) = mills[j].as_ref() {
-                                for k in mp.hopper.keys() {
-                                    tracked_items.insert(k.clone());
+                        match &plan.allocations[j].demand.target {
+                            PassiveTarget::Farming { recipe_id } => {
+                                has_any_non_ranch = true;
+                                if let Some(r) = catalog.farming_recipes.get(recipe_id)
+                                    && r.product.quantity > 0
+                                {
+                                    tracked_items.insert(r.product.item_id.clone());
                                 }
                             }
-                        }
-                        PassiveTarget::Ranching { .. } => {}
-                    }
-                }
-                if !has_any_non_ranch || tracked_items.is_empty() {
-                    return BTreeMap::new();
-                }
-                let base_qty: BTreeMap<String, u64> = tracked_items
-                    .iter()
-                    .map(|id| (id.clone(), cur_stock.get(id)))
-                    .collect();
-                let run_shadow_pass =
-                    |mode: ShadowRollMode| -> (BTreeMap<String, Vec<(f64, u64)>>, usize) {
-                        let mut sh_finished = finished.clone();
-                        let mut sh_farming = farming.clone();
-                        let mut sh_mills = mills.clone();
-                        let mut sh_funds = cur_funds.clone();
-                        let mut sh_trackers = cur_trackers.to_vec();
-                        let mut sh_owned_map;
-                        let mut sh_stock: PassiveStock<'_> = match cur_stock {
-                            PassiveStock::Owned { map, .. } => {
-                                sh_owned_map = (*map).clone();
-                                PassiveStock::owned(&mut sh_owned_map)
-                            }
-                            PassiveStock::Overlay { pool, overrides } => PassiveStock::Overlay {
-                                pool,
-                                overrides: overrides.clone(),
-                            },
-                        };
-                        let mut sh_outcome = PassiveTrialOutcome::default();
-                        let mut sh_rng = Xoshiro256PlusPlus::seed_from_u64(0x5EED_5AD0_u64);
-                        let sh_stop = PassiveStop {
-                            banked_extras: stop.banked_extras,
-                            shadow_roll_mode: mode,
-                            token: stop.token,
-                            goal: None,
-                            wall_clock_abort_at: None,
-                        };
-                        let mut curves: BTreeMap<String, Vec<(f64, u64)>> = BTreeMap::new();
-                        let mut max_seen: BTreeMap<String, u64> = BTreeMap::new();
-                        let mut flush_at = |ts: f64, s: &PassiveStock<'_>| {
-                            for (id, &base) in &base_qty {
-                                let gain = s.get(id).saturating_sub(base);
-                                let prev = max_seen.get(id).copied().unwrap_or(0);
-                                if gain > prev {
-                                    max_seen.insert(id.clone(), gain);
-                                    curves.entry(id.clone()).or_default().push((ts, gain));
+                            PassiveTarget::GrainMill { recipe_id } => {
+                                has_any_non_ranch = true;
+                                if let Some(r) = catalog.grain_mill_recipes.get(recipe_id)
+                                    && r.product.quantity > 0
+                                {
+                                    tracked_items.insert(r.product.item_id.clone());
                                 }
-                            }
-                        };
-                        const MAX_SHADOW_STEPS: usize = 4_000;
-                        let mut steps = 0usize;
-                        let mut last_t: Option<f64> = None;
-                        let mut truncated = false;
-                        loop {
-                            if steps >= MAX_SHADOW_STEPS || sh_stop.cancelled() {
-                                truncated = true;
-                                break;
-                            }
-                            let next_ready = order
-                                .iter()
-                                .copied()
-                                .filter(|&j| {
-                                    sh_finished[j].is_none()
-                                        && is_effective_alloc(j)
-                                        && !plan.allocations[j].assigned_slots.is_empty()
-                                        && matches!(
-                                            plan.allocations[j].demand.target,
-                                            PassiveTarget::Farming { .. }
-                                                | PassiveTarget::GrainMill { .. }
-                                        )
-                                })
-                                .filter_map(|j| {
-                                    let pred_end = if predecessors[j].is_empty() {
-                                        earliest
-                                    } else {
-                                        predecessors[j].iter().try_fold(earliest, |t, &prev| {
-                                            sh_finished[prev].map(|end| t.max(end))
-                                        })?
-                                    };
-                                    let wave_start = if !predecessors[j].is_empty() {
-                                        let s = alloc_starts[j].max(pred_end);
-                                        if !plan.schedule.is_continuous() {
-                                            next_checkin_at_or_after(s, &plan.schedule, 0.0)
-                                        } else {
-                                            s
-                                        }
-                                    } else {
-                                        alloc_starts[j]
-                                    };
-                                    let ev_t = sh_farming[j]
-                                        .as_ref()
-                                        .map(|st| st.next_time)
-                                        .or_else(|| sh_mills[j].as_ref().map(|st| st.next_time))
-                                        .unwrap_or(wave_start);
-                                    Some((j, wave_start, ev_t))
-                                })
-                                // Preserve exact real-scheduler stable `order` tie breaking (no alloc_idx reorder).
-                                .min_by(|&(ai, _, at), &(bi, _, bt)| {
-                                    if (at - bt).abs() > TIME_EPS {
-                                        at.total_cmp(&bt)
-                                    } else {
-                                        dll_entity_priority(ai).cmp(&dll_entity_priority(bi))
+                                if let Some(mp) = mills[j].as_ref() {
+                                    for k in mp.hopper.keys() {
+                                        tracked_items.insert(k.clone());
                                     }
-                                });
-                            let Some((j, wave_start, ev_t)) = next_ready else {
-                                break;
-                            };
-                            if ev_t > probe_limit + TIME_EPS {
-                                break;
+                                }
                             }
-                            if let Some(lt) = last_t
-                                && ev_t > lt + TIME_EPS
-                            {
+                            PassiveTarget::Ranching { .. } => {}
+                        }
+                    }
+                    if !has_any_non_ranch || tracked_items.is_empty() {
+                        return BTreeMap::new();
+                    }
+                    let base_qty: BTreeMap<String, u64> = tracked_items
+                        .iter()
+                        .map(|id| (id.clone(), cur_stock.get(id)))
+                        .collect();
+                    let run_shadow_pass =
+                        |mode: ShadowRollMode| -> (BTreeMap<String, Vec<(f64, u64)>>, usize) {
+                            let mut sh_finished = finished.clone();
+                            let mut sh_farming = farming.clone();
+                            let mut sh_mills = mills.clone();
+                            let mut sh_funds = cur_funds.clone();
+                            let mut sh_trackers = cur_trackers.to_vec();
+                            let mut sh_owned_map;
+                            let mut sh_stock: PassiveStock<'_> = match cur_stock {
+                                PassiveStock::Owned { map, .. } => {
+                                    sh_owned_map = (*map).clone();
+                                    PassiveStock::owned(&mut sh_owned_map)
+                                }
+                                PassiveStock::Overlay {
+                                    pool,
+                                    overrides,
+                                    non_bank_debits,
+                                } => PassiveStock::Overlay {
+                                    pool,
+                                    overrides: overrides.clone(),
+                                    non_bank_debits: non_bank_debits.clone(),
+                                },
+                            };
+                            let mut sh_outcome = PassiveTrialOutcome::default();
+                            let mut sh_rng = Xoshiro256PlusPlus::seed_from_u64(0x5EED_5AD0_u64);
+                            let sh_stop = PassiveStop {
+                                banked_extras: stop.banked_extras,
+                                shadow_roll_mode: mode,
+                                token: stop.token,
+                                goal: None,
+                                wall_clock_abort_at: None,
+                            };
+                            let mut curves: BTreeMap<String, Vec<(f64, u64)>> = BTreeMap::new();
+                            let mut max_seen: BTreeMap<String, u64> = BTreeMap::new();
+                            let mut flush_at = |ts: f64, s: &PassiveStock<'_>| {
+                                for (id, &base) in &base_qty {
+                                    let gain = s.get(id).saturating_sub(base);
+                                    let prev = max_seen.get(id).copied().unwrap_or(0);
+                                    if gain > prev {
+                                        max_seen.insert(id.clone(), gain);
+                                        curves.entry(id.clone()).or_default().push((ts, gain));
+                                    }
+                                }
+                            };
+                            const MAX_SHADOW_STEPS: usize = 4_000;
+                            let mut steps = 0usize;
+                            let mut last_t: Option<f64> = None;
+                            let mut truncated = false;
+                            loop {
+                                if steps >= MAX_SHADOW_STEPS || sh_stop.cancelled() {
+                                    truncated = true;
+                                    break;
+                                }
+                                let next_ready = order
+                                    .iter()
+                                    .copied()
+                                    .filter(|&j| {
+                                        sh_finished[j].is_none()
+                                            && is_effective_alloc(j)
+                                            && !plan.allocations[j].assigned_slots.is_empty()
+                                            && matches!(
+                                                plan.allocations[j].demand.target,
+                                                PassiveTarget::Farming { .. }
+                                                    | PassiveTarget::GrainMill { .. }
+                                            )
+                                    })
+                                    .filter_map(|j| {
+                                        let pred_end = if predecessors[j].is_empty() {
+                                            earliest
+                                        } else {
+                                            predecessors[j]
+                                                .iter()
+                                                .try_fold(earliest, |t, &prev| {
+                                                    sh_finished[prev].map(|end| t.max(end))
+                                                })?
+                                        };
+                                        let wave_start = if !predecessors[j].is_empty() {
+                                            let s = alloc_starts[j].max(pred_end);
+                                            if !plan.schedule.is_continuous() {
+                                                next_checkin_at_or_after(s, &plan.schedule, 0.0)
+                                            } else {
+                                                s
+                                            }
+                                        } else {
+                                            alloc_starts[j]
+                                        };
+                                        let ev_t = sh_farming[j]
+                                            .as_ref()
+                                            .map(|st| st.next_time)
+                                            .or_else(|| sh_mills[j].as_ref().map(|st| st.next_time))
+                                            .unwrap_or(wave_start);
+                                        Some((j, wave_start, ev_t))
+                                    })
+                                    // Preserve exact real-scheduler stable `order` tie breaking (no alloc_idx reorder).
+                                    .min_by(|&(ai, _, at), &(bi, _, bt)| {
+                                        if (at - bt).abs() > TIME_EPS {
+                                            at.total_cmp(&bt)
+                                        } else {
+                                            dll_entity_priority(ai).cmp(&dll_entity_priority(bi))
+                                        }
+                                    });
+                                let Some((j, wave_start, ev_t)) = next_ready else {
+                                    break;
+                                };
+                                if ev_t > probe_limit + TIME_EPS {
+                                    break;
+                                }
+                                if let Some(lt) = last_t
+                                    && ev_t > lt + TIME_EPS
+                                {
+                                    flush_at(lt, &sh_stock);
+                                }
+                                last_t = Some(ev_t);
+                                steps += 1;
+
+                                let mut clipped;
+                                let alloc = if let Some(horizon) = timeline_horizon {
+                                    let remaining = (horizon - wave_start).max(0.0);
+                                    clipped = plan.allocations[j].clone();
+                                    clipped.demand.duration_hours_cap = Some(
+                                        plan.allocations[j]
+                                            .demand
+                                            .duration_hours_cap
+                                            .map_or(remaining, |cap| {
+                                                sanitize_duration_cap(cap).min(remaining)
+                                            }),
+                                    );
+                                    &clipped
+                                } else {
+                                    &plan.allocations[j]
+                                };
+                                let allow_imported = predecessors[j].is_empty()
+                                    && (!parent_has_timeline || wave_start == 0.0);
+                                let finish_t = match &alloc.demand.target {
+                                    PassiveTarget::Farming { recipe_id } => {
+                                        let base_loadout =
+                                            alloc.demand.loadout_override.clone().unwrap_or_else(
+                                                || profile.loadout_for_skill("MelvorBase:Farming"),
+                                            );
+                                        let tracker = get_or_create_shared_tracker(
+                                            &mut sh_trackers,
+                                            catalog,
+                                            profile,
+                                            &base_loadout,
+                                            "MelvorBase:Farming",
+                                            &plan.displaced_farming_plots,
+                                            &plan.displaced_ranching_lands,
+                                            &sh_stock,
+                                        );
+                                        simulate_farming_allocation(
+                                            catalog,
+                                            profile,
+                                            plan,
+                                            alloc,
+                                            recipe_id,
+                                            wave_start,
+                                            ev_t,
+                                            allow_imported,
+                                            earliest,
+                                            &mut sh_farming[j],
+                                            &mut sh_stock,
+                                            &mut sh_funds,
+                                            tracker,
+                                            &mut sh_outcome,
+                                            None,
+                                            &mut sh_rng,
+                                            sh_stop,
+                                        )
+                                    }
+                                    PassiveTarget::GrainMill { recipe_id } => {
+                                        simulate_grain_mill_allocation(
+                                            catalog,
+                                            profile,
+                                            plan,
+                                            alloc,
+                                            recipe_id,
+                                            wave_start,
+                                            ev_t,
+                                            earliest,
+                                            &mut sh_mills[j],
+                                            &mut sh_stock,
+                                            &mut sh_funds,
+                                            &mut sh_outcome,
+                                            None,
+                                            sh_stop,
+                                        )
+                                    }
+                                    PassiveTarget::Ranching { .. } => unreachable!(),
+                                };
+                                if sh_farming[j].is_none() && sh_mills[j].is_none() {
+                                    sh_finished[j] = Some(finish_t);
+                                }
+                            }
+                            if let Some(lt) = last_t {
                                 flush_at(lt, &sh_stock);
                             }
-                            last_t = Some(ev_t);
-                            steps += 1;
-
-                            let mut clipped;
-                            let alloc = if let Some(horizon) = timeline_horizon {
-                                let remaining = (horizon - wave_start).max(0.0);
-                                clipped = plan.allocations[j].clone();
-                                clipped.demand.duration_hours_cap = Some(
-                                    plan.allocations[j]
-                                        .demand
-                                        .duration_hours_cap
-                                        .map_or(remaining, |cap| {
-                                            sanitize_duration_cap(cap).min(remaining)
-                                        }),
-                                );
-                                &clipped
-                            } else {
-                                &plan.allocations[j]
-                            };
-                            let allow_imported = predecessors[j].is_empty()
-                                && (!parent_has_timeline || wave_start == 0.0);
-                            let finish_t = match &alloc.demand.target {
-                                PassiveTarget::Farming { recipe_id } => {
-                                    let base_loadout =
-                                        alloc.demand.loadout_override.clone().unwrap_or_else(
-                                            || profile.loadout_for_skill("MelvorBase:Farming"),
-                                        );
-                                    let tracker = get_or_create_shared_tracker(
-                                        &mut sh_trackers,
-                                        catalog,
-                                        profile,
-                                        &base_loadout,
-                                        "MelvorBase:Farming",
-                                        &plan.displaced_farming_plots,
-                                        &plan.displaced_ranching_lands,
-                                        &sh_stock,
-                                    );
-                                    simulate_farming_allocation(
-                                        catalog,
-                                        profile,
-                                        plan,
-                                        alloc,
-                                        recipe_id,
-                                        wave_start,
-                                        ev_t,
-                                        allow_imported.then_some(earliest),
-                                        &mut sh_farming[j],
-                                        &mut sh_stock,
-                                        &mut sh_funds,
-                                        tracker,
-                                        &mut sh_outcome,
-                                        None,
-                                        &mut sh_rng,
-                                        sh_stop,
-                                    )
-                                }
-                                PassiveTarget::GrainMill { recipe_id } => {
-                                    simulate_grain_mill_allocation(
-                                        catalog,
-                                        profile,
-                                        plan,
-                                        alloc,
-                                        recipe_id,
-                                        wave_start,
-                                        ev_t,
-                                        earliest,
-                                        &mut sh_mills[j],
-                                        &mut sh_stock,
-                                        &mut sh_funds,
-                                        &mut sh_outcome,
-                                        None,
-                                        sh_stop,
-                                    )
-                                }
-                                PassiveTarget::Ranching { .. } => unreachable!(),
-                            };
-                            if sh_farming[j].is_none() && sh_mills[j].is_none() {
-                                sh_finished[j] = Some(finish_t);
-                            }
-                        }
-                        if let Some(lt) = last_t {
-                            flush_at(lt, &sh_stock);
-                        }
-                        // Explicit unknown-result handling: never interpret an exhausted or cancelled
-                        // shadow probe as proof that production is impossible.
-                        if truncated {
-                            let ts = last_t.unwrap_or(0.0);
-                            for &j in &order {
-                                if sh_finished[j].is_some() || !is_effective_alloc(j) {
-                                    continue;
-                                }
-                                let pid = match &plan.allocations[j].demand.target {
-                                    PassiveTarget::Farming { recipe_id } => catalog
-                                        .farming_recipes
-                                        .get(recipe_id)
-                                        .filter(|r| r.product.quantity > 0)
-                                        .map(|r| r.product.item_id.as_str()),
-                                    PassiveTarget::GrainMill { recipe_id } => catalog
-                                        .grain_mill_recipes
-                                        .get(recipe_id)
-                                        .filter(|r| r.product.quantity > 0)
-                                        .map(|r| r.product.item_id.as_str()),
-                                    PassiveTarget::Ranching { .. } => None,
-                                };
-                                if let Some(id) = pid {
-                                    curves
-                                        .entry(id.to_string())
-                                        .or_default()
-                                        .push((ts, u64::MAX));
+                            // Explicit unknown-result handling: never interpret an exhausted or cancelled
+                            // shadow probe as proof that production is impossible.
+                            if truncated {
+                                let ts = last_t.unwrap_or(0.0);
+                                for &j in &order {
+                                    if sh_finished[j].is_some() || !is_effective_alloc(j) {
+                                        continue;
+                                    }
+                                    let pid = match &plan.allocations[j].demand.target {
+                                        PassiveTarget::Farming { recipe_id } => catalog
+                                            .farming_recipes
+                                            .get(recipe_id)
+                                            .filter(|r| r.product.quantity > 0)
+                                            .map(|r| r.product.item_id.as_str()),
+                                        PassiveTarget::GrainMill { recipe_id } => catalog
+                                            .grain_mill_recipes
+                                            .get(recipe_id)
+                                            .filter(|r| r.product.quantity > 0)
+                                            .map(|r| r.product.item_id.as_str()),
+                                        PassiveTarget::Ranching { .. } => None,
+                                    };
+                                    if let Some(id) = pid {
+                                        curves
+                                            .entry(id.to_string())
+                                            .or_default()
+                                            .push((ts, u64::MAX));
+                                    }
                                 }
                             }
-                        }
-                        (curves, sh_outcome.shadow_stochastic_rolls)
-                    };
+                            (curves, sh_outcome.shadow_stochastic_rolls)
+                        };
 
-                // Pass 1 (`AlwaysFalse`): 100% exact whenever zero stochastic rolls fire; also
-                // captures earliest predecessor completion / slot release when doubling could
-                // otherwise prolong a predecessor mill and delay a downstream recovery.
-                let (curves_false, rolls_false) = run_shadow_pass(ShadowRollMode::AlwaysFalse);
-                if rolls_false == 0 {
-                    return curves_false;
-                }
-                // Pass 2 (`AlwaysTrue`): captures maximum yield/preservation. When at most 1
-                // stochastic roll exists across both worlds (`max <= 1`), `{AlwaysFalse, AlwaysTrue}`
-                // exhaustively enumerates 100% of possible outcomes -> pointwise max is exact!
-                let (curves_true, rolls_true) = run_shadow_pass(ShadowRollMode::AlwaysTrue);
-                let mut merged: BTreeMap<String, Vec<(f64, u64)>> = BTreeMap::new();
-                if rolls_false.max(rolls_true) >= 2 {
-                    // 2+ interacting stochastic rolls can have mixed-polarity combinations
-                    // (`roll_a = false, roll_b = true`) not bounded by either extreme alone:
-                    // conservatively defer to authoritative execution instead of risking false halt.
-                    for id in &tracked_items {
-                        merged.insert(id.clone(), vec![(0.0, u64::MAX)]);
+                    // Pass 1 (`AlwaysFalse`): 100% exact whenever zero stochastic rolls fire; also
+                    // captures earliest predecessor completion / slot release when doubling could
+                    // otherwise prolong a predecessor mill and delay a downstream recovery.
+                    let (curves_false, rolls_false) = run_shadow_pass(ShadowRollMode::AlwaysFalse);
+                    if rolls_false == 0 {
+                        return curves_false;
                     }
-                    return merged;
-                }
-                let mut keys: BTreeSet<String> = curves_false.keys().cloned().collect();
-                keys.extend(curves_true.keys().cloned());
-                for id in keys {
-                    let c1 = curves_false.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-                    let c2 = curves_true.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-                    let mut i1 = 0usize;
-                    let mut i2 = 0usize;
-                    let mut v1 = 0u64;
-                    let mut v2 = 0u64;
-                    let mut best = 0u64;
-                    let mut out: Vec<(f64, u64)> = Vec::new();
-                    while i1 < c1.len() || i2 < c2.len() {
-                        let t1 = c1.get(i1).map_or(f64::INFINITY, |&(t, _)| t);
-                        let t2 = c2.get(i2).map_or(f64::INFINITY, |&(t, _)| t);
-                        let t = t1.min(t2);
-                        while i1 < c1.len() && c1[i1].0 <= t + TIME_EPS {
-                            v1 = v1.max(c1[i1].1);
-                            i1 += 1;
+                    // Pass 2 (`AlwaysTrue`): captures maximum yield/preservation. When at most 1
+                    // stochastic roll exists across both worlds (`max <= 1`), `{AlwaysFalse, AlwaysTrue}`
+                    // exhaustively enumerates 100% of possible outcomes -> pointwise max is exact!
+                    let (curves_true, rolls_true) = run_shadow_pass(ShadowRollMode::AlwaysTrue);
+                    let mut merged: BTreeMap<String, Vec<(f64, u64)>> = BTreeMap::new();
+                    if rolls_false.max(rolls_true) >= 2 {
+                        // 2+ interacting stochastic rolls can have mixed-polarity combinations
+                        // (`roll_a = false, roll_b = true`) not bounded by either extreme alone:
+                        // conservatively defer to authoritative execution instead of risking false halt.
+                        for id in &tracked_items {
+                            merged.insert(id.clone(), vec![(0.0, u64::MAX)]);
                         }
-                        while i2 < c2.len() && c2[i2].0 <= t + TIME_EPS {
-                            v2 = v2.max(c2[i2].1);
-                            i2 += 1;
+                        return merged;
+                    }
+                    let mut keys: BTreeSet<String> = curves_false.keys().cloned().collect();
+                    keys.extend(curves_true.keys().cloned());
+                    for id in keys {
+                        let c1 = curves_false.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+                        let c2 = curves_true.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+                        let mut i1 = 0usize;
+                        let mut i2 = 0usize;
+                        let mut v1 = 0u64;
+                        let mut v2 = 0u64;
+                        let mut best = 0u64;
+                        let mut out: Vec<(f64, u64)> = Vec::new();
+                        while i1 < c1.len() || i2 < c2.len() {
+                            let t1 = c1.get(i1).map_or(f64::INFINITY, |&(t, _)| t);
+                            let t2 = c2.get(i2).map_or(f64::INFINITY, |&(t, _)| t);
+                            let t = t1.min(t2);
+                            while i1 < c1.len() && c1[i1].0 <= t + TIME_EPS {
+                                v1 = v1.max(c1[i1].1);
+                                i1 += 1;
+                            }
+                            while i2 < c2.len() && c2[i2].0 <= t + TIME_EPS {
+                                v2 = v2.max(c2[i2].1);
+                                i2 += 1;
+                            }
+                            let m = v1.max(v2);
+                            if m > best {
+                                best = m;
+                                out.push((t, m));
+                            }
                         }
-                        let m = v1.max(v2);
-                        if m > best {
-                            best = m;
-                            out.push((t, m));
+                        if !out.is_empty() {
+                            merged.insert(id, out);
                         }
                     }
-                    if !out.is_empty() {
-                        merged.insert(id, out);
-                    }
-                }
-                merged
-            };
+                    merged
+                };
             // Clear pre-activation once the first effective Ranching batch reaches activation
             // (pre-activation up to `first_ranch_start` already ran chronologically above).
             if needs_ranch_pre_activation
@@ -5519,7 +5620,8 @@ fn simulate_passive_trial_inner(
                     recipe_id,
                     wave_start,
                     run_until,
-                    allow_imported.then_some(earliest),
+                    allow_imported,
+                    earliest,
                     &mut farming[idx],
                     stock,
                     &mut funds,
@@ -5986,6 +6088,7 @@ fn prepare_passive_loadout_consumables(
                     has_qty_override: pot.quantity_override.is_some(),
                     preservation_chance: 0.0,
                     consumes_on: tb.consumes_on.clone(),
+                    equipment_slot_id: None,
                 });
             }
         }
@@ -6025,26 +6128,63 @@ fn prepare_passive_loadout_consumables(
             }
         } else {
             active_backed_items.insert(extra.item_id.clone());
-            let slot_unlocked = !check_slot_unlocks
-                || catalog.toolbelt_slots.get(&slot_id).is_none_or(|slot_def| {
-                    slot_def.unlock_requirements.is_empty()
-                        || evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
+            if is_eq_slot {
+                let eq_slot_unlocked = !check_slot_unlocks
+                    || catalog
+                        .equipment_slots
+                        .get(&slot_id)
+                        .is_none_or(|slot_def| {
+                            slot_def.unlock_requirements.is_empty()
+                                || evaluate_requirements(
+                                    &slot_def.unlock_requirements,
+                                    profile,
+                                    catalog,
+                                )
+                                .is_unlocked()
+                        });
+                if eq_slot_unlocked
+                    && is_consuming
+                    && let Some(eq) = eq_cap
+                    && seen_entries.insert(extra.item_id.clone())
+                {
+                    entries.push(PassiveConsumableEntry {
+                        item_id: extra.item_id.clone(),
+                        depletion_mode: extra.depletion_mode,
+                        remaining: (extra.depletion_mode == DepletionMode::Deplete)
+                            .then_some(stock),
+                        has_qty_override: extra.quantity_override.is_some(),
+                        preservation_chance: 0.0,
+                        consumes_on: eq.consumes_on.clone(),
+                        equipment_slot_id: Some(slot_id),
+                    });
+                }
+            } else {
+                let slot_unlocked = !check_slot_unlocks
+                    || catalog.toolbelt_slots.get(&slot_id).is_none_or(|slot_def| {
+                        slot_def.unlock_requirements.is_empty()
+                            || evaluate_requirements(
+                                &slot_def.unlock_requirements,
+                                profile,
+                                catalog,
+                            )
                             .is_unlocked()
-                });
-            if !is_eq_slot
-                && slot_unlocked
-                && is_consuming
-                && let Some(tb) = tb_cap
-                && seen_entries.insert(extra.item_id.clone())
-            {
-                entries.push(PassiveConsumableEntry {
-                    item_id: extra.item_id.clone(),
-                    depletion_mode: extra.depletion_mode,
-                    remaining: (extra.depletion_mode == DepletionMode::Deplete).then_some(stock),
-                    has_qty_override: extra.quantity_override.is_some(),
-                    preservation_chance: 0.0,
-                    consumes_on: tb.consumes_on.clone(),
-                });
+                    });
+                if slot_unlocked
+                    && is_consuming
+                    && let Some(tb) = tb_cap
+                    && seen_entries.insert(extra.item_id.clone())
+                {
+                    entries.push(PassiveConsumableEntry {
+                        item_id: extra.item_id.clone(),
+                        depletion_mode: extra.depletion_mode,
+                        remaining: (extra.depletion_mode == DepletionMode::Deplete)
+                            .then_some(stock),
+                        has_qty_override: extra.quantity_override.is_some(),
+                        preservation_chance: 0.0,
+                        consumes_on: tb.consumes_on.clone(),
+                        equipment_slot_id: None,
+                    });
+                }
             }
         }
     }
@@ -6103,6 +6243,7 @@ fn prepare_passive_loadout_consumables(
                 has_qty_override: false,
                 preservation_chance: 0.0,
                 consumes_on: tb.consumes_on.clone(),
+                equipment_slot_id: None,
             });
         }
     }
@@ -6134,6 +6275,10 @@ struct PassiveConsumableEntry {
     has_qty_override: bool,
     preservation_chance: f64,
     consumes_on: Vec<TypedData>,
+    /// Set for consuming equipment items tracked via `loadout.extra_consumables` (e.g., `FarmLantern`
+    /// in `MelvorBase:Offhand`) so depletion strips only that tracked equipment slot without removing
+    /// non-consuming dual-capability equipment like `FarmersScythe`.
+    equipment_slot_id: Option<String>,
 }
 
 /// Tracks Farming & Ranching toolbelt/potion `ConsumesOn` depletion (`FarmingRecipePlanted`,
@@ -6264,7 +6409,17 @@ impl PassiveConsumableTracker {
             }
         }
         if !newly_depleted.is_empty() {
-            Self::strip_items(&mut self.working_loadout, &newly_depleted);
+            let depleted_eq_slots: BTreeSet<String> = self
+                .entries
+                .iter()
+                .filter(|e| newly_depleted.contains(&e.item_id))
+                .filter_map(|e| e.equipment_slot_id.clone())
+                .collect();
+            Self::strip_items(
+                &mut self.working_loadout,
+                &newly_depleted,
+                &depleted_eq_slots,
+            );
             self.entries
                 .retain(|e| !newly_depleted.contains(&e.item_id));
             self.refresh_preservation(
@@ -6276,7 +6431,11 @@ impl PassiveConsumableTracker {
         }
     }
 
-    fn strip_items(loadout: &mut SkillLoadout, depleted: &BTreeSet<String>) {
+    fn strip_items(
+        loadout: &mut SkillLoadout,
+        depleted: &BTreeSet<String>,
+        depleted_eq_slots: &BTreeSet<String>,
+    ) {
         if loadout
             .potion
             .as_ref()
@@ -6288,6 +6447,15 @@ impl PassiveConsumableTracker {
         loadout
             .extra_consumables
             .retain(|_, c| !depleted.contains(&c.item_id));
+        for eq_slot in depleted_eq_slots {
+            if loadout
+                .equipment
+                .get(eq_slot)
+                .is_some_and(|eq_id| depleted.contains(eq_id))
+            {
+                loadout.equipment.remove(eq_slot);
+            }
+        }
     }
 
     fn refresh_preservation(
@@ -6298,6 +6466,10 @@ impl PassiveConsumableTracker {
         displaced_ranching_lands: &BTreeSet<String>,
     ) {
         for entry in &mut self.entries {
+            if entry.equipment_slot_id.is_some() {
+                entry.preservation_chance = 0.0;
+                continue;
+            }
             let mut ctx = ModifierContext::for_skill(&self.skill_id)
                 .with_item(&entry.item_id)
                 .with_time_weather(profile.time_weather.clone())
@@ -6501,7 +6673,17 @@ impl PassiveConsumableTracker {
             }
         }
         if !newly_depleted.is_empty() {
-            Self::strip_items(&mut self.working_loadout, &newly_depleted);
+            let depleted_eq_slots: BTreeSet<String> = self
+                .entries
+                .iter()
+                .filter(|e| newly_depleted.contains(&e.item_id))
+                .filter_map(|e| e.equipment_slot_id.clone())
+                .collect();
+            Self::strip_items(
+                &mut self.working_loadout,
+                &newly_depleted,
+                &depleted_eq_slots,
+            );
             self.entries
                 .retain(|e| !newly_depleted.contains(&e.item_id));
             true
@@ -6687,7 +6869,8 @@ fn simulate_farming_allocation(
     recipe_id: &str,
     start_hours: f64,
     run_until: f64,
-    imported_at: Option<f64>,
+    allow_imported_crop: bool,
+    flower_origin: f64,
     pending: &mut Option<FarmingProgress>,
     stock: &mut PassiveStock<'_>,
     funds: &mut BTreeMap<String, u64>,
@@ -6913,9 +7096,10 @@ fn simulate_farming_allocation(
             )
         };
 
+    let imported_at = allow_imported_crop.then_some(flower_origin);
     // A flower on an unassigned plot contributes only until its saved timer
     // runs out. Preserve a crop's already scheduled completion on expiry.
-    let mut expiries = flower_expiries(catalog, profile, plan, imported_at.unwrap_or(0.));
+    let mut expiries = flower_expiries(catalog, profile, plan, flower_origin);
     let mut timed_profile = std::borrow::Cow::Borrowed(profile);
     // Initialize plots at `start_hours`
     let FarmingProgress {
@@ -6935,9 +7119,16 @@ fn simulate_farming_allocation(
         events: 0,
         loadout: consumables.working_loadout.clone(),
     });
+    // Expire any unassigned flowers whose countdown elapsed before `start_hours` (or `last_time`
+    // when resuming a yielded allocation) before computing initial/rebuilt plot stats.
+    expire_flowers_before(
+        &mut timed_profile,
+        &mut expiries,
+        last_time.max(start_hours),
+    );
     if loadout != consumables.working_loadout {
         for plot in &mut plots {
-            rebuild_farming_plot_stats(profile, plot, &consumables.working_loadout);
+            rebuild_farming_plot_stats(timed_profile.as_ref(), plot, &consumables.working_loadout);
         }
     }
     let initial_slots = if plots.is_empty() {
@@ -6951,7 +7142,7 @@ fn simulate_farming_allocation(
         };
         let init_stats = compute_farming_plot_stats(
             catalog,
-            profile,
+            timed_profile.as_ref(),
             &consumables.working_loadout,
             recipe,
             category,
@@ -6964,7 +7155,7 @@ fn simulate_farming_allocation(
         let init_no_compost_stats = if slot_detail.compost_item_id.is_some() {
             compute_farming_plot_stats(
                 catalog,
-                profile,
+                timed_profile.as_ref(),
                 &consumables.working_loadout,
                 recipe,
                 category,
@@ -6991,7 +7182,7 @@ fn simulate_farming_allocation(
         } else {
             compute_farming_plot_stats(
                 catalog,
-                profile,
+                timed_profile.as_ref(),
                 &consumables.working_loadout,
                 recipe,
                 category,
@@ -7009,7 +7200,7 @@ fn simulate_farming_allocation(
                 } else {
                     compute_farming_plot_stats(
                         catalog,
-                        profile,
+                        timed_profile.as_ref(),
                         &consumables.working_loadout,
                         recipe,
                         category,
@@ -7046,8 +7237,11 @@ fn simulate_farming_allocation(
         if let Some(imported_at) = imported_at
             && let Some(crop) = imported_crop(profile, plot_id, recipe)
         {
-            plot_state.imported_stats =
-                Some(saved_stats(profile, plot_id, &consumables.working_loadout));
+            plot_state.imported_stats = Some(saved_stats(
+                timed_profile.as_ref(),
+                plot_id,
+                &consumables.working_loadout,
+            ));
             plot_state.is_regrowing = crop.regrows_after_harvest.is_some();
             plot_state.regrows_left = crop
                 .regrows_after_harvest
@@ -7141,13 +7335,21 @@ fn simulate_farming_allocation(
         if depleted {
             consumables.refresh_preservation(
                 catalog,
-                profile,
+                timed_profile.as_ref(),
                 &plan.displaced_farming_plots,
                 &plan.displaced_ranching_lands,
             );
-            rebuild_farming_plot_stats(profile, &mut plot_state, &consumables.working_loadout);
+            rebuild_farming_plot_stats(
+                timed_profile.as_ref(),
+                &mut plot_state,
+                &consumables.working_loadout,
+            );
             for existing in &mut plots {
-                rebuild_farming_plot_stats(profile, existing, &consumables.working_loadout);
+                rebuild_farming_plot_stats(
+                    timed_profile.as_ref(),
+                    existing,
+                    &consumables.working_loadout,
+                );
             }
         }
 
@@ -7927,7 +8129,7 @@ fn apply_farming_plant_costs(
                 add_u64(funds, currency_balance_key(funds, id), *qty);
             }
             for (id, qty) in &effective_stats.item_costs {
-                stock.credit(id.clone(), *qty);
+                stock.refund(id.clone(), *qty);
             }
         }
         return (false, compost_applied, true);
@@ -7945,7 +8147,7 @@ fn apply_farming_plant_costs(
                 add_u64(funds, currency_balance_key(funds, id), *qty);
             }
             for (item_id, qty) in &effective_stats.item_costs {
-                stock.credit(item_id.clone(), *qty);
+                stock.refund(item_id.clone(), *qty);
             }
         }
     } else {
@@ -8466,7 +8668,7 @@ fn simulate_grain_mill_allocation(
                 .copied()
                 .unwrap_or_default();
             if leftover > preloaded {
-                bank_stock.credit(item_id, leftover - preloaded);
+                bank_stock.refund(item_id, leftover - preloaded);
             }
         }
     }
@@ -18759,9 +18961,82 @@ fn simulate_ranching_group(
             }
             let mut own_next_t =
                 next_event_time_for(&own_encs, &own_manuals, &runs, None).min(b.horizon_end);
+            for u in &unassigned_lands {
+                own_next_t = own_next_t
+                    .min(u.next_product_time)
+                    .min(u.next_food_time)
+                    .min(u.next_maint_time)
+                    .min(u.next_treat_time);
+                if pending_deferred_phase_2b && u.next_breed_time <= u.origin_hours + TIME_EPS {
+                    own_next_t = own_next_t.min(u.next_breed_time);
+                }
+                if !u.animals.is_empty() {
+                    let limit = u.animal_limit as usize;
+                    let can_breed_u = u.species_order.first().is_some_and(|first_sid| {
+                        let first_cnt = u
+                            .animals
+                            .iter()
+                            .filter(|a| &a.species_id == first_sid)
+                            .count();
+                        first_cnt >= 2 && first_cnt < limit
+                    });
+                    if can_breed_u {
+                        own_next_t = own_next_t.min(u.next_breed_time);
+                    }
+                    for a in &u.animals {
+                        if a.is_child {
+                            own_next_t = own_next_t.min(a.grow_up_time);
+                        }
+                        own_next_t = own_next_t.min(a.death_time).min(a.next_pet_time);
+                    }
+                }
+            }
+            if batch.len() == 1
+                && let Some(
+                    PassiveGoal::AnimalMinutes(required)
+                    | PassiveGoal::Ranching {
+                        minutes: required, ..
+                    },
+                ) = stop.goal
+                && required > runs[0].animal_minutes_alive
+            {
+                let population = own_encs
+                    .iter()
+                    .map(|enc| enc.animals.len() as u64)
+                    .sum::<u64>();
+                let needed = required - runs[0].animal_minutes_alive;
+                if let Some(cycles) = (needed - 1).checked_div(population) {
+                    let now = elapsed_for(0, runs[0].last_time);
+                    updates.clear();
+                    updates.extend(own_encs.iter().filter(|e| !e.animals.is_empty()).map(|e| {
+                        (
+                            e.first_minute + minutes_at(e, now).saturating_add(cycles) as f64 / 60.,
+                            e.animals.len() as u64,
+                        )
+                    }));
+                    updates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut left = needed - cycles * population;
+                    let mut active = now;
+                    for &(time, count) in &updates {
+                        active = time;
+                        if left <= count {
+                            break;
+                        }
+                        left -= count;
+                    }
+                    let deadline = advance_passive_timer(
+                        batch[0].start_hours,
+                        active,
+                        &plan.schedule,
+                        offline_cap,
+                    );
+                    own_next_t = own_next_t.min(deadline);
+                }
+            }
             if runs[d_idx].awaiting_activation {
                 own_next_t = own_next_t.min(b.active_start_hours);
             }
+            own_next_t = own_next_t.min(b.horizon_end);
             ranches[b.alloc_idx] = Some(RanchProgress {
                 enclosures: own_encs,
                 entry_start_hours: b.start_hours,
@@ -30393,6 +30668,203 @@ mod phase_and_terminal_tests {
             saved.ticks_left,
             Some(9_000),
             "Early-stopped Grain Mill must compute saved.ticks_left against actual end time, not 100,000h horizon_end"
+        );
+    }
+
+    #[test]
+    fn swarm_r07_f1_owned_stock_refund_restores_consumed_from_produced_and_timeline() {
+        // Direct PassiveStock::Owned causality check: refunding mid-run produced items must
+        // restore `consumed_from_produced` / `unconsumed_produced` so `finalize_produced`
+        // keeps `t = 0` stock at 0 and preserves the refunded 90 Wheat in `timeline.arrivals`.
+        let mut stock_map: BTreeMap<String, u64> = BTreeMap::new();
+        let mut stock = PassiveStock::owned(&mut stock_map);
+        let mut timeline = PassiveScheduleTimeline {
+            start: 0.0,
+            horizon: 10.0,
+            arrivals: Vec::new(),
+        };
+        stock.credit_produced("MelvorBase:Wheat".into(), 100);
+        timeline
+            .arrivals
+            .push((4.0, "MelvorBase:Wheat".into(), 100));
+        stock.debit("MelvorBase:Wheat", 100);
+        stock.refund("MelvorBase:Wheat".into(), 90);
+        stock.finalize_produced(&mut timeline);
+
+        assert_eq!(
+            stock_map.get("MelvorBase:Wheat").copied().unwrap_or(0),
+            0,
+            "Refunded mid-run Wheat must not leak into t=0 inventory"
+        );
+        let arrived: u64 = timeline
+            .arrivals
+            .iter()
+            .filter(|(_, id, _)| id == "MelvorBase:Wheat")
+            .map(|(_, _, q)| *q)
+            .sum();
+        assert_eq!(
+            arrived, 90,
+            "Refunded 90 Wheat harvested at t=4h must remain in timeline.arrivals"
+        );
+
+        // End-to-end Grain Mill hopper return via `simulate_passive_trial_until`:
+        // Harvest 100 Wheat at t = 2h, mill 1 craft (10 Wheat -> 10 Flour) with target_quantity = 10,
+        // returning 90 unmilled Wheat from hopper via `bank_stock.refund`.
+        let mut catalog = GameCatalog::default();
+        catalog.farming_categories.insert(
+            "Allotments".into(),
+            mi2_data::FarmingCategory {
+                id: "Allotments".into(),
+                display_name: "Allotments".into(),
+                icon: String::new(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                can_water: false,
+                can_compost: false,
+                attracts_disease: false,
+                attracts_pests: false,
+                watering_modifier_template: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.farming_plots.insert(
+            "Plot1".into(),
+            mi2_data::FarmingPlot {
+                id: "Plot1".into(),
+                display_name: "Plot 1".into(),
+                category: "Allotments".into(),
+                costs: mi2_data::CostBundle::default(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.farming_recipes.insert(
+            "WheatRecipe".into(),
+            mi2_data::FarmingRecipe {
+                id: "WheatRecipe".into(),
+                display_name: "Wheat".into(),
+                icon: String::new(),
+                category: "Allotments".into(),
+                base_experience: 10.0,
+                base_interval: 7_200_000.0, // 2h
+                product: ItemQty {
+                    item_id: "WheatItem".into(),
+                    quantity: 100,
+                },
+                ingredients: mi2_data::CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "WheatSeed".into(),
+                        quantity: 1,
+                    }],
+                    currencies: Vec::new(),
+                },
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: mi2_data::CostBundle::default(),
+                automation_requirements: Vec::new(),
+                free_auto_watering_requirements: Vec::new(),
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: None,
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+                can_water: Some(false),
+                can_compost: Some(false),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+            },
+        );
+        catalog.grain_mills.insert(
+            "Mill1".into(),
+            mi2_data::GrainMill {
+                id: "Mill1".into(),
+                display_name: "Grain Mill".into(),
+                icon: String::new(),
+                storage_items: vec!["WheatItem".into()],
+                requirements: Vec::new(),
+            },
+        );
+        catalog.grain_mill_recipes.insert(
+            "FlourRecipe".into(),
+            mi2_data::GrainMillRecipe {
+                id: "FlourRecipe".into(),
+                display_name: "Flour".into(),
+                icon: String::new(),
+                category: None,
+                base_experience: 10.0,
+                ingredients: mi2_data::CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "WheatItem".into(),
+                        quantity: 10,
+                    }],
+                    currencies: Vec::new(),
+                },
+                product: ItemQty {
+                    item_id: "FlourItem".into(),
+                    quantity: 10,
+                },
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Farming", 50);
+        profile.farming.unlocked_plots.insert("Plot1".into());
+        profile.owned_pool.set_bank_quantity("WheatSeed", 10);
+        // Zero WheatItem at t = 0!
+        profile.owned_pool.set_bank_quantity("WheatItem", 0);
+
+        let mut d_wheat = PassiveDemand::farming("WheatRecipe", 100);
+        d_wheat.assume_infinite_inputs = false;
+        let mut d_flour = PassiveDemand::grain_mill("FlourRecipe", 10);
+        d_flour.assume_infinite_inputs = false;
+
+        let plan = partition_passive_slots(
+            &catalog,
+            &profile,
+            &[d_wheat, d_flour],
+            &AfkSchedule::Continuous,
+            false,
+        );
+        let mut bank: BTreeMap<String, u64> = BTreeMap::from([("WheatSeed".into(), 10)]);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(13);
+        let mut tl = PassiveScheduleTimeline {
+            start: 0.0,
+            horizon: 5.0,
+            arrivals: Vec::new(),
+        };
+        let starts = BTreeMap::from([("grain_mill:FlourRecipe".to_string(), 2.0)]);
+        let mut stock_view = PassiveStock::owned(&mut bank);
+        let out = simulate_passive_trial_inner(
+            &catalog,
+            &profile,
+            &plan,
+            &mut rng,
+            &mut stock_view,
+            Some(&mut tl),
+            Default::default(),
+            0.0,
+            Some(&starts),
+        );
+        stock_view.finalize_produced(&mut tl);
+        assert_eq!(out.products.get("FlourItem").copied(), Some(10));
+        assert_eq!(
+            bank.get("WheatItem").copied().unwrap_or(0),
+            0,
+            "Unmilled Wheat returned from Grain Mill hopper must not leak into t=0 bank inventory"
+        );
+        let wheat_arrived: u64 = tl
+            .arrivals
+            .iter()
+            .filter(|(_, id, _)| id == "WheatItem")
+            .map(|(_, _, q)| *q)
+            .sum();
+        assert_eq!(
+            wheat_arrived, 90,
+            "90 unmilled Wheat from t=2h harvest must remain in timeline.arrivals"
         );
     }
 }

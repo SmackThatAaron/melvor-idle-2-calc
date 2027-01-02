@@ -4548,6 +4548,17 @@ fn source_cycle_checked(
     if ancestor_sources.iter().any(|s| s == &src.source_id) {
         return true;
     }
+    if let SourceKind::SellItem {
+        harvest_source_id, ..
+    } = &src.kind
+    {
+        if let Some(t) = &mut checks {
+            t.source(harvest_source_id);
+        }
+        if ancestor_sources.iter().any(|s| s == harvest_source_id) {
+            return true;
+        }
+    }
     if ancestor_items.is_empty() {
         return false;
     }
@@ -5993,6 +6004,7 @@ struct ProbeKey<'a> {
     trap: Option<std::borrow::Cow<'a, str>>,
     bait: Option<std::borrow::Cow<'a, str>>,
     passive_quantity: Option<u64>,
+    combat_activity: bool,
 }
 
 impl<'a> ProbeKey<'a> {
@@ -6002,6 +6014,7 @@ impl<'a> ProbeKey<'a> {
         override_key: &'a str,
         kit: Option<&'a SkillLoadout>,
         passive_quantity: Option<u64>,
+        combat_activity: bool,
     ) -> Self {
         Self {
             item: item.into(),
@@ -6015,6 +6028,7 @@ impl<'a> ProbeKey<'a> {
                 .and_then(|k| k.bait.as_ref())
                 .map(|s| s.item_id.as_str().into()),
             passive_quantity,
+            combat_activity,
         }
     }
 
@@ -6027,6 +6041,7 @@ impl<'a> ProbeKey<'a> {
             trap: self.trap.as_ref().map(|s| s.to_string().into()),
             bait: self.bait.as_ref().map(|s| s.to_string().into()),
             passive_quantity: self.passive_quantity,
+            combat_activity: self.combat_activity,
         }
     }
 
@@ -6684,8 +6699,9 @@ impl<'a> DagOptimizer<'a> {
         } else {
             match self.req.objective {
                 ObjectiveMetric::FastestTime => -t,
-                ObjectiveMetric::TrueNetGpPerHr | ObjectiveMetric::BestAfkSchedule => {
-                    u.net_gp - self.time_price * t
+                ObjectiveMetric::TrueNetGpPerHr => u.net_gp - self.time_price * t,
+                ObjectiveMetric::BestAfkSchedule => {
+                    u.net_gp + 0.1 * u.total_xp - self.time_price * t
                 }
                 ObjectiveMetric::EffectiveTargetXpPerHr => u.target_xp - self.time_price * t,
                 ObjectiveMetric::TotalXpPerHr => u.total_xp - self.time_price * t,
@@ -6758,6 +6774,7 @@ impl<'a> DagOptimizer<'a> {
         reward_mode_id: Option<&str>,
         setup: Option<&SkillLoadout>,
         finite_demand: Option<FiniteDemand>,
+        combat_activity: bool,
     ) -> (StandaloneProbeRef, bool) {
         let cache_ov_key = path_key
             .and_then(|pk| find_override_key(self.req, pk, item_id))
@@ -6775,6 +6792,7 @@ impl<'a> DagOptimizer<'a> {
             cache_ov_key,
             setup,
             passive_quantity,
+            combat_activity,
         );
         // Orders always use the time objective. Their per-estimator table
         // can serve as the local table for every resolution on that profile.
@@ -6846,7 +6864,7 @@ impl<'a> DagOptimizer<'a> {
                 fishing_prio,
                 reward_mode_id.or(artisan_mode),
                 reward_mode_id.is_some(),
-                false,
+                combat_activity,
                 passive_quantity,
                 self.probes.as_ref(),
             ));
@@ -6921,6 +6939,7 @@ impl<'a> DagOptimizer<'a> {
                     None,
                     Some(kit),
                     None,
+                    false,
                 );
                 floor = floor.min(probe.0.active_hours);
             }
@@ -6956,6 +6975,7 @@ impl<'a> DagOptimizer<'a> {
         ancestor_items: &mut Vec<String>,
         ancestor_sources: &mut Vec<String>,
         proper_anc_items_len: usize,
+        is_root: bool,
         finite_demand: Option<FiniteDemand>,
         time_bound: Option<f64>,
     ) -> (UnitEstimate, Vec<String>, Vec<String>, bool, bool) {
@@ -6983,7 +7003,7 @@ impl<'a> DagOptimizer<'a> {
         } = &cand.kind
             && skill_id == "MelvorBase:Hunting"
             && ov.and_then(|o| o.loadout.as_ref()).is_none()
-            && !(proper_anc_items_len == 0
+            && !(is_root
                 && matches!(
                     self.req.target,
                     ChainTarget::SkillAction(SkillActionTarget::Hunting { .. })
@@ -7049,6 +7069,7 @@ impl<'a> DagOptimizer<'a> {
                         None,
                         Some(kit),
                         finite_demand,
+                        false,
                     );
                     let mut est = probe.0.clone();
                     if finite_demand.is_some() && (used_passive_qty || est.units_per_action > 1.0) {
@@ -7124,7 +7145,7 @@ impl<'a> DagOptimizer<'a> {
                     None
                 };
                 if check_supply && let Some(id) = self.missing_hunt_supply(animal, kit) {
-                    self.quantity_sensitive |= proper_anc_items_len == 0;
+                    self.quantity_sensitive |= is_root;
                     if let Some(t) = self.hunting.contexts.tracking() {
                         t.item(id);
                     }
@@ -7140,6 +7161,7 @@ impl<'a> DagOptimizer<'a> {
                     ancestor_items,
                     ancestor_sources,
                     proper_anc_items_len,
+                    is_root,
                     Some(kit),
                     finite_demand,
                     local_bound,
@@ -7147,7 +7169,7 @@ impl<'a> DagOptimizer<'a> {
                 );
                 external |= entry.3;
                 qty_sens |= entry.4;
-                let score = self.score_unit(item_id, &entry.0, proper_anc_items_len == 0);
+                let score = self.score_unit(item_id, &entry.0, is_root);
                 if score > best_score {
                     best_score = score;
                     entry.0.hunt_setup = Some(Box::new(kit.clone()));
@@ -7179,6 +7201,7 @@ impl<'a> DagOptimizer<'a> {
                     ancestor_items,
                     ancestor_sources,
                     proper_anc_items_len,
+                    is_root,
                     None,
                     finite_demand,
                     time_bound,
@@ -7204,6 +7227,7 @@ impl<'a> DagOptimizer<'a> {
             ancestor_items,
             ancestor_sources,
             proper_anc_items_len,
+            is_root,
             None,
             finite_demand,
             time_bound,
@@ -7220,6 +7244,7 @@ impl<'a> DagOptimizer<'a> {
         ancestor_items: &mut Vec<String>,
         ancestor_sources: &mut Vec<String>,
         proper_anc_items_len: usize,
+        is_root: bool,
         setup: Option<&SkillLoadout>,
         finite_demand: Option<FiniteDemand>,
         time_bound: Option<f64>,
@@ -7233,7 +7258,7 @@ impl<'a> DagOptimizer<'a> {
             let est = self.estimate_bank_unit(
                 item_id,
                 is_currency_item,
-                proper_anc_items_len == 0,
+                is_root,
                 lookup_path,
                 finite_demand,
             );
@@ -7291,6 +7316,7 @@ impl<'a> DagOptimizer<'a> {
                 );
             }
         }
+        let combat_activity = is_root && matches!(self.req.target, ChainTarget::Combat(_));
         let (probe, used_passive_qty) = self.standalone_probe_for_candidate(
             item_id,
             cand,
@@ -7300,6 +7326,7 @@ impl<'a> DagOptimizer<'a> {
             reward_mode_id,
             setup,
             finite_demand,
+            combat_activity,
         );
         let mut est = probe.0.clone();
         let item_deps = &probe.1;
@@ -7323,7 +7350,7 @@ impl<'a> DagOptimizer<'a> {
         // gold offsets it. Wallet withdrawals and bank-only fallbacks did
         // not reach this production branch. The root is valued separately.
         let earned_gold = is_gp_currency(item_id);
-        if earned_gold && proper_anc_items_len > 0 {
+        if earned_gold && !is_root {
             est.net_gp += 1.;
         }
         let price_order = finite_demand.is_some()
@@ -7347,10 +7374,8 @@ impl<'a> DagOptimizer<'a> {
                 est.net_gp *= batch_scale;
                 // All copies above demand are saleable once. The root
                 // receives its requested sale value later, in score_unit.
-                if batch_scale > 1.0
-                    && (!is_currency_item || (earned_gold && proper_anc_items_len == 0))
-                {
-                    let value = if proper_anc_items_len == 0 {
+                if batch_scale > 1.0 && (!is_currency_item || (earned_gold && is_root)) {
+                    let value = if is_root {
                         self.root_sale_value(item_id)
                     } else {
                         surplus_value(self.catalog, self.req, ov, item_id, self.probes.as_ref())
@@ -7473,6 +7498,7 @@ impl<'a> DagOptimizer<'a> {
                     ancestor_items,
                     ancestor_sources,
                     depth,
+                    false,
                     child_fd,
                     harvest_bound,
                 );
@@ -7761,10 +7787,10 @@ impl<'a> DagOptimizer<'a> {
                 );
             }
             if hunting_input {
-                self.quantity_sensitive |= proper_anc_items_len == 0;
+                self.quantity_sensitive |= is_root;
                 let bank = self.estimate_bank_unit(dep_id, false, false, child_lookup, None);
                 let units = match self.req.mode {
-                    CalcMode::TargetQuantity(units) if proper_anc_items_len == 0 => units.max(1),
+                    CalcMode::TargetQuantity(units) if is_root => units.max(1),
                     _ => 1,
                 };
                 if bank.active_hours == 0.
@@ -8026,10 +8052,9 @@ impl<'a> DagOptimizer<'a> {
                     .active_hours
                     == 0.
             {
-                self.quantity_sensitive |=
-                    proper_anc_items_len == 0 && self.req.profile.owned_pool.currency(cid) > 0;
+                self.quantity_sensitive |= is_root && self.req.profile.owned_pool.currency(cid) > 0;
                 let units = match self.req.mode {
-                    CalcMode::TargetQuantity(n) if proper_anc_items_len == 0 => n.max(1),
+                    CalcMode::TargetQuantity(n) if is_root => n.max(1),
                     _ => 1,
                 };
                 (steady_qty
@@ -8747,6 +8772,7 @@ impl<'a> DagOptimizer<'a> {
                         ancestor_items,
                         ancestor_sources,
                         proper_anc_len,
+                        is_root,
                         finite_demand,
                         None,
                     );
@@ -8811,6 +8837,7 @@ impl<'a> DagOptimizer<'a> {
                         ancestor_items,
                         ancestor_sources,
                         proper_anc_len,
+                        is_root,
                         finite_demand,
                         None,
                     );
@@ -8999,6 +9026,7 @@ impl<'a> DagOptimizer<'a> {
                     ancestor_items,
                     ancestor_sources,
                     proper_anc_len,
+                    is_root,
                     finite_demand,
                     None,
                 );
@@ -9042,6 +9070,7 @@ impl<'a> DagOptimizer<'a> {
                         ancestor_items,
                         ancestor_sources,
                         proper_anc_len,
+                        is_root,
                         finite_demand,
                         time_bound,
                     )
@@ -9162,6 +9191,7 @@ impl<'a> DagOptimizer<'a> {
             cache_ov_key,
             node.auto_hunt.then_some(&node.loadout),
             passive_quantity,
+            node.is_combat_activity(),
         );
         if let Some(hit) = self
             .order_prices
@@ -10770,6 +10800,7 @@ fn expand_dag_node(
             ancestor_items,
             ancestor_sources,
             proper,
+            is_root,
             node_fd,
             None,
         );
@@ -10783,6 +10814,7 @@ fn expand_dag_node(
                 ancestor_items,
                 ancestor_sources,
                 proper,
+                is_root,
                 node_fd,
                 None,
             );
@@ -14329,7 +14361,9 @@ fn apply_passive_batch_outcome(
                     *consumable_child_orders.entry(cidx).or_insert(0) += share_u;
                 }
             } else {
-                if req.funds_gold() || is_deplete_consumable_on_loadout(catalog, &node.loadout, aid)
+                if req.funds_gold()
+                    || pending_opt.is_some()
+                    || is_deplete_consumable_on_loadout(catalog, &node.loadout, aid)
                 {
                     deplete_nodes.push(nidx);
                     total_deplete_q = total_deplete_q.saturating_add(share_u);
@@ -20858,6 +20892,192 @@ mod tests {
         assert!(
             k0 == k_unrel,
             "Changing unrelated bank stock must reuse SharedNodeSkillKey"
+        );
+    }
+
+    #[test]
+    fn swarm_r08_f1_seeded_gp_memo_and_shared_order_prices_non_root_isolation() {
+        let mut catalog = GameCatalog::default();
+        catalog.items.insert(
+            "MelvorBase:Log".into(),
+            mi2_data::Item {
+                id: "MelvorBase:Log".into(),
+                display_name: "Log".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 100,
+                },
+                capabilities: mi2_data::ItemCapabilities::default(),
+                bank_tags: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+        catalog.woodcutting_recipes.insert(
+            "MelvorBase:ChopLog".into(),
+            mi2_data::WoodcuttingRecipe {
+                id: "MelvorBase:ChopLog".into(),
+                display_name: "Chop Log".into(),
+                icon: String::new(),
+                category: Some("MelvorBase:Trees".into()),
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 3_600_000.0, // 1h for 100 GP -> 0.01h per GP
+                product: ItemQty {
+                    item_id: "MelvorBase:Log".into(),
+                    quantity: 1,
+                },
+                base_max_health: 1,
+                random_products_per_hit: Vec::new(),
+                random_products_per_cut: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut req = ChainRequest::new(
+            PlayerProfile::default(),
+            ChainTarget::Item {
+                item_id: "MelvorBase:Log".into(),
+            },
+        );
+        req.mode = CalcMode::TargetQuantity(10);
+        req.fund_gp = true;
+        req.objective = ObjectiveMetric::TrueNetGpPerHr;
+
+        let mut choices = choices::Choices::default();
+        let mut opt = DagOptimizer::new(&catalog, &req, None, None, &mut choices, None);
+        // Seed GP memo as a non-root lookup with empty ancestor stack (exact seeding path in best_unit_for_currency).
+        let (gp_est, _, _, _, _) = opt.best_unit_for_currency(
+            "MelvorBase:GoldPieces",
+            None,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            None,
+        );
+        assert!(
+            (gp_est.net_gp - 1.0).abs() < 1e-6,
+            "Seeded non-root GP memo must include +1.0 GP/GP credit (got net_gp={}); omitting it double-charges Shop GP costs",
+            gp_est.net_gp
+        );
+
+        // Verify ProbeKey separates combat_activity = false vs true so marginal::price_time
+        // never collides with item-drop probes when enemy ID == dropped item ID (R08-F5).
+        let k_item = ProbeKey::new("MelvorBase:Goblin", "combat:Goblin", "", None, None, false);
+        let k_act = ProbeKey::new("MelvorBase:Goblin", "combat:Goblin", "", None, None, true);
+        assert!(
+            k_item != k_act,
+            "ProbeKey must distinguish combat_activity=true from combat_activity=false"
+        );
+    }
+
+    #[test]
+    fn swarm_r08_f5_probe_cache_separates_combat_activity_from_item_drop() {
+        let mut catalog = GameCatalog::default();
+        let twin_id = "MelvorBase:TwinId";
+        // Colliding item + enemy ID: item exists in catalog.items AND enemy shares the same ID.
+        catalog.items.insert(
+            twin_id.into(),
+            mi2_data::Item {
+                id: twin_id.into(),
+                display_name: "Twin Item".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 5,
+                },
+                capabilities: mi2_data::ItemCapabilities::default(),
+                bank_tags: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+        catalog.enemies.insert(
+            twin_id.into(),
+            mi2_data::Enemy {
+                id: twin_id.into(),
+                display_name: "Twin Enemy".into(),
+                icon: String::new(),
+                levels: BTreeMap::new(),
+                stats: mi2_data::CombatStatsBlock::default(),
+                damage_type: None,
+                element: None,
+                stances: vec![],
+                drops: mi2_data::DropPool {
+                    fixed_items: vec![mi2_data::ItemRange {
+                        item_id: twin_id.into(),
+                        min_quantity: 1,
+                        max_quantity: 1,
+                    }],
+                    item_tables: vec![],
+                    fixed_currencies: vec![],
+                },
+                attacks: vec![],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Attack", 50);
+        profile.set_skill_level("MelvorBase:Strength", 50);
+        profile.set_skill_level("MelvorBase:Hitpoints", 50);
+
+        let mut req = ChainRequest::new(
+            profile,
+            ChainTarget::Combat(CombatTarget::Enemy(twin_id.into())),
+        );
+        req.mode = CalcMode::TargetQuantity(5);
+        req.progression_mode = Some(ProgressionMode::FrozenSnapshot);
+
+        let cand = CandidateSource {
+            source_id: format!("combat:{twin_id}"),
+            label: "Twin Enemy".into(),
+            skill_id: Some("MelvorBase:Combat".into()),
+            kind: SourceKind::CombatDrop {
+                enemy_id: twin_id.into(),
+                area_ids: vec![],
+            },
+            expected_quantity_per_action: Some(0.1), // 10% drop rate vs 1.0 kill/kill for combat activity
+            status: RequirementStatus::Unlocked,
+        };
+
+        let mut choices = choices::Choices::default();
+        let mut opt = DagOptimizer::new(&catalog, &req, None, None, &mut choices, None);
+
+        let (item_probe, _) = opt.standalone_probe_for_candidate(
+            twin_id, &cand, None, None, None, None, None, None, false,
+        );
+        let (act_probe, _) = opt.standalone_probe_for_candidate(
+            twin_id, &cand, None, None, None, None, None, None, true,
+        );
+
+        assert_eq!(
+            opt.standalone_cache.len(),
+            2,
+            "standalone_cache must store item-drop and combat-activity probes under distinct ProbeKeys"
+        );
+        assert!(
+            item_probe.0.active_hours.is_finite()
+                && act_probe.0.active_hours.is_finite()
+                && act_probe.0.active_hours > 0.0,
+            "Both probes must produce finite positive hours (item={}, act={})",
+            item_probe.0.active_hours,
+            act_probe.0.active_hours
+        );
+        let ratio = item_probe.0.active_hours / act_probe.0.active_hours;
+        assert!(
+            (ratio - 10.0).abs() < 0.25,
+            "10% item-drop probe must take ~10x hours/unit of combat-activity kill probe (got ratio={ratio}, item={}, act={})",
+            item_probe.0.active_hours,
+            act_probe.0.active_hours
         );
     }
 }
