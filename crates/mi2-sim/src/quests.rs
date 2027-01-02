@@ -1469,7 +1469,7 @@ impl<'a> QuestPlanCache<'a> {
             if shortfall == 0 {
                 continue;
             }
-            if cur.currency_id == "MelvorBase:GoldPieces" && !use_bank_stock {
+            if crate::chain::is_gp_currency(&cur.currency_id) {
                 continue;
             }
             *remaining_bank = bank_snapshot;
@@ -1497,7 +1497,13 @@ impl<'a> QuestPlanCache<'a> {
                 continue;
             }
             if !visited.insert(ing.item_id.clone()) {
-                if has_unlocked_gp_only_shop_source(catalog, profile, &ing.item_id, shortfall) {
+                if has_unlocked_gp_only_shop_source(
+                    catalog,
+                    profile,
+                    &ing.item_id,
+                    shortfall,
+                    remaining_bank,
+                ) {
                     continue;
                 }
                 *remaining_bank = bank_snapshot;
@@ -1525,6 +1531,7 @@ impl<'a> QuestPlanCache<'a> {
                     profile,
                     &ing.item_id,
                     shortfall,
+                    remaining_bank,
                 ) => {}
                 None => {
                     *remaining_bank = bank_snapshot;
@@ -1541,8 +1548,10 @@ fn has_unlocked_gp_only_shop_source(
     profile: &PlayerProfile,
     item_id: &str,
     qty_needed: u64,
+    remaining_bank: &mut BTreeMap<String, u64>,
 ) -> bool {
-    catalog.shop_purchases.values().any(|sp| {
+    let mut best_limited: Option<(&str, u64, u64)> = None;
+    for sp in catalog.shop_purchases.values() {
         let yield_each = sp
             .provides
             .items
@@ -1550,31 +1559,49 @@ fn has_unlocked_gp_only_shop_source(
             .filter(|p| p.item_id == item_id && p.quantity > 0)
             .fold(0u64, |acc, p| acc.saturating_add(p.quantity as u64));
         if yield_each == 0 {
-            return false;
+            continue;
         }
         let gp_only = sp.costs.items.iter().all(|i| i.quantity <= 0)
             && sp
                 .costs
                 .currencies
                 .iter()
-                .all(|c| c.quantity <= 0 || c.currency_id == "MelvorBase:GoldPieces");
+                .all(|c| c.quantity <= 0 || crate::chain::is_gp_currency(&c.currency_id));
         if !gp_only {
-            return false;
+            continue;
         }
-        if sp.default_buy_limit > 0 {
-            let bought = u64::from(profile.shop_purchases.get(&sp.id).copied().unwrap_or(0));
-            let rem_buys = (sp.default_buy_limit as u64).saturating_sub(bought);
-            if rem_buys.saturating_mul(yield_each) < qty_needed {
-                return false;
-            }
-        }
-        evaluate_requirements(
+        if !evaluate_requirements(
             &catalog.effective_shop_purchase_requirements(sp),
             profile,
             catalog,
         )
         .is_unlocked()
-    })
+        {
+            continue;
+        }
+        if sp.default_buy_limit <= 0 {
+            return true;
+        }
+        let buys_needed = qty_needed.div_ceil(yield_each);
+        let key = format!("shop_buy_limit:{}", sp.id);
+        let rem_buys = remaining_bank.get(&key).copied().unwrap_or_else(|| {
+            let bought = u64::from(profile.shop_purchases.get(&sp.id).copied().unwrap_or(0));
+            (sp.default_buy_limit as u64).saturating_sub(bought)
+        });
+        if rem_buys >= buys_needed
+            && best_limited.is_none_or(|(best_id, _, _)| sp.id.as_str() < best_id)
+        {
+            best_limited = Some((sp.id.as_str(), rem_buys, buys_needed));
+        }
+    }
+    if let Some((sp_id, rem_buys, buys_needed)) = best_limited {
+        remaining_bank.insert(
+            format!("shop_buy_limit:{sp_id}"),
+            rem_buys.saturating_sub(buys_needed),
+        );
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

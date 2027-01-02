@@ -4871,15 +4871,20 @@ fn analytical_combat_loadout_metrics<'a>(
                     continue;
                 }
                 let wave_count = f64::from(wave.count);
-                let wave_total_w: f64 = wave.enemies.iter().map(|we| we.weight.max(0.0)).sum();
-                let uniform = wave_total_w <= 0.0;
+                let wave_total_w: f64 = wave
+                    .enemies
+                    .iter()
+                    .filter(|we| we.weight.is_finite() && we.weight > 0.0)
+                    .map(|we| we.weight)
+                    .sum();
+                let uniform = !wave_total_w.is_finite() || wave_total_w <= 0.0;
                 let denom = if uniform {
                     wave.enemies.len() as f64
                 } else {
                     wave_total_w
                 };
                 for we in &wave.enemies {
-                    if !uniform && we.weight <= 0.0 {
+                    if !uniform && !(we.weight.is_finite() && we.weight > 0.0) {
                         continue;
                     }
                     let Some(EnemyMetrics {
@@ -6068,5 +6073,71 @@ mod tests {
             (m_zero.actions_per_hr - m_first.actions_per_hr).abs() > 1.0,
             "zero-weight wave must NOT degenerate to enemies[0] only: zero={m_zero:?}, first={m_first:?}"
         );
+
+        // NaN, +Inf, -Inf, and overflowing weights must never poison probabilities with NaN.
+        c.dungeons
+            .insert("d:MixedNaN".into(), mk_dungeon("d:MixedNaN", f64::NAN, 1.0));
+        c.dungeons
+            .insert("d:MixedInf".into(), mk_dungeon("d:MixedInf", f64::INFINITY, 1.0));
+        c.dungeons
+            .insert("d:OnlySecond".into(), mk_dungeon("d:OnlySecond", 0.0, 1.0));
+        c.dungeons.insert(
+            "d:AllNonFinite".into(),
+            mk_dungeon("d:AllNonFinite", f64::NAN, f64::INFINITY),
+        );
+        c.dungeons.insert(
+            "d:OverflowW".into(),
+            mk_dungeon("d:OverflowW", f64::MAX, f64::MAX),
+        );
+
+        let m_only_second = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &lo,
+            &CombatTarget::Dungeon("d:OnlySecond".into()),
+            &cfg,
+        );
+        for did in ["d:MixedNaN", "d:MixedInf"] {
+            let m = analytical_combat_loadout_metrics(
+                &c,
+                &profile,
+                &lo,
+                &CombatTarget::Dungeon(did.into()),
+                &cfg,
+            );
+            assert!(
+                m.actions_per_hr.is_finite()
+                    && m.xp_per_hr.is_finite()
+                    && m.net_gp_per_hr.is_finite()
+                    && m.death_probability.is_finite(),
+                "{did} produced non-finite metrics: {m:?}"
+            );
+            assert!(
+                (m.actions_per_hr - m_only_second.actions_per_hr).abs() < 1e-6
+                    && (m.xp_per_hr - m_only_second.xp_per_hr).abs() < 1e-6,
+                "{did} must ignore non-finite weight and match OnlySecond: got={m:?}, expected={m_only_second:?}"
+            );
+        }
+        for did in ["d:AllNonFinite", "d:OverflowW"] {
+            let m = analytical_combat_loadout_metrics(
+                &c,
+                &profile,
+                &lo,
+                &CombatTarget::Dungeon(did.into()),
+                &cfg,
+            );
+            assert!(
+                m.actions_per_hr.is_finite()
+                    && m.xp_per_hr.is_finite()
+                    && m.net_gp_per_hr.is_finite()
+                    && m.death_probability.is_finite(),
+                "{did} produced non-finite metrics: {m:?}"
+            );
+            assert!(
+                (m.actions_per_hr - m_equal.actions_per_hr).abs() < 1e-6
+                    && (m.xp_per_hr - m_equal.xp_per_hr).abs() < 1e-6,
+                "{did} must fall back to uniform weights: got={m:?}, expected={m_equal:?}"
+            );
+        }
     }
 }

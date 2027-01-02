@@ -806,27 +806,27 @@ fn solve_min_time_covering_lp(needed: &[f64], rates: &[Vec<f64>]) -> Vec<f64> {
             break; // Optimal!
         };
 
-        // Minimum ratio test (true Bland's rule: tie-break by smallest basic variable index)
-        let mut leave_row: Option<usize> = None;
-        let mut min_ratio = f64::INFINITY;
-        for (r, row) in tab.iter().enumerate().take(n) {
-            let a = row[col];
-            if a > EPS {
-                let ratio = row[rhs_col] / a;
-                let better = match leave_row {
-                    None => true,
-                    Some(prev) => {
-                        ratio < min_ratio - EPS
-                            || (ratio <= min_ratio + EPS && basis[r] < basis[prev])
-                    }
-                };
-                if better {
-                    min_ratio = min_ratio.min(ratio);
-                    leave_row = Some(r);
-                }
-            }
+        // Two-pass minimum ratio test (true Bland's rule: tie-break by smallest basic variable index)
+        let min_ratio = tab
+            .iter()
+            .take(n)
+            .filter(|row| row[col] > EPS)
+            .map(|row| row[rhs_col].max(0.0) / row[col])
+            .fold(f64::INFINITY, f64::min);
+        if !min_ratio.is_finite() {
+            break; // Unbounded dual -> primal infeasible (handled cleanly below)
         }
-        let Some(piv_row) = leave_row else {
+        let tol = EPS * (1.0 + min_ratio.abs());
+        let Some(piv_row) = tab
+            .iter()
+            .enumerate()
+            .take(n)
+            .filter(|(_, row)| {
+                row[col] > EPS && (row[rhs_col].max(0.0) / row[col]) <= min_ratio + tol
+            })
+            .min_by_key(|(r, _)| basis[*r])
+            .map(|(r, _)| r)
+        else {
             break; // Unbounded dual -> primal infeasible (handled cleanly below)
         };
         basis[piv_row] = col;
@@ -2611,5 +2611,37 @@ mod tests {
             total_h <= 17.5 + 1e-6,
             "expected optimal cover <= 17.5h, got {total_h}"
         );
+    }
+
+    #[test]
+    fn w6_two_pass_bland_min_ratio_handles_large_ratios_and_near_ties() {
+        // Large dual ratios (~1e6) with ULP-level near-ties and EPS-creep ordering:
+        // single-pass fixed-EPS ratio tests can drift or fail to tie-break cleanly.
+        let needed = vec![10.0, 10.0];
+        let base = 1e-6_f64;
+        let rates = vec![
+            vec![base / (1.0 + 6e-12), base * 0.5],
+            vec![base, base * 0.5],
+            vec![base / (1.0 + 14e-12), base * 0.5],
+            vec![base * 0.5, base],
+            vec![base * 0.5, base / (1.0 + 1e-13)],
+        ];
+        let hours = solve_min_time_covering_lp(&needed, &rates);
+        assert_eq!(hours.len(), rates.len());
+        let total_h: f64 = hours.iter().sum();
+        // Optimal: split equally between (base, base*0.5) and (base*0.5, base):
+        // (h1 + 0.5*h2)*base = 10, (0.5*h1 + h2)*base = 10 => h1 = h2 = 20/(3*base), total = 40/(3*base).
+        let expected_total = 40.0 / (3.0 * base);
+        assert!(
+            total_h.is_finite() && (total_h - expected_total).abs() <= 1e-3 * expected_total,
+            "expected total_h ~ {expected_total}, got {total_h} (hours={hours:?})"
+        );
+        for (i, &req_qty) in needed.iter().enumerate() {
+            let got: f64 = rates.iter().zip(&hours).map(|(r, &h)| r[i] * h).sum();
+            assert!(
+                got + 1e-6 >= req_qty,
+                "seed {i} under-covered: got {got}, needed {req_qty}"
+            );
+        }
     }
 }

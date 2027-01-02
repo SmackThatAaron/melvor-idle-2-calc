@@ -5,16 +5,19 @@ use mi2_data::acquisition::AcquisitionIndex;
 use mi2_data::profile::{ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout};
 use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
-    ArtisanRecipe, ChanceItemQty, ComponentModifier, CostBundle, Currency, CurrencyQty,
-    FarmingPlot, FarmingRecipe, FoodCapability, GameCatalog, Item, ItemCapabilities, ItemQty,
-    MasteryGuildCategory, MasteryGuildRank, MasteryGuildTask, MiningRecipe, ModifierBundle,
-    OpenableCapability, Quest, QuestStep, QuestStepTask, QuestVisualRequirements, ShopProvides,
-    ShopPurchase, Skill, StatKey, ThievingRecipe, ToolbeltCapability, ToolbeltSlot, TypedData,
-    WeightedItemDrop, WoodcuttingRecipe,
+    ArtisanRecipe, ChanceItemQty, CombatStatsBlock, ComponentModifier, CostBundle, Currency,
+    CurrencyQty, Dungeon, DungeonWave, DungeonWaveEnemy, Enemy, EnemyStanceWeight,
+    EquipmentCapability, EquipmentSlot, FarmingPlot, FarmingRecipe, FoodCapability, GameCatalog,
+    Item, ItemCapabilities, ItemQty, MasteryGuildCategory, MasteryGuildRank, MasteryGuildTask,
+    MiningRecipe, ModifierBundle, OpenableCapability, Quest, QuestStep, QuestStepTask,
+    QuestVisualRequirements, ShopProvides, ShopPurchase, Skill, StatKey, ThievingRecipe,
+    ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeightedItemDrop,
+    WoodcuttingRecipe,
 };
 use mi2_sim::chain::{
     CalcMode, ChainNodeOverride, ChainRequest, ChainTarget, NodeReport, ObjectiveMetric,
 };
+use mi2_sim::combat::CombatTarget;
 use mi2_sim::mastery::{MasteryRushRequest, MasteryTaskStatus, plan_mastery_rush};
 use mi2_sim::optimizer::{AutoEquipGoal, AutoEquipTarget, auto_equip_best_owned};
 use mi2_sim::quests::{QuestProgressionRequest, plan_quest_progression};
@@ -1460,4 +1463,746 @@ fn p2_12_quests_farming_plant_seed_debit_and_recipe_currency_costs() {
         "step 4 lacks SlayerCoins after step 3 debited them -> must return unpriced (0h), got {}",
         qp.steps[3].objectives[0].estimated_hours
     );
+}
+
+/// Wave 6 follow-up #1: Seed finder two-pass Bland LP pivot handles tiny drop rates
+/// (large dual ratios) and near-tied degenerate nests without stalling or under-covering.
+#[test]
+fn w6_fix_1_seed_finder_two_pass_bland_lp_large_ratios_and_near_ties() {
+    let mut c = GameCatalog::default();
+    c.skills
+        .insert(WOODCUTTING.into(), mk_skill(WOODCUTTING, "Woodcutting"));
+    c.currencies
+        .insert(GOLD.into(), mk_currency(GOLD, "Gold Pieces", "GP"));
+
+    c.items
+        .insert("test:Log".into(), mk_item("test:Log", "Log", 1));
+    c.items
+        .insert("test:RareSeed1".into(), mk_item("test:RareSeed1", "Rare Seed 1", 1));
+    c.items
+        .insert("test:RareSeed2".into(), mk_item("test:RareSeed2", "Rare Seed 2", 1));
+
+    let mk_nest = |id: &str, w1: f64, w2: f64| {
+        let mut it = mk_item(id, id, 1);
+        it.capabilities.openable = Some(OpenableCapability {
+            always_drops: vec![],
+            drop_table: vec![
+                WeightedItemDrop {
+                    item_id: "test:RareSeed1".into(),
+                    weight: w1,
+                    min_quantity: 1,
+                    max_quantity: 1,
+                },
+                WeightedItemDrop {
+                    item_id: "test:RareSeed2".into(),
+                    weight: w2,
+                    min_quantity: 1,
+                    max_quantity: 1,
+                },
+            ],
+            requirements: vec![],
+        });
+        it
+    };
+    c.items
+        .insert("test:NestPrimary".into(), mk_nest("test:NestPrimary", 2.0, 1.0));
+    c.items
+        .insert("test:NestSecondary".into(), mk_nest("test:NestSecondary", 1.0, 2.0));
+
+    // Tiny drop chances (~1e-4) with near-identical intervals force large LP dual ratios
+    // and near-tied minimum ratios across multiple trees.
+    for (tid, nest, interval_ms) in [
+        ("test:TreeA1", "test:NestPrimary", 3_600.0 * (1.0 + 6e-12)),
+        ("test:TreeA2", "test:NestPrimary", 3_600.0),
+        ("test:TreeA3", "test:NestPrimary", 3_600.0 * (1.0 + 14e-12)),
+        ("test:TreeB1", "test:NestSecondary", 3_600.0),
+        ("test:TreeB2", "test:NestSecondary", 3_600.0 * (1.0 + 1e-13)),
+    ] {
+        c.woodcutting_recipes.insert(
+            tid.into(),
+            WoodcuttingRecipe {
+                id: tid.into(),
+                display_name: tid.into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: interval_ms,
+                product: ItemQty {
+                    item_id: "test:Log".into(),
+                    quantity: 1,
+                },
+                base_max_health: 1,
+                random_products_per_hit: vec![],
+                random_products_per_cut: vec![ChanceItemQty {
+                    item_id: nest.into(),
+                    quantity: 1,
+                    chance: 1e-4,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+    }
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level(WOODCUTTING, 50);
+
+    let rep = plan_seed_finder(
+        &c,
+        &SeedFinderRequest {
+            profile,
+            targets: vec![
+                SeedTargetQty {
+                    item_id: "test:RareSeed1".into(),
+                    quantity: 10,
+                },
+                SeedTargetQty {
+                    item_id: "test:RareSeed2".into(),
+                    quantity: 10,
+                },
+            ],
+            use_bank_stock: false,
+            allow_shop_purchases: false,
+            include_locked: false,
+            min_thieving_success_chance: None,
+        },
+        None,
+        &SimJobToken::new(),
+    )
+    .expect("seed finder plan");
+
+    assert!(rep.total_hours.is_finite() && rep.total_hours > 0.0);
+    for s in &rep.seed_summaries {
+        assert!(
+            s.expected_obtained + 1e-6 >= s.requested_quantity as f64,
+            "seed {} under-covered: got {} < {}",
+            s.item_id,
+            s.expected_obtained,
+            s.requested_quantity
+        );
+    }
+}
+
+/// Wave 6 follow-up #2: Quest recipe currency check must allow GP shortfalls even when
+/// `use_bank_stock = true` (including `"MelvorBase:GP"` alias in both recipe costs and
+/// GP-only shop sources), while keeping non-GP currencies strict.
+#[test]
+fn w6_fix_2_quests_gp_currency_shortfall_and_gp_alias_allowed_while_non_gp_strict() {
+    const GP_ALIAS: &str = "MelvorBase:GP";
+
+    let mut c = GameCatalog::default();
+    c.skills
+        .insert(SMITHING.into(), mk_skill(SMITHING, "Smithing"));
+    c.currencies
+        .insert(GOLD.into(), mk_currency(GOLD, "Gold Pieces", "GP"));
+    c.currencies
+        .insert(GP_ALIAS.into(), mk_currency(GP_ALIAS, "GP", "GP"));
+    c.currencies.insert(
+        SLAYER_COINS.into(),
+        mk_currency(SLAYER_COINS, "Slayer Coins", "SC"),
+    );
+
+    c.items
+        .insert("test:GoldBar".into(), mk_item("test:GoldBar", "Gold Bar", 10));
+    c.items
+        .insert("test:AliasBar".into(), mk_item("test:AliasBar", "Alias Bar", 10));
+    c.items
+        .insert("test:ShopReagent".into(), mk_item("test:ShopReagent", "Shop Reagent", 5));
+    c.items
+        .insert("test:ShopCraft".into(), mk_item("test:ShopCraft", "Shop Craft", 20));
+    c.items
+        .insert("test:SlayerBar".into(), mk_item("test:SlayerBar", "Slayer Bar", 20));
+
+    // Unlimited shop selling ShopReagent for MelvorBase:GP alias
+    c.shop_purchases.insert(
+        "test:BuyReagentGpAlias".into(),
+        ShopPurchase {
+            id: "test:BuyReagentGpAlias".into(),
+            display_name: "Buy Reagent (GP Alias)".into(),
+            icon: String::new(),
+            description: None,
+            subcategory: "test:Shop".into(),
+            costs: CostBundle {
+                items: vec![],
+                currencies: vec![CurrencyQty {
+                    currency_id: GP_ALIAS.into(),
+                    quantity: 50,
+                }],
+            },
+            allow_bulk_purchase: true,
+            default_buy_limit: 0,
+            provides: ShopProvides {
+                items: vec![ItemQty {
+                    item_id: "test:ShopReagent".into(),
+                    quantity: 1,
+                }],
+                ..ShopProvides::default()
+            },
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+
+    let mk_recipe = |id: &str, out: &str, items: Vec<ItemQty>, currencies: Vec<CurrencyQty>| {
+        ArtisanRecipe {
+            id: id.into(),
+            skill_id: SMITHING.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 3_600.0,
+            steps: 1,
+            ingredients: CostBundle { items, currencies },
+            products: vec![ChanceItemQty {
+                item_id: out.into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: vec![],
+            display_requirements: vec![],
+            goal_categories: vec![],
+        }
+    };
+
+    c.artisan_recipes.insert(
+        "test:CraftGoldCost".into(),
+        mk_recipe(
+            "test:CraftGoldCost",
+            "test:GoldBar",
+            vec![],
+            vec![CurrencyQty {
+                currency_id: GOLD.into(),
+                quantity: 500,
+            }],
+        ),
+    );
+    c.artisan_recipes.insert(
+        "test:CraftAliasCost".into(),
+        mk_recipe(
+            "test:CraftAliasCost",
+            "test:AliasBar",
+            vec![],
+            vec![CurrencyQty {
+                currency_id: GP_ALIAS.into(),
+                quantity: 500,
+            }],
+        ),
+    );
+    c.artisan_recipes.insert(
+        "test:CraftWithGpAliasShop".into(),
+        mk_recipe(
+            "test:CraftWithGpAliasShop",
+            "test:ShopCraft",
+            vec![ItemQty {
+                item_id: "test:ShopReagent".into(),
+                quantity: 2,
+            }],
+            vec![],
+        ),
+    );
+    c.artisan_recipes.insert(
+        "test:CraftSlayerCost".into(),
+        mk_recipe(
+            "test:CraftSlayerCost",
+            "test:SlayerBar",
+            vec![],
+            vec![CurrencyQty {
+                currency_id: SLAYER_COINS.into(),
+                quantity: 100,
+            }],
+        ),
+    );
+
+    let mk_step = |sid: &str, recipe: &str| QuestStep {
+        id: sid.into(),
+        description: None,
+        completed_description: None,
+        tasks: vec![QuestStepTask {
+            id: format!("t_{sid}"),
+            goals: vec![json!({
+                "Type": "MelvorBase:ArtisanCreateRecipe",
+                "Data": { "Recipe": recipe, "MaxProgress": 1 }
+            })],
+            condition_goals: vec![],
+            cost_items: vec![],
+            cost_currencies: vec![],
+        }],
+    };
+    c.quests.insert(
+        "test:GpCurrencyQuest".into(),
+        Quest {
+            id: "test:GpCurrencyQuest".into(),
+            display_name: "GP Currency Quest".into(),
+            description: None,
+            category: None,
+            step_count: 4,
+            ignore_completion: false,
+            requirements: vec![],
+            display_requirements: vec![],
+            visual_required: QuestVisualRequirements::default(),
+            visual_recommended: QuestVisualRequirements::default(),
+            steps: vec![
+                mk_step("s1", "test:CraftGoldCost"),
+                mk_step("s2", "test:CraftAliasCost"),
+                mk_step("s3", "test:CraftWithGpAliasShop"),
+                mk_step("s4", "test:CraftSlayerCost"),
+            ],
+            rewards: Default::default(),
+        },
+    );
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level(SMITHING, 1);
+    // Only 100 GP (shortfall vs 500 GP cost) and 50 SlayerCoins (shortfall vs 100 SC cost).
+    profile.owned_pool.set_currency(GOLD, 100);
+    profile.owned_pool.set_currency(SLAYER_COINS, 50);
+
+    let rep = plan_quest_progression(
+        &c,
+        &QuestProgressionRequest {
+            profile,
+            use_bank_stock: true,
+            min_thieving_success_chance: None,
+        },
+        &SimJobToken::new(),
+    )
+    .expect("quest progression");
+    let qp = &rep.quests[0];
+
+    assert!(
+        qp.steps[0].objectives[0].estimated_hours > 0.0,
+        "GoldPieces shortfall with use_bank_stock=true must remain priced, got {}",
+        qp.steps[0].objectives[0].estimated_hours
+    );
+    assert!(
+        qp.steps[1].objectives[0].estimated_hours > 0.0,
+        "MelvorBase:GP alias shortfall with use_bank_stock=true must remain priced, got {}",
+        qp.steps[1].objectives[0].estimated_hours
+    );
+    assert!(
+        qp.steps[2].objectives[0].estimated_hours > 0.0,
+        "GP-only shop using MelvorBase:GP alias must satisfy ingredient, got {}",
+        qp.steps[2].objectives[0].estimated_hours
+    );
+    assert!(
+        qp.steps[3].objectives[0].estimated_hours.abs() < 1e-9,
+        "non-GP SlayerCoins shortfall must remain strictly unpriced (0h), got {}",
+        qp.steps[3].objectives[0].estimated_hours
+    );
+}
+
+/// Wave 6 follow-up #3: `has_unlocked_gp_only_shop_source` must prefer unlimited GP-only
+/// shops, track limited shop buy limits in `remaining_bank` across steps, and roll back
+/// debited limited buys on recipe failure via `bank_snapshot`.
+#[test]
+fn w6_fix_3_quests_limited_gp_shop_tracking_unlimited_preference_and_rollback() {
+    let mut c = GameCatalog::default();
+    c.skills
+        .insert(SMITHING.into(), mk_skill(SMITHING, "Smithing"));
+    c.currencies
+        .insert(GOLD.into(), mk_currency(GOLD, "Gold Pieces", "GP"));
+    c.currencies.insert(
+        SLAYER_COINS.into(),
+        mk_currency(SLAYER_COINS, "Slayer Coins", "SC"),
+    );
+
+    for id in [
+        "test:LimMat",
+        "test:DualMat",
+        "test:RollbackMat",
+        "test:UnobtainableMat",
+        "test:OutA",
+        "test:OutB",
+        "test:OutC",
+    ] {
+        c.items.insert(id.into(), mk_item(id, id, 10));
+    }
+
+    let mk_shop = |id: &str, item: &str, yield_qty: i64, limit: i64| ShopPurchase {
+        id: id.into(),
+        display_name: id.into(),
+        icon: String::new(),
+        description: None,
+        subcategory: "test:Shop".into(),
+        costs: CostBundle {
+            items: vec![],
+            currencies: vec![CurrencyQty {
+                currency_id: GOLD.into(),
+                quantity: 10,
+            }],
+        },
+        allow_bulk_purchase: true,
+        default_buy_limit: limit,
+        provides: ShopProvides {
+            items: vec![ItemQty {
+                item_id: item.into(),
+                quantity: yield_qty,
+            }],
+            ..ShopProvides::default()
+        },
+        requirements: vec![],
+        display_requirements: vec![],
+    };
+
+    // Limited shop: limit=3, yield=2; player already bought 1 -> 2 buys (4 units) remaining.
+    c.shop_purchases.insert(
+        "test:ShopLim".into(),
+        mk_shop("test:ShopLim", "test:LimMat", 2, 3),
+    );
+    // Dual shops: limited shop sorts lexicographically BEFORE unlimited shop!
+    c.shop_purchases.insert(
+        "test:ShopDual_A_Limited".into(),
+        mk_shop("test:ShopDual_A_Limited", "test:DualMat", 1, 1),
+    );
+    c.shop_purchases.insert(
+        "test:ShopDual_Z_Unlimited".into(),
+        mk_shop("test:ShopDual_Z_Unlimited", "test:DualMat", 1, 0),
+    );
+    // Single-buy shop for rollback check.
+    c.shop_purchases.insert(
+        "test:ShopRollback".into(),
+        mk_shop("test:ShopRollback", "test:RollbackMat", 1, 1),
+    );
+
+    let mk_recipe = |id: &str, out: &str, items: Vec<ItemQty>| ArtisanRecipe {
+        id: id.into(),
+        skill_id: SMITHING.into(),
+        display_name: id.into(),
+        icon: String::new(),
+        category: None,
+        subcategory: None,
+        base_experience: 10.0,
+        base_interval: 3_600.0,
+        steps: 1,
+        ingredients: CostBundle {
+            items,
+            currencies: vec![],
+        },
+        products: vec![ChanceItemQty {
+            item_id: out.into(),
+            quantity: 1,
+            chance: 1.0,
+            is_collectable: false,
+        }],
+        requirements: vec![],
+        display_requirements: vec![],
+        goal_categories: vec![],
+    };
+
+    c.artisan_recipes.insert(
+        "test:CraftLim3".into(),
+        mk_recipe(
+            "test:CraftLim3",
+            "test:OutA",
+            vec![ItemQty {
+                item_id: "test:LimMat".into(),
+                quantity: 3,
+            }],
+        ),
+    );
+    c.artisan_recipes.insert(
+        "test:CraftLim1".into(),
+        mk_recipe(
+            "test:CraftLim1",
+            "test:OutA",
+            vec![ItemQty {
+                item_id: "test:LimMat".into(),
+                quantity: 1,
+            }],
+        ),
+    );
+    c.artisan_recipes.insert(
+        "test:CraftDual5".into(),
+        mk_recipe(
+            "test:CraftDual5",
+            "test:OutB",
+            vec![ItemQty {
+                item_id: "test:DualMat".into(),
+                quantity: 5,
+            }],
+        ),
+    );
+    // Fails on second ingredient AFTER first ingredient consumes ShopRollback's single buy.
+    c.artisan_recipes.insert(
+        "test:CraftRollbackFail".into(),
+        mk_recipe(
+            "test:CraftRollbackFail",
+            "test:OutC",
+            vec![
+                ItemQty {
+                    item_id: "test:RollbackMat".into(),
+                    quantity: 1,
+                },
+                ItemQty {
+                    item_id: "test:UnobtainableMat".into(),
+                    quantity: 1,
+                },
+            ],
+        ),
+    );
+    c.artisan_recipes.insert(
+        "test:CraftRollbackOk".into(),
+        mk_recipe(
+            "test:CraftRollbackOk",
+            "test:OutC",
+            vec![ItemQty {
+                item_id: "test:RollbackMat".into(),
+                quantity: 1,
+            }],
+        ),
+    );
+
+    let mk_step = |sid: &str, recipe: &str| QuestStep {
+        id: sid.into(),
+        description: None,
+        completed_description: None,
+        tasks: vec![QuestStepTask {
+            id: format!("t_{sid}"),
+            goals: vec![json!({
+                "Type": "MelvorBase:ArtisanCreateRecipe",
+                "Data": { "Recipe": recipe, "MaxProgress": 1 }
+            })],
+            condition_goals: vec![],
+            cost_items: vec![],
+            cost_currencies: vec![],
+        }],
+    };
+    c.quests.insert(
+        "test:LimitedShopQuest".into(),
+        Quest {
+            id: "test:LimitedShopQuest".into(),
+            display_name: "Limited Shop Quest".into(),
+            description: None,
+            category: None,
+            step_count: 6,
+            ignore_completion: false,
+            requirements: vec![],
+            display_requirements: vec![],
+            visual_required: QuestVisualRequirements::default(),
+            visual_recommended: QuestVisualRequirements::default(),
+            steps: vec![
+                mk_step("s1_lim_ok", "test:CraftLim3"),
+                mk_step("s2_lim_exhausted", "test:CraftLim1"),
+                mk_step("s3_dual_1", "test:CraftDual5"),
+                mk_step("s4_dual_2", "test:CraftDual5"),
+                mk_step("s5_fail_rollback", "test:CraftRollbackFail"),
+                mk_step("s6_after_rollback", "test:CraftRollbackOk"),
+            ],
+            rewards: Default::default(),
+        },
+    );
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level(SMITHING, 1);
+    profile.shop_purchases.insert("test:ShopLim".into(), 1);
+
+    let rep = plan_quest_progression(
+        &c,
+        &QuestProgressionRequest {
+            profile,
+            use_bank_stock: true,
+            min_thieving_success_chance: None,
+        },
+        &SimJobToken::new(),
+    )
+    .expect("quest progression");
+    let qp = &rep.quests[0];
+
+    // Step 1 needs 3 LimMat -> ceil(3/2)=2 buys (uses all 2 remaining buys) -> priced!
+    assert!(
+        qp.steps[0].objectives[0].estimated_hours > 0.0,
+        "step 1 must succeed using remaining 2 limited buys, got {}",
+        qp.steps[0].objectives[0].estimated_hours
+    );
+    // Step 2 needs 1 more LimMat -> 0 buys left in remaining_bank -> unpriced!
+    assert!(
+        qp.steps[1].objectives[0].estimated_hours.abs() < 1e-9,
+        "step 2 must fail once limited shop buy limit is depleted across steps, got {}",
+        qp.steps[1].objectives[0].estimated_hours
+    );
+    // Steps 3 & 4 both succeed because unlimited shop is preferred over limited shop.
+    assert!(
+        qp.steps[2].objectives[0].estimated_hours > 0.0
+            && qp.steps[3].objectives[0].estimated_hours > 0.0,
+        "unlimited GP-only shop must be preferred over limited shop"
+    );
+    // Step 5 fails on UnobtainableMat and rolls back ShopRollback's buy debit.
+    assert!(
+        qp.steps[4].objectives[0].estimated_hours.abs() < 1e-9,
+        "step 5 must fail due to UnobtainableMat"
+    );
+    // Step 6 succeeds because step 5 rolled back the limited shop buy!
+    assert!(
+        qp.steps[5].objectives[0].estimated_hours > 0.0,
+        "step 6 must succeed after step 5 rolled back its limited shop buy, got {}",
+        qp.steps[5].objectives[0].estimated_hours
+    );
+}
+
+/// Wave 6 follow-up #4: `analytical_combat_loadout_metrics` (Dungeon) must guard
+/// `we.weight.is_finite() && we.weight > 0.0` and fall back to uniform weights when
+/// `wave_total_w` is non-finite or <= 0, avoiding NaN metric poisoning.
+#[test]
+fn w6_fix_4_optimizer_dungeon_nan_and_overflow_weights_stay_finite() {
+    let mut c = GameCatalog::default();
+    for sid in [
+        "MelvorBase:Attack",
+        "MelvorBase:Strength",
+        "MelvorBase:Defence",
+        "MelvorBase:Hitpoints",
+    ] {
+        let mut s = mk_skill(sid, sid);
+        s.is_combat = true;
+        c.skills.insert(sid.into(), s);
+    }
+    c.currencies
+        .insert(GOLD.into(), mk_currency(GOLD, "Gold Pieces", "GP"));
+
+    let mk_enemy = |id: &str, hp_lvl: u32| Enemy {
+        id: id.into(),
+        display_name: id.into(),
+        icon: String::new(),
+        levels: [("MelvorBase:Hitpoints".into(), hp_lvl)].into(),
+        stats: CombatStatsBlock::default(),
+        damage_type: None,
+        element: None,
+        stances: vec![EnemyStanceWeight {
+            stance_id: "MelvorBase:Stab".into(),
+            weight: 1.0,
+        }],
+        drops: Default::default(),
+        attacks: Vec::new(),
+        passives: Vec::new(),
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+        ignore_completion: false,
+    };
+    c.enemies.insert("e:Weak".into(), mk_enemy("e:Weak", 10));
+    c.enemies.insert("e:Tank".into(), mk_enemy("e:Tank", 100));
+
+    let mk_dungeon = |id: &str, w0: f64, w1: f64| Dungeon {
+        id: id.into(),
+        display_name: id.into(),
+        icon: String::new(),
+        category: "MelvorBase:StandardDungeons".into(),
+        difficulty: None,
+        darkness: 0,
+        waves: vec![DungeonWave {
+            count: 2,
+            enemies: vec![
+                DungeonWaveEnemy {
+                    enemy_id: "e:Weak".into(),
+                    weight: w0,
+                },
+                DungeonWaveEnemy {
+                    enemy_id: "e:Tank".into(),
+                    weight: w1,
+                },
+            ],
+        }],
+        rewards: Default::default(),
+        passives: Vec::new(),
+        effect: None,
+        unlock_requirements: Vec::new(),
+        display_requirements: Vec::new(),
+    };
+    c.dungeons
+        .insert("d:MixedNaN".into(), mk_dungeon("d:MixedNaN", f64::NAN, 1.0));
+    c.dungeons.insert(
+        "d:AllNonFinite".into(),
+        mk_dungeon("d:AllNonFinite", f64::NAN, f64::INFINITY),
+    );
+    c.dungeons.insert(
+        "d:OverflowW".into(),
+        mk_dungeon("d:OverflowW", f64::MAX, f64::MAX),
+    );
+    c.equipment_slots.insert(
+        "MelvorBase:Weapon".into(),
+        EquipmentSlot {
+            id: "MelvorBase:Weapon".into(),
+            display_name: "Weapon".into(),
+            fits_type: "MelvorBase:Weapon".into(),
+            unlock_requirements: vec![],
+        },
+    );
+    let mut sword = mk_item("test:FastSword", "Fast Sword", 100);
+    sword.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Weapon".into(),
+        occupies_slots: vec![],
+        requirements: vec![],
+        stats: CombatStatsBlock {
+            stats: [("MelvorBase:AttackInterval".into(), 1_200.0)].into(),
+            power_ratings: [("MelvorBase:Melee".into(), 200.0)].into(),
+            protection_ratings: Default::default(),
+        },
+        bonuses: None,
+        can_equip_quantity: false,
+        attacks: vec![],
+        ammo_type: None,
+        consumes_on: vec![],
+    });
+    sword.capabilities.weapon = Some(WeaponCapability {
+        weapon_type: "MelvorBase:Melee".into(),
+        damage_type: "MelvorBase:Normal".into(),
+        elements: vec![],
+        required_ammo_type: None,
+    });
+    c.items.insert("test:FastSword".into(), sword);
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    let mut profile = PlayerProfile::default();
+    for sid in [
+        "MelvorBase:Attack",
+        "MelvorBase:Strength",
+        "MelvorBase:Defence",
+        "MelvorBase:Hitpoints",
+    ] {
+        profile.set_skill_level(sid, 40);
+    }
+    profile.owned_pool.mark_owned("test:FastSword");
+
+    for did in ["d:MixedNaN", "d:AllNonFinite", "d:OverflowW"] {
+        let res = auto_equip_best_owned(
+            &c,
+            &profile,
+            &AutoEquipTarget::Combat(CombatTarget::Dungeon(did.into())),
+            AutoEquipGoal::FastestActionSpeed,
+            false,
+            None,
+        );
+        assert!(
+            res.baseline_xp_per_hr.is_finite()
+                && res.baseline_actions_per_hr.is_finite()
+                && res.baseline_net_gp_per_hr.is_finite()
+                && res.baseline_death_probability.is_finite()
+                && res.recommended_xp_per_hr.is_finite()
+                && res.recommended_actions_per_hr.is_finite()
+                && res.recommended_net_gp_per_hr.is_finite()
+                && res.recommended_death_probability.is_finite(),
+            "dungeon {did} produced non-finite AutoEquipResult: {res:?}"
+        );
+        assert_eq!(
+            res.recommended_loadout
+                .equipment
+                .get("MelvorBase:Weapon")
+                .map(String::as_str),
+            Some("test:FastSword"),
+            "dungeon {did} analytical search must stay finite and pick FastSword: {res:?}"
+        );
+        assert!(
+            res.recommended_actions_per_hr > res.baseline_actions_per_hr
+                && res.recommended_actions_per_hr > 0.0,
+            "dungeon {did} expected faster finite clear rate with FastSword: rec={} base={}",
+            res.recommended_actions_per_hr,
+            res.baseline_actions_per_hr
+        );
+    }
 }
