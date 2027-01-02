@@ -119,12 +119,7 @@ pub(crate) fn check_block(
     };
     ctx.check()?;
     if let Some(delivered) = delivery {
-        prep.bank.owned_pool = delivered.owned_pool;
-        prep.bank.shop_purchases = delivered.shop_purchases;
-        prep.bank.claimable_quests = delivered.claimable_quests;
-        prep.bank.completed_quests = delivered.completed_quests;
-        prep.bank.active_quest_steps = delivered.active_quest_steps;
-        prep.bank.active_quest_step_progress = delivered.active_quest_step_progress;
+        sync_delivered_prep_state(&mut prep.bank, delivered);
     }
     prep.incomplete = prepared.is_err();
     reserve(&mut prep.bank);
@@ -154,6 +149,24 @@ pub(crate) fn check_block(
             .push(format!("Could not price the mean stock. {e}")),
     }
     Ok(Some(order))
+}
+
+/// Carry forward persistent inventory, shop, quest, Farming plot, and Ranching
+/// land/enclosure unlocks produced during independent supply preparation while
+/// still withholding hypothetical skill XP/levels from `bank`.
+pub(crate) fn sync_delivered_prep_state(bank: &mut PlayerProfile, delivered: PlayerProfile) {
+    bank.owned_pool = delivered.owned_pool;
+    bank.shop_purchases = delivered.shop_purchases;
+    bank.claimable_quests = delivered.claimable_quests;
+    bank.completed_quests = delivered.completed_quests;
+    bank.active_quest_steps = delivered.active_quest_steps;
+    bank.active_quest_step_progress = delivered.active_quest_step_progress;
+    bank.unlocked_farming_plots = delivered.unlocked_farming_plots;
+    bank.farming.unlocked_plots = delivered.farming.unlocked_plots;
+    bank.ranching.unlocked_lands = delivered.ranching.unlocked_lands;
+    bank.ranching.enclosures = delivered.ranching.enclosures;
+    bank.unlocked_ranching_lands = delivered.unlocked_ranching_lands;
+    bank.unlocked_ranching_enclosures = delivered.unlocked_ranching_enclosures;
 }
 
 fn skill_setup(

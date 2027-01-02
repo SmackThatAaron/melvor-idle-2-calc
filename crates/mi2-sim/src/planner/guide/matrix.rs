@@ -793,16 +793,21 @@ pub fn build_activity_matrix_for_skills(
         starting_xp.insert(skill_id.clone(), xp);
     }
 
+    // Honor `OwnedPool::consumable_quantity` (`consumable_quantities.get(id).or_else(|| bank_quantities.get(id))`),
+    // respecting explicit `consumable_quantities[id] = 0` or reduced overrides instead of `.max()`.
     let mut starting_bank = BTreeMap::new();
-    for (id, &qty) in &profile.owned_pool.bank_quantities {
+    for id in profile
+        .owned_pool
+        .bank_quantities
+        .keys()
+        .chain(profile.owned_pool.consumable_quantities.keys())
+    {
+        if starting_bank.contains_key(id) {
+            continue;
+        }
+        let qty = profile.owned_pool.consumable_quantity(id);
         if qty > 0 {
             starting_bank.insert(id.clone(), qty as f64);
-        }
-    }
-    for (id, &qty) in &profile.owned_pool.consumable_quantities {
-        if qty > 0 {
-            let entry = starting_bank.entry(id.clone()).or_default();
-            *entry = (*entry).max(qty as f64);
         }
     }
 
@@ -3711,7 +3716,7 @@ fn build_instant_columns(catalog: &GameCatalog, profile: &PlayerProfile) -> Vec<
                     outputs_per_unit: BTreeMap::new(),
                     inputs_per_unit: BTreeMap::from([(item.id.clone(), 1.0)]),
                     currency_net_per_unit: BTreeMap::from([(
-                        bury.currency_gain.currency_id.clone(),
+                        canonical_currency_id(&bury.currency_gain.currency_id),
                         per_bone as f64,
                     )]),
                     instant_unit_scale: 10.0,

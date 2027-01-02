@@ -6,20 +6,28 @@ use crate::mastery::{
 
 /// Index real consumers separately from stat rewards. A rank can enable a
 /// recipe, priority, slot or shop purchase without granting a modifier.
-fn access_ranks(
+pub(crate) fn access_ranks(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let mut access = BTreeMap::<String, BTreeSet<String>>::new();
     let mut record = |reqs: &[mi2_data::requirements::Requirement], consumer: Option<&str>| {
-        for req in reqs {
-            if let RequirementKind::MasteryGuildRank { skill_id, rank_id } = &req.kind
-                && !evaluate_requirements(reqs, profile, catalog).is_unlocked()
-            {
-                access
-                    .entry(rank_id.clone())
-                    .or_default()
-                    .insert(consumer.unwrap_or(skill_id).into());
+        if evaluate_requirements(reqs, profile, catalog).is_unlocked() {
+            return;
+        }
+        // Respect ConditionGroup AND / OR grouping: skip any individual AND requirement
+        // or OR-group that is already satisfied on `profile`.
+        for group in reqs.chunk_by(|_, next| next.is_or) {
+            if evaluate_requirements(group, profile, catalog).is_unlocked() {
+                continue;
+            }
+            for req in group {
+                if let RequirementKind::MasteryGuildRank { skill_id, rank_id } = &req.kind {
+                    access
+                        .entry(rank_id.clone())
+                        .or_default()
+                        .insert(consumer.unwrap_or(skill_id).into());
+                }
             }
         }
     };

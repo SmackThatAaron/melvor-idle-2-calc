@@ -9,7 +9,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 pub(super) mod access;
 #[cfg(test)]
 mod guild_replays;
-mod next;
+pub(super) mod next;
 mod passive;
 mod pens;
 mod shop;

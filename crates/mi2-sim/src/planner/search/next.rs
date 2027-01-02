@@ -473,20 +473,27 @@ fn fights(
 }
 
 // Short bursts from the bank are only available up to the XP they actually
-// funded. Beyond that, use the next fastest observed pace for the same skill.
+// funded. Candidates all start from the same root bank (and validated finalists
+// re-record the same batch), so records represent mutually exclusive same-bank
+// alternatives rather than disjoint additive supply pools; `hours_for` therefore
+// integrates the fastest upper envelope up to `available` without double-counting
+// duplicate or competing bank bursts.
 #[derive(Default)]
-struct Rates(BTreeMap<String, Vec<(f64, f64)>>);
+pub(in crate::planner) struct Rates(BTreeMap<String, Vec<(f64, f64)>>);
 
 impl Rates {
-    fn record(&mut self, skill: &str, xp: f64, hours: f64) {
-        if xp > 0. && hours > 0. {
+    pub(in crate::planner) fn record(&mut self, skill: &str, xp: f64, hours: f64) {
+        if xp.is_finite() && hours.is_finite() && xp > 0. && hours > 0. {
             let rates = self.0.entry(skill.to_owned()).or_default();
             rates.push((xp / hours, xp));
             rates.sort_by(|a, b| b.0.total_cmp(&a.0));
         }
     }
 
-    fn hours_for(&self, skill: &str, xp: f64) -> f64 {
+    pub(in crate::planner) fn hours_for(&self, skill: &str, xp: f64) -> f64 {
+        if !xp.is_finite() || xp <= 0. {
+            return 0.;
+        }
         let mut credited = 0.;
         let mut hours = 0.;
         for &(rate, available) in self.0.get(skill).into_iter().flatten() {

@@ -36,7 +36,7 @@ use crate::skills::{
     ProgressionMode, SkillSimConfig, StopCondition, simulate_skill_trial, standard_xp_for_level,
 };
 
-pub(super) mod guild;
+pub(in crate::planner) mod guild;
 
 const SCREEN_SEED: u64 = 0x4755_4944_554E_0001;
 const SCREEN_ACTIONS: u64 = 16;
@@ -335,12 +335,19 @@ impl CampaignUnlock {
                     if let Some(q) = catalog.quests.get(quest_id) {
                         for it in &q.rewards.items {
                             if it.quantity > 0 {
-                                let cur = profile.owned_pool.bank_quantity(&it.item_id);
-                                let next = cur.saturating_add(it.quantity as u64);
-                                profile.owned_pool.set_bank_quantity(&it.item_id, next);
+                                let qty = it.quantity as u64;
+                                let bank_next = profile
+                                    .owned_pool
+                                    .bank_quantity(&it.item_id)
+                                    .saturating_add(qty);
+                                let cons_next = profile
+                                    .owned_pool
+                                    .consumable_quantity(&it.item_id)
+                                    .saturating_add(qty);
+                                profile.owned_pool.set_bank_quantity(&it.item_id, bank_next);
                                 profile
                                     .owned_pool
-                                    .set_consumable_quantity(&it.item_id, next);
+                                    .set_consumable_quantity(&it.item_id, cons_next);
                             }
                         }
                         for cur in &q.rewards.currencies {
@@ -668,12 +675,19 @@ impl CampaignUnlock {
                 if let Some(q) = catalog.quests.get(quest_id) {
                     for it in &q.rewards.items {
                         if it.quantity > 0 {
-                            let cur = profile.owned_pool.bank_quantity(&it.item_id);
-                            let next = cur.saturating_add(it.quantity as u64);
-                            profile.owned_pool.set_bank_quantity(&it.item_id, next);
+                            let qty = it.quantity as u64;
+                            let bank_next = profile
+                                .owned_pool
+                                .bank_quantity(&it.item_id)
+                                .saturating_add(qty);
+                            let cons_next = profile
+                                .owned_pool
+                                .consumable_quantity(&it.item_id)
+                                .saturating_add(qty);
+                            profile.owned_pool.set_bank_quantity(&it.item_id, bank_next);
                             profile
                                 .owned_pool
-                                .set_consumable_quantity(&it.item_id, next);
+                                .set_consumable_quantity(&it.item_id, cons_next);
                         }
                     }
                     for cur in &q.rewards.currencies {
@@ -745,12 +759,13 @@ fn add_cost_bundle(
     }
 }
 
-fn extract_level_prereqs(
+pub(crate) fn extract_level_prereqs(
     reqs: &[mi2_data::requirements::Requirement],
     profile: &PlayerProfile,
     out: &mut BTreeMap<String, u32>,
 ) -> bool {
-    for r in reqs {
+    let (and_entries, or_groups) = mi2_data::requirements::partition_condition_group(reqs);
+    for r in and_entries {
         if let RequirementKind::Level { skill_id, level } = &r.kind {
             if *level > MAX_LIVE_SKILL_LEVEL {
                 return false;
@@ -759,6 +774,59 @@ fn extract_level_prereqs(
                 let entry = out.entry(skill_id.clone()).or_default();
                 *entry = (*entry).max(*level);
             }
+        }
+    }
+    for group in or_groups {
+        // If any branch of the OR-group is already satisfied on `profile`, no extra level
+        // prerequisite is required for this group.
+        let already_met = group.iter().any(|r| match &r.kind {
+            RequirementKind::Level { skill_id, level } => profile.skill_level(skill_id) >= *level,
+            RequirementKind::QuestComplete { quest_id } => profile.has_completed_quest(quest_id),
+            RequirementKind::ShopPurchase {
+                purchase_id,
+                amount,
+            } => profile.shop_purchase_count(purchase_id) >= *amount,
+            RequirementKind::MasteryGuildRank { skill_id, rank_id } => {
+                profile.has_mastery_guild_rank(skill_id, rank_id)
+            }
+            _ => false,
+        });
+        if already_met {
+            continue;
+        }
+        let level_branches: Vec<(&str, u32)> = group
+            .iter()
+            .filter_map(|r| match &r.kind {
+                RequirementKind::Level { skill_id, level } => Some((skill_id.as_str(), *level)),
+                _ => None,
+            })
+            .collect();
+        if level_branches.is_empty() {
+            continue;
+        }
+        let all_are_level = level_branches.len() == group.len();
+        let feasible: Vec<(&str, u32)> = level_branches
+            .into_iter()
+            .filter(|&(_, lvl)| lvl <= MAX_LIVE_SKILL_LEVEL)
+            .collect();
+        if feasible.is_empty() {
+            if all_are_level {
+                return false;
+            }
+            continue;
+        }
+        // Pick the single closest feasible Level branch (smallest level gap, tie-broken
+        // deterministically by target level then skill ID) instead of demanding every branch.
+        if let Some((sid, lvl)) = feasible.into_iter().min_by(|a, b| {
+            let gap_a = a.1.saturating_sub(profile.skill_level(a.0));
+            let gap_b = b.1.saturating_sub(profile.skill_level(b.0));
+            gap_a
+                .cmp(&gap_b)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(b.0))
+        }) {
+            let entry = out.entry(sid.to_string()).or_default();
+            *entry = (*entry).max(lvl);
         }
     }
     true
@@ -2341,13 +2409,29 @@ pub(crate) fn discover_campaign_unlocks(
             || all_relevant_skills.contains("MelvorBase:Cooking")
             || all_relevant_skills.contains("MelvorBase:Crafting"))
     {
-        for inv in ranch::options(catalog, profile, &BTreeSet::new())
-            .into_iter()
-            .take(8)
-        {
+        // Note: `ranch::options`'s 3rd parameter is `animals: &BTreeSet<String>` (empty = any
+        // eligible species), NOT `excluded_skills`. Enforce `excluded` on item supply costs below.
+        let mut emitted_ranch = 0usize;
+        for inv in ranch::options(catalog, profile, &BTreeSet::new()) {
+            if emitted_ranch >= 8 {
+                break;
+            }
             let mut item_costs = BTreeMap::new();
             let mut currency_costs = BTreeMap::new();
             add_cost_bundle(&inv.costs, &mut item_costs, &mut currency_costs);
+            let mut prereq_levels = BTreeMap::new();
+            if !excluded.is_empty()
+                && !add_supply_requirements(
+                    catalog,
+                    profile,
+                    sol,
+                    excluded,
+                    &item_costs,
+                    &mut prereq_levels,
+                )
+            {
+                continue;
+            }
             let adds_pen = !inv.keeps_animals();
             let mut extra_slots = BTreeMap::new();
             let mut extra_bucket_slots = BTreeMap::new();
@@ -2384,7 +2468,7 @@ pub(crate) fn discover_campaign_unlocks(
                 ]),
                 item_costs,
                 currency_costs,
-                prereq_levels: BTreeMap::new(),
+                prereq_levels,
                 direct_setup_hours: 0.01,
                 extra_passive_slots: extra_slots,
                 extra_passive_bucket_slots: extra_bucket_slots,
@@ -2392,6 +2476,7 @@ pub(crate) fn discover_campaign_unlocks(
                 unblocks_deficit: ranch_unblocks,
                 effect: UnlockEffect::Ranching(Box::new(inv)),
             });
+            emitted_ranch += 1;
         }
     }
 

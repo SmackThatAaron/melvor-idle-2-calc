@@ -76,11 +76,11 @@ impl AcceptedUnlock {
 
 #[derive(Clone)]
 pub struct CampaignState {
-    pub(super) setup_budget: super::access::SetupBudget,
+    pub(in crate::planner) setup_budget: super::access::SetupBudget,
     /// Prerequisite operations chosen before the LP. Replayed from the original profile.
-    pub(super) access: Vec<crate::planner::Op>,
+    pub(in crate::planner) access: Vec<crate::planner::Op>,
     /// A direct, finite training candidate has no LP allocations or free unlocks.
-    pub(super) training: Vec<crate::planner::Op>,
+    pub(in crate::planner) training: Vec<crate::planner::Op>,
     pub profile: PlayerProfile,
     pub matrix: ActivityMatrix,
     pub overlay: LpOverlay,
@@ -848,70 +848,10 @@ fn build_fewer_switches_variant(fastest: &CampaignState) -> Option<CampaignState
     }
 
     let mut alt_lp = solve_macro_lp(&fastest.matrix, &alt_overlay, true).ok()?;
-    // Legal merge only (F6): only fold a tiny <0.20h column into another column of the
-    // SAME skill whose `epoch_idx <= col.epoch_idx` AND `min_level_required <= col.min_level_required`,
-    // and only if the dropped column produces no consumed item missing from the target!
-    let active_cols: Vec<(usize, f64)> = alt_lp
-        .column_allocations
-        .iter()
-        .copied()
-        .filter(|&(idx, _)| matches!(fastest.matrix.columns[idx].kind, ActivityKind::Active))
-        .collect();
-
-    let mut merged: BTreeMap<usize, f64> = BTreeMap::new();
-    let mut dropped = 0usize;
-    for &(idx, h) in &alt_lp.column_allocations {
-        let col = &fastest.matrix.columns[idx];
-        if matches!(col.kind, ActivityKind::Active)
-            && h < 0.20
-            && col.inputs_per_unit.is_empty()
-            && let Some(sid) = &col.primary_skill_id
-            && let Some((target_idx, _)) = active_cols
-                .iter()
-                .copied()
-                .filter(|&(tidx, _)| {
-                    if tidx == idx {
-                        return false;
-                    }
-                    let target = &fastest.matrix.columns[tidx];
-                    target.primary_skill_id.as_deref() == Some(sid.as_str())
-                        && target.inputs_per_unit.is_empty()
-                        && target.epoch_idx <= col.epoch_idx
-                        && target.min_level_required <= col.min_level_required
-                        && col.outputs_per_unit.iter().all(|(iid, &r)| {
-                            r <= 0.0
-                                || alt_lp.consumed_items.get(iid).copied().unwrap_or(0.0) <= 1e-3
-                                || target.outputs_per_unit.get(iid).copied().unwrap_or(0.0)
-                                    >= r * 0.9
-                        })
-                })
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-        {
-            let col_xp = col.xp_per_unit.get(sid).copied().unwrap_or(0.0);
-            let target_xp = fastest.matrix.columns[target_idx]
-                .xp_per_unit
-                .get(sid)
-                .copied()
-                .unwrap_or(0.0);
-            if target_xp > 0.0 {
-                let ratio = (col_xp / target_xp).max(1.0);
-                *merged.entry(target_idx).or_default() += h * ratio;
-                dropped += 1;
-                continue;
-            }
-        }
-        *merged.entry(idx).or_default() += h;
-    }
+    let dropped = merge_short_active_columns(&fastest.matrix, &mut alt_lp);
     if dropped == 0 {
         return None;
     }
-    alt_lp.column_allocations = merged.into_iter().collect();
-    alt_lp.active_hours = alt_lp
-        .column_allocations
-        .iter()
-        .filter(|&&(idx, _)| matches!(fastest.matrix.columns[idx].kind, ActivityKind::Active))
-        .map(|&(_, h)| h)
-        .sum();
     alt_lp.total_hours = alt_lp.total_hours.max(
         alt_lp.active_hours / fastest.matrix.active_schedule_efficiency.max(0.05)
             + fastest.overlay.fixed_setup_hours,
@@ -932,6 +872,105 @@ fn build_fewer_switches_variant(fastest: &CampaignState) -> Option<CampaignState
     } else {
         None
     }
+}
+
+/// Legal short-column merge (F6 / R10-F11): fold tiny `<0.20h` active columns into a surviving
+/// same-skill column with `epoch_idx <= col.epoch_idx`, `min_level_required <= col.min_level_required`,
+/// compatible outputs, and full preservation of all primary and incidental cross-skill XP sums.
+/// Prevents mutual cross-merging between two `<0.20h` columns via deterministic target ordering
+/// plus `merged_away` / `absorbed_targets` tracking.
+pub(crate) fn merge_short_active_columns(matrix: &ActivityMatrix, alt_lp: &mut LpSolution) -> usize {
+    let active_cols: Vec<(usize, f64)> = alt_lp
+        .column_allocations
+        .iter()
+        .copied()
+        .filter(|&(idx, _)| matches!(matrix.columns[idx].kind, ActivityKind::Active))
+        .collect();
+
+    let mut merged: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut merged_away: BTreeSet<usize> = BTreeSet::new();
+    let mut absorbed_targets: BTreeSet<usize> = BTreeSet::new();
+    let mut dropped = 0usize;
+    for &(idx, h) in &alt_lp.column_allocations {
+        let col = &matrix.columns[idx];
+        if matches!(col.kind, ActivityKind::Active)
+            && h < 0.20
+            && !absorbed_targets.contains(&idx)
+            && col.inputs_per_unit.is_empty()
+            && let Some(sid) = &col.primary_skill_id
+            && let Some((target_idx, _)) = active_cols
+                .iter()
+                .copied()
+                .filter(|&(tidx, th)| {
+                    if tidx == idx || merged_away.contains(&tidx) {
+                        return false;
+                    }
+                    // Prevent mutual cross-merging of two <0.20h columns: only target a column
+                    // that is >=0.20h, or strictly higher in deterministic order
+                    // (longer duration, or lower column index on exact tie).
+                    if th < 0.20 && (th < h || (th == h && tidx > idx)) {
+                        return false;
+                    }
+                    let target = &matrix.columns[tidx];
+                    target.primary_skill_id.as_deref() == Some(sid.as_str())
+                        && target.inputs_per_unit.is_empty()
+                        && target.epoch_idx <= col.epoch_idx
+                        && target.min_level_required <= col.min_level_required
+                        && col.xp_per_unit.iter().all(|(xp_sid, &r)| {
+                            r <= 0.0
+                                || target.xp_per_unit.get(xp_sid).copied().unwrap_or(0.0) > 0.0
+                        })
+                        && col.outputs_per_unit.iter().all(|(iid, &r)| {
+                            r <= 0.0
+                                || alt_lp.consumed_items.get(iid).copied().unwrap_or(0.0) <= 1e-3
+                                || target.outputs_per_unit.get(iid).copied().unwrap_or(0.0)
+                                    >= r * 0.9
+                        })
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        {
+            let target = &matrix.columns[target_idx];
+            let target_primary_xp = target.xp_per_unit.get(sid).copied().unwrap_or(0.0);
+            if target_primary_xp > 0.0 {
+                let mut ratio = 1.0_f64;
+                for (xp_sid, &col_xp) in &col.xp_per_unit {
+                    if col_xp > 0.0 {
+                        let tgt_xp = target.xp_per_unit.get(xp_sid).copied().unwrap_or(0.0);
+                        if tgt_xp > 0.0 {
+                            ratio = ratio.max(col_xp / tgt_xp);
+                        }
+                    }
+                }
+                if ratio.is_finite() {
+                    *merged.entry(target_idx).or_default() += h * ratio;
+                    merged_away.insert(idx);
+                    absorbed_targets.insert(target_idx);
+                    dropped += 1;
+                    continue;
+                }
+            }
+        }
+        *merged.entry(idx).or_default() += h;
+    }
+    if dropped == 0 {
+        return 0;
+    }
+    alt_lp.column_allocations = merged.into_iter().collect();
+    alt_lp.active_hours = alt_lp
+        .column_allocations
+        .iter()
+        .filter(|&&(idx, _)| matches!(matrix.columns[idx].kind, ActivityKind::Active))
+        .map(|&(_, h)| h)
+        .sum();
+    alt_lp.total_xp_by_skill.clear();
+    for &(idx, h) in &alt_lp.column_allocations {
+        for (sid, &rate) in &matrix.columns[idx].xp_per_unit {
+            if rate > 0.0 {
+                *alt_lp.total_xp_by_skill.entry(sid.clone()).or_default() += rate * h;
+            }
+        }
+    }
+    dropped
 }
 
 /// Causally order active allocations using topological dependency sorting:

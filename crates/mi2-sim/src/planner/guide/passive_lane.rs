@@ -417,6 +417,7 @@ impl PassiveLaneEngine {
         profile: &PlayerProfile,
         bucket: &PassiveSlotBucket,
         prefer_stocked: bool,
+        excluded_skills: &BTreeSet<String>,
     ) -> Option<&PassiveTemplate> {
         let sid = Self::lane_skill_id(bucket.lane());
         let cur_lvl = profile.skill_level(sid);
@@ -443,11 +444,20 @@ impl PassiveLaneEngine {
                 && tpl.inputs_per_slot_hr.iter().all(|(iid, &rate)| {
                     rate <= 0.0
                         || profile.owned_pool.bank_quantity(iid) > 0
+                        || profile.owned_pool.consumable_quantity(iid) > 0
                         || catalog
                             .acquisition_index
                             .sources_for_item(iid, profile, false)
                             .iter()
-                            .any(|s| s.kind != mi2_data::acquisition::SourceKind::UseBankStock)
+                            .any(|s| {
+                                s.kind != mi2_data::acquisition::SourceKind::UseBankStock
+                                    && !crate::chain::probes::source_uses_excluded_skill(
+                                        catalog,
+                                        profile,
+                                        excluded_skills,
+                                        &s.source_id,
+                                    )
+                            })
                 })
         });
         if prefer_stocked {
@@ -503,6 +513,7 @@ impl PassiveLaneEngine {
         catalog: &GameCatalog,
         ledger: &Ledger,
         window_hours: f64,
+        excluded_skills: &BTreeSet<String>,
         token: &SimJobToken,
     ) -> BTreeMap<String, u64> {
         let profile = &ledger.profile;
@@ -514,8 +525,14 @@ impl PassiveLaneEngine {
         let leveling = self.leveling_lanes(profile);
         for &lane in &leveling {
             let window = LevelingWindow::next(ledger, window_hours);
-            for order in self.leveling_orders(catalog, window, lane, Some(&BTreeSet::new()), token)
-            {
+            for order in self.leveling_orders(
+                catalog,
+                window,
+                lane,
+                Some(&BTreeSet::new()),
+                excluded_skills,
+                token,
+            ) {
                 for (id, n) in order.needs {
                     *projected_need.entry(id).or_default() += n as f64;
                 }
@@ -549,8 +566,13 @@ impl PassiveLaneEngine {
             // unlocked continuous-leveling template in this bucket so it never starves!
             if budget_slot_h > 1e-4
                 && self.bucket_needs_leveling(profile, bucket)
-                && let Some(tpl) =
-                    self.pick_best_unlocked_template_for_bucket(catalog, profile, bucket, false)
+                && let Some(tpl) = self.pick_best_unlocked_template_for_bucket(
+                    catalog,
+                    profile,
+                    bucket,
+                    false,
+                    excluded_skills,
+                )
             {
                 for (iid, &rate) in &tpl.inputs_per_slot_hr {
                     if rate > 0.0 {
@@ -1192,7 +1214,13 @@ impl PassiveLaneEngine {
                 && !token.is_cancelled()
                 && self.bucket_needs_leveling(&ledger.profile, &bucket)
                 && let Some(tpl) = self
-                    .pick_best_unlocked_template_for_bucket(catalog, &before, &bucket, true)
+                    .pick_best_unlocked_template_for_bucket(
+                        catalog,
+                        &before,
+                        &bucket,
+                        true,
+                        &BTreeSet::new(),
+                    )
                     .cloned()
             {
                 let wall_h = bucket_budget_slot_h / slots;
@@ -1238,6 +1266,7 @@ impl PassiveLaneEngine {
         window: LevelingWindow<'_>,
         lane: PassiveLane,
         failed: Option<&BTreeSet<String>>,
+        excluded_skills: &BTreeSet<String>,
         token: &SimJobToken,
     ) -> Vec<LevelingOrder> {
         use rand_core::SeedableRng;
@@ -1357,6 +1386,12 @@ impl PassiveLaneEngine {
                                     .iter()
                                     .any(|s| {
                                         s.kind != mi2_data::acquisition::SourceKind::UseBankStock
+                                            && !crate::chain::probes::source_uses_excluded_skill(
+                                                catalog,
+                                                profile,
+                                                excluded_skills,
+                                                &s.source_id,
+                                            )
                                     }))
                     })
                 {
@@ -1417,6 +1452,7 @@ impl PassiveLaneEngine {
     }
 
     /// Replenish each input once, net of the inventory shared by all plots.
+    #[allow(clippy::too_many_arguments)]
     pub fn required_replenishments_for_lane(
         &self,
         catalog: &GameCatalog,
@@ -1424,6 +1460,7 @@ impl PassiveLaneEngine {
         lane: PassiveLane,
         window_hours: f64,
         failed: &BTreeSet<String>,
+        excluded_skills: &BTreeSet<String>,
         token: &SimJobToken,
     ) -> Vec<(String, u64)> {
         let orders = self.leveling_orders(
@@ -1431,6 +1468,7 @@ impl PassiveLaneEngine {
             LevelingWindow::next(ledger, window_hours),
             lane,
             Some(failed),
+            excluded_skills,
             token,
         );
         let mut order = Vec::new();
@@ -1575,7 +1613,9 @@ impl PassiveLaneEngine {
         };
         let orders: Vec<_> = lanes
             .into_iter()
-            .flat_map(|lane| self.leveling_orders(catalog, window, lane, None, token))
+            .flat_map(|lane| {
+                self.leveling_orders(catalog, window, lane, None, &BTreeSet::new(), token)
+            })
             .collect();
         for order in orders {
             if token.is_cancelled() {
@@ -1784,6 +1824,7 @@ mod tests {
             LevelingWindow::next(&ledger, 24.),
             PassiveLane::Ranching,
             Some(&BTreeSet::new()),
+            &BTreeSet::new(),
             &token,
         );
         assert_eq!(orders.len(), 1);
@@ -2044,7 +2085,7 @@ mod tests {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
         let token = SimJobToken::new();
         assert!(
-            lane.required_replenishments(&catalog, &ledger, 12., &token)
+            lane.required_replenishments(&catalog, &ledger, 12., &BTreeSet::new(), &token)
                 .is_empty()
         );
         let mut window = PassiveWindow::start(&ledger);
@@ -2067,7 +2108,8 @@ mod tests {
         lane.assignments[0].remaining_slot_hours = 3.;
         lane.assignments[0].supplies_route = true;
         assert_eq!(
-            lane.required_replenishments(&catalog, &ledger, 12., &token)["test:Seed"],
+            lane.required_replenishments(&catalog, &ledger, 12., &BTreeSet::new(), &token)
+                ["test:Seed"],
             4
         );
     }
@@ -2138,6 +2180,7 @@ mod tests {
                 PassiveLane::Farming,
                 24.,
                 &Default::default(),
+                &Default::default(),
                 &SimJobToken::new()
             )
             .is_empty()
@@ -2173,6 +2216,7 @@ mod tests {
                 &ledger,
                 PassiveLane::Farming,
                 24.,
+                &Default::default(),
                 &Default::default(),
                 &SimJobToken::new()
             )

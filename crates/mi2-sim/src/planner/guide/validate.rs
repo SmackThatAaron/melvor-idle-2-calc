@@ -2073,7 +2073,7 @@ fn grow_farming_item_honestly(
 // Only sell the tracked balance of new production. Spending a starting
 // stack must not permanently reserve the same quantity from a later harvest.
 #[allow(clippy::too_many_arguments)]
-fn sell_surplus_for_gp(
+pub(crate) fn sell_surplus_for_gp(
     catalog: &GameCatalog,
     campaign: &CampaignState,
     applied: &BTreeSet<usize>,
@@ -2086,7 +2086,8 @@ fn sell_surplus_for_gp(
     if !campaign.matrix.allow_sell_surplus || need_gp == 0 {
         return;
     }
-    let have_gp = ledger.profile.owned_pool.currency(GOLD).max(0) as u64;
+    let gold_key = crate::planner::ledger::currency_balance_key(&ledger.profile, GOLD).to_owned();
+    let have_gp = ledger.profile.owned_pool.currency(&gold_key).max(0) as u64;
     if have_gp >= need_gp {
         return;
     }
@@ -2129,7 +2130,10 @@ fn sell_surplus_for_gp(
         if missing == 0 {
             break;
         }
-        let price = item_sell_price_gp(catalog, &iid).max(1.0);
+        let price = item_sell_price_gp(catalog, &iid);
+        if !price.is_finite() || price <= 0.0 {
+            continue;
+        }
         let max_bank = ledger.profile.owned_pool.bank_quantity(&iid);
         // The LP also pays fixed upgrade costs outside activity columns.
         let protected = campaign
@@ -2151,6 +2155,9 @@ fn sell_surplus_for_gp(
             continue;
         }
         let gp_gain = (take as f64 * price).floor() as u64;
+        if gp_gain == 0 {
+            continue;
+        }
         sold_items.insert(iid, take);
         earned = earned.saturating_add(gp_gain);
         missing = missing.saturating_sub(gp_gain);
@@ -2165,7 +2172,7 @@ fn sell_surplus_for_gp(
                     skill_id: "MelvorBase:Shop".into(),
                     label: "Sell newly produced surplus for GP".into(),
                     inputs: sold_items,
-                    currencies_gained: BTreeMap::from([(GOLD.into(), earned)]),
+                    currencies_gained: BTreeMap::from([(gold_key, earned)]),
                     actions: 1,
                     complete: true,
                     ..Default::default()
@@ -3705,9 +3712,14 @@ fn run_campaign_trial(
             .map(|sid| (sid.clone(), ledger.profile.skill_level(sid)))
             .collect();
 
-        // Proactive passive-lane replenishment honoring `excluded_skills` (F8) and `use_bank_stock`.
-        let passive_shortfall =
-            passive_lane.required_replenishments(catalog, &ledger, planned_hours.min(12.0), token);
+        // Proactive passive-lane replenishment honoring `excluded_skills` (F8 / R10-F10) and `use_bank_stock`.
+        let passive_shortfall = passive_lane.required_replenishments(
+            catalog,
+            &ledger,
+            planned_hours.min(12.0),
+            excluded_skills,
+            token,
+        );
         let opt_plans = plans.optional(excluded_skills);
         for (supply_id, missing_qty) in passive_shortfall.into_iter().take(3) {
             if missing_qty == 0 || token.is_cancelled() {
@@ -6444,6 +6456,7 @@ fn complete_unfinished_targets(
                     lane,
                     chunk_h,
                     &failed_passive_supplies,
+                    excluded_skills,
                     token,
                 );
                 for (i, (supply_id, missing_qty)) in shortfall.into_iter().take(8).enumerate() {

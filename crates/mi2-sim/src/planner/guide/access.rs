@@ -130,6 +130,39 @@ fn plot_saving(hours: f64, cycle: f64, overlap: f64, quoted: usize, slots: usize
     }
 }
 
+/// Select the Farming recipe producing `item_id` deterministically by unlocked status,
+/// highest effective yield rate (`product.quantity / cycle_hours`), and lexicographical ID.
+pub(crate) fn best_farming_recipe_for_product<'a>(
+    catalog: &'a mi2_data::GameCatalog,
+    profile: &mi2_data::profile::PlayerProfile,
+    item_id: &str,
+    quoted_hours: f64,
+) -> Option<&'a mi2_data::FarmingRecipe> {
+    let score = |r: &mi2_data::FarmingRecipe| -> (bool, f64) {
+        let unlocked = evaluate_requirements(
+            &catalog.effective_farming_recipe_requirements(r),
+            profile,
+            catalog,
+        )
+        .is_unlocked();
+        let cycle = crate::passive::farming_cycle_hours(catalog, profile, r, quoted_hours)
+            .max(1e-6);
+        let yield_per_hr = (r.product.quantity.max(0) as f64) / cycle;
+        (unlocked, yield_per_hr)
+    };
+    catalog
+        .farming_recipes
+        .values()
+        .filter(|r| r.product.item_id == item_id)
+        .max_by(|a, b| {
+            let (ua, ra) = score(a);
+            let (ub, rb) = score(b);
+            ua.cmp(&ub)
+                .then_with(|| ra.total_cmp(&rb))
+                .then_with(|| b.id.cmp(&a.id))
+        })
+}
+
 /// Identify cheapest unlockable Farming plots whose category has positive
 /// discrete wave savings across the remaining bundles. Final acceptance still
 /// runs a full `plan_mastery` replan so overlap, check-ins, and setup costs
@@ -180,10 +213,8 @@ pub(in crate::planner) fn rank_plot_candidates(
                 if !step.is_passive || step.hours <= 0. || !step.hours.is_finite() {
                     continue;
                 }
-                if let Some(recipe) = catalog
-                    .farming_recipes
-                    .values()
-                    .find(|r| r.product.item_id == step.item_id)
+                if let Some(recipe) =
+                    best_farming_recipe_for_product(catalog, profile, &step.item_id, step.hours)
                 {
                     *prep.entry(recipe.id.as_str()).or_default() += step.hours;
                 }

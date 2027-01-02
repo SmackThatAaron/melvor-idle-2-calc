@@ -1108,14 +1108,25 @@ impl Context<'_> {
             Op::ExtraPlot {
                 id, setup_limit, ..
             } => {
+                let key = format!("farming_plot:{id}");
+                let max_count = if p.rank_budget.active() {
+                    p.rank_budget.count
+                } else {
+                    self.req.max_upgrades
+                };
+                if p.upgrades.contains(&key) || p.upgrade_count() >= max_count {
+                    return Err(invalid("Optional upgrade limit reached"));
+                }
                 let first = p.ledger.steps.len();
                 let paid = p.setup_hours;
                 self.buy_plot(p, id, seed)?;
                 p.setup_hours = paid + setup_span(&p.ledger.steps[first..]);
-                if p.current_setup_hours() > *setup_limit + 1e-9 {
+                if !p.upgrades.insert(key)
+                    || p.upgrade_count() > max_count
+                    || p.current_setup_hours() > *setup_limit + 1e-9
+                {
                     return Err(invalid("Extra plot exceeded the setup budget"));
                 }
-                p.upgrades.insert(format!("farming_plot:{id}"));
             }
             Op::RankSetup(detour) => detour.apply(self, p, seed)?,
             Op::Earn(order) => order.run(self, p, seed)?,
@@ -1546,4 +1557,215 @@ pub fn plan_route(
         ));
     }
     Ok(report)
+}
+
+#[doc(hidden)]
+pub mod wave4_support {
+    use super::*;
+    use guide::lp::{LpOverlay, LpSolution};
+    use guide::matrix::{ActivityMatrix, PassiveLane};
+    use guide::passive_lane::PassiveLaneEngine;
+    use guide::unlocks::{CampaignUnlock, UnlockEffect, UnlockKind};
+
+    pub fn best_farming_recipe_for_product(
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        item_id: &str,
+        quoted_hours: f64,
+    ) -> Option<String> {
+        guide::access::best_farming_recipe_for_product(catalog, profile, item_id, quoted_hours)
+            .map(|r| r.id.clone())
+    }
+
+    pub fn merge_short_active_columns(matrix: &ActivityMatrix, alt_lp: &mut LpSolution) -> usize {
+        guide::beam::merge_short_active_columns(matrix, alt_lp)
+    }
+
+    pub fn passive_required_replenishments(
+        catalog: &GameCatalog,
+        matrix: &ActivityMatrix,
+        sol: &LpSolution,
+        ledger: &Ledger,
+        window_hours: f64,
+        excluded_skills: &BTreeSet<String>,
+        token: &SimJobToken,
+    ) -> BTreeMap<String, u64> {
+        let lane = PassiveLaneEngine::from_lp(catalog, matrix, sol);
+        lane.required_replenishments(catalog, ledger, window_hours, excluded_skills, token)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn passive_required_replenishments_for_lane(
+        catalog: &GameCatalog,
+        matrix: &ActivityMatrix,
+        sol: &LpSolution,
+        ledger: &Ledger,
+        lane: PassiveLane,
+        window_hours: f64,
+        failed: &BTreeSet<String>,
+        excluded_skills: &BTreeSet<String>,
+        token: &SimJobToken,
+    ) -> Vec<(String, u64)> {
+        let engine = PassiveLaneEngine::from_lp(catalog, matrix, sol);
+        engine.required_replenishments_for_lane(
+            catalog,
+            ledger,
+            lane,
+            window_hours,
+            failed,
+            excluded_skills,
+            token,
+        )
+    }
+
+    fn quest_unlock(quest_id: &str) -> CampaignUnlock {
+        CampaignUnlock {
+            id: format!("quest:{quest_id}"),
+            kind: UnlockKind::Quest,
+            label: quest_id.into(),
+            affected_skills: BTreeSet::new(),
+            item_costs: BTreeMap::new(),
+            currency_costs: BTreeMap::new(),
+            prereq_levels: BTreeMap::new(),
+            direct_setup_hours: 0.0,
+            extra_passive_slots: BTreeMap::new(),
+            extra_passive_bucket_slots: BTreeMap::new(),
+            enables_columns: BTreeSet::new(),
+            unblocks_deficit: false,
+            effect: UnlockEffect::Quest {
+                quest_id: quest_id.into(),
+                required_kills: vec![],
+                claimable_only: true,
+                non_kill_hours: 0.0,
+            },
+        }
+    }
+
+    pub fn apply_quest_unlock_preview(
+        catalog: &GameCatalog,
+        profile: &mut PlayerProfile,
+        quest_id: &str,
+    ) -> bool {
+        quest_unlock(quest_id).apply_preview_to_profile(catalog, profile)
+    }
+
+    pub fn apply_quest_unlock_verified(
+        catalog: &GameCatalog,
+        profile: &mut PlayerProfile,
+        quest_id: &str,
+    ) -> bool {
+        quest_unlock(quest_id).apply_verified_to_profile(catalog, profile)
+    }
+
+    pub fn extract_level_prereqs(
+        reqs: &[mi2_data::requirements::Requirement],
+        profile: &PlayerProfile,
+    ) -> (bool, BTreeMap<String, u32>) {
+        let mut out = BTreeMap::new();
+        let ok = guide::unlocks::extract_level_prereqs(reqs, profile, &mut out);
+        (ok, out)
+    }
+
+    pub fn discover_ranching_unlock_ids(
+        runner: &SimRunner,
+        profile: &PlayerProfile,
+        matrix: &ActivityMatrix,
+        sol: &LpSolution,
+        excluded: &BTreeSet<String>,
+        token: &SimJobToken,
+    ) -> Result<Vec<String>> {
+        let unlocks = guide::unlocks::discover_campaign_unlocks(
+            runner,
+            profile,
+            matrix,
+            sol,
+            excluded,
+            &BTreeSet::new(),
+            token,
+            |_| {},
+        )?;
+        Ok(unlocks
+            .into_iter()
+            .filter(|u| u.kind == UnlockKind::Ranching)
+            .map(|u| u.id)
+            .collect())
+    }
+
+    pub fn guild_access_ranks(
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+    ) -> BTreeMap<String, BTreeSet<String>> {
+        guide::unlocks::guild::access_ranks(catalog, profile)
+    }
+
+    pub fn sell_surplus_for_gp(
+        catalog: &GameCatalog,
+        allow_sell_surplus: bool,
+        ledger: &mut Ledger,
+        newly_produced: &mut BTreeMap<String, u64>,
+        surplus_allowance: &mut BTreeMap<String, u64>,
+        need_gp: u64,
+    ) {
+        let campaign = guide::beam::CampaignState {
+            setup_budget: Default::default(),
+            access: vec![],
+            training: vec![],
+            profile: ledger.profile.clone(),
+            matrix: ActivityMatrix {
+                allow_sell_surplus,
+                ..Default::default()
+            },
+            overlay: LpOverlay::default(),
+            lp: LpSolution::default(),
+            unlocks: vec![],
+            applied_ids: BTreeSet::new(),
+        };
+        guide::validate::sell_surplus_for_gp(
+            catalog,
+            &campaign,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            ledger,
+            newly_produced,
+            surplus_allowance,
+            need_gp,
+        );
+    }
+
+    pub fn apply_extra_plot_ops(
+        runner: &SimRunner,
+        req: &PlannerRequest,
+        plot_ids: &[&str],
+        setup_limit: f64,
+    ) -> Result<usize> {
+        let token = SimJobToken::new();
+        let ctx = Context {
+            runner,
+            req,
+            token: &token,
+            plans: ledger::Plans::for_job(&req.goal, &token),
+        };
+        let mut path = Path::new(req);
+        for &id in plot_ids {
+            let op = Op::ExtraPlot {
+                id: id.into(),
+                setup_limit,
+                saved_hours: 0.0,
+            };
+            ctx.advance(&mut path, &op, SEED)?;
+        }
+        Ok(path.upgrade_count())
+    }
+
+    pub fn rates_hours_for(records: &[(&str, f64, f64)], skill: &str, xp: f64) -> f64 {
+        let mut rates = search::next::Rates::default();
+        for &(s, rxp, hours) in records {
+            rates.record(s, rxp, hours);
+        }
+        rates.hours_for(skill, xp)
+    }
+
+    pub fn sync_delivered_prep_state(bank: &mut PlayerProfile, delivered: PlayerProfile) {
+        supplies::timeline::sync_delivered_prep_state(bank, delivered);
+    }
 }

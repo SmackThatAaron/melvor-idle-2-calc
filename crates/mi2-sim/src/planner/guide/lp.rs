@@ -268,14 +268,35 @@ fn solve_internal(
         .collect();
 
     // Surplus sale variables (only newly produced items, never starting bank).
-    let mut sell_vars: BTreeMap<String, (Variable, f64)> = BTreeMap::new();
+    // Balance `sell_scale` when `(price * item_scale) / gold_scale` is extreme so both the
+    // item conservation coefficient (`sell_scale / item_scale`) and the GP constraint
+    // coefficient (`price * sell_scale / gold_scale`) stay well-conditioned in `[1e-6, 1e6]`.
+    let gold_scale = curr_scales.get(GOLD).copied().unwrap_or(1.0);
+    let mut sell_vars: BTreeMap<String, (Variable, f64, f64, f64)> = BTreeMap::new();
     if matrix.allow_sell_surplus {
         for id in &item_ids {
             let price = matrix.item_sell_prices_gp.get(id).copied().unwrap_or(0.0);
-            if price > 0.0 {
-                let scale = item_scales[id];
-                let var = problem.add_var(1e-6, (0.0, 1e6));
-                sell_vars.insert(id.clone(), (var, scale));
+            if price.is_finite() && price > 0.0 {
+                let item_scale = item_scales[id];
+                let raw_ratio = (price * item_scale) / gold_scale;
+                if !raw_ratio.is_finite() || raw_ratio <= 0.0 {
+                    continue;
+                }
+                let sell_scale = if !(1e-4..=1e4).contains(&raw_ratio) {
+                    item_scale / raw_ratio.sqrt()
+                } else {
+                    item_scale
+                };
+                if !sell_scale.is_finite() || sell_scale <= 0.0 {
+                    continue;
+                }
+                let item_coeff = (sell_scale / item_scale).clamp(1e-6, 1e6);
+                let gp_coeff = ((price * sell_scale) / gold_scale).clamp(1e-6, 1e6);
+                let effective_scale = item_coeff * item_scale;
+                let obj = (1e-6 * item_coeff).clamp(1e-9, 1e-5);
+                let upper = (1e6 / item_coeff).clamp(1e6, 1e12);
+                let var = problem.add_var(obj, (0.0, upper));
+                sell_vars.insert(id.clone(), (var, effective_scale, item_coeff, gp_coeff));
             }
         }
     }
@@ -537,10 +558,10 @@ fn solve_internal(
             item_net_terms.remove(id.as_str()).unwrap_or_default();
         let mut prod_expr: Vec<(Variable, f64)> =
             item_prod_terms.remove(id.as_str()).unwrap_or_default();
-        if let Some(&(sell_var, _)) = sell_vars.get(id) {
-            net_expr.push((sell_var, -1.0));
+        if let Some(&(sell_var, _, item_coeff, _)) = sell_vars.get(id) {
+            net_expr.push((sell_var, -item_coeff));
             // No-bank-liquidation guard: sold_i <= newly_produced_i
-            prod_expr.push((sell_var, -1.0));
+            prod_expr.push((sell_var, -item_coeff));
             problem.add_constraint(&prod_expr, ComparisonOp::Ge, 0.0);
         }
         let rhs = (fixed_cost - bank) / scale;
@@ -564,15 +585,8 @@ fn solve_internal(
             .unwrap_or(0.0);
         let mut expr: Vec<(Variable, f64)> = curr_net_terms.remove(id.as_str()).unwrap_or_default();
         if id == GOLD && matrix.allow_sell_surplus {
-            for (item_id, &(sell_var, item_scale)) in &sell_vars {
-                let price = matrix
-                    .item_sell_prices_gp
-                    .get(item_id)
-                    .copied()
-                    .unwrap_or(0.0);
-                if price > 0.0 {
-                    expr.push((sell_var, (price * item_scale) / scale));
-                }
+            for &(sell_var, _, _, gp_coeff) in sell_vars.values() {
+                expr.push((sell_var, gp_coeff));
             }
         }
         let rhs = (fixed_cost - bank) / scale;
@@ -629,7 +643,7 @@ fn solve_internal(
         }
     }
 
-    for (item_id, &(sell_var, scale)) in &sell_vars {
+    for (item_id, &(sell_var, scale, _, _)) in &sell_vars {
         let units = sol.var_value(sell_var) * scale;
         if units > 1e-4 {
             out.surplus_sales.insert(item_id.clone(), units);
