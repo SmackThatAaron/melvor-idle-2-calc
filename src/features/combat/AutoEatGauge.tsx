@@ -26,6 +26,7 @@ export interface AutoEatGaugeProps {
   window?: CombatLabWindowSummary;
   foodName?: string | null;
   foodStats?: string;
+  hasFoodBonuses?: boolean;
   onPlanFood?: (quantity: number) => void;
   worstWaveLabel?: string | null;
   playerCombatStyle?: string;
@@ -75,6 +76,7 @@ export function AutoEatGauge({
   window,
   foodName,
   foodStats,
+  hasFoodBonuses,
   onPlanFood,
   worstWaveLabel,
   playerCombatStyle,
@@ -373,7 +375,13 @@ export function AutoEatGauge({
           </p>
         )}
         {foodStats && (
-          <p>{foodName} · {foodStats}. Bonuses apply in the listed skill while stocked.</p>
+          <p>
+            {foodName ? `${foodName} · ` : ""}
+            {foodStats}.
+            {(hasFoodBonuses ?? foodStats.includes(" · "))
+              ? " Bonuses apply in the listed skill while stocked."
+              : ""}
+          </p>
         )}
         {window?.food_starting_quantity != null && (
           <p>

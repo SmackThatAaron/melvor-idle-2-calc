@@ -1254,6 +1254,7 @@ export function LoadoutBuilder({
                   type="button"
                   onClick={() => {
                     if (isCombatContext && enemyOverrideId && !previousLoadout.hadEnemyOverride) {
+                      resetAutoEquipState();
                       const latestProfile = profileRef.current;
                       const nextEnemyLoadouts = {
                         ...latestProfile.slayer_preferences.enemy_loadouts,
@@ -1266,8 +1267,6 @@ export function LoadoutBuilder({
                           enemy_loadouts: nextEnemyLoadouts,
                         },
                       });
-                      setPreviousLoadout(null);
-                      setAutoEquipResult(null);
                       return;
                     }
                     commitLoadout(previousLoadout.loadout);

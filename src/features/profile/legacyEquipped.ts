@@ -3,6 +3,8 @@ import type { PlayerProfile, SkillLoadout } from "../../lib/types";
 const KNOWN_EQUIPMENT_SLOT_LOCALS = new Set([
   "Head",
   "Helmet",
+  "HelmetSlot",
+  "Torso",
   "Body",
   "Platebody",
   "Legs",

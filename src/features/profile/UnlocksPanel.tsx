@@ -319,14 +319,20 @@ export function UnlocksPanel({
     );
     const nextUnlocked = toggleInList(union, plotId, unlocked);
     const nextAssignments = { ...profile.farming.plot_assignments };
+    let nextBonusTicksLeft = profile.farming.bonus_ticks_left;
     if (!unlocked) {
       delete nextAssignments[plotId];
+      if (nextBonusTicksLeft && Object.prototype.hasOwnProperty.call(nextBonusTicksLeft, plotId)) {
+        nextBonusTicksLeft = { ...nextBonusTicksLeft };
+        delete nextBonusTicksLeft[plotId];
+      }
     }
     onChangeProfile({
       ...profile,
       unlocked_farming_plots: nextUnlocked,
       farming: {
         ...profile.farming,
+        ...(nextBonusTicksLeft !== undefined ? { bonus_ticks_left: nextBonusTicksLeft } : {}),
         unlocked_plots: nextUnlocked,
         plot_assignments: nextAssignments,
       },
@@ -356,10 +362,20 @@ export function UnlocksPanel({
       delete next.is_watered;
       next.selected_recipe_id = next.recipe_id;
     }
+    let nextBonusTicksLeft = profile.farming.bonus_ticks_left;
+    if (
+      (next.recipe_id !== cur.recipe_id || patch.providing_bonuses === false) &&
+      nextBonusTicksLeft &&
+      Object.prototype.hasOwnProperty.call(nextBonusTicksLeft, plotId)
+    ) {
+      nextBonusTicksLeft = { ...nextBonusTicksLeft };
+      delete nextBonusTicksLeft[plotId];
+    }
     onChangeProfile({
       ...profile,
       farming: {
         ...profile.farming,
+        ...(nextBonusTicksLeft !== undefined ? { bonus_ticks_left: nextBonusTicksLeft } : {}),
         plot_assignments: {
           ...profile.farming.plot_assignments,
           [plotId]: next,

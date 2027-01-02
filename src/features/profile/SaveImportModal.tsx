@@ -179,9 +179,11 @@ export function SaveImportModal({
         try {
           await saveProfile(dto.profile);
         } finally {
-          committingSaveRef.current = false;
-          if (isMountedRef.current) {
-            setCommittingSave(false);
+          if (seq === importSeqRef.current) {
+            committingSaveRef.current = false;
+            if (isMountedRef.current) {
+              setCommittingSave(false);
+            }
           }
         }
         if (!isMountedRef.current || seq !== importSeqRef.current) {
