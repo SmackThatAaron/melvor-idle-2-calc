@@ -3374,6 +3374,8 @@ fn precompute_skill_activity_rates(
                     let h = res.elapsed_hours.max(1e-6);
 
                     let inputs = finite_consumables::build_trial_inputs(
+                        catalog,
+                        sa,
                         &res,
                         &loadout,
                         hunting,

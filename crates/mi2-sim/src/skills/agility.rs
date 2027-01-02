@@ -364,6 +364,49 @@ fn timing_can_change(
                 }))
 }
 
+/// Returns `true` when every non-shortcut obstacle on `path_id` has 100% success chance,
+/// so a single 1-lap trial cannot suffer an obstacle-failure restart spike.
+pub(crate) fn is_path_failure_free(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    course_id: &str,
+    path_id: &str,
+) -> bool {
+    let Some(course) = catalog.agility_courses.get(course_id) else {
+        return true;
+    };
+    let Some(path) = catalog
+        .agility_course_paths
+        .get(path_id)
+        .filter(|p| course.paths.contains(&p.id) && !p.obstacles.is_empty())
+    else {
+        return true;
+    };
+    let Some(obstacles) = path
+        .obstacles
+        .iter()
+        .map(|id| catalog.agility_obstacles.get(id))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return true;
+    };
+    let target = SkillActionTarget::Agility {
+        course_id: course.id.clone(),
+        path_id: path.id.clone(),
+    };
+    let cfg = SkillSimConfig {
+        time_weather: Some(profile.time_weather.clone()),
+        ..Default::default()
+    };
+    let rt = SimRuntime::new(catalog, profile, loadout, &target, &cfg);
+    let cache = build_agility_cache(&rt, course, path, &obstacles);
+    cache
+        .obstacles
+        .iter()
+        .all(|obs| obs.shortcut_created || obstacle_success_chance(&rt, obs) >= 1.0 - 1e-12)
+}
+
 /// Expected items and ticks per completion. None leaves non-timed or changing
 /// sources to the ordinary probe. Only a proven zero rules out a source.
 /// Returns `(timed_completion_yields_per_lap, obstacle_survival_factors)` for Mastery analytical rates.

@@ -312,6 +312,322 @@ pub(super) struct AstrologyReplay {
     cache_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+const STOCHASTIC_PARTIAL_LAP_SAMPLES: usize = 32;
+
+struct AgilityPartialLap {
+    outcome: SkillTrialOutcome,
+    lap_hours: f64,
+    deterministic: bool,
+    mean_astro_burned: f64,
+    astro_expired: bool,
+    rare_expired: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_agility_partial_lap(
+    catalog: &GameCatalog,
+    sa: &SkillActionTarget,
+    trans_prof: &PlayerProfile,
+    trans_lo: &SkillLoadout,
+    tail_prof: &PlayerProfile,
+    tail_lo: &SkillLoadout,
+    tail_lap_h: Option<f64>,
+    tail_one_laps: &mut Option<Vec<f64>>,
+    one_lap_cfg: &SkillSimConfig,
+    seed: u64,
+    astro_on: bool,
+    rem_astro: Option<f64>,
+    rare_on: bool,
+    rem_rare: Option<f64>,
+) -> Result<Option<AgilityPartialLap>, ()> {
+    let deterministic = match sa {
+        SkillActionTarget::Agility { course_id, path_id } => {
+            crate::skills::agility::is_path_failure_free(
+                catalog, trans_prof, trans_lo, course_id, path_id,
+            ) && crate::skills::agility::is_path_failure_free(
+                catalog, tail_prof, tail_lo, course_id, path_id,
+            )
+        }
+        _ => true,
+    };
+
+    if deterministic || tail_lap_h.is_none() {
+        let mut trans_rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let trans_res = simulate_skill_trial(
+            catalog,
+            trans_prof,
+            trans_lo,
+            sa,
+            one_lap_cfg,
+            &mut trans_rng,
+        );
+        if trans_res.stop_reason == crate::skills::StopReason::Cancelled {
+            return Err(());
+        }
+        if trans_res.actions_completed != 1 || trans_res.elapsed_hours <= 0.0 {
+            return Ok(None);
+        }
+        let lap_hours = trans_res.elapsed_hours;
+        let (mean_astro_burned, astro_expired) = if astro_on
+            && trans_prof
+                .active_astrology_bonus_event
+                .as_ref()
+                .is_some_and(|a| a.is_activated && a.charges_left > 0)
+        {
+            let sc = trans_prof
+                .active_astrology_bonus_event
+                .as_ref()
+                .map_or(0, |a| a.charges_left);
+            let ec = trans_res
+                .final_active_astrology_bonus_event
+                .as_ref()
+                .map_or(0, |a| a.charges_left.max(0));
+            if ec == 0 {
+                (rem_astro.unwrap_or((sc - ec).max(0) as f64), true)
+            } else {
+                ((sc - ec).max(0) as f64, false)
+            }
+        } else {
+            (0.0, false)
+        };
+        let rare_expired = rare_on
+            && trans_prof
+                .active_rare_bonus_events
+                .get(sa.skill_id())
+                .is_some_and(|a| a.is_activated && a.charges_left > 0)
+            && trans_res
+                .final_active_rare_bonus_event
+                .as_ref()
+                .map_or(0, |a| a.charges_left.max(0))
+                == 0;
+        return Ok(Some(AgilityPartialLap {
+            outcome: trans_res,
+            lap_hours,
+            deterministic: true,
+            mean_astro_burned,
+            astro_expired,
+            rare_expired,
+        }));
+    }
+
+    // Stochastic course: pair `N` Common-Random-Numbers 1-lap trials against `(tail_prof, tail_lo)`
+    // using an unbiased control-variate estimator `tail_lap_h + mean(X_k - Y_k)` so a single
+    // unlucky obstacle failure never makes a beneficial finite potion look slower than unbuffed.
+    let base_tail_lap_h = tail_lap_h.unwrap();
+    let sample_seed = |k: usize| seed.wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    if tail_one_laps.is_none() {
+        let mut ys = Vec::with_capacity(STOCHASTIC_PARTIAL_LAP_SAMPLES);
+        for k in 0..STOCHASTIC_PARTIAL_LAP_SAMPLES {
+            let mut yrng = Xoshiro256PlusPlus::seed_from_u64(sample_seed(k));
+            let yres =
+                simulate_skill_trial(catalog, tail_prof, tail_lo, sa, one_lap_cfg, &mut yrng);
+            if yres.stop_reason == crate::skills::StopReason::Cancelled {
+                return Err(());
+            }
+            if yres.actions_completed == 1 && yres.elapsed_hours > 0.0 {
+                ys.push(yres.elapsed_hours);
+            } else {
+                ys.push(f64::NAN);
+            }
+        }
+        *tail_one_laps = Some(ys);
+    }
+    let ys = tail_one_laps.as_ref().unwrap();
+
+    let mut agg: Option<SkillTrialOutcome> = None;
+    let mut completed = 0usize;
+    let mut paired = 0usize;
+    let mut sum_x_h = 0.0_f64;
+    let mut sum_delta_h = 0.0_f64;
+    let mut total_deaths = 0u64;
+    let mut any_lethal = false;
+    let mut max_food_reserve = 0u64;
+    let mut max_cost_reserve: BTreeMap<String, u64> = BTreeMap::new();
+    let mut max_cons_reserve: BTreeMap<String, u64> = BTreeMap::new();
+    let mut sum_astro_burned = 0.0_f64;
+    let mut astro_expired_count = 0usize;
+    let mut rare_expired_count = 0usize;
+
+    let astro_start = if astro_on {
+        trans_prof
+            .active_astrology_bonus_event
+            .as_ref()
+            .filter(|a| a.is_activated && a.charges_left > 0)
+            .map_or(0, |a| a.charges_left)
+    } else {
+        0
+    };
+    let rare_start_active = rare_on
+        && trans_prof
+            .active_rare_bonus_events
+            .get(sa.skill_id())
+            .is_some_and(|a| a.is_activated && a.charges_left > 0);
+
+    let add_u64 = |dst: &mut BTreeMap<String, u64>, src: &BTreeMap<String, u64>| {
+        for (k, &v) in src {
+            if v > 0 {
+                let e = dst.entry(k.clone()).or_default();
+                *e = e.saturating_add(v);
+            }
+        }
+    };
+    let add_f64 = |dst: &mut BTreeMap<String, f64>, src: &BTreeMap<String, f64>| {
+        for (k, &v) in src {
+            if v > 0.0 {
+                *dst.entry(k.clone()).or_default() += v;
+            }
+        }
+    };
+
+    for (k, &y_h) in ys.iter().enumerate() {
+        let mut xrng = Xoshiro256PlusPlus::seed_from_u64(sample_seed(k));
+        let xres = simulate_skill_trial(catalog, trans_prof, trans_lo, sa, one_lap_cfg, &mut xrng);
+        if xres.stop_reason == crate::skills::StopReason::Cancelled {
+            return Err(());
+        }
+        total_deaths = total_deaths.saturating_add(xres.deaths);
+        any_lethal |= xres.lethal_oneshot_warning;
+        if xres.actions_completed != 1 || xres.elapsed_hours <= 0.0 {
+            continue;
+        }
+        completed += 1;
+        sum_x_h += xres.elapsed_hours;
+        if y_h.is_finite() {
+            sum_delta_h += xres.elapsed_hours - y_h;
+            paired += 1;
+        }
+        max_food_reserve =
+            max_food_reserve.max(xres.food_required.saturating_sub(xres.food_consumed));
+        for (id, &peak) in &xres.preserved_cost_peaks {
+            let spent = xres
+                .ingredients_consumed
+                .get(id)
+                .or_else(|| xres.currency_spent.get(id))
+                .copied()
+                .unwrap_or(0);
+            let e = max_cost_reserve.entry(id.clone()).or_default();
+            *e = (*e).max(peak.saturating_sub(spent));
+        }
+        for (id, &peak) in &xres.preserved_consumable_peaks {
+            let spent = xres.consumables_consumed.get(id).copied().unwrap_or(0);
+            let e = max_cons_reserve.entry(id.clone()).or_default();
+            *e = (*e).max(peak.saturating_sub(spent));
+        }
+        if astro_start > 0 {
+            let ec = xres
+                .final_active_astrology_bonus_event
+                .as_ref()
+                .map_or(0, |a| a.charges_left.max(0));
+            if ec == 0 {
+                astro_expired_count += 1;
+                sum_astro_burned += rem_astro.unwrap_or((astro_start - ec).max(0) as f64);
+            } else {
+                sum_astro_burned += (astro_start - ec).max(0) as f64;
+            }
+        }
+        if rare_start_active
+            && xres
+                .final_active_rare_bonus_event
+                .as_ref()
+                .map_or(0, |a| a.charges_left.max(0))
+                == 0
+        {
+            rare_expired_count += 1;
+        }
+        if let Some(acc) = agg.as_mut() {
+            acc.sub_actions_performed = acc
+                .sub_actions_performed
+                .saturating_add(xres.sub_actions_performed);
+            acc.failures = acc.failures.saturating_add(xres.failures);
+            acc.preservation_procs = acc
+                .preservation_procs
+                .saturating_add(xres.preservation_procs);
+            acc.doubling_procs = acc.doubling_procs.saturating_add(xres.doubling_procs);
+            acc.total_damage_taken = acc
+                .total_damage_taken
+                .saturating_add(xres.total_damage_taken);
+            acc.food_consumed = acc.food_consumed.saturating_add(xres.food_consumed);
+            add_u64(&mut acc.items_produced, &xres.items_produced);
+            add_u64(&mut acc.byproducts_produced, &xres.byproducts_produced);
+            add_u64(&mut acc.ingredients_consumed, &xres.ingredients_consumed);
+            add_u64(&mut acc.consumables_consumed, &xres.consumables_consumed);
+            add_u64(&mut acc.preserved_items, &xres.preserved_items);
+            add_u64(&mut acc.sacrificed_products, &xres.sacrificed_products);
+            add_u64(&mut acc.currency_spent, &xres.currency_spent);
+            add_u64(&mut acc.currency_gained, &xres.currency_gained);
+            add_f64(&mut acc.xp_gained, &xres.xp_gained);
+            add_f64(
+                &mut acc.agility_technique_xp_gained,
+                &xres.agility_technique_xp_gained,
+            );
+            add_f64(
+                &mut acc.hunting_journal_xp_gained,
+                &xres.hunting_journal_xp_gained,
+            );
+            add_f64(
+                &mut acc.astrology_knowledge_gained,
+                &xres.astrology_knowledge_gained,
+            );
+        } else {
+            agg = Some(xres);
+        }
+    }
+
+    let Some(mut acc) = agg else {
+        return Ok(None);
+    };
+    let mean_x_h = sum_x_h / (completed as f64);
+    let lap_hours = if paired > 0 {
+        (base_tail_lap_h + sum_delta_h / (paired as f64))
+            .max(mean_x_h * 0.25)
+            .max(1.0 / 216_000.0)
+    } else {
+        mean_x_h
+    };
+    acc.actions_completed = completed as u64;
+    acc.elapsed_hours = (completed as f64) * lap_hours;
+    acc.elapsed_ticks = (acc.elapsed_hours * 216_000.0).round().max(1.0) as u64;
+    acc.deaths = total_deaths;
+    acc.lethal_oneshot_warning = any_lethal;
+    acc.food_required = acc.food_consumed.saturating_add(max_food_reserve);
+    acc.preserved_cost_peaks = max_cost_reserve
+        .into_iter()
+        .map(|(id, res)| {
+            let spent = acc
+                .ingredients_consumed
+                .get(&id)
+                .or_else(|| acc.currency_spent.get(&id))
+                .copied()
+                .unwrap_or(0);
+            (id, spent.saturating_add(res))
+        })
+        .collect();
+    acc.preserved_consumable_peaks = max_cons_reserve
+        .into_iter()
+        .map(|(id, res)| {
+            let spent = acc.consumables_consumed.get(&id).copied().unwrap_or(0);
+            (id, spent.saturating_add(res))
+        })
+        .collect();
+
+    let mean_astro_burned = sum_astro_burned / (completed as f64);
+    let astro_expired = astro_start > 0
+        && (rem_astro.is_some_and(|ra| mean_astro_burned >= ra - 1e-6)
+            || astro_expired_count * 2 >= completed);
+    let rare_expired = rare_start_active
+        && (rem_rare.is_some_and(|rr| lap_hours * 60.0 >= rr - 1e-9)
+            || rare_expired_count * 2 >= completed);
+
+    Ok(Some(AgilityPartialLap {
+        outcome: acc,
+        lap_hours,
+        deterministic: false,
+        mean_astro_burned,
+        astro_expired,
+        rare_expired,
+    }))
+}
+
 /// On-demand exact replay context for multi-leg Agility courses when a rare or astrology bonus
 /// event survives an earlier leg with reduced remaining ticks/charges alongside remaining finite
 /// consumables, recomputing exact full-bonus laps + 1-lap transition against the live remainder.
@@ -322,6 +638,9 @@ pub(super) struct AgilityBonusReplay {
     target_id: String,
     base_profile: PlayerProfile,
     base_loadout: SkillLoadout,
+    tail_profile: PlayerProfile,
+    tail_loadout: SkillLoadout,
+    tail_lap_h: Option<f64>,
     sim_cfg: SkillSimConfig,
     steady_cfg: SkillSimConfig,
     seed: u64,
@@ -508,6 +827,7 @@ impl Projection {
             let mut one_lap_cfg = replay.sim_cfg.clone();
             one_lap_cfg.stop_condition = StopCondition::Actions(1);
             one_lap_cfg.max_duration_hours = 2.0;
+            let mut replay_tail_one_laps: Option<Vec<f64>> = None;
 
             for _ in 0..(n + 3) {
                 let astro_on = cur_astro > 1e-6;
@@ -755,55 +1075,51 @@ impl Projection {
                         .remove(replay.sa.skill_id());
                     None
                 };
-                let mut trng = Xoshiro256PlusPlus::seed_from_u64(replay.seed);
-                let tres = simulate_skill_trial(
+                let partial = match simulate_agility_partial_lap(
                     cat,
+                    &replay.sa,
                     &trans_prof,
                     &trans_lo,
-                    &replay.sa,
+                    &replay.tail_profile,
+                    &replay.tail_loadout,
+                    replay.tail_lap_h,
+                    &mut replay_tail_one_laps,
                     &one_lap_cfg,
-                    &mut trng,
-                );
-                if tres.actions_completed != 1 || tres.elapsed_hours <= 0.0 {
-                    break;
-                }
-                let trans_h = tres.elapsed_hours;
+                    replay.seed,
+                    astro_on,
+                    astro_on.then_some(cur_astro),
+                    rare_on,
+                    rare_on.then_some(cur_rare),
+                ) {
+                    Ok(Some(p)) => p,
+                    Ok(None) | Err(()) => break,
+                };
+                let tres = partial.outcome;
+                let trans_h = partial.lap_hours;
                 let mut trans_burn = Vec::with_capacity(active_set.len() + 2);
                 for id in &active_set {
                     let s = tres.consumables_consumed.get(id).copied().unwrap_or(0);
                     if s > 0 {
-                        trans_burn.push((id.clone(), (s as f64) / trans_h));
+                        trans_burn.push((id.clone(), (s as f64) / tres.elapsed_hours));
                     }
                 }
-                let mut astro_expired_here = false;
+                let astro_expired_here = partial.astro_expired;
                 if astro_on {
-                    let sc = trans_prof
-                        .active_astrology_bonus_event
-                        .as_ref()
-                        .map_or(0, |a| a.charges_left);
-                    let ec = tres
-                        .final_active_astrology_bonus_event
-                        .as_ref()
-                        .map_or(0, |a| a.charges_left.max(0));
-                    if ec == 0 {
-                        astro_expired_here = true;
+                    if astro_expired_here {
                         if cur_astro > 0.0 {
                             trans_burn.push((ASTRO_BONUS_KEY.to_string(), cur_astro / trans_h));
                         }
-                    } else if sc > ec {
-                        trans_burn
-                            .push((ASTRO_BONUS_KEY.to_string(), ((sc - ec) as f64) / trans_h));
+                    } else if partial.mean_astro_burned > 1e-9 {
+                        trans_burn.push((
+                            ASTRO_BONUS_KEY.to_string(),
+                            partial.mean_astro_burned / trans_h,
+                        ));
                     }
                 }
-                let mut rare_expired_here = false;
+                let rare_expired_here = partial.rare_expired;
                 let mut exact_lap2_seg: Option<ExactLap2> = None;
                 if rare_on {
-                    let ec = tres
-                        .final_active_rare_bonus_event
-                        .as_ref()
-                        .map_or(0, |a| a.charges_left.max(0));
-                    if ec == 0 {
-                        rare_expired_here = true;
+                    if rare_expired_here {
                         if cur_rare > 0.0 {
                             trans_burn.push((RARE_BONUS_KEY.to_string(), cur_rare / trans_h));
                         }
@@ -812,7 +1128,9 @@ impl Projection {
                         // obstacle at its buffed interval before `RareEvents.Tick()` ran. Run a
                         // 2-lap probe with ACTUAL remaining consumable quantities and diff Lap 2
                         // (`two_res - tres`) so partial potion burn and rewards match the DLL.
-                        if rem_rare_ticks_for_trans == Some(tres.elapsed_ticks) {
+                        if partial.deterministic
+                            && rem_rare_ticks_for_trans == Some(tres.elapsed_ticks)
+                        {
                             let mut two_lap_lo = make_infinite_for_ids(&cur_base_lo, &active_set);
                             for (i, id) in replay.consumable_ids.iter().enumerate() {
                                 if (mask & (1u32 << i)) != 0 {
@@ -1388,6 +1706,8 @@ fn strip_ids(loadout: &SkillLoadout, ids: &BTreeSet<String>) -> SkillLoadout {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_trial_inputs(
+    catalog: &GameCatalog,
+    sa: &SkillActionTarget,
     res: &SkillTrialOutcome,
     loadout: &SkillLoadout,
     hunting: bool,
@@ -1397,6 +1717,46 @@ pub(super) fn build_trial_inputs(
 ) -> supplies::Inputs {
     let mut inputs = supplies::Inputs::from_trial(res, Some(loadout), hunting, hazardous, h);
     inputs.require_potion(Some(loadout));
+    // On multi-obstacle Agility paths, `AgilityObstacleAttempted` only fires on
+    // non-final obstacles while the final obstacle still reads equipped toolbelt
+    // bonuses. Sustaining the full steady-state `SelfSustain` rate through the
+    // final obstacle therefore requires 1 spare charge in reserve (returned
+    // unconsumed after the final lap).
+    if let SkillActionTarget::Agility { path_id, .. } = sa
+        && catalog
+            .agility_course_paths
+            .get(path_id)
+            .is_some_and(|p| p.obstacles.len() > 1)
+    {
+        for slot in loadout
+            .potion
+            .iter()
+            .chain(loadout.extra_consumables.values())
+            .filter(|s| s.enabled && s.depletion_mode == DepletionMode::SelfSustain)
+        {
+            if res
+                .consumables_consumed
+                .get(&slot.item_id)
+                .copied()
+                .unwrap_or(0)
+                > 0
+                && catalog
+                    .items
+                    .get(&slot.item_id)
+                    .and_then(|item| item.capabilities.toolbelt.as_ref())
+                    .is_some_and(|tb| {
+                        tb.consumes_on
+                            .iter()
+                            .any(|c| !c.kind.contains("AgilityCourseCompleted"))
+                    })
+            {
+                inputs.per_hour.entry(slot.item_id.clone()).or_default();
+                inputs.minimum.entry(slot.item_id.clone()).or_insert(1);
+                let res_entry = inputs.reserve.entry(slot.item_id.clone()).or_default();
+                *res_entry = (*res_entry).max(1.0);
+            }
+        }
+    }
     if hazardous && let Some(food) = loadout.food.as_ref().filter(|s| s.enabled) {
         let id = &food.item_id;
         *inputs.per_hour.entry(id.clone()).or_default() += res.food_consumed as f64 / h;
@@ -1483,7 +1843,16 @@ fn build_segment(
     let h = exact_astrology_probe_hours(catalog, profile, rate_loadout, sa, res)
         .unwrap_or_else(|| res.elapsed_hours.max(1e-6));
     let is_safe = res.deaths == 0 && !res.lethal_oneshot_warning && analytical_safe;
-    let inputs = build_trial_inputs(res, loadout, false, hazardous, required_access, h);
+    let inputs = build_trial_inputs(
+        catalog,
+        sa,
+        res,
+        loadout,
+        false,
+        hazardous,
+        required_access,
+        h,
+    );
     let mut payouts = payout::Payouts::default();
     let (items_map, astro_ev, instant_or_skip_per_hr, woodcutting_damage_per_hr) = analytical_rates(
         catalog,
@@ -1691,6 +2060,22 @@ pub(super) fn build_projection(
     } else {
         None
     };
+    let mut initial_tail_profile = profile.clone();
+    if astro_burns {
+        initial_tail_profile.active_astrology_bonus_event = None;
+    }
+    if rare_burns {
+        initial_tail_profile
+            .active_rare_bonus_events
+            .remove(sa.skill_id());
+        initial_tail_profile
+            .rare_bonus_timer_ticks
+            .remove(sa.skill_id());
+    }
+    let initial_tail_lo = strip_ids(loadout, &active_ids);
+    let mut precomputed_tail_res: Option<SkillTrialOutcome> = None;
+    let mut precomputed_tail_one_laps: Option<Vec<f64>> = None;
+
     let mut agility_bonus_replay: Option<Box<AgilityBonusReplay>> =
         if is_agility && (astro_burns || rare_burns) && active_ids.len() <= 4 {
             let c_ids: Vec<String> = active_ids.iter().cloned().collect();
@@ -1713,6 +2098,9 @@ pub(super) fn build_projection(
                 target_id: target_id.to_string(),
                 base_profile: profile.clone(),
                 base_loadout: loadout.clone(),
+                tail_profile: initial_tail_profile.clone(),
+                tail_loadout: initial_tail_lo.clone(),
+                tail_lap_h: None,
                 sim_cfg: sim_cfg.clone(),
                 steady_cfg: steady_cfg.clone(),
                 seed,
@@ -1971,7 +2359,7 @@ pub(super) fn build_projection(
                     one_lap_cfg.stop_condition = StopCondition::Actions(1);
                     one_lap_cfg.max_duration_hours = 2.0;
 
-                    let sim_partial_lap =
+                    let mut sim_partial_lap =
                         |base_lo: &SkillLoadout,
                          active_set: &BTreeSet<String>,
                          rems: &[(String, u64)],
@@ -2005,61 +2393,99 @@ pub(super) fn build_projection(
                                     .rare_bonus_timer_ticks
                                     .insert(sa.skill_id().to_string(), elapsed_t as u32);
                             }
-                            let mut trans_rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-                            let trans_res = simulate_skill_trial(
+                            let needs_tail_lap_h = match sa {
+                                SkillActionTarget::Agility { course_id, path_id } => {
+                                    !(crate::skills::agility::is_path_failure_free(
+                                        catalog,
+                                        &trans_prof,
+                                        &trans_lo,
+                                        course_id,
+                                        path_id,
+                                    ) && crate::skills::agility::is_path_failure_free(
+                                        catalog,
+                                        &initial_tail_profile,
+                                        &initial_tail_lo,
+                                        course_id,
+                                        path_id,
+                                    ))
+                                }
+                                _ => false,
+                            };
+                            let tail_lap_h = if needs_tail_lap_h {
+                                if precomputed_tail_res.is_none() {
+                                    let mut trng = Xoshiro256PlusPlus::seed_from_u64(seed);
+                                    let tres = simulate_skill_trial(
+                                        catalog,
+                                        &initial_tail_profile,
+                                        &initial_tail_lo,
+                                        sa,
+                                        sim_cfg,
+                                        &mut trng,
+                                    );
+                                    if tres.stop_reason == crate::skills::StopReason::Cancelled {
+                                        return Err(());
+                                    }
+                                    precomputed_tail_res = Some(tres);
+                                }
+                                precomputed_tail_res.as_ref().and_then(|tr| {
+                                    (tr.actions_completed > 0 && tr.elapsed_hours > 0.0)
+                                        .then(|| tr.elapsed_hours / (tr.actions_completed as f64))
+                                })
+                            } else {
+                                None
+                            };
+                            let Some(partial) = simulate_agility_partial_lap(
                                 catalog,
+                                sa,
                                 &trans_prof,
                                 &trans_lo,
-                                sa,
+                                &initial_tail_profile,
+                                &initial_tail_lo,
+                                tail_lap_h,
+                                &mut precomputed_tail_one_laps,
                                 &one_lap_cfg,
-                                &mut trans_rng,
-                            );
-                            if trans_res.stop_reason == crate::skills::StopReason::Cancelled {
-                                return Err(());
-                            }
-                            if trans_res.actions_completed != 1 || trans_res.elapsed_hours <= 0.0 {
+                                seed,
+                                astro_active,
+                                rem_astro_override,
+                                rare_active,
+                                rem_rare_override,
+                            )?
+                            else {
                                 return Ok(None);
-                            }
-                            let trans_h = trans_res.elapsed_hours;
+                            };
+                            let trans_res = partial.outcome;
+                            let trans_h = partial.lap_hours;
                             let mut trans_burn = Vec::with_capacity(active_set.len() + 2);
                             for id in active_set {
                                 let s =
                                     trans_res.consumables_consumed.get(id).copied().unwrap_or(0);
                                 if s > 0 {
-                                    trans_burn.push((id.clone(), (s as f64) / trans_h));
+                                    trans_burn
+                                        .push((id.clone(), (s as f64) / trans_res.elapsed_hours));
                                 }
                             }
-                            let mut astro_expired_here = false;
+                            let astro_expired_here = partial.astro_expired;
                             if astro_active
                                 && trans_prof
                                     .active_astrology_bonus_event
                                     .as_ref()
                                     .is_some_and(|a| a.is_activated && a.charges_left > 0)
                             {
-                                let sc = trans_prof
-                                    .active_astrology_bonus_event
-                                    .as_ref()
-                                    .map_or(0, |a| a.charges_left);
-                                let ec = trans_res
-                                    .final_active_astrology_bonus_event
-                                    .as_ref()
-                                    .map_or(0, |a| a.charges_left.max(0));
-                                if ec == 0 {
-                                    astro_expired_here = true;
+                                if astro_expired_here {
                                     let burned =
-                                        rem_astro_override.unwrap_or((sc - ec).max(0) as f64);
+                                        rem_astro_override.unwrap_or(partial.mean_astro_burned);
                                     if burned > 0.0 {
                                         trans_burn
                                             .push((ASTRO_BONUS_KEY.to_string(), burned / trans_h));
                                     }
-                                } else if sc > ec {
+                                } else if partial.mean_astro_burned > 1e-9 {
                                     trans_burn.push((
                                         ASTRO_BONUS_KEY.to_string(),
-                                        ((sc - ec) as f64) / trans_h,
+                                        partial.mean_astro_burned / trans_h,
                                     ));
                                 }
                             }
-                            let mut rare_expired_here = false;
+                            let rare_expired_here = partial.rare_expired;
                             let mut exact_lap2: Option<ExactLap2> = None;
                             if rare_active
                                 && trans_prof
@@ -2067,18 +2493,15 @@ pub(super) fn build_projection(
                                     .get(sa.skill_id())
                                     .is_some_and(|a| a.is_activated && a.charges_left > 0)
                             {
-                                let ec = trans_res
-                                    .final_active_rare_bonus_event
-                                    .as_ref()
-                                    .map_or(0, |a| a.charges_left.max(0));
-                                if ec == 0 {
-                                    rare_expired_here = true;
+                                if rare_expired_here {
                                     let burned = rem_rare_override.unwrap_or(60.0 * trans_h);
                                     if burned > 0.0 {
                                         trans_burn
                                             .push((RARE_BONUS_KEY.to_string(), burned / trans_h));
                                     }
-                                    if let Some(rr) = rem_rare_override {
+                                    if partial.deterministic
+                                        && let Some(rr) = rem_rare_override
+                                    {
                                         let rem_ticks = (rr
                                             * (crate::stats::RARE_EVENT_TIMER_TICKS as f64))
                                             .round()
@@ -2896,10 +3319,21 @@ pub(super) fn build_projection(
     }
     let tail_profile = &seg_profile;
     let tail_lo = strip_ids(&cur_loadout, &active_ids);
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-    let tail_res = simulate_skill_trial(catalog, tail_profile, &tail_lo, sa, sim_cfg, &mut rng);
-    if tail_res.stop_reason == crate::skills::StopReason::Cancelled {
-        return None;
+    let tail_res = if let Some(pre) = precomputed_tail_res {
+        pre
+    } else {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let res = simulate_skill_trial(catalog, tail_profile, &tail_lo, sa, sim_cfg, &mut rng);
+        if res.stop_reason == crate::skills::StopReason::Cancelled {
+            return None;
+        }
+        res
+    };
+    if let Some(replay) = agility_bonus_replay.as_deref_mut()
+        && tail_res.actions_completed > 0
+        && tail_res.elapsed_hours > 0.0
+    {
+        replay.tail_lap_h = Some(tail_res.elapsed_hours / (tail_res.actions_completed as f64));
     }
     let tail_analytical_safe = analytical_safe_for(&tail_lo, true);
     let tail_seg = build_segment(

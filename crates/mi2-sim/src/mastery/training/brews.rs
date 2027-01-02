@@ -88,25 +88,109 @@ impl Stage {
         let mut best: Option<Quote> = None;
         let mut reason = None;
         for next in &self.rates {
-            let Some(rate) = task_rate(catalog, task, next, need) else {
+            let Some(next_raw_rate) = task_rate(catalog, task, next, need) else {
                 continue;
             };
+            let next_setup_key = super::potion_setup_key(next);
             let (item, total) = &self.gates[&next.target_id];
             let gap = *total as f64 - profile.item_statistic(STAT, item);
             if gap <= 0. {
                 continue;
             }
+            let item_goal = serde_json::json!({
+                "Type": "MelvorBase:ItemStatistic",
+                "Data": { "Item": item }
+            });
             for base in rates {
+                // Keep both legs on the same potion setup so a finite `Deplete` leg
+                // and a `SelfSustain` leg cannot double-spend banked potions.
+                if super::potion_setup_key(base) != next_setup_key {
+                    continue;
+                }
                 let Some(&output) = base.items_per_hr.get(item) else {
                     continue;
                 };
-                let r = base.payouts.item_rate(item, gap, output);
+                let r_raw = base.payouts.item_rate(item, gap, output);
+                let r = finite_consumables::rate(catalog, base, &item_goal, r_raw, gap, 0.0);
                 if r <= 0. || !r.is_finite() {
                     continue;
                 }
+                let first_hours = gap / r;
+                let mut spent: BTreeMap<String, f64> = BTreeMap::new();
+                let (first_inputs, first_xp_per_hr) = match finite_consumables::blended_with_spent(
+                    catalog,
+                    base,
+                    first_hours,
+                    &mut spent,
+                ) {
+                    finite_consumables::Query::Unreachable => continue,
+                    finite_consumables::Query::Value(bl) => {
+                        (std::borrow::Cow::Owned(bl.inputs), bl.xp_per_hr)
+                    }
+                    finite_consumables::Query::NoProjection => {
+                        (std::borrow::Cow::Borrowed(&base.inputs), base.xp_per_hr)
+                    }
+                };
+                let first_laps = match finite_consumables::actions_in_hours(base, first_hours) {
+                    finite_consumables::Query::Value(n) => (n - 1e-9).ceil().max(0.0) as u64,
+                    finite_consumables::Query::Unreachable => continue,
+                    finite_consumables::Query::NoProjection => {
+                        (base.actions_per_hr * first_hours - 1e-9).ceil().max(0.0) as u64
+                    }
+                };
+                let rate = if next.payouts.finite_consumables.is_some() {
+                    let charged_next = match goal_type(goal) {
+                        "MelvorBase:HerbloreBrewPotionGroup"
+                        | "MelvorBase:HerbloreBrewPotionCategory" => next.outputs_per_hr,
+                        _ => next_raw_rate,
+                    };
+                    finite_consumables::rate_with_spent(
+                        catalog,
+                        next,
+                        goal,
+                        charged_next,
+                        need,
+                        0.0,
+                        Some(&spent),
+                    )
+                } else {
+                    next_raw_rate
+                };
+                if rate <= 0. || !rate.is_finite() {
+                    continue;
+                }
+                let second_hours = need / rate;
+                let spent_before_second = spent.clone();
+                let (second_inputs, second_xp_per_hr) = match finite_consumables::blended_with_spent(
+                    catalog,
+                    next,
+                    second_hours,
+                    &mut spent,
+                ) {
+                    finite_consumables::Query::Unreachable => continue,
+                    finite_consumables::Query::Value(bl) => {
+                        (std::borrow::Cow::Owned(bl.inputs), bl.xp_per_hr)
+                    }
+                    finite_consumables::Query::NoProjection => {
+                        (std::borrow::Cow::Borrowed(&next.inputs), next.xp_per_hr)
+                    }
+                };
+                let second_laps = match finite_consumables::actions_in_hours_with_spent(
+                    catalog,
+                    next,
+                    second_hours,
+                    Some(&spent_before_second),
+                ) {
+                    finite_consumables::Query::Value(n) => (n - 1e-9).ceil().max(0.0) as u64,
+                    finite_consumables::Query::Unreachable => continue,
+                    finite_consumables::Query::NoProjection => {
+                        (next.actions_per_hr * second_hours - 1e-9).ceil().max(0.0) as u64
+                    }
+                };
                 let first = leg(
                     base,
-                    gap / r,
+                    first_hours,
+                    first_laps,
                     StopCondition::TargetItemQty {
                         item_id: item.clone(),
                         quantity: *total,
@@ -115,7 +199,8 @@ impl Stage {
                 )?;
                 let second = leg(
                     next,
-                    need / rate,
+                    second_hours,
+                    second_laps,
                     StopCondition::MasteryTasks(BTreeMap::from([(task.id.clone(), target)])),
                     format!("Brew {} for the guild", next.display_name),
                 )?;
@@ -127,14 +212,14 @@ impl Stage {
                     continue;
                 }
                 let priced = prices
-                    .quote(&base.inputs, first.hours)
-                    .and_then(|paid| prices.quote_order(&next.inputs, second.hours, paid));
+                    .quote(&first_inputs, first.hours)
+                    .and_then(|paid| prices.quote_order(&second_inputs, second.hours, paid));
                 match priced {
                     Some(mut bill) => {
                         bill.actions = first.laps.saturating_add(second.laps) as f64;
                         bill.active_hours = first.hours + second.hours;
-                        let xp_rate = (first.hours * base.xp_per_hr
-                            + second.hours * next.xp_per_hr)
+                        let xp_rate = (first.hours * first_xp_per_hr
+                            + second.hours * second_xp_per_hr)
                             / bill.active_hours;
                         let label = format!("{} → {}", first.label, second.label);
                         bill.training = Some(Arc::new(Work {
@@ -163,7 +248,7 @@ impl Stage {
     }
 }
 
-fn leg(a: &ActivityRate, hours: f64, stop: StopCondition, label: String) -> Option<Leg> {
+fn leg(a: &ActivityRate, hours: f64, laps: u64, stop: StopCondition, label: String) -> Option<Leg> {
     let ChainTarget::SkillAction(target @ SkillActionTarget::Herblore { .. }) = &a.target else {
         return None;
     };
@@ -173,7 +258,7 @@ fn leg(a: &ActivityRate, hours: f64, stop: StopCondition, label: String) -> Opti
         setup: a.action_setup.clone(),
         label,
         hours,
-        laps: (a.actions_per_hr * hours - 1e-9).ceil() as u64,
+        laps,
         journal_xp: 0.,
         knowledge: 0.,
         gains: Default::default(),

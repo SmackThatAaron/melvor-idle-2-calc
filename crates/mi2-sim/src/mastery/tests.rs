@@ -3122,3 +3122,471 @@ fn combat_and_passive_potions_must_beat_total_time_and_be_funded() {
         }
     }
 }
+
+#[test]
+fn agility_techniques_do_not_double_spend_deplete_and_self_sustain_potions() {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    let mut catalog = GameCatalog::default();
+    for tid in ["test:TechA", "test:TechB"] {
+        catalog.agility_techniques.insert(
+            tid.into(),
+            mi2_data::AgilityTechnique {
+                id: tid.into(),
+                display_name: tid.into(),
+                icon: String::new(),
+                level_cap: 50,
+                difficulty_met_bonuses: vec![],
+                unlock_requirements: vec![],
+                training_location: None,
+            },
+        );
+    }
+    let mut profile = PlayerProfile::default();
+    profile.owned_pool.set_consumable_quantity("test:Pot", 2);
+    let xp_l2 = crate::skills::agility_technique_xp_for_level(2);
+
+    let mk_seg = |hours: f64, actions_per_hr: f64, tech: &str, burn_rate: f64| {
+        let mut ag_xp = HashMap::new();
+        ag_xp.insert(tech.to_string(), actions_per_hr * xp_l2);
+        finite_consumables::Segment {
+            hours,
+            is_safe: true,
+            burn_per_hour: if burn_rate > 0.0 {
+                vec![("test:Pot".into(), burn_rate)]
+            } else {
+                Vec::new()
+            },
+            reserved_for_later: Vec::new(),
+            is_initial_charged: burn_rate > 0.0,
+            requires_prev_active: false,
+            inputs: supplies::Inputs::default(),
+            xp_per_hr: 100.0,
+            journal_xp_per_hr: 0.0,
+            actions_per_hr,
+            outputs_per_hr: actions_per_hr,
+            cooked_per_hr: None,
+            catches_per_hr: 0.0,
+            instant_or_skip_per_hr: 0.0,
+            woodcutting_damage_per_hr: 0.0,
+            preservation_per_hr: 0.0,
+            preserved_per_hr: BTreeMap::new(),
+            items_per_hr: BTreeMap::new(),
+            sacrificed_per_hr: Vec::new(),
+            astrology_knowledge_per_hr: 0.0,
+            astrology_events_per_hr: BTreeMap::new(),
+            agility_technique_xp_per_hr: ag_xp,
+        }
+    };
+
+    let mk_deplete = |course: &str, tech: &str, pots_per_lap: f64| {
+        let charged_rate = 100.0; // 0.01h per lap
+        let tail_rate = 50.0; // 0.02h per lap
+        let burn_hr = pots_per_lap * charged_rate;
+        let mut act = ActivityRate {
+            target: ChainTarget::SkillAction(SkillActionTarget::Agility {
+                course_id: course.into(),
+                path_id: format!("{course}Path"),
+            }),
+            target_id: course.into(),
+            display_name: course.into(),
+            actions_per_hr: charged_rate,
+            is_safe_combat: true,
+            agility_technique_xp_per_hr: HashMap::from([(tech.into(), charged_rate * xp_l2)]),
+            ..Default::default()
+        };
+        act.payouts.finite_consumables = Some(Box::new(finite_consumables::Projection {
+            initial_stock: BTreeMap::from([("test:Pot".into(), 2.0)]),
+            segments: vec![
+                mk_seg(2.0 / burn_hr, charged_rate, tech, burn_hr),
+                mk_seg(f64::INFINITY, tail_rate, tech, 0.0),
+            ],
+            agility_course_table: None,
+            agility_bonus_replay: None,
+            astrology_replay: None,
+        }));
+        act
+    };
+
+    let mk_self_sustain = |course: &str, tech: &str, pots_per_lap: f64| {
+        let charged_rate = 100.0; // 0.01h per lap
+        let mut inputs = supplies::Inputs::default();
+        inputs
+            .per_hour
+            .insert("test:Pot".into(), pots_per_lap * charged_rate);
+        inputs.minimum.insert("test:Pot".into(), 1);
+        ActivityRate {
+            target: ChainTarget::SkillAction(SkillActionTarget::Agility {
+                course_id: course.into(),
+                path_id: format!("{course}Path"),
+            }),
+            target_id: course.into(),
+            display_name: format!("{course} · Pot"),
+            actions_per_hr: charged_rate,
+            is_safe_combat: true,
+            agility_technique_xp_per_hr: HashMap::from([(tech.into(), charged_rate * xp_l2)]),
+            action_setup: Some(SkillLoadout {
+                potion: Some(ConsumableSlotConfig::new(
+                    "test:Pot",
+                    DepletionMode::SelfSustain,
+                )),
+                ..Default::default()
+            }),
+            inputs,
+            ..Default::default()
+        }
+    };
+
+    // CourseA burns 2 potions/lap; CourseB burns 1 potion/lap. With only 2 potions in bank
+    // (recipe locked), both legs CANNOT run buffed simultaneously (needs 3 > 2).
+    let rates = vec![
+        mk_deplete("test:CourseA", "test:TechA", 2.0),
+        mk_deplete("test:CourseB", "test:TechB", 1.0),
+        mk_self_sustain("test:CourseA", "test:TechA", 2.0),
+        mk_self_sustain("test:CourseB", "test:TechB", 1.0),
+    ];
+    let task = MasteryGuildTask {
+        id: "test:TwoTechs".into(),
+        skill_id: Some("MelvorBase:Agility".into()),
+        category: "test".into(),
+        custom_description: None,
+        goal: None,
+        condition_goal: Some(json!({
+            "Type": "MelvorBase:AgilityNumTechniquesLevel",
+            "Data": { "Level": 2, "NumTechniques": 2 }
+        })),
+        has_trigger_goal: false,
+        linked_task: None,
+    };
+    let token = SimJobToken::new();
+    let mut prices = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let q = training::quote(&catalog, &profile, &task, 2.0, &rates, &mut prices, &token)
+        .expect("special quote")
+        .expect("feasible quote");
+    // Optimal physically valid route runs CourseB first (1 potion -> 0.01h, leaving 1 potion),
+    // then CourseA with the 1 remaining potion (0.5 buffed lap = 0.005h + 0.5 unbuffed lap = 0.01h
+    // = 0.015h), total = 0.025h. Double-spending Deplete + SelfSustain would falsely quote 0.020h.
+    assert!(
+        (q.bill.active_hours - 0.025).abs() < 1e-6,
+        "2 banked potions must not double-spend across Deplete + SelfSustain legs (got {:.6}h, expected 0.025h; double-spend would be 0.020h)",
+        q.bill.active_hours
+    );
+    let work = q.bill.training.as_ref().expect("training work");
+    assert!(
+        work.legs.iter().all(|leg| leg.setup.is_none()),
+        "All legs must stay on the Deplete setup without mixing SelfSustain"
+    );
+}
+
+#[test]
+fn agility_self_sustain_obstacle_potion_reserves_one_bottle_for_final_obstacle() {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    let mut catalog = GameCatalog::default();
+    catalog.agility_course_paths.insert(
+        "test:MultiPath".into(),
+        mi2_data::AgilityCoursePath {
+            id: "test:MultiPath".into(),
+            display_name: "Multi".into(),
+            obstacles: vec!["o1".into(), "o2".into(), "o3".into()],
+            base_experience: 10.0,
+            base_technique_experience: 10.0,
+            random_obstacle_products: vec![],
+        },
+    );
+    catalog.agility_course_paths.insert(
+        "test:SinglePath".into(),
+        mi2_data::AgilityCoursePath {
+            id: "test:SinglePath".into(),
+            display_name: "Single".into(),
+            obstacles: vec!["o1".into()],
+            base_experience: 10.0,
+            base_technique_experience: 10.0,
+            random_obstacle_products: vec![],
+        },
+    );
+    let mk_pot = |id: &str, trigger: &str| mi2_data::Item {
+        id: id.into(),
+        display_name: id.into(),
+        icon: String::new(),
+        display_name_plural: None,
+        description: None,
+        bank_tags: vec![],
+        sells_for: mi2_data::CurrencyQty {
+            currency_id: "MelvorBase:GoldPieces".into(),
+            quantity: 1,
+        },
+        capabilities: mi2_data::ItemCapabilities {
+            toolbelt: Some(mi2_data::ToolbeltCapability {
+                fits_in_slot: "MelvorBase:AgilityPotion".into(),
+                requirements: vec![],
+                bonuses: None,
+                can_equip_quantity: true,
+                consumes_on: vec![mi2_data::TypedData {
+                    kind: trigger.into(),
+                    data: json!({}),
+                }],
+            }),
+            ..Default::default()
+        },
+        ignore_completion: false,
+    };
+    catalog.items.insert(
+        "test:ObsPot".into(),
+        mk_pot("test:ObsPot", "MelvorBase:AgilityObstacleAttempted"),
+    );
+    catalog.items.insert(
+        "test:CoursePot".into(),
+        mk_pot("test:CoursePot", "MelvorBase:AgilityCourseCompleted"),
+    );
+
+    let mut res = SkillTrialOutcome {
+        actions_completed: 1,
+        ..Default::default()
+    };
+    res.consumables_consumed.insert("test:ObsPot".into(), 2);
+    res.consumables_consumed.insert("test:CoursePot".into(), 1);
+
+    let obs_lo = SkillLoadout {
+        potion: Some(ConsumableSlotConfig::new(
+            "test:ObsPot",
+            DepletionMode::SelfSustain,
+        )),
+        ..Default::default()
+    };
+    let multi_sa = SkillActionTarget::Agility {
+        course_id: "test:Course".into(),
+        path_id: "test:MultiPath".into(),
+    };
+    let multi_inputs = finite_consumables::build_trial_inputs(
+        &catalog,
+        &multi_sa,
+        &res,
+        &obs_lo,
+        false,
+        true,
+        &[],
+        0.01,
+    );
+    assert_eq!(
+        multi_inputs.reserve.get("test:ObsPot").copied(),
+        Some(1.0),
+        "Multi-obstacle Agility SelfSustain obstacle potion must reserve 1 bottle for final obstacle"
+    );
+
+    // 1-obstacle path and course-completion-only potion must NOT add an extra reserve.
+    let single_sa = SkillActionTarget::Agility {
+        course_id: "test:Course".into(),
+        path_id: "test:SinglePath".into(),
+    };
+    let single_inputs = finite_consumables::build_trial_inputs(
+        &catalog,
+        &single_sa,
+        &res,
+        &obs_lo,
+        false,
+        true,
+        &[],
+        0.01,
+    );
+    assert_eq!(single_inputs.reserve.get("test:ObsPot").copied(), None);
+
+    let course_lo = SkillLoadout {
+        potion: Some(ConsumableSlotConfig::new(
+            "test:CoursePot",
+            DepletionMode::SelfSustain,
+        )),
+        ..Default::default()
+    };
+    let course_inputs = finite_consumables::build_trial_inputs(
+        &catalog,
+        &multi_sa,
+        &res,
+        &course_lo,
+        false,
+        true,
+        &[],
+        0.01,
+    );
+    assert_eq!(course_inputs.reserve.get("test:CoursePot").copied(), None);
+}
+
+#[test]
+fn herblore_brews_stage_blends_finite_potions_and_forbids_mixed_setup_double_spend() {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    let mut catalog = GameCatalog::default();
+    let mk_recipe = |id: &str, prod: &str, group: &str, gate_item: Option<(&str, f64)>| {
+        mi2_data::HerbloreRecipe {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            potion_group: Some(group.into()),
+            potency: None,
+            potion_class: None,
+            base_experience: 10.0,
+            base_preparing_interval: 1000.0,
+            base_heating_interval: 1000.0,
+            base_stirring_interval: 1000.0,
+            base_bottling_interval: 1000.0,
+            ingredients: mi2_data::CostBundle::default(),
+            products: vec![mi2_data::ChanceItemQty {
+                item_id: prod.into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: gate_item
+                .map(|(item, val)| {
+                    vec![mi2_data::requirements::Requirement {
+                        kind: mi2_data::requirements::RequirementKind::ItemStatistic {
+                            statistic_id: training::brews::STAT.into(),
+                            item_id: item.into(),
+                            value: val,
+                        },
+                        is_or: false,
+                    }]
+                })
+                .unwrap_or_default(),
+            display_requirements: vec![],
+        }
+    };
+    catalog.herblore_recipes.insert(
+        "test:BaseBrew".into(),
+        mk_recipe("test:BaseBrew", "test:PotA", "test:GroupA", None),
+    );
+    catalog.herblore_recipes.insert(
+        "test:NextBrew".into(),
+        mk_recipe(
+            "test:NextBrew",
+            "test:PotB",
+            "test:GroupB",
+            Some(("test:PotA", 10.0)),
+        ),
+    );
+    let mut profile = PlayerProfile::default();
+    profile
+        .owned_pool
+        .set_consumable_quantity("test:HerbPot", 1);
+
+    let mk_seg = |hours: f64, rate: f64, item: &str, burn: f64| finite_consumables::Segment {
+        hours,
+        is_safe: true,
+        burn_per_hour: if burn > 0.0 {
+            vec![("test:HerbPot".into(), burn)]
+        } else {
+            Vec::new()
+        },
+        reserved_for_later: Vec::new(),
+        is_initial_charged: burn > 0.0,
+        requires_prev_active: false,
+        inputs: supplies::Inputs::default(),
+        xp_per_hr: rate * 10.0,
+        journal_xp_per_hr: 0.0,
+        actions_per_hr: rate,
+        outputs_per_hr: rate,
+        cooked_per_hr: None,
+        catches_per_hr: 0.0,
+        instant_or_skip_per_hr: 0.0,
+        woodcutting_damage_per_hr: 0.0,
+        preservation_per_hr: 0.0,
+        preserved_per_hr: BTreeMap::new(),
+        items_per_hr: BTreeMap::from([(item.into(), rate)]),
+        sacrificed_per_hr: Vec::new(),
+        astrology_knowledge_per_hr: 0.0,
+        astrology_events_per_hr: BTreeMap::new(),
+        agility_technique_xp_per_hr: HashMap::new(),
+    };
+    let mk_deplete = |recipe: &str, item: &str, group: &str| {
+        let mut act = ActivityRate {
+            target: ChainTarget::SkillAction(SkillActionTarget::Herblore {
+                recipe_id: recipe.into(),
+            }),
+            target_id: recipe.into(),
+            display_name: recipe.into(),
+            potion_group: Some(group.into()),
+            actions_per_hr: 20.0,
+            outputs_per_hr: 20.0,
+            xp_per_hr: 200.0,
+            items_per_hr: BTreeMap::from([(item.into(), 20.0)]),
+            is_safe_combat: true,
+            ..Default::default()
+        };
+        act.payouts.finite_consumables = Some(Box::new(finite_consumables::Projection {
+            initial_stock: BTreeMap::from([("test:HerbPot".into(), 1.0)]),
+            segments: vec![
+                mk_seg(0.05, 20.0, item, 20.0),         // 1 charged brew in 0.05h
+                mk_seg(f64::INFINITY, 10.0, item, 0.0), // unbuffed 10/hr tail
+            ],
+            agility_course_table: None,
+            agility_bonus_replay: None,
+            astrology_replay: None,
+        }));
+        act
+    };
+    let mk_self_sustain = |recipe: &str, item: &str, group: &str| {
+        let mut inputs = supplies::Inputs::default();
+        inputs.per_hour.insert("test:HerbPot".into(), 20.0);
+        inputs.minimum.insert("test:HerbPot".into(), 1);
+        ActivityRate {
+            target: ChainTarget::SkillAction(SkillActionTarget::Herblore {
+                recipe_id: recipe.into(),
+            }),
+            target_id: recipe.into(),
+            display_name: format!("{recipe} · HerbPot"),
+            potion_group: Some(group.into()),
+            actions_per_hr: 20.0,
+            outputs_per_hr: 20.0,
+            xp_per_hr: 200.0,
+            items_per_hr: BTreeMap::from([(item.into(), 20.0)]),
+            is_safe_combat: true,
+            action_setup: Some(SkillLoadout {
+                potion: Some(ConsumableSlotConfig::new(
+                    "test:HerbPot",
+                    DepletionMode::SelfSustain,
+                )),
+                ..Default::default()
+            }),
+            inputs,
+            ..Default::default()
+        }
+    };
+
+    let base_rates = vec![
+        mk_deplete("test:BaseBrew", "test:PotA", "test:GroupA"),
+        mk_self_sustain("test:BaseBrew", "test:PotA", "test:GroupA"),
+    ];
+    let next_rates = std::sync::Arc::new(vec![
+        mk_deplete("test:NextBrew", "test:PotB", "test:GroupB"),
+        mk_self_sustain("test:NextBrew", "test:PotB", "test:GroupB"),
+    ]);
+    let stage = training::brews::Stage::new(&catalog, &profile, |_| {
+        Ok(std::sync::Arc::clone(&next_rates))
+    })
+    .expect("brews stage");
+    let task = MasteryGuildTask {
+        id: "test:BrewGroupB".into(),
+        skill_id: Some("MelvorBase:Herblore".into()),
+        category: "test".into(),
+        custom_description: None,
+        goal: Some(json!({
+            "Type": "MelvorBase:HerbloreBrewPotionGroup",
+            "Data": { "PotionGroup": "test:GroupB", "MaxProgress": 10 }
+        })),
+        condition_goal: None,
+        has_trigger_goal: false,
+        linked_task: None,
+    };
+    let token = SimJobToken::new();
+    let mut prices = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let q = stage
+        .quote(&catalog, &profile, &task, 10.0, &base_rates, &mut prices)
+        .expect("brews quote")
+        .expect("feasible quote");
+    // Leg 1 (10 PotA): 1 charged brew (0.05h) + 9 unbuffed brews (0.90h) = 0.95h (exhausts 1 HerbPot).
+    // Leg 2 (10 PotB): all 10 unbuffed brews = 1.00h. Total = 1.95h.
+    assert!(
+        (q.bill.active_hours - 1.95).abs() < 1e-6,
+        "brews::Stage must blend finite Deplete potions across both legs (got {:.6}h, expected 1.95h)",
+        q.bill.active_hours
+    );
+}

@@ -148,6 +148,79 @@ impl Work {
     }
 }
 
+fn has_self_sustain_item(setup: Option<&SkillLoadout>, item_id: &str) -> bool {
+    setup.is_some_and(|lo| {
+        lo.potion
+            .iter()
+            .chain(&lo.bait)
+            .chain(&lo.trap)
+            .chain(&lo.food)
+            .chain(lo.extra_consumables.values())
+            .any(|s| {
+                s.enabled
+                    && s.depletion_mode == mi2_data::profile::DepletionMode::SelfSustain
+                    && s.item_id == item_id
+            })
+    })
+}
+
+type PotionSetupKey<'a> = Option<Option<(&'a str, u8)>>;
+
+fn depletion_mode_ord(mode: mi2_data::profile::DepletionMode) -> u8 {
+    match mode {
+        mi2_data::profile::DepletionMode::Deplete => 0,
+        mi2_data::profile::DepletionMode::SelfSustain => 1,
+        mi2_data::profile::DepletionMode::Infinite => 2,
+    }
+}
+
+pub(super) fn potion_setup_key(rate: &ActivityRate) -> PotionSetupKey<'_> {
+    rate.action_setup.as_ref().map(|lo| {
+        lo.potion
+            .as_ref()
+            .filter(|p| p.enabled)
+            .map(|p| (p.item_id.as_str(), depletion_mode_ord(p.depletion_mode)))
+    })
+}
+
+fn setup_key_has_potion(key: &PotionSetupKey<'_>) -> bool {
+    matches!(key, Some(Some(_)))
+}
+
+fn group_rates_by_potion_setup<'a>(
+    rates: &'a [ActivityRate],
+) -> BTreeMap<PotionSetupKey<'a>, Vec<&'a ActivityRate>> {
+    let mut by_setup: BTreeMap<PotionSetupKey<'a>, Vec<&'a ActivityRate>> = BTreeMap::new();
+    for rate in rates {
+        by_setup
+            .entry(potion_setup_key(rate))
+            .or_default()
+            .push(rate);
+    }
+    by_setup
+}
+
+fn better_setup_quote(
+    cand_key: &PotionSetupKey<'_>,
+    cand: &Result<Quote, String>,
+    cur_key: &PotionSetupKey<'_>,
+    cur: &Result<Quote, String>,
+) -> bool {
+    let time = |r: &Result<Quote, String>| {
+        r.as_ref()
+            .map_or(f64::INFINITY, |q| q.bill.active_hours + q.bill.hours)
+    };
+    let tc = time(cand);
+    let tb = time(cur);
+    if tc < tb {
+        true
+    } else if tc == tb && tc.is_finite() {
+        !setup_key_has_potion(cand_key) && setup_key_has_potion(cur_key)
+    } else {
+        false
+    }
+}
+
 fn finish(
     catalog: &GameCatalog,
     legs: Vec<(Leg, &ActivityRate)>,
@@ -160,8 +233,10 @@ fn finish(
     let mut work = Work::default();
     let mut names = Vec::new();
     let mut spent: BTreeMap<String, f64> = BTreeMap::new();
+    let mut self_sustain_setups: Vec<Option<SkillLoadout>> = Vec::with_capacity(legs.len());
     for (leg, a) in legs {
         names.push(leg.label.clone());
+        self_sustain_setups.push(leg.setup.clone());
         if leg.hours > 0. {
             let (leg_inputs, leg_xp_per_hr) =
                 match finite_consumables::blended_with_spent(catalog, a, leg.hours, &mut spent) {
@@ -201,6 +276,18 @@ fn finish(
             actions += leg.laps as f64;
         }
         work.legs.push(leg);
+    }
+    // Defense-in-depth: never allow a multi-leg training plan to spend the same
+    // consumable stock both via finite `Deplete` accounting (`spent`) and via a
+    // `SelfSustain` supply quote (`inputs`), which would double-spend bank stock.
+    if spent.iter().any(|(id, &qty)| {
+        !id.starts_with('\0')
+            && qty > 1e-6
+            && self_sustain_setups
+                .iter()
+                .any(|setup| has_self_sustain_item(setup.as_ref(), id))
+    }) {
+        return Err("Conflicting finite and self-sustain consumable usage across legs".into());
     }
     // One shared bill. A remaining stack from one course can fund the next.
     let mut bill = prices
@@ -246,14 +333,24 @@ pub(super) fn quote(
             return Some(hunting(catalog, profile, cond, rates, prices, token));
         }
         "MelvorBase:AgilityTechniqueLevel" | "MelvorBase:AgilityNumTechniquesLevel" => {
-            return Some(techniques(
-                catalog,
-                profile,
-                cond,
-                need as usize,
-                rates,
-                prices,
-            ));
+            // Compare whole multi-leg Agility plans per potion setup so a finite
+            // `Deplete` leg and a `SelfSustain` leg cannot double-spend the same
+            // banked potion stock, and potion variants do not crowd the beam.
+            let by_setup = group_rates_by_potion_setup(rates);
+            let mut best: Option<(PotionSetupKey<'_>, Result<Quote, String>)> = None;
+            for (key, group) in by_setup {
+                let result = techniques(catalog, profile, cond, need as usize, &group, prices);
+                if best
+                    .as_ref()
+                    .is_none_or(|(bk, old)| better_setup_quote(&key, &result, bk, old))
+                {
+                    best = Some((key, result));
+                }
+            }
+            return Some(
+                best.map(|(_, r)| r)
+                    .unwrap_or_else(|| Err("No safe, funded Agility courses".into())),
+            );
         }
         "MelvorBase:AstrologyMajorNodeUnlockCount" | "MelvorBase:AstrologyMinorNodeUnlockCount" => {
             Some(goal_str(cond, "Constellation")?)
@@ -269,34 +366,29 @@ pub(super) fn quote(
         || goal_str(cond, "Statistic") == Some(MAJOR);
     // One constellation can unlock each node only once. Compare whole
     // orders by setup instead of treating potion variants as extra nodes.
-    let mut by_setup: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for rate in rates {
-        let key = rate
-            .action_setup
-            .as_ref()
-            .map(|lo| lo.potion.as_ref().map(|p| &p.item_id));
-        by_setup.entry(key).or_default().push(rate);
-    }
-    let mut best = None;
-    for group in by_setup.values() {
+    let by_setup = group_rates_by_potion_setup(rates);
+    let mut best: Option<(PotionSetupKey<'_>, Result<Quote, String>)> = None;
+    for (key, group) in by_setup {
         let result = nodes(
             catalog,
             profile,
             single,
             major,
             need.ceil() as usize,
-            group,
+            &group,
             prices,
         );
-        let time = |r: &Result<Quote, String>| {
-            r.as_ref()
-                .map_or(f64::INFINITY, |q| q.bill.active_hours + q.bill.hours)
-        };
-        if best.as_ref().is_none_or(|old| time(&result) < time(old)) {
-            best = Some(result);
+        if best
+            .as_ref()
+            .is_none_or(|(bk, old)| better_setup_quote(&key, &result, bk, old))
+        {
+            best = Some((key, result));
         }
     }
-    Some(best.unwrap_or_else(|| Err("No eligible constellations".into())))
+    Some(
+        best.map(|(_, r)| r)
+            .unwrap_or_else(|| Err("No eligible constellations".into())),
+    )
 }
 
 fn equip(
@@ -827,7 +919,7 @@ fn techniques(
     profile: &PlayerProfile,
     condition: &Value,
     missing: usize,
-    rates: &[ActivityRate],
+    rates: &[&ActivityRate],
     prices: &mut supplies::Estimator<'_>,
 ) -> Result<Quote, String> {
     let only = goal_str(condition, "Technique");
@@ -872,7 +964,7 @@ fn techniques(
     let mut best = vec![0.0_f64; left.len()];
     let choices = rates
         .iter()
-        .filter_map(|rate| {
+        .filter_map(|&rate| {
             let ChainTarget::SkillAction(target @ SkillActionTarget::Agility { .. }) = &rate.target
             else {
                 return None;
