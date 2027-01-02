@@ -7,14 +7,18 @@ use mi2_data::profile::{
     ActiveAstrologyBonusEvent, ActiveRareBonusEvent, ConsumableSlotConfig, DepletionMode,
     PlayerProfile, SkillLoadout, SkillProgress, SlayerMasterConfig,
 };
+use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
     ArtisanRecipe, AstrologyBonusesEvent, Attack, AttackChance, ChanceItemQty, CombatArea,
     CombatEffectDef, CombatPassive, CombatStatsBlock, ComponentModifier, CookingRecipe, CostBundle,
     CurrencyQty, DropPool, Enemy, EnemyStanceWeight, EquipmentCapability, EquipmentSlot,
-    FoodCapability, GameCatalog, Item, ItemCapabilities, ItemQty, ModifierBundle, RareBonusesEvent,
+    FoodCapability, GameCatalog, Item, ItemCapabilities, ItemQty, MasteryGuildBonus,
+    MasteryGuildBonusRewards, ModifierBundle, RareBonusesEvent, SchemaWarning, SchemaWarningKind,
     Skill, SlayerMaster, StatKey, ThievingRecipe, TypedData, WeightedItemDrop,
 };
+use mi2_sim::combat::cache::{MicroBracketCache, build_bracket_key};
 use mi2_sim::combat::slayer::run_slayer_master_trial;
+use mi2_sim::combat::tick::{ActiveConsumableMask, CombatSessionState};
 use mi2_sim::combat::{
     CombatSimConfig, CombatStopCondition, CombatTarget, SlayerStopCondition,
     simulate_combat_trial_with_config,
@@ -1237,4 +1241,302 @@ fn slayer_fresh_slayer_tasks_does_not_leak_task_update_off_task() {
         hit_off_task,
         "Expected at least one seed to roll a different next enemy and continue off-task"
     );
+}
+
+/// Regression 8 (`combat/cache.rs:1538-1577, 1742, 1763-1812` from #66):
+/// `hash_env` / `hash_equipment_unlocks` must:
+/// 1. Disable `statistic_inputs` projection when `unmodeled_schema_warnings` is non-empty or
+///    `profile.schema_version != PROFILE_SCHEMA_VERSION`.
+/// 2. Include `mastery_guild_bonuses` / `items` equipment/toolbelt unlock groups in
+///    `hash_equipment_unlocks`.
+/// 3. Include `farming.bonus_ticks_left`, legacy `!has_any_skill_toolbelts()`
+///    `equipped_toolbelt_items`, and canonicalize `current_hp` (`-0.0` == `0.0`).
+#[test]
+fn combat_cache_env_hash_guards_schema_warnings_unlocks_farming_and_current_hp() {
+    let cfg = CombatSimConfig {
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        ..CombatSimConfig::default()
+    };
+    let loadout = SkillLoadout {
+        equipment: BTreeMap::from([("MelvorBase:Weapon".into(), "MelvorBase:TestSword".into())]),
+        attack_stance: Some("MelvorBase:Stab".into()),
+        food: Some(ConsumableSlotConfig::new(
+            "MelvorBase:TestFood",
+            DepletionMode::Infinite,
+        )),
+        ..SkillLoadout::default()
+    };
+
+    // (a) `farming.bonus_ticks_left`, legacy `equipped_toolbelt_items`, and canonical `current_hp`
+    {
+        let base_prof = combat_profile(50);
+        let mask =
+            ActiveConsumableMask::initial(&GameCatalog::default(), &base_prof, &loadout, &cfg);
+        let base_key = build_bracket_key(&base_prof, &loadout, &mask, "e", None, false, &cfg);
+
+        let mut bonus_prof = base_prof.clone();
+        bonus_prof
+            .farming
+            .bonus_ticks_left
+            .insert("MelvorBase:Plot1".into(), 1200);
+        let bonus_key = build_bracket_key(&bonus_prof, &loadout, &mask, "e", None, false, &cfg);
+        assert_ne!(
+            base_key.env_hash, bonus_key.env_hash,
+            "farming.bonus_ticks_left must affect combat env_hash"
+        );
+
+        let mut legacy_tb_prof = base_prof.clone();
+        legacy_tb_prof
+            .equipped_toolbelt_items
+            .insert("MelvorBase:Rake".into(), 1);
+        let legacy_tb_key =
+            build_bracket_key(&legacy_tb_prof, &loadout, &mask, "e", None, false, &cfg);
+        assert_ne!(
+            base_key.env_hash, legacy_tb_key.env_hash,
+            "legacy equipped_toolbelt_items must affect env_hash when !has_any_skill_toolbelts()"
+        );
+
+        let mut neg_zero_prof = base_prof.clone();
+        neg_zero_prof.current_hp = Some(-0.0);
+        let mut pos_zero_prof = base_prof.clone();
+        pos_zero_prof.current_hp = Some(0.0);
+        let k_neg = build_bracket_key(&neg_zero_prof, &loadout, &mask, "e", None, false, &cfg);
+        let k_pos = build_bracket_key(&pos_zero_prof, &loadout, &mask, "e", None, false, &cfg);
+        assert_eq!(
+            k_neg.env_hash, k_pos.env_hash,
+            "current_hp must canonicalize -0.0 and +0.0 identically"
+        );
+    }
+
+    // (b) `unmodeled_schema_warnings` and `schema_version` mismatch disable `statistic_inputs` projection
+    {
+        let mut catalog = base_combat_catalog();
+        let dummy = catalog.enemies.get_mut("MelvorBase:TrainingDummy").unwrap();
+        dummy.levels.insert("MelvorBase:Hitpoints".into(), 1);
+        dummy
+            .stats
+            .stats
+            .insert("MelvorBase:AttackInterval".into(), 60_000.0);
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+        catalog.unmodeled_schema_warnings.push(SchemaWarning {
+            kind: SchemaWarningKind::UnknownRequirement,
+            path: "test".into(),
+            key: "test:warn".into(),
+            detail: "synthetic schema warning".into(),
+        });
+
+        let cache = MicroBracketCache::new();
+        let mut p1 = combat_profile(50);
+        p1.set_item_statistic("MelvorBase:UnindexedStat", "MelvorBase:TestSword", 1.0);
+        let mut p2 = combat_profile(50);
+        p2.set_item_statistic("MelvorBase:UnindexedStat", "MelvorBase:TestSword", 99.0);
+
+        let mut s1 = CombatSessionState::new(&catalog, &p1, &loadout, 500, &cfg);
+        let mut s2 = CombatSessionState::new(&catalog, &p2, &loadout, 500, &cfg);
+        let e1 = cache
+            .get_or_populate(
+                &catalog,
+                &mut s1,
+                "MelvorBase:TrainingDummy",
+                None,
+                false,
+                &cfg,
+            )
+            .expect("entry 1");
+        let e2 = cache
+            .get_or_populate(
+                &catalog,
+                &mut s2,
+                "MelvorBase:TrainingDummy",
+                None,
+                false,
+                &cfg,
+            )
+            .expect("entry 2");
+        assert!(
+            !std::sync::Arc::ptr_eq(&e1, &e2),
+            "unmodeled_schema_warnings must disable statistic_inputs projection and avoid stale hit"
+        );
+
+        // Clean catalog + mismatched schema_version must also disable projection
+        catalog.unmodeled_schema_warnings.clear();
+        let cache_ver = MicroBracketCache::new();
+        p1.schema_version = mi2_data::profile::PROFILE_SCHEMA_VERSION + 1;
+        p2.schema_version = mi2_data::profile::PROFILE_SCHEMA_VERSION + 1;
+        let mut sv1 = CombatSessionState::new(&catalog, &p1, &loadout, 500, &cfg);
+        let mut sv2 = CombatSessionState::new(&catalog, &p2, &loadout, 500, &cfg);
+        let ev1 = cache_ver
+            .get_or_populate(
+                &catalog,
+                &mut sv1,
+                "MelvorBase:TrainingDummy",
+                None,
+                false,
+                &cfg,
+            )
+            .expect("ver entry 1");
+        let ev2 = cache_ver
+            .get_or_populate(
+                &catalog,
+                &mut sv2,
+                "MelvorBase:TrainingDummy",
+                None,
+                false,
+                &cfg,
+            )
+            .expect("ver entry 2");
+        assert!(
+            !std::sync::Arc::ptr_eq(&ev1, &ev2),
+            "mismatched profile.schema_version must disable statistic_inputs projection"
+        );
+    }
+
+    // (c) `hash_equipment_unlocks` must include `mastery_guild_bonuses` ToolbeltItemEquipped gates
+    {
+        let mut catalog = base_combat_catalog();
+        let dummy = catalog.enemies.get_mut("MelvorBase:TrainingDummy").unwrap();
+        dummy.levels.insert("MelvorBase:Hitpoints".into(), 1);
+        dummy
+            .stats
+            .stats
+            .insert("MelvorBase:AttackInterval".into(), 60_000.0);
+        catalog.mastery_guild_bonuses.insert(
+            "MelvorBase:ToolGatedBonus".into(),
+            MasteryGuildBonus {
+                id: "MelvorBase:ToolGatedBonus".into(),
+                display_name: "Tool Gated Bonus".into(),
+                skill_id: Some("MelvorBase:Mining".into()),
+                custom_description: None,
+                rewards: MasteryGuildBonusRewards::default(),
+                requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::ToolbeltItemEquipped {
+                        skill_id: "MelvorBase:Mining".into(),
+                        item_id: "MelvorBase:MagicPick".into(),
+                        quantity: 1,
+                    },
+                }],
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let cache = MicroBracketCache::new();
+        let mut p_without = combat_profile(50);
+        p_without
+            .mastery_guild_bonuses
+            .insert("MelvorBase:ToolGatedBonus".into());
+        p_without.skill_loadouts.insert(
+            "MelvorBase:Mining".into(),
+            SkillLoadout {
+                toolbelt: BTreeMap::from([(
+                    "MelvorBase:PickSlot".into(),
+                    "MelvorBase:BronzePick".into(),
+                )]),
+                ..SkillLoadout::default()
+            },
+        );
+        let mut p_with = p_without.clone();
+        p_with.skill_loadouts.insert(
+            "MelvorBase:Mining".into(),
+            SkillLoadout {
+                toolbelt: BTreeMap::from([(
+                    "MelvorBase:PickSlot".into(),
+                    "MelvorBase:MagicPick".into(),
+                )]),
+                ..SkillLoadout::default()
+            },
+        );
+
+        let mut s_without = CombatSessionState::new(&catalog, &p_without, &loadout, 500, &cfg);
+        let mut s_with = CombatSessionState::new(&catalog, &p_with, &loadout, 500, &cfg);
+        let e_without = cache
+            .get_or_populate(
+                &catalog,
+                &mut s_without,
+                "MelvorBase:TrainingDummy",
+                None,
+                false,
+                &cfg,
+            )
+            .expect("entry without");
+        let e_with = cache
+            .get_or_populate(
+                &catalog,
+                &mut s_with,
+                "MelvorBase:TrainingDummy",
+                None,
+                false,
+                &cfg,
+            )
+            .expect("entry with");
+        assert!(
+            !std::sync::Arc::ptr_eq(&e_without, &e_with),
+            "mastery_guild_bonuses ToolbeltItemEquipped gate must partition MicroBracketCache"
+        );
+    }
+
+    // (d) #72: Crossing 0 <-> >0 stock for a shared `MelvorBase:Farming` consumable via
+    // `sync_pool_stock` + `flush_profile_stocks` must invalidate `session.cached_env_hash`
+    // so `MicroBracketCache` does not serve a stale pre-depletion bracket entry.
+    {
+        let mut catalog = base_combat_catalog();
+        let dummy = catalog.enemies.get_mut("MelvorBase:TrainingDummy").unwrap();
+        dummy.levels.insert("MelvorBase:Hitpoints".into(), 1);
+        dummy
+            .stats
+            .stats
+            .insert("MelvorBase:AttackInterval".into(), 60_000.0);
+        catalog.items.insert(
+            "MelvorBase:SharedPotion".into(),
+            mk_item("MelvorBase:SharedPotion", "Shared Potion"),
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut profile = combat_profile(50);
+        profile
+            .owned_pool
+            .set_consumable_quantity("MelvorBase:SharedPotion", 1);
+        profile.skill_loadouts.insert(
+            "MelvorBase:Farming".into(),
+            SkillLoadout {
+                potion: Some(ConsumableSlotConfig::new(
+                    "MelvorBase:SharedPotion",
+                    DepletionMode::Deplete,
+                )),
+                ..SkillLoadout::default()
+            },
+        );
+
+        let cache = MicroBracketCache::new();
+        let mut session = CombatSessionState::new(&catalog, &profile, &loadout, 500, &cfg);
+        let e_before = cache
+            .get_or_populate(
+                &catalog,
+                &mut session,
+                "MelvorBase:TrainingDummy",
+                None,
+                false,
+                &cfg,
+            )
+            .expect("entry before depletion");
+
+        // Deplete shared Farming potion stock to 0 (mimicking combat consumption + flush).
+        session.sync_pool_stock("MelvorBase:SharedPotion", 0);
+        // Simulate a combat loadout mask change (`invalidate_loadout_snapshots` preserves cached_env_hash),
+        // or direct lookup after stock hits 0: `flush_profile_stocks` must drop cached_env_hash!
+        let e_after = cache
+            .get_or_populate(
+                &catalog,
+                &mut session,
+                "MelvorBase:TrainingDummy",
+                None,
+                false,
+                &cfg,
+            )
+            .expect("entry after depletion");
+        assert!(
+            !std::sync::Arc::ptr_eq(&e_before, &e_after),
+            "Depleting a shared Farming consumable to 0 must invalidate session.cached_env_hash"
+        );
+    }
 }

@@ -1451,7 +1451,13 @@ where
 
 #[inline]
 fn hash_f64_bits(v: f64, h: &mut FnvHasher) {
-    let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
+    let bits = if v.is_nan() {
+        f64::NAN.to_bits()
+    } else if v == 0.0 {
+        0u64
+    } else {
+        v.to_bits()
+    };
     bits.hash(h);
 }
 
@@ -1570,11 +1576,36 @@ fn hash_equipment_unlocks(catalog: &GameCatalog, profile: &PlayerProfile, h: &mu
     for prayer in catalog.prayers.values() {
         hash_group(&prayer.unlock_requirements);
     }
+    for tech in catalog.agility_techniques.values() {
+        hash_group(&tech.unlock_requirements);
+    }
+    for bonus in catalog.mastery_guild_bonuses.values() {
+        hash_group(&bonus.requirements);
+    }
+    for dist in catalog.thieving_distractions.values() {
+        hash_group(&dist.requirements);
+    }
+    for heist in catalog.thieving_heist_bonuses.values() {
+        hash_group(&heist.requirements);
+    }
+    for item in catalog.items.values() {
+        if let Some(eq) = &item.capabilities.equipment {
+            hash_group(&eq.requirements);
+        }
+        if let Some(tb) = &item.capabilities.toolbelt {
+            hash_group(&tb.requirements);
+        }
+    }
 }
 
 fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&GameCatalog>) -> u64 {
     let mut h = FnvHasher::new();
-    profile.current_hp.map(f64::to_bits).hash(&mut h);
+    if let Some(hp) = profile.current_hp {
+        1u8.hash(&mut h);
+        hash_f64_bits(hp, &mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
     profile.is_demo.hash(&mut h);
     cfg.ignore_unlock_requirements.hash(&mut h);
     cfg.max_duration_hours.to_bits().hash(&mut h);
@@ -1737,7 +1768,15 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
     profile.hunting_unique_rare_species_found.hash(&mut h);
     profile.hunting_unique_collectables_found.hash(&mut h);
 
-    let inputs = catalog.and_then(|c| c.acquisition_index.statistic_inputs.as_ref());
+    let inputs = catalog.and_then(|c| {
+        if c.unmodeled_schema_warnings.is_empty()
+            && profile.schema_version == mi2_data::profile::PROFILE_SCHEMA_VERSION
+        {
+            c.acquisition_index.statistic_inputs.as_ref()
+        } else {
+            None
+        }
+    });
     hash_gate_statistics(&profile.item_statistics, inputs, &mut h);
     hash_gate_statistics(&profile.enemy_statistics, inputs, &mut h);
     hash_gate_statistics(&profile.dungeon_statistics, inputs, &mut h);
@@ -1760,10 +1799,15 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
         &mut h,
     );
 
-    // Farming global buffs (plots, assignments, compost, auto_water, is_watered, is_growing, Farming skill loadout)
+    // Farming global buffs (plots, assignments, bonus timers, compost, auto_water, is_watered, is_growing, Farming skill loadout)
     profile.farming.displace_global_buffs.hash(&mut h);
     profile.farming.default_compost_item.hash(&mut h);
     profile.farming.default_water_plots.hash(&mut h);
+    profile.farming.bonus_ticks_left.len().hash(&mut h);
+    for (pid, ticks) in &profile.farming.bonus_ticks_left {
+        pid.hash(&mut h);
+        ticks.hash(&mut h);
+    }
     profile.farming.unlocked_plots.len().hash(&mut h);
     for pid in &profile.farming.unlocked_plots {
         pid.hash(&mut h);
@@ -1798,8 +1842,14 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
                 true
             }
         };
+        if let Some(food) = &farm_loadout.food {
+            is_farming_consumable_active(food).hash(&mut h);
+        }
         if let Some(pot) = &farm_loadout.potion {
             is_farming_consumable_active(pot).hash(&mut h);
+        }
+        if let Some(ammo) = &farm_loadout.ammo {
+            is_farming_consumable_active(ammo).hash(&mut h);
         }
         for (slot_id, extra) in &farm_loadout.extra_consumables {
             slot_id.hash(&mut h);
@@ -1807,6 +1857,18 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
         }
     } else {
         0u8.hash(&mut h);
+        let has_any_toolbelts = profile.has_any_skill_toolbelts();
+        has_any_toolbelts.hash(&mut h);
+        if !has_any_toolbelts {
+            hash_unordered(
+                profile.equipped_toolbelt_items.iter(),
+                |(k, v), eh| {
+                    k.hash(eh);
+                    v.hash(eh);
+                },
+                &mut h,
+            );
+        }
     }
 
     // Ranching global buffs (unlocked lands, enclosures, upgrades, animals)

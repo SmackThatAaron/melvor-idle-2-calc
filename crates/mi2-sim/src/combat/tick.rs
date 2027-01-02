@@ -5529,13 +5529,23 @@ impl CombatSessionState {
             return;
         }
         self.profile_stocks_dirty = false;
+        let mut crossed_zero_boundary = false;
         for (item_id, &rem) in &self.item_stocks {
+            if (self.profile.owned_pool.consumable_quantity(item_id) > 0) != (rem > 0) {
+                crossed_zero_boundary = true;
+            }
             self.profile
                 .owned_pool
                 .set_consumable_quantity(item_id, rem);
             if rem == 0 {
                 self.profile.owned_pool.set_bank_quantity(item_id, 0);
             }
+        }
+        if crossed_zero_boundary {
+            // Crossing 0 <-> >0 can change `is_farming_consumable_active` in `hash_env`
+            // (for shared `MelvorBase:Farming` Deplete consumables), so invalidate cached env state.
+            self.cached_env_hash.set(None);
+            self.cached_bracket_handle.borrow_mut().take();
         }
     }
 
@@ -5545,6 +5555,18 @@ impl CombatSessionState {
     pub fn sync_pool_stock(&mut self, item_id: &str, rem: u64) {
         if !self.initialized_override_items.contains(item_id) {
             self.initialized_override_items.insert(item_id.to_string());
+        }
+        let prev = self
+            .item_stocks
+            .get(item_id)
+            .copied()
+            .unwrap_or_else(|| self.profile.owned_pool.consumable_quantity(item_id));
+        if (prev > 0) != (rem > 0) {
+            // Crossing 0 <-> >0 can flip `is_farming_consumable_active` in `hash_env`
+            // (for shared `MelvorBase:Farming` Deplete consumables), so invalidate immediately
+            // without forcing hot-path `flush_profile_stocks()` on non-boundary decrements.
+            self.cached_env_hash.set(None);
+            self.cached_bracket_handle.borrow_mut().take();
         }
         if let Some(slot) = self.item_stocks.get_mut(item_id) {
             if *slot != rem {
