@@ -52,6 +52,10 @@ export const IPC_EVENTS = {
   RANKINGS_BATCH: "rankings:batch",
   RANKINGS_COMPLETE: "rankings:complete",
   RANKINGS_ERROR: "rankings:error",
+  PREWARM_PROGRESS: "prewarm:progress",
+  MASTERY_PROGRESS: "mastery:progress",
+  PLANNER_PROGRESS: "planner:progress",
+  PLANNER_PREVIEW: "planner:preview",
   SYNC_STATUS: "sync:status",
 } as const;
 
@@ -297,13 +301,13 @@ export function onRankingsError(
 export function onPrewarmProgress(
   handler: (payload: PrewarmProgressPayload) => void,
 ): Promise<UnlistenFn> {
-  return safeListen<PrewarmProgressPayload>("prewarm:progress", handler);
+  return safeListen<PrewarmProgressPayload>(IPC_EVENTS.PREWARM_PROGRESS, handler);
 }
 
 export function onMasteryProgress(
   handler: (payload: MasteryProgressPayload) => void,
 ): Promise<UnlistenFn> {
-  return safeListen<MasteryProgressPayload>("mastery:progress", handler);
+  return safeListen<MasteryProgressPayload>(IPC_EVENTS.MASTERY_PROGRESS, handler);
 }
 
 export function setWebviewZoom(scale: number): Promise<number> {
@@ -382,7 +386,7 @@ export function onPlannerProgress(
   handler: (payload: import("./planner").PlannerProgressPayload) => void,
 ): Promise<UnlistenFn> {
   return safeListen<import("./planner").PlannerProgressPayload>(
-    "planner:progress",
+    IPC_EVENTS.PLANNER_PROGRESS,
     handler,
   );
 }
@@ -391,7 +395,7 @@ export function onPlannerPreview(
   handler: (payload: import("./planner").PlannerPreviewPayload) => void,
 ): Promise<UnlistenFn> {
   return safeListen<import("./planner").PlannerPreviewPayload>(
-    "planner:preview",
+    IPC_EVENTS.PLANNER_PREVIEW,
     handler,
   );
 }

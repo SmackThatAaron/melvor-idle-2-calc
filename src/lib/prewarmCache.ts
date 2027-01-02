@@ -149,7 +149,13 @@ function collectMasteryPrewarmSkills(
 function pickTopRow(rows: SkillRankingRow[]): SkillRankingRow | null {
   let best: SkillRankingRow | null = null;
   for (const r of rows) {
-    if (r.blocked_reason || r.requirement_status !== "Unlocked") continue;
+    if (
+      r.blocked_reason ||
+      r.requirement_status !== "Unlocked" ||
+      !Number.isFinite(r.true_net_gp_per_hr)
+    ) {
+      continue;
+    }
     if (!best || r.true_net_gp_per_hr > best.true_net_gp_per_hr) {
       best = r;
     }

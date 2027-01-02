@@ -80,6 +80,7 @@ import {
 } from "./lib/simProgressStore";
 import {
   buildProfileCatalogFingerprint,
+  flushSimCacheDiskWrites,
   initSimCachePersistence,
   invalidateSimCacheForProfile,
 } from "./lib/simCache";
@@ -433,7 +434,7 @@ export function App() {
     const bind = async () => {
       const unSync = await onSyncStatus((status) => {
         if (!active || !isMountedRef.current) return;
-        setSyncStatus(status);
+        setSyncStatus((prev) => (prev?.synced && !status.synced ? prev : status));
         if (!manualSyncInFlightRef.current) {
           setSyncing(false);
         }
@@ -866,6 +867,14 @@ export function App() {
         if (!isMountedRef.current) return;
         if (profileRevisionRef.current === saveRev) {
           setDirtyState(false);
+          setUpdateState((prev) =>
+            prev.status === "error" &&
+            prev.phase === "save" &&
+            lastAvailableUpdateRef.current &&
+            (!prev.version || lastAvailableUpdateRef.current.version === prev.version)
+              ? lastAvailableUpdateRef.current
+              : prev,
+          );
         }
         setSavingProfile(false);
         await refreshProfileList();
@@ -1417,7 +1426,7 @@ export function App() {
     setGlobalPrewarmStatus(null);
     setGlobalSimProgress(null);
     setSimCancelGeneration((g) => g + 1);
-    void requestCancelPrewarm("all");
+    return requestCancelPrewarm("all");
   }, [requestCancelPrewarm]);
 
   const handleToggleGlobalKeepItem = useCallback(
@@ -1542,7 +1551,23 @@ export function App() {
   const [preparingUpdate, setPreparingUpdate] = useState(false);
   const updateBusy = useRef(false);
   const checked = useRef(false);
+  const lastAvailableUpdateRef = useRef<Extract<AppUpdateState, { status: "available" }> | null>(
+    null,
+  );
   const updating = preparingUpdate || ["downloading","installing","restarting"].includes(updateState.status);
+
+  const commitUpdateState = useCallback((next: AppUpdateState) => {
+    if (next.status === "available") {
+      lastAvailableUpdateRef.current = next;
+    } else if (
+      next.status === "up-to-date" ||
+      next.status === "idle" ||
+      next.status === "restarting"
+    ) {
+      lastAvailableUpdateRef.current = null;
+    }
+    setUpdateState(next);
+  }, []);
 
   const handleCheckForUpdates = useCallback(async (silent = false) => {
     if (updateBusy.current || (silent && checked.current)) return;
@@ -1551,11 +1576,16 @@ export function App() {
     setUpdateState(prev => ({status:"checking", currentVersion: prev.currentVersion}));
     try {
       const result = await checkForOtaUpdate();
-      if (isMountedRef.current) setUpdateState(result);
+      if (!isMountedRef.current) return;
+      if (silent && result.status === "error") {
+        commitUpdateState({ status: "idle", currentVersion: result.currentVersion });
+      } else {
+        commitUpdateState(result);
+      }
     } finally {
       updateBusy.current = false;
     }
-  }, []);
+  }, [commitUpdateState]);
 
   const handleInstallUpdate = async () => {
     if (updateBusy.current || savingProfile || syncing ||
@@ -1563,23 +1593,29 @@ export function App() {
     const {version, currentVersion} = updateState;
     updateBusy.current = true;
     setPreparingUpdate(true);
+    let stage: "save" | "download" = "save";
     try {
       if (isProfileDirtyRef.current) await handleSaveProfile();
       if (!isMountedRef.current) return;
       if (isProfileDirtyRef.current) throw new Error("The profile changed while saving. Review your edits and try again.");
+      stage = "download";
+      await handleCancelSim();
+      await flushSimCacheDiskWrites();
+      if (!isMountedRef.current) return;
       try {
         localStorage.setItem(RESUME_KEY, JSON.stringify({version, tab: activeTab, profileId: activeProfileRef.current.id}));
       } catch { /* Updating is possible even without workspace persistence. */ }
       const result = await downloadAndInstallOtaUpdate(version, state => {
-        if (isMountedRef.current) setUpdateState(state);
+        if (isMountedRef.current) commitUpdateState(state);
       });
       if (result.status === "error" && result.phase !== "restart") {
         try {localStorage.removeItem(RESUME_KEY);} catch { /* Optional preference. */ }
       }
-      if (isMountedRef.current) setUpdateState(result);
+      if (isMountedRef.current) commitUpdateState(result);
     } catch (error) {
       if (isMountedRef.current) {
-        setUpdateState({status: "error", phase: "save", version, currentVersion, message: String(error)});
+        const message = error instanceof Error ? error.message : String(error);
+        commitUpdateState({status: "error", phase: stage, version, currentVersion, message});
       }
     } finally {
       updateBusy.current = false;
@@ -1829,7 +1865,9 @@ export function App() {
             try { localStorage.setItem(depthPreferenceKey(activeProfile.id), String(depth)); }
             catch { /* Keep the selected depth for this session. */ }
           }}
-          onCancelSim={handleCancelSim}
+          onCancelSim={() => {
+            void handleCancelSim();
+          }}
           onRefreshAllSims={handleRefreshAllSims}
           onCancelPrewarm={handleCancelPrewarm}
           onOpenAfkSchedule={() => setAfkModalOpen(true)}

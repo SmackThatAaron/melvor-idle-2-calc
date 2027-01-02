@@ -990,6 +990,21 @@ export function flushDiskCacheWrites(): void {
   }
 }
 
+/**
+ * Forces all debounced or suspended desktop disk cache writes to flush immediately
+ * and resolves once every in-flight bucket write/delete finishes (used before OTA relaunch).
+ */
+export async function flushSimCacheDiskWrites(): Promise<void> {
+  if (!isTauriDesktop()) return;
+  for (let pass = 0; pass < 8; pass += 1) {
+    flushPendingDiskBucketsNow(true);
+    const active = [...diskWriteChains.values()];
+    if (active.length === 0) break;
+    await Promise.allSettled(active);
+    if (diskWritePending.size === 0 && diskWriteChains.size === 0) break;
+  }
+}
+
 function scheduleDiskBucketWrite(bucket: CacheBucketName, op: "write" | "delete") {
   ensureLifecycleFlushHooks();
   if (op === "delete") {

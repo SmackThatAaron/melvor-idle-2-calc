@@ -46,7 +46,10 @@ function equipped(
     if (loadout.equipment[slot] === item || loadout.toolbelt[slot] === item) return true;
     if (slot === "food") return usableSlot(profile, loadout.food, item);
     return usableSlot(profile, loadout.extra_consumables?.[slot], item) ||
-      usableSlot(profile, loadout.potion, item);
+      usableSlot(profile, loadout.potion, item) ||
+      usableSlot(profile, loadout.ammo, item) ||
+      usableSlot(profile, loadout.bait, item) ||
+      usableSlot(profile, loadout.trap, item);
   }
   return Object.values(loadout.equipment).includes(item) ||
     Object.values(loadout.toolbelt).includes(item) ||
@@ -182,8 +185,10 @@ export function isMasteryRankSatisfied(
   if (owned.includes(rankId)) return true;
   if (!masteryRanks || !targetRank || !resolvedSkillId) return false;
   if (targetRank.skill_id && targetRank.skill_id !== resolvedSkillId) return false;
-  if (!Number.isFinite(targetRank.point_percent_required)) return false;
-  if (targetRank.point_percent_required <= 0) return true;
+  if (!Number.isFinite(targetRank.point_percent_required) || targetRank.point_percent_required < 0) {
+    return false;
+  }
+  if (targetRank.point_percent_required === 0) return true;
 
   for (const ownedId of owned) {
     const ownedRank = masteryRanks.find((r) => r.id === ownedId);
@@ -297,14 +302,22 @@ function isUnlockSatisfied(
   }
   if (/^(equip|acquire|set):/.test(u.id)) {
     const parts = u.id.split(":");
-    const items = u.check_items?.length ? u.check_items : [parts.slice(-2).join(":")];
-    // Upgrade IDs carry the exact skill and slot. Set milestones and old
-    // single-item records only carry the list of affected skills.
+    // Upgrade IDs carry the exact skill and slot:
+    // - equip:{skill}:{slot}:{item}
+    // - acquire:{skill}:{slot}:{item}:{source_id}
+    // Set milestones and old single-item records only carry the list of affected skills.
     if (parts[0] !== "set" && parts.length >= 6) {
       const skill = parts.slice(1, 3).join(":");
       const slot = parts[3] === "food" ? "food" : parts.slice(3, 5).join(":");
+      const itemStart = parts[3] === "food" ? 4 : 5;
+      const fallbackItem =
+        parts.length >= itemStart + 2
+          ? parts.slice(itemStart, itemStart + 2).join(":")
+          : parts.slice(-2).join(":");
+      const items = u.check_items?.length ? u.check_items : [fallbackItem];
       return items.every(item => equipped(profile, profile.skill_loadouts[skill], item, slot));
     }
+    const items = u.check_items?.length ? u.check_items : [parts.slice(-2).join(":")];
     return u.affected_skills.length > 0 && u.affected_skills.every(sid => {
       const skill = combatSkills.has(sid) ? "MelvorBase:Combat" : sid;
       return items.every(item => equipped(profile, profile.skill_loadouts[skill], item));
@@ -557,15 +570,20 @@ export function syncGuideWithProfile(
     // checkpoint-free preparation, confirm the required output is available.
     let prepReady = false;
     if (isCheckpointFree && ph.kind === "Prepare") {
-      const outputs: Record<string, number> = {};
+      const netOutputs: Record<string, number> = {};
       for (const step of strategy.route.steps.slice(ph.active_step_start, ph.active_step_end)) {
+        for (const [id, qty] of Object.entries(step.inputs)) {
+          if (qty > 0 && netOutputs[id] != null) {
+            netOutputs[id] = Math.max(0, netOutputs[id] - qty);
+          }
+        }
         for (const [id, qty] of Object.entries(step.outputs)) {
-          if (qty > 0) outputs[id] = (outputs[id] ?? 0) + qty;
+          if (qty > 0) netOutputs[id] = (netOutputs[id] ?? 0) + qty;
         }
       }
-      const entries = Object.entries(outputs);
+      const entries = Object.entries(netOutputs).filter(([, qty]) => qty > 1e-9);
       prepReady = entries.length > 0 && entries.every(([id, qty]) =>
-        getEffectiveConsumableQty(profile.owned_pool, id) >= qty + (pinnedRecord?.baselineBank[id] ?? 0));
+        getEffectiveConsumableQty(profile.owned_pool, id) >= qty + (pinnedRecord?.baselineBank[id] ?? 0) - 1e-9);
     }
     const done = allTargetsReached || rawDone[i] || prepReady ||
       (isCheckpointFree && ph.duration_hours <= 0 && seenLaterDone);
@@ -747,7 +765,7 @@ export function syncGuideWithProfile(
   if (liveNextAction && activeProgress?.step && activeProgress.stepProgress > 0) {
     const done = activeProgress.stepProgress;
     const card = liveNextAction;
-    card.active_actions = Math.ceil(card.active_actions * (1 - done) - 1e-9);
+    card.active_actions = Math.max(0, Math.ceil(card.active_actions * (1 - done) - 1e-9));
     card.next_interaction_hours = Math.max(0, card.next_interaction_hours - card.active_hours * done);
     card.active_hours *= 1 - done;
     // Keep planned material requirements explicit. XP progress does not

@@ -40,6 +40,7 @@ export type AppUpdateState =
 
 let pendingUpdateHandle: Update | null = null;
 let isInstalling = false;
+let checkSeq = 0;
 
 export async function getInstalledAppVersion(): Promise<string> {
   if (!isTauriRuntime()) return bundledVersion;
@@ -70,9 +71,11 @@ export async function checkForOtaUpdate(): Promise<AppUpdateState> {
     };
   }
 
+  const seq = ++checkSeq;
+  let update: Update | null = null;
   try {
-    const update = await check({ timeout: 10_000 });
-    if (isInstalling) {
+    update = await check({ timeout: 10_000 });
+    if (isInstalling || seq !== checkSeq) {
       if (update && update !== pendingUpdateHandle) {
         void update.close().catch(() => {});
       }
@@ -80,23 +83,41 @@ export async function checkForOtaUpdate(): Promise<AppUpdateState> {
         status: "error",
         phase: "check",
         currentVersion,
-        message: "An update is already being installed.",
+        message: isInstalling
+          ? "An update is already being installed."
+          : "Update check was superseded by a newer check.",
       };
     }
-    if (pendingUpdateHandle && pendingUpdateHandle !== update) {
-      void pendingUpdateHandle.close().catch(() => {});
-      pendingUpdateHandle = null;
-    }
     if (!update) {
+      if (pendingUpdateHandle) {
+        void pendingUpdateHandle.close().catch(() => {});
+        pendingUpdateHandle = null;
+      }
       return {
         status: "up-to-date",
         currentVersion,
         checkedAtMs: Date.now(),
       };
     }
-    pendingUpdateHandle = update;
     const resolvedCurrent = update.currentVersion || currentVersion;
     const remoteChangelog = await fetchRemoteChangelog();
+    if (isInstalling || seq !== checkSeq) {
+      if (update !== pendingUpdateHandle) {
+        void update.close().catch(() => {});
+      }
+      return {
+        status: "error",
+        phase: "check",
+        currentVersion: resolvedCurrent,
+        message: isInstalling
+          ? "An update is already being installed."
+          : "Update check was superseded by a newer check.",
+      };
+    }
+    if (pendingUpdateHandle && pendingUpdateHandle !== update) {
+      void pendingUpdateHandle.close().catch(() => {});
+    }
+    pendingUpdateHandle = update;
     const releaseNotes = getReleaseNotesSince(
       resolvedCurrent,
       update.version,
@@ -112,6 +133,9 @@ export async function checkForOtaUpdate(): Promise<AppUpdateState> {
       releaseNotes,
     };
   } catch (err) {
+    if (update && update !== pendingUpdateHandle) {
+      void update.close().catch(() => {});
+    }
     const raw = err instanceof Error ? err.message : String(err);
     return {
       status: "error",
@@ -156,6 +180,7 @@ export async function downloadAndInstallOtaUpdate(
       message: "Check for updates again to review the latest version.",
     };
   }
+  const resolvedCurrent = update.currentVersion || currentVersion;
   let phase: "download" | "install" | "restart" = "download";
   isInstalling = true;
   try {
@@ -165,7 +190,7 @@ export async function downloadAndInstallOtaUpdate(
 
     onProgress({
       status: "downloading",
-      currentVersion,
+      currentVersion: resolvedCurrent,
       version: targetVersion,
       percent: 0,
       downloadedBytes: 0,
@@ -178,7 +203,7 @@ export async function downloadAndInstallOtaUpdate(
         downloadedBytes = 0;
         onProgress({
           status: "downloading",
-          currentVersion,
+          currentVersion: resolvedCurrent,
           version: targetVersion,
           percent: 0,
           downloadedBytes: 0,
@@ -192,7 +217,7 @@ export async function downloadAndInstallOtaUpdate(
             : 0;
         onProgress({
           status: "downloading",
-          currentVersion,
+          currentVersion: resolvedCurrent,
           version: targetVersion,
           percent,
           downloadedBytes,
@@ -202,7 +227,7 @@ export async function downloadAndInstallOtaUpdate(
         phase = "install";
         onProgress({
           status: "installing",
-          currentVersion,
+          currentVersion: resolvedCurrent,
           version: targetVersion,
         });
       }
@@ -215,13 +240,13 @@ export async function downloadAndInstallOtaUpdate(
     phase = "restart";
     onProgress({
       status: "restarting",
-      currentVersion,
+      currentVersion: resolvedCurrent,
       version: targetVersion,
     });
     await relaunch();
     return {
       status: "restarting",
-      currentVersion,
+      currentVersion: resolvedCurrent,
       version: targetVersion,
     };
   } catch (err) {
@@ -234,7 +259,7 @@ export async function downloadAndInstallOtaUpdate(
       status: "error",
       phase,
       version: reviewedVersion,
-      currentVersion,
+      currentVersion: resolvedCurrent,
       message: friendly,
     };
   } finally {

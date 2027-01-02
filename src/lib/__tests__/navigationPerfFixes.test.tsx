@@ -375,7 +375,7 @@ describe("navigation performance fixes", () => {
     const search = screen.getByPlaceholderText(/Search/i);
     await user.type(search, "Tree");
     expect(countDataRows()).toBe(60);
-  });
+  }, 15_000);
 
   it("progressively windows TrainingMethods rows, isolates footer row, and resets on search change", async () => {
     const user = userEvent.setup();

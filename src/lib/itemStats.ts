@@ -19,7 +19,7 @@ function foodEffect(m: FoodModifier): string {
   }
   if (m.local_context?.DamageType) label += ` (${shortEntityId(m.local_context.DamageType)} damage)`;
   if (m.condition) {
-    const where = m.condition.data.Area || m.condition.data.Category;
+    const where = m.condition.data?.Area || m.condition.data?.Category;
     label += where ? ` in ${shortEntityId(where)}` : ` (${shortEntityId(m.condition.kind)})`;
   }
   if (m.scaling) label += ` (scales with ${shortEntityId(m.scaling.kind)})`;

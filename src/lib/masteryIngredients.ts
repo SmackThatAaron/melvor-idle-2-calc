@@ -35,22 +35,27 @@ export function rushIngredients(steps: MasteryRushTaskRow[]) {
   // and the supply chain for the remainder are separate, disjoint quantities.
   for (const step of steps) {
     for (const input of step.bank_inputs ?? []) {
-      if (!input.qty_from_bank) continue;
+      if (!(input.qty_from_bank > 0)) continue;
       const row = ingredient(rows, input.item_id);
       row.name = input.item_name;
       row.icon = input.icon;
       row.covered += input.qty_from_bank;
     }
     for (const prep of step.prep_steps ?? []) {
-      if (!prep.qty_from_bank && !prep.qty_to_produce) continue;
+      const fromBank = prep.qty_from_bank > 0 ? prep.qty_from_bank : 0;
+      const toProduce = prep.qty_to_produce > 0 ? prep.qty_to_produce : 0;
+      if (!fromBank && !toProduce) continue;
       const row = ingredient(rows, prep.item_id);
       row.name = prep.item_name;
       row.icon = prep.icon;
-      row.covered += prep.qty_from_bank;
-      if (!prep.qty_to_produce) continue;
+      row.covered += fromBank;
+      if (!toProduce) continue;
       // A whole lot can yield a surplus. Only list the units the recipe calls for.
-      const demand = Math.max(0, prep.qty_needed - prep.qty_from_bank);
-      row.missing += demand ? Math.min(prep.qty_to_produce, demand) : prep.qty_to_produce;
+      const needed = prep.qty_needed > 0 ? prep.qty_needed : 0;
+      const demand = Math.max(0, needed - fromBank);
+      const missing = needed > 0 ? Math.min(toProduce, demand) : toProduce;
+      if (!(missing > 0)) continue;
+      row.missing += missing;
       row.sources.add(prep.source_label);
       row.craft ||= prep.kind === "craft" || prep.kind === "cook";
       row.depth = Math.max(row.depth, prep.depth);
@@ -65,19 +70,69 @@ export function remainingMasterySteps(strategy: GuideStrategy, sync: GuideSyncSt
   const steps: PlanStep[] = [];
   for (const phase of strategy.macro_phases) {
     if (phase.kind !== "Mastery" || sync.phaseStatus[phase.id] === "done") continue;
+    const phaseStart = Math.max(0, phase.active_step_start);
+    const phaseEnd = Math.min(phase.active_step_end, strategy.route.steps.length);
     const next = sync.liveNextAction;
     const start = next?.phase_id === phase.id
-      ? Math.max(phase.active_step_start, next.step_index)
-      : phase.active_step_start;
+      ? Math.max(phaseStart, next.step_index)
+      : phaseStart;
+    // liveNextAction skips zero-active-hour prep steps (e.g. passive grows or shop buys)
+    // to highlight the first timed step; retain contiguous preceding prep for that task.
     let prepStart = start;
-    for (let i = start; i < phase.active_step_end; i++) {
+    while (prepStart > phaseStart) {
+      const prev = strategy.route.steps[prepStart - 1];
+      if (
+        !prev ||
+        prev.mastery ||
+        prev.active_hours > 0 ||
+        (prev.passive_hours <= 0 &&
+          Object.keys(prev.inputs).length === 0 &&
+          Object.keys(prev.outputs).length === 0)
+      ) {
+        break;
+      }
+      prepStart -= 1;
+    }
+    const keep = new Set<number>();
+    let lastKept = -1;
+    for (let i = start; i < phaseEnd; i++) {
       const step = strategy.route.steps[i];
       if (!step?.mastery) continue;
-      // Preparation belongs to the following task. Drop it too when a save skips ahead.
+      // Preparation belongs to the following task. Drop it too when a save skips ahead,
+      // unless it supplies an input still needed by a later remaining mastery task.
       if (!masteryStepDone(step, profile)) {
-        steps.push(...strategy.route.steps.slice(prepStart, i + 1));
+        for (let j = prepStart; j <= i; j++) keep.add(j);
+        lastKept = i;
       }
       prepStart = i + 1;
+    }
+    if (lastKept < 0) continue;
+    // Retain shared prep steps earlier in the phase (e.g. before a completed mastery task)
+    // when they produce an item demanded directly or transitively by remaining steps.
+    const needed = new Set<string>();
+    for (const idx of keep) {
+      const s = strategy.route.steps[idx];
+      if (!s) continue;
+      for (const [id, n] of Object.entries(s.inputs)) {
+        if (n > 0) needed.add(id);
+      }
+    }
+    for (let j = lastKept - 1; j >= phaseStart; j--) {
+      if (keep.has(j)) continue;
+      const s = strategy.route.steps[j];
+      if (!s || s.mastery) continue;
+      const suppliesNeeded = Object.entries(s.outputs).some(([id, n]) => n > 0 && needed.has(id));
+      if (!suppliesNeeded) continue;
+      keep.add(j);
+      for (const [id, n] of Object.entries(s.inputs)) {
+        if (n > 0) needed.add(id);
+      }
+    }
+    for (let i = phaseStart; i < phaseEnd; i++) {
+      if (keep.has(i)) {
+        const s = strategy.route.steps[i];
+        if (s) steps.push(s);
+      }
     }
   }
   return steps;
@@ -89,18 +144,28 @@ function coveredPrep(steps: PlanStep[], profile: PlayerProfile) {
   const demand = new Map<string, number>();
   for (const step of steps) {
     for (const [id, n] of Object.entries(step.inputs)) {
+      if (!(n > 0)) continue;
       demand.set(id, n + (demand.get(id) ?? 0));
     }
   }
   const skip = new Set<PlanStep>();
   for (let i = steps.length - 1; i >= 0; i--) {
     const step = steps[i];
-    const products = Object.entries(step.outputs).filter(([, n]) => n > 0);
-    if (!step.mastery && products.length && products.every(([id]) =>
-      demand.has(id) && demand.get(id)! <= getEffectiveConsumableQty(profile.owned_pool, id))) {
+    const demandedProducts = Object.entries(step.outputs).filter(
+      ([id, n]) => n > 0 && demand.has(id),
+    );
+    if (
+      !step.mastery &&
+      demandedProducts.length > 0 &&
+      demandedProducts.every(
+        ([id]) =>
+          demand.get(id)! <= getEffectiveConsumableQty(profile.owned_pool, id) + 1e-9,
+      )
+    ) {
       skip.add(step);
       for (const [id, n] of Object.entries(step.inputs)) {
-        demand.set(id, demand.get(id)! - n);
+        if (!(n > 0)) continue;
+        demand.set(id, Math.max(0, (demand.get(id) ?? 0) - n));
       }
     }
   }
@@ -128,7 +193,7 @@ export function routeIngredients(steps: PlanStep[], profile: PlayerProfile, useB
       const source = sources.get(id);
       if (source && count > used) {
         row.sources.add(source.label);
-        row.craft ||= Object.keys(source.inputs).length > 0;
+        row.craft ||= Object.values(source.inputs).some((n) => n > 0);
       }
     }
     for (const [id, count] of Object.entries(step.outputs)) {

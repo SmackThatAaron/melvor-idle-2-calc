@@ -341,6 +341,7 @@ export interface RanchingSnapshot {
     enclosure_id: string;
     maintenance: number;
     custom_ticks: number | null;
+    breed_ticks?: number | null;
     animals: Array<{
       animal_id: string;
       variant_id: string | null;
@@ -1721,7 +1722,7 @@ export interface FoodModifier {
   stat: { stats_type: string; name: string };
   value: number;
   local_context?: { DamageType?: string | null } | null;
-  condition?: { kind: string; data: { Category?: string | null; Area?: string | null } } | null;
+  condition?: { kind: string; data?: { Category?: string | null; Area?: string | null } | null } | null;
   scaling?: { kind: string } | null;
 }
 
@@ -2779,10 +2780,18 @@ function isMasteryRankMetLocal(
   if (!catalog) return false;
   const reqRank = catalog.mastery_guild_ranks.find((r) => r.id === rankId);
   if (!reqRank) return false;
-  if (reqRank.point_percent_required <= 0) return true;
+  if (!Number.isFinite(reqRank.point_percent_required) || reqRank.point_percent_required < 0) {
+    return false;
+  }
+  if (reqRank.point_percent_required === 0) return true;
   for (const ownedId of owned) {
     const ownedRank = catalog.mastery_guild_ranks.find((r) => r.id === ownedId);
-    if (ownedRank && ownedRank.point_percent_required >= reqRank.point_percent_required) {
+    if (
+      ownedRank &&
+      (!ownedRank.skill_id || !reqRank.skill_id || ownedRank.skill_id === reqRank.skill_id) &&
+      Number.isFinite(ownedRank.point_percent_required) &&
+      ownedRank.point_percent_required >= reqRank.point_percent_required
+    ) {
       return true;
     }
   }
