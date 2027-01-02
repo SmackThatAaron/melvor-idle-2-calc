@@ -1269,7 +1269,7 @@ export function SkillMethodsWidget({
                                 <span className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.2 text-[9.5px] font-semibold text-amber-200">
                                   {simRow.death_probability < 0.001 ? "<0.1" : formatNumber(simRow.death_probability * 100, 1)}% death
                                 </span>
-                              ) : (
+                              ) : !blocked ? (
                                 <span
                                   className="inline-flex items-center gap-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.2 text-[9.5px] font-semibold text-emerald-200"
                                   title="No deaths were observed in this sample. Longer fights can differ."
@@ -1277,7 +1277,7 @@ export function SkillMethodsWidget({
                                   <ShieldCheck className="h-2.5 w-2.5" aria-hidden="true" />
                                   {simRow.calculator_settings ? "No deaths sampled" : "Preliminary · no deaths sampled"}
                                 </span>
-                              )
+                              ) : null
                             )}
                             {row.priorityFishName && (
                               <span className="inline-flex items-center rounded border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.2 text-[9.5px] font-semibold text-sky-200">
@@ -1320,7 +1320,7 @@ export function SkillMethodsWidget({
 
                     <td className="mi2-mono border-b border-[var(--mi2-border)] px-3 py-2 text-right text-[11.5px] text-[var(--mi2-text)]">
                       {isCombatOrSlayer ? (
-                        simRow?.kills_per_hr != null && Number.isFinite(simRow.kills_per_hr) ? (
+                        !blocked && simRow?.kills_per_hr != null && Number.isFinite(simRow.kills_per_hr) ? (
                           <span>
                             {simRow.kills_per_hr >= 10
                               ? formatNumber(Math.round(simRow.kills_per_hr))

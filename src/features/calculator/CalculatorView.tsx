@@ -237,7 +237,9 @@ export function CalculatorView({
     return found && selectedTarget && chainTargetKey(found.target)===chainTargetKey(selectedTarget) ? found : null;
   });
   const [subTab, setSubTab] = useState<CalculatorSubTab>(saved?.view ?? "tree");
-  const [selfSupply, setSelfSupply] = useState(saved?.selfSupply ?? false);
+  const [selfSupply, setSelfSupply] = useState(
+    saved?.selfSupply ?? Boolean(settings?.no_bank_consumables),
+  );
   const optionsRef = useRef<HTMLDivElement>(null);
   const [focusSearch, setFocusSearch] = useState(false);
   const search = useCallback(() => {
@@ -347,7 +349,9 @@ export function CalculatorView({
   const effectiveSelfSupply = selfSupply && selfSupplySupported;
 
   const matchesQuote = rankingSelection && selectedTarget && settings &&
-    stableStringify(mode) === stableStringify(settings.mode) && !effectiveSelfSupply && objective === settings.objective &&
+    stableStringify(mode) === stableStringify(settings.mode) &&
+    effectiveSelfSupply === (Boolean(settings.no_bank_consumables) && selfSupplySupported) &&
+    objective === settings.objective &&
     progressionMode === settings.progression_mode && denominator === settings.denominator &&
     previewLocked === settings.preview_locked && keepByproducts.length === 0 &&
     stableStringify(nodeOverrides) === stableStringify(rankedGear(
@@ -626,7 +630,7 @@ export function CalculatorView({
         target_skill_id: rankingSelection.skillId,
         steady_state_hours: rankingSelection.settings.steady_state_hours,
         use_bank_for_submaterials: rankingSelection.bankFirst && !effectiveSelfSupply && mode !== "MaxFromStock",
-        ...(rankingSelection.settings.no_bank_consumables && mode !== "MaxFromStock" && {
+        ...(rankingSelection.settings.no_bank_consumables && !selfSupplySupported && mode !== "MaxFromStock" && {
           no_bank_consumables: true,
         }),
       }),
@@ -654,6 +658,7 @@ export function CalculatorView({
     settings,
     // An embedded AFK report belongs to the catalog used by its chain request.
     catalog,
+    selfSupplySupported,
     effectiveSelfSupply,
     mode,
     denominator,
@@ -1765,7 +1770,7 @@ export function CalculatorView({
               setMode(quote.settings.mode);
               setObjective(quote.settings.objective);
               setProgressionMode(quote.settings.progression_mode);
-              setSelfSupply(false);
+              setSelfSupply(Boolean(quote.settings.no_bank_consumables));
               setOverrideBundle({
                 targetKey: chainTargetKey(nextTarget),
                 nodeOverrides: rankedGear(nextTarget, row.skill_id, row.loadout_node_key, row.recommended_loadout),
@@ -2680,7 +2685,7 @@ export function CalculatorView({
                 setObjective(quote.settings.objective);
                 setProgressionMode(quote.settings.progression_mode);
                 userTouchedProgressionRef.current = false;
-                setSelfSupply(!trainingBank && !quote.settings.no_bank_consumables);
+                setSelfSupply(!trainingBank || Boolean(quote.settings.no_bank_consumables));
                 setShowOptions(false);
                 setSubTab("tree");
                 selectTarget(row.target, quote);

@@ -117,12 +117,15 @@ export function PlanTable({
                   {node.qty_from_bank > 0 && <small> {quantity(node.qty_from_bank)} used</small>}
                 </>
               );
+              const noBank = Boolean(chainRequest.no_bank_consumables);
               const bankFirst =
-                nodeOverrides[path]?.use_bank_first ??
-                (report.mode === "SteadyState"
-                  ? !!chainRequest.use_bank_for_submaterials
-                  : !chainRequest.self_supply_quantity);
+                !noBank &&
+                (nodeOverrides[path]?.use_bank_first ??
+                  (report.mode === "SteadyState"
+                    ? !!chainRequest.use_bank_for_submaterials
+                    : !chainRequest.self_supply_quantity));
               const toggleBank =
+                !noBank &&
                 depth > 0 && report.mode !== "MaxFromStock" &&
                 node.source_kind !== "UseBankStock" &&
                 (bank > 0 || (bankFirst && node.qty_from_bank > 0));

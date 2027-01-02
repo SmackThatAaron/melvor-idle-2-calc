@@ -515,12 +515,13 @@ export function SupplyTreeTable({
                 keptByproductCount > 0 && keptByproductCount < byproductIds.length;
 
               const isUseBankStock = node.source_kind === "UseBankStock" || (report.mode === "MaxFromStock" && depth > 0);
+              const noBank = Boolean(chainRequest.no_bank_consumables);
               const bankFirstDefault = depth > 0 && (report.mode === "SteadyState"
                 ? !!chainRequest.use_bank_for_submaterials
                 : !chainRequest.self_supply_quantity);
               const bankFirstActive = isUseBankStock
                 ? true
-                : (override?.use_bank_first ?? (node.qty_from_bank > 0 || bankFirstDefault));
+                : (!noBank && (override?.use_bank_first ?? (node.qty_from_bank > 0 || bankFirstDefault)));
 
               const totalXp = Object.values(node.xp_by_skill).reduce((a, b) => a + b, 0);
 
@@ -754,12 +755,14 @@ export function SupplyTreeTable({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          disabled={isUseBankStock || report.mode === "MaxFromStock"}
+                          disabled={isUseBankStock || report.mode === "MaxFromStock" || noBank}
                           title={
                             report.mode === "MaxFromStock"
                               ? "Max From Stock uses the materials you already have"
                               : isUseBankStock
                               ? "Already using bank stock as this node's active source"
+                              : noBank
+                              ? "Bank stock is disabled in self-supply / no-bank mode"
                               : undefined
                           }
                           aria-pressed={bankFirstActive}
