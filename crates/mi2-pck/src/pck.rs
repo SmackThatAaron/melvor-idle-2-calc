@@ -160,6 +160,11 @@ impl PckArchive {
             while path_bytes.last() == Some(&0) {
                 path_bytes.pop();
             }
+            if path_bytes.is_empty() || path_bytes.contains(&0) {
+                return Err(PckError::CorruptArchive(format!(
+                    "empty or NUL-containing path at entry {i}"
+                )));
+            }
             let raw_path = String::from_utf8(path_bytes).map_err(|e| {
                 PckError::CorruptArchive(format!("non-UTF-8 path at entry {i}: {e}"))
             })?;
@@ -167,6 +172,11 @@ impl PckArchive {
                 .strip_prefix("res://")
                 .unwrap_or(&raw_path)
                 .to_string();
+            if normalized_path.is_empty() {
+                return Err(PckError::CorruptArchive(format!(
+                    "empty normalized path at entry {i}"
+                )));
+            }
 
             let mut meta = [0u8; 36];
             reader.read_exact(&mut meta)?;

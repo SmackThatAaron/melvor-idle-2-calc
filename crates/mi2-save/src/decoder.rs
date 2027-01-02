@@ -1169,6 +1169,7 @@ fn decode_hunting_action(
     if cursor.read_bool("HuntingAction.HasSelectedAnimal")? {
         out.hunting_selected_animal = Some(cursor.read_string("HuntingAction.SelectedAnimal")?);
     }
+    out.hunting_auto_swap = cursor.version < save_version::ALPHA_0_9_0;
     if cursor.remaining() > 0 {
         if cursor.read_bool("HuntingAction.HasCurrentAnimal")? {
             cursor.read_string("HuntingAction.CurrentAnimal")?;
@@ -1176,8 +1177,9 @@ fn decode_hunting_action(
         if cursor.read_bool("HuntingAction.HasSelectedLocation")? {
             cursor.read_string("HuntingAction.SelectedLocation")?;
         }
-        out.hunting_auto_swap = cursor.version < save_version::ALPHA_0_9_0
-            || cursor.read_bool("HuntingAction.AutoSwapToNextTrap")?;
+        if cursor.version >= save_version::ALPHA_0_9_0 {
+            out.hunting_auto_swap = cursor.read_bool("HuntingAction.AutoSwapToNextTrap")?;
+        }
     }
     Ok(())
 }
@@ -1406,7 +1408,8 @@ fn decode_mill_inventory(
         }
         let id = cursor.read_string("GrainMillInventory.Item")?;
         if qty > 0 {
-            hopper.insert(id, qty as u64);
+            let entry = hopper.entry(id).or_insert(0u64);
+            *entry = entry.saturating_add(qty as u64);
         }
     }
     out.grain_mill.hopper = hopper;
@@ -1495,7 +1498,11 @@ fn decode_farming_passive(
                 }
                 (Some(recipe), true)
             }
-            _ => (None, false),
+            other => {
+                return Err(SaveError::CorruptData(format!(
+                    "unknown ActiveFarmingPlot.StateKind {other}"
+                )));
+            }
         };
 
         if unlocked {
@@ -1707,11 +1714,7 @@ fn decode_mastery_guild(
             DecodedMasteryTask {
                 has_active_goal,
                 goal_id,
-                goal_progress: if goal_progress.is_finite() {
-                    goal_progress
-                } else {
-                    0.0
-                },
+                goal_progress: sanitize_non_negative_f64(goal_progress),
                 goal_complete,
                 trigger_goal_met,
             },

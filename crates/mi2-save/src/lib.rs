@@ -213,8 +213,27 @@ fn resolve_candidate_save_dirs(root: &Path) -> Vec<(String, PathBuf)> {
 
 /// Imports a local Melvor Idle 2 `.sav` file strictly read-only into a [`PlayerProfile`].
 pub fn import_save_file(path: &Path, catalog: &GameCatalog) -> Result<SaveImportResult, SaveError> {
+    let pre_meta = fs::metadata(path)?;
+    if !pre_meta.is_file() {
+        return Err(SaveError::CorruptData(format!(
+            "save path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if pre_meta.len() > MAX_COMPRESSED_SAVE_BYTES {
+        return Err(SaveError::CorruptData(format!(
+            "compressed save file exceeds safety limit of {MAX_COMPRESSED_SAVE_BYTES} bytes"
+        )));
+    }
     let file = File::open(path)?;
-    if file.metadata()?.len() > MAX_COMPRESSED_SAVE_BYTES {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(SaveError::CorruptData(format!(
+            "save path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_COMPRESSED_SAVE_BYTES {
         return Err(SaveError::CorruptData(format!(
             "compressed save file exceeds safety limit of {MAX_COMPRESSED_SAVE_BYTES} bytes"
         )));
@@ -381,7 +400,13 @@ fn map_decoded_save_to_profile(
     }
 
     // 2. Bank inventory & OwnedPool
-    profile.bank_placeholders = decoded.bank_placeholders.clone().into();
+    profile.bank_placeholders = decoded
+        .bank_placeholders
+        .iter()
+        .filter(|id| !validate || catalog.items.contains_key(*id))
+        .cloned()
+        .collect::<BTreeSet<String>>()
+        .into();
     profile.locked_bank_items = decoded
         .locked_bank_items
         .iter()
@@ -618,19 +643,21 @@ fn map_decoded_save_to_profile(
                 })
                 .map(|w| w.weapon_type.as_str())
                 .unwrap_or("MelvorBase:Melee");
-            let resolved_stance =
-                decoded
-                    .selected_stances
-                    .get(equipped_weapon_type)
-                    .or_else(|| {
-                        catalog
-                            .weapon_types
-                            .get(equipped_weapon_type)
-                            .and_then(|w| w.stances.first())
-                    });
-            if let Some(stance_id) = resolved_stance
-                && (!validate || catalog.attack_stances.contains_key(stance_id))
-            {
+            let resolved_stance = decoded
+                .selected_stances
+                .get(equipped_weapon_type)
+                .filter(|stance_id| !validate || catalog.attack_stances.contains_key(*stance_id))
+                .or_else(|| {
+                    catalog
+                        .weapon_types
+                        .get(equipped_weapon_type)
+                        .and_then(|w| {
+                            w.stances
+                                .iter()
+                                .find(|s| !validate || catalog.attack_stances.contains_key(*s))
+                        })
+                });
+            if let Some(stance_id) = resolved_stance {
                 combat_loadout.attack_stance = Some(stance_id.clone());
             }
         }
@@ -762,17 +789,15 @@ fn map_decoded_save_to_profile(
             },
         );
     }
-    if let Some(sel_animal) = &decoded.hunting_selected_animal
-        && let Some(cfg) = decoded.hunting_animal_configs.get(sel_animal)
+    if let Some(sel_animal) = &profile.hunting_selected_animal
+        && let Some(cfg) = profile.hunting_animal_configs.get(sel_animal)
     {
         let loadout = profile
             .skill_loadouts
             .entry("MelvorBase:Hunting".to_string())
             .or_default();
         loadout.trapless_enabled = cfg.trapless_enabled;
-        if let Some(trap_id) = &cfg.selected_trap
-            && (!validate || catalog.items.contains_key(trap_id))
-        {
+        if let Some(trap_id) = &cfg.selected_trap {
             loadout.trap = Some(ConsumableSlotConfig::new(
                 trap_id.clone(),
                 DepletionMode::Deplete,
@@ -792,6 +817,16 @@ fn map_decoded_save_to_profile(
     }
 
     for (recipe, effects) in &decoded.woodcutting_overgrowth {
+        if !validate {
+            for (id, &count) in effects {
+                profile
+                    .woodcutting_overgrowth
+                    .entry(recipe.clone())
+                    .or_default()
+                    .insert(id.clone(), count);
+            }
+            continue;
+        }
         let Some(tree) = catalog.woodcutting_recipes.get(recipe) else {
             continue;
         };
@@ -1016,10 +1051,20 @@ fn map_decoded_save_to_profile(
             .as_ref()
             .filter(|id| !validate || catalog.items.contains_key(*id))
             .cloned();
-        if plot.providing_bonuses
-            && recipe_id.is_some()
-            && let Some(ticks) = decoded.farming_bonus_ticks.get(plot_id)
-        {
+        let has_recipe = recipe_id.is_some();
+        let crop = if has_recipe {
+            plot.crop.clone().filter(|c| match c {
+                mi2_data::profile::FarmingCrop::Ready { item_id, .. } => {
+                    !validate || catalog.items.contains_key(item_id)
+                }
+                _ => true,
+            })
+        } else {
+            None
+        };
+        let is_growing = has_recipe && plot.is_growing;
+        let providing_bonuses = has_recipe && plot.providing_bonuses;
+        if providing_bonuses && let Some(ticks) = decoded.farming_bonus_ticks.get(plot_id) {
             profile
                 .farming
                 .bonus_ticks_left
@@ -1028,11 +1073,11 @@ fn map_decoded_save_to_profile(
         profile.farming.plot_assignments.insert(
             plot_id.clone(),
             FarmingPlotAssignment {
-                crop: recipe_id.as_ref().and(plot.crop.clone()),
+                crop,
                 recipe_id,
-                is_growing: Some(plot.is_growing),
+                is_growing: Some(is_growing),
                 is_watered: plot.is_watered,
-                providing_bonuses: plot.providing_bonuses,
+                providing_bonuses,
                 compost_item_id,
                 selected_recipe_id,
                 selected_compost_item_id,

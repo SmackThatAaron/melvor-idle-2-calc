@@ -1,6 +1,7 @@
 use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,7 @@ const MACOS_APP_BUNDLE_NAMES: &[&str] = &[
 ];
 const MACOS_BINARY_NAMES: &[&str] = &["MelvorIdle2", "Melvor Idle 2"];
 const SIBLING_PCK_NAMES: &[&str] = &["MelvorIdle2.pck", "Melvor Idle 2.pck"];
+const MAX_STEAM_META_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SteamPlatform {
@@ -52,7 +54,8 @@ pub fn parse_library_folders_vdf(contents: &str) -> Vec<PathBuf> {
         let tokens = parse_vdf_quoted_tokens(line);
         if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("path") {
             let unescaped = unescape_vdf_string(&tokens[1]);
-            if !unescaped.is_empty() && seen.insert(unescaped.clone()) {
+            if !unescaped.is_empty() && !unescaped.contains('\0') && seen.insert(unescaped.clone())
+            {
                 paths.push(PathBuf::from(unescaped));
             }
         }
@@ -61,7 +64,41 @@ pub fn parse_library_folders_vdf(contents: &str) -> Vec<PathBuf> {
     paths
 }
 
+fn is_safe_installdir_name(dir: &str) -> bool {
+    if dir.is_empty()
+        || dir.contains('\0')
+        || dir.contains('/')
+        || dir.contains('\\')
+        || (dir.len() >= 2 && dir.as_bytes()[0].is_ascii_alphabetic() && dir.as_bytes()[1] == b':')
+    {
+        return false;
+    }
+    let mut comps = Path::new(dir).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn read_text_file_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// Extracts `"installdir"` from a Steam `appmanifest_<appid>.acf` file.
+///
+/// Rejects path traversal, path separators, NUL bytes, drive-prefixed paths, and any value
+/// that is not a single normal directory name component.
 pub fn parse_appmanifest_installdir(contents: &str) -> Option<String> {
     for raw_line in contents.lines() {
         let line = raw_line.trim();
@@ -71,9 +108,7 @@ pub fn parse_appmanifest_installdir(contents: &str) -> Option<String> {
         let tokens = parse_vdf_quoted_tokens(line);
         if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("installdir") {
             let dir = unescape_vdf_string(&tokens[1]);
-            if !dir.is_empty() {
-                return Some(dir);
-            }
+            return is_safe_installdir_name(&dir).then_some(dir);
         }
     }
     None
@@ -164,8 +199,10 @@ pub fn detect_melvor_install(custom_dir: Option<&Path>) -> Result<MelvorInstall,
                 return Ok(install);
             }
         }
-        if let Ok(acf) = fs::read_to_string(dir.join(format!("appmanifest_{MELVOR_APP_ID}.acf")))
-            && let Some(installdir) = parse_appmanifest_installdir(&acf)
+        if let Some(acf) = read_text_file_capped(
+            &dir.join(format!("appmanifest_{MELVOR_APP_ID}.acf")),
+            MAX_STEAM_META_FILE_BYTES,
+        ) && let Some(installdir) = parse_appmanifest_installdir(&acf)
             && let Some(install) = resolve_install_from_path(&dir.join("common").join(installdir))
         {
             return Ok(install);
@@ -213,7 +250,7 @@ fn collect_steam_libraries(steam_root: &Path, out: &mut Vec<PathBuf>, seen: &mut
         PathBuf::from("libraryfolders.vdf"),
     ] {
         let vdf_path = steam_root.join(vdf_rel);
-        if let Ok(vdf_contents) = fs::read_to_string(&vdf_path) {
+        if let Some(vdf_contents) = read_text_file_capped(&vdf_path, MAX_STEAM_META_FILE_BYTES) {
             for lib in parse_library_folders_vdf(&vdf_contents) {
                 if seen.insert(lib.clone()) {
                     out.push(lib);
@@ -226,7 +263,7 @@ fn collect_steam_libraries(steam_root: &Path, out: &mut Vec<PathBuf>, seen: &mut
 fn find_install_in_library(lib: &Path) -> Option<MelvorInstall> {
     let steamapps = lib.join("steamapps");
     let manifest_path = steamapps.join(format!("appmanifest_{MELVOR_APP_ID}.acf"));
-    if let Ok(acf) = fs::read_to_string(&manifest_path)
+    if let Some(acf) = read_text_file_capped(&manifest_path, MAX_STEAM_META_FILE_BYTES)
         && let Some(installdir) = parse_appmanifest_installdir(&acf)
         && let Some(install) = resolve_install_from_path(&steamapps.join("common").join(installdir))
     {
@@ -426,16 +463,21 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
         };
 
         // For non-embedded Godot exports where a sibling `.pck` holds the pack data next to the
-        // executable, prefer the sibling `.pck` when present.
+        // executable, prefer the sibling `.pck` when present; otherwise verify that the selected
+        // file itself is a readable Godot PCK archive.
         let binary_path = if !is_pck {
             let stem = path.file_stem().and_then(|s| s.to_str());
             if let Some(pck) = find_sibling_pck(&root_dir, stem) {
                 pck
-            } else {
+            } else if PckArchive::open(path).is_ok() {
                 path.to_path_buf()
+            } else {
+                return None;
             }
-        } else {
+        } else if PckArchive::open(path).is_ok() {
             path.to_path_buf()
+        } else {
+            return None;
         };
 
         let root_dir = if platform == SteamPlatform::MacOS
@@ -509,7 +551,7 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
 
     for (binary_name, platform) in known_checks {
         let candidate = path.join(binary_name);
-        if candidate.is_file() {
+        if candidate.is_file() && PckArchive::open(&candidate).is_ok() {
             return Some(MelvorInstall {
                 root_dir: path.to_path_buf(),
                 binary_path: candidate,

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -130,6 +130,8 @@ where
 
 /// Current serialized JSON schema version for [`PlayerProfile`].
 pub const PROFILE_SCHEMA_VERSION: u32 = 1;
+/// Maximum serialized profile JSON file size accepted by [`load_profile`] / [`list_profiles`] (32 MiB).
+pub const MAX_PROFILE_JSON_BYTES: u64 = 32 * 1024 * 1024;
 
 fn default_schema_version() -> u32 {
     PROFILE_SCHEMA_VERSION
@@ -1651,6 +1653,46 @@ fn profile_path(dir: &Path, profile_id: &str) -> Result<PathBuf, ProfileError> {
     Ok(dir.join(format!("{profile_id}.json")))
 }
 
+fn read_regular_profile_file(path: &Path) -> Result<Vec<u8>, std::io::Error> {
+    let sym_meta = fs::symlink_metadata(path)?;
+    if !sym_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "profile path is not a regular file",
+        ));
+    }
+    if sym_meta.len() > MAX_PROFILE_JSON_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("profile file exceeds safety limit of {MAX_PROFILE_JSON_BYTES} bytes"),
+        ));
+    }
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "profile path is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_PROFILE_JSON_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("profile file exceeds safety limit of {MAX_PROFILE_JSON_BYTES} bytes"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PROFILE_JSON_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > MAX_PROFILE_JSON_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("profile file exceeds safety limit of {MAX_PROFILE_JSON_BYTES} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Lists all saved profiles in `dir`, sorted deterministically by display name then ID.
 ///
 /// Returns an empty vector if `dir` does not exist yet.
@@ -1665,7 +1707,7 @@ pub fn list_profiles(dir: &Path) -> Result<Vec<ProfileSummary>, ProfileError> {
             continue;
         };
         let path = entry.path();
-        if !path.is_file() {
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -1680,7 +1722,7 @@ pub fn list_profiles(dir: &Path) -> Result<Vec<ProfileSummary>, ProfileError> {
         if validate_profile_id(stem).is_err() {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
+        let Ok(bytes) = read_regular_profile_file(&path) else {
             continue;
         };
         let Ok(mut profile) = serde_json::from_slice::<PlayerProfile>(&bytes) else {
@@ -1702,7 +1744,7 @@ pub fn list_profiles(dir: &Path) -> Result<Vec<ProfileSummary>, ProfileError> {
 /// Loads a saved [`PlayerProfile`] by ID from `dir`.
 pub fn load_profile(dir: &Path, profile_id: &str) -> Result<PlayerProfile, ProfileError> {
     let path = profile_path(dir, profile_id)?;
-    let bytes = match fs::read(&path) {
+    let bytes = match read_regular_profile_file(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(ProfileError::NotFound(profile_id.to_string()));

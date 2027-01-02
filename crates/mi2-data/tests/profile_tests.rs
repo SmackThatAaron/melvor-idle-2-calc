@@ -934,3 +934,42 @@ fn test_wave_a_profile_deplete_zero_extra_consumables_validation_mirrors_and_noc
         Err(ProfileError::AlreadyExists(_))
     ));
 }
+
+#[test]
+fn test_load_and_list_profiles_reject_symlinks_and_oversized_files() {
+    let dir = TempDir::new().expect("tempdir");
+    let profiles_dir = dir.path().join("profiles");
+    std::fs::create_dir_all(&profiles_dir).expect("mkdir");
+
+    // 1. Oversized profile JSON (> MAX_PROFILE_JSON_BYTES) rejected cleanly without OOM
+    let huge_path = profiles_dir.join("oversized.json");
+    let huge = std::fs::File::create(&huge_path).expect("create huge profile");
+    huge.set_len(mi2_data::profile::MAX_PROFILE_JSON_BYTES + 1024)
+        .expect("set sparse len");
+    drop(huge);
+    assert!(matches!(
+        load_profile(&profiles_dir, "oversized"),
+        Err(ProfileError::Io(_))
+    ));
+
+    // 2. Symlinked profile JSON rejected by load_profile and skipped by list_profiles
+    #[cfg(unix)]
+    {
+        let external = dir.path().join("outside.json");
+        let valid = PlayerProfile {
+            id: "linked".to_string(),
+            name: "Linked".to_string(),
+            ..PlayerProfile::default()
+        };
+        std::fs::write(&external, serde_json::to_vec(&valid).unwrap()).expect("write external");
+        std::os::unix::fs::symlink(&external, profiles_dir.join("linked.json"))
+            .expect("create symlink");
+        assert!(matches!(
+            load_profile(&profiles_dir, "linked"),
+            Err(ProfileError::Io(_))
+        ));
+    }
+
+    let summaries = list_profiles(&profiles_dir).expect("list skips oversized/symlink");
+    assert!(summaries.is_empty());
+}

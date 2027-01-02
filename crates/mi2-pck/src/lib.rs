@@ -4,8 +4,8 @@ pub mod po;
 pub mod steam;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use md5::{Digest, Md5};
@@ -20,6 +20,7 @@ use crate::steam::MelvorInstall;
 
 const MANIFEST_FILE_NAME: &str = "bundle_manifest.json";
 const BUNDLE_SCHEMA_VERSION: u32 = 2;
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MELVOR_BASE_FILE_NAME: &str = "MelvorBase.json";
 const EN_GB_PO_FILE_NAME: &str = "en_GB.po";
 const ICONS_DIR_NAME: &str = "icons";
@@ -229,7 +230,7 @@ fn try_load_cached_bundle(
     {
         return None;
     }
-    let manifest_bytes = fs::read(manifest_path).ok()?;
+    let manifest_bytes = read_file_capped(manifest_path, MAX_MANIFEST_BYTES)?;
     let cached: CachedBundleManifest = serde_json::from_slice(&manifest_bytes).ok()?;
     if cached.schema_version != BUNDLE_SCHEMA_VERSION || &cached.fingerprint != expected_fp {
         return None;
@@ -312,8 +313,27 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+fn read_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
 fn is_valid_icon_filename(filename: &str) -> bool {
-    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+    if filename.is_empty()
+        || filename.contains('\0')
+        || filename.contains('/')
+        || filename.contains('\\')
+    {
         return false;
     }
     let mut components = Path::new(filename).components();
