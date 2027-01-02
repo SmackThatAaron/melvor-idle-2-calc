@@ -300,7 +300,7 @@ pub(super) fn needs_stock(item: &Item, slot: &UpgradeSlot) -> bool {
     }
 }
 
-fn gear_owned(profile: &PlayerProfile, item: &Item, slot: &UpgradeSlot) -> bool {
+pub(crate) fn gear_owned(profile: &PlayerProfile, item: &Item, slot: &UpgradeSlot) -> bool {
     if needs_stock(item, slot) {
         profile.owned_pool.consumable_quantity(&item.id) > 0
     } else {
@@ -346,6 +346,16 @@ fn apply_gear(
             }
         }
         UpgradeSlot::Toolbelt(id) => {
+            if loadout
+                .toolbelt
+                .iter()
+                .any(|(other_slot, other_id)| other_slot != id && other_id == item_id)
+            {
+                return Err(format!(
+                    "{} is already equipped in another toolbelt slot",
+                    item.display_name
+                ));
+            }
             equip_toolbelt_safely(catalog, &mut loadout, id, item_id, &base);
             if needs_stock(item, slot) {
                 loadout.extra_consumables.insert(id.clone(), finite());
@@ -1803,10 +1813,7 @@ fn is_current_gear(loadout: &SkillLoadout, slot: &UpgradeSlot, item_id: &str) ->
             .equipment
             .get(slot_id)
             .is_some_and(|id| id == item_id),
-        UpgradeSlot::Toolbelt(slot_id) => loadout
-            .toolbelt
-            .get(slot_id)
-            .is_some_and(|id| id == item_id),
+        UpgradeSlot::Toolbelt(_) => loadout.toolbelt.values().any(|id| id == item_id),
     }
 }
 
@@ -2186,5 +2193,73 @@ mod weight_tests {
         assert!(memo.combat_stance.is_none());
         assert!(memo.astrology.is_empty());
         assert!(memo.gear.is_empty());
+    }
+
+    #[test]
+    fn apply_gear_and_is_current_gear_reject_duplicate_toolbelt_item() {
+        let mut catalog = GameCatalog::default();
+        for slot_id in ["MelvorBase:CombatUtility1", "MelvorBase:CombatUtility2"] {
+            catalog.toolbelt_slots.insert(
+                slot_id.into(),
+                mi2_data::ToolbeltSlot {
+                    id: slot_id.into(),
+                    display_name: slot_id.into(),
+                    skill_id: Some(COMBAT.into()),
+                    fits_type: "MelvorBase:Utility".into(),
+                    unlock_requirements: vec![],
+                },
+            );
+        }
+        catalog.items.insert(
+            "MelvorBase:Charm".into(),
+            Item {
+                id: "MelvorBase:Charm".into(),
+                display_name: "Charm".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 0,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+                capabilities: mi2_data::ItemCapabilities {
+                    toolbelt: Some(mi2_data::ToolbeltCapability {
+                        fits_in_slot: "MelvorBase:Utility".into(),
+                        requirements: vec![],
+                        bonuses: None,
+                        can_equip_quantity: false,
+                        consumes_on: vec![],
+                    }),
+                    ..Default::default()
+                },
+            },
+        );
+
+        let mut profile = PlayerProfile::default();
+        profile
+            .owned_pool
+            .owned_items
+            .insert("MelvorBase:Charm".into());
+        let slot1 = UpgradeSlot::Toolbelt("MelvorBase:CombatUtility1".into());
+        let slot2 = UpgradeSlot::Toolbelt("MelvorBase:CombatUtility2".into());
+
+        apply_gear(&catalog, &mut profile, COMBAT, "MelvorBase:Charm", &slot1)
+            .expect("first toolbelt slot equip should succeed");
+
+        let loadout = profile.loadout_for_skill(COMBAT);
+        assert!(
+            is_current_gear(&loadout, &slot2, "MelvorBase:Charm"),
+            "is_current_gear must treat an item already in CombatUtility1 as equipped for CombatUtility2"
+        );
+        assert!(
+            apply_gear(&catalog, &mut profile, COMBAT, "MelvorBase:Charm", &slot2).is_err(),
+            "apply_gear must reject equipping the same toolbelt item into a second slot"
+        );
+        assert!(
+            apply_gear(&catalog, &mut profile, COMBAT, "MelvorBase:Charm", &slot1).is_ok(),
+            "re-equipping into the same toolbelt slot must remain allowed"
+        );
     }
 }

@@ -219,8 +219,16 @@ fn gross_for(
                 .ceil()
                 .max(1.) as u64,
         };
-        let now = &ctx.req.profile;
-        let old_key = (id.to_owned(), usize::MAX, 0u32, 0u64, n, SCREEN_SEED);
+        let level = after.skill_level(id);
+        let after_xp = xp(after, id);
+        let old_key = (
+            id.to_owned(),
+            usize::MAX,
+            level,
+            after_xp.to_bits(),
+            n,
+            SCREEN_SEED,
+        );
         let cached = pace_cache
             .lock()
             .ok()
@@ -228,7 +236,16 @@ fn gross_for(
         let old = match cached {
             Some(cached) => cached,
             None => {
-                let measured = pace(ctx, now, &setup(now, batch), &batch.target, n, SCREEN_SEED);
+                let mut reference = ctx.req.profile.clone();
+                reference.set_skill_progress(id, level, after_xp);
+                let measured = pace(
+                    ctx,
+                    &reference,
+                    &setup(&reference, batch),
+                    &batch.target,
+                    n,
+                    SCREEN_SEED,
+                );
                 if !ctx.token.is_cancelled() {
                     let mut map = match pace_cache.lock() {
                         Ok(g) => g,
@@ -1128,4 +1145,127 @@ pub(super) fn compare(
     }
     ctx.check()?;
     Ok(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gross_for_finite_aligns_baseline_level_so_prereq_training_is_not_credited_to_consumable() {
+        const THIEVING: &str = "MelvorBase:Thieving";
+        const TARGET: &str = "MelvorBase:Pickpocket";
+
+        let mut catalog = GameCatalog::default();
+        catalog.thieving_recipes.insert(
+            TARGET.into(),
+            mi2_data::ThievingRecipe {
+                id: TARGET.into(),
+                display_name: "Pickpocket".into(),
+                icon: String::new(),
+                category: String::new(),
+                recipe_type: None,
+                base_experience: 40.0,
+                base_interval: 2000.0,
+                stages: 1,
+                damage: 0,
+                perception: 50.0,
+                base_currency_loot_chance: 0.0,
+                currency_reward: None,
+                base_common_loot_chance: 0.0,
+                common_drop_table: vec![],
+                base_rare_loot_chance: 0.0,
+                rare_drop_table: vec![],
+                completion_drop_table: vec![],
+                heist_bonuses: vec![],
+                requirements: vec![],
+                access_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+
+        let mut base_profile = PlayerProfile::default();
+        base_profile.set_skill_level(THIEVING, 10);
+        let mut after_profile = base_profile.clone();
+        after_profile.set_skill_level(THIEVING, 20);
+
+        let req = PlannerRequest {
+            profile: base_profile.clone(),
+            goal: Goal::Next {},
+            max_upgrades: 1,
+            setup_hours: 1.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
+        };
+        let runner = SimRunner::new(catalog.into(), base_profile.clone());
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        let target = SkillActionTarget::Thieving {
+            recipe_id: TARGET.into(),
+        };
+        let batch = supplies::Batch {
+            setup: SkillLoadout::default(),
+            target: target.clone(),
+            stop: StopCondition::Actions(64),
+            label: "Pickpocket".into(),
+            buffer: None,
+            item_statistic: None,
+            mastery: None,
+            guard_hours: None,
+        };
+
+        // Sanity check: Thieving level 20 genuinely has faster XP/h than level 10, so an
+        // unaligned baseline would falsely credit that level speedup to a zero-effect consumable.
+        let pace_10 = pace(
+            &ctx,
+            &base_profile,
+            &SkillLoadout::default(),
+            &target,
+            64,
+            SCREEN_SEED,
+        )
+        .expect("pace at level 10");
+        let pace_20 = pace(
+            &ctx,
+            &after_profile,
+            &SkillLoadout::default(),
+            &target,
+            64,
+            SCREEN_SEED,
+        )
+        .expect("pace at level 20");
+        assert!(
+            pace_20.rate() > pace_10.rate(),
+            "test precondition: level 20 pace ({}) must exceed level 10 pace ({})",
+            pace_20.rate(),
+            pace_10.rate()
+        );
+
+        let tiers = vec![Tier {
+            level: 10,
+            start: xp(&base_profile, THIEVING),
+            target,
+            pace: pace_10,
+        }];
+        let pace_cache = PaceCache::default();
+        let gross = gross_for(
+            &ctx,
+            &base_profile,
+            &pace_cache,
+            &after_profile,
+            &batch,
+            &tiers,
+            0.0,
+            true,
+            false,
+        );
+        assert!(
+            gross.abs() < 1e-9,
+            "gross_for(finite=true) must align baseline skill level to after and return ~0 for an identical loadout; got {gross}"
+        );
+    }
 }

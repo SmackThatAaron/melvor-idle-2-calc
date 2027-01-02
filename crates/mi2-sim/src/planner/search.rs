@@ -384,8 +384,31 @@ fn extend_training(ctx: &Context<'_>, prefix: &Path, path: &Path, op: &Op) -> Op
     if split == tail.len() {
         return None;
     }
+    let mut merged = op.clone();
+    if let Op::Skill(batch) = &mut merged {
+        batch.buffer = None;
+        if matches!(batch.target, SkillActionTarget::Hunting { .. }) {
+            let mut base = match run_ops(ctx, prefix, &tail[..split], SEED) {
+                Ok(p) => p,
+                Err(err) => return Some(Err(err)),
+            };
+            if let Err(err) = batch.calibrate(ctx, &base.ledger.profile) {
+                return Some(Err(err));
+            }
+            let seed = SEED.wrapping_add(base.ops.len().saturating_sub(base.bulk_offset) as u64);
+            if let Err(err) = replay_op(ctx, &mut base, &merged, seed) {
+                return Some(Err(err));
+            }
+            if matches!(ctx.req.goal, Goal::Next {})
+                && let Err(err) = base.ledger.check_next_window()
+            {
+                return Some(Err(err));
+            }
+            return Some(Ok(base));
+        }
+    }
     let mut ops = tail[..split].to_vec();
-    ops.push(op.clone());
+    ops.push(merged);
     Some(run_ops(ctx, prefix, &ops, SEED))
 }
 
@@ -541,7 +564,11 @@ impl Context<'_> {
         count: u64,
         seed: u64,
     ) -> Result<Path> {
-        let inputs = self.recipe_inputs(source, count)?;
+        let need = count.saturating_sub(self.balance(&prefix.ledger.profile, target_key(target)));
+        if need == 0 {
+            return Ok(prefix.clone());
+        }
+        let inputs = self.recipe_inputs(source, need)?;
         if inputs
             .iter()
             .all(|(id, n)| self.balance(&prefix.ledger.profile, id) >= *n)
@@ -581,11 +608,11 @@ impl Context<'_> {
         if matches!(
             source.kind,
             SourceKind::Recipe { .. } | SourceKind::ShopPurchase { .. }
-        ) && crate::chain::source_direct_costs(self.catalog(), &source.kind)
-            .items
-            .iter()
-            .any(|c| self.balance(&path.ledger.profile, &c.item_id) < c.quantity.max(0) as u64)
-        {
+        ) && self.recipe_inputs(source, remaining).is_ok_and(|inputs| {
+            inputs
+                .iter()
+                .any(|(id, qty)| self.balance(&path.ledger.profile, id) < *qty)
+        }) {
             *path = self.prepare_recipe(path, source, target, count, seed)?;
             Ok(())
         } else {
@@ -3790,5 +3817,683 @@ mod tests {
         assert_eq!(choose(&mut candidates).1.unwrap().manual_switches, 6);
         candidates.push(sample(3.94, 1));
         assert!(choose(&mut candidates).1.is_none());
+    }
+
+    #[test]
+    fn depleted_zero_stock_ammo_and_thrown_weapon_are_not_treated_as_owned() {
+        const RANGED: &str = "MelvorBase:Ranged";
+        const WEAPON_SLOT: &str = "MelvorBase:Weapon";
+        const AMMO_SLOT: &str = "MelvorBase:Ammo";
+        const BOW: &str = "MelvorBase:Shortbow";
+        const ARROW: &str = "MelvorBase:BronzeArrow";
+        const KNIFE: &str = "MelvorBase:BronzeKnife";
+
+        let mut catalog = GameCatalog::default();
+        catalog.equipment_slots.insert(
+            WEAPON_SLOT.into(),
+            mi2_data::EquipmentSlot {
+                id: WEAPON_SLOT.into(),
+                display_name: "Weapon".into(),
+                fits_type: "MelvorBase:Weapon".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        catalog.equipment_slots.insert(
+            AMMO_SLOT.into(),
+            mi2_data::EquipmentSlot {
+                id: AMMO_SLOT.into(),
+                display_name: "Ammo".into(),
+                fits_type: "MelvorBase:Ammo".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        catalog.attack_stances.insert(
+            "MelvorBase:Rapid".into(),
+            mi2_data::AttackStance {
+                id: "MelvorBase:Rapid".into(),
+                display_name: "Rapid".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Ranged".into(),
+                evasion_stat: String::new(),
+                accuracy_stat: String::new(),
+                experience_gain: vec![mi2_data::DamageExperienceGain {
+                    skill_id: RANGED.into(),
+                    experience_per_damage: 1.0,
+                }],
+                bonuses: None,
+            },
+        );
+        for (wt, stance) in [
+            ("MelvorBase:Bow", "MelvorBase:Rapid"),
+            ("MelvorBase:Thrown", "MelvorBase:Rapid"),
+        ] {
+            catalog.weapon_types.insert(
+                wt.into(),
+                mi2_data::WeaponType {
+                    id: wt.into(),
+                    display_name: wt.into(),
+                    stances: vec![stance.into()],
+                },
+            );
+        }
+        catalog.items.insert(
+            BOW.into(),
+            mi2_data::Item {
+                id: BOW.into(),
+                display_name: "Shortbow".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 0,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+                capabilities: mi2_data::ItemCapabilities {
+                    equipment: Some(mi2_data::EquipmentCapability {
+                        equipment_type: "MelvorBase:Weapon".into(),
+                        occupies_slots: vec![WEAPON_SLOT.into()],
+                        requirements: vec![],
+                        stats: Default::default(),
+                        bonuses: None,
+                        can_equip_quantity: false,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![],
+                    }),
+                    weapon: Some(mi2_data::WeaponCapability {
+                        weapon_type: "MelvorBase:Bow".into(),
+                        damage_type: String::new(),
+                        elements: vec![],
+                        required_ammo_type: Some("MelvorBase:Arrow".into()),
+                    }),
+                    ..Default::default()
+                },
+            },
+        );
+        catalog.items.insert(
+            ARROW.into(),
+            mi2_data::Item {
+                id: ARROW.into(),
+                display_name: "Bronze Arrow".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 0,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+                capabilities: mi2_data::ItemCapabilities {
+                    equipment: Some(mi2_data::EquipmentCapability {
+                        equipment_type: "MelvorBase:Ammo".into(),
+                        occupies_slots: vec![AMMO_SLOT.into()],
+                        requirements: vec![],
+                        stats: Default::default(),
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        attacks: vec![],
+                        ammo_type: Some("MelvorBase:Arrow".into()),
+                        consumes_on: vec![],
+                    }),
+                    ..Default::default()
+                },
+            },
+        );
+        catalog.items.insert(
+            KNIFE.into(),
+            mi2_data::Item {
+                id: KNIFE.into(),
+                display_name: "Bronze Knife".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 0,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+                capabilities: mi2_data::ItemCapabilities {
+                    equipment: Some(mi2_data::EquipmentCapability {
+                        equipment_type: "MelvorBase:Weapon".into(),
+                        occupies_slots: vec![WEAPON_SLOT.into()],
+                        requirements: vec![],
+                        stats: Default::default(),
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        attacks: vec![],
+                        ammo_type: Some("MelvorBase:Knife".into()),
+                        consumes_on: vec![],
+                    }),
+                    weapon: Some(mi2_data::WeaponCapability {
+                        weapon_type: "MelvorBase:Thrown".into(),
+                        damage_type: String::new(),
+                        elements: vec![],
+                        required_ammo_type: Some("MelvorBase:Knife".into()),
+                    }),
+                    ..Default::default()
+                },
+            },
+        );
+        catalog.shop_purchases.insert(
+            "MelvorBase:BuyArrow".into(),
+            mi2_data::ShopPurchase {
+                id: "MelvorBase:BuyArrow".into(),
+                display_name: "Buy Bronze Arrow".into(),
+                description: None,
+                icon: String::new(),
+                subcategory: "MelvorBase:General".into(),
+                costs: mi2_data::CostBundle {
+                    currencies: vec![mi2_data::CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 1,
+                    }],
+                    items: vec![],
+                },
+                provides: mi2_data::ShopProvides {
+                    items: vec![mi2_data::ItemQty {
+                        item_id: ARROW.into(),
+                        quantity: 10,
+                    }],
+                    currencies: vec![],
+                    bonuses: None,
+                },
+                requirements: vec![],
+                display_requirements: vec![],
+                allow_bulk_purchase: true,
+                default_buy_limit: 0,
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level(RANGED, 1);
+        profile
+            .owned_pool
+            .set_currency("MelvorBase:GoldPieces", 100);
+        // Previously owned Bow, BronzeArrow, and BronzeKnife, but both consumables
+        // are now depleted to 0 stock.
+        profile.owned_pool.owned_items.insert(BOW.into());
+        profile.owned_pool.owned_items.insert(ARROW.into());
+        profile.owned_pool.owned_items.insert(KNIFE.into());
+        profile
+            .skill_loadouts
+            .entry("MelvorBase:Combat".into())
+            .or_default()
+            .equipment
+            .insert(AMMO_SLOT.into(), ARROW.into());
+
+        let req = PlannerRequest {
+            profile: profile.clone(),
+            goal: Goal::Level {
+                skill_id: RANGED.into(),
+                level: 2,
+                pin: None,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
+        };
+        let runner = SimRunner::new(catalog.into(), profile);
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+
+        let weapon_slot = upgrades::UpgradeSlot::Equipment(WEAPON_SLOT.into());
+        let ammo_slot = upgrades::UpgradeSlot::Equipment(AMMO_SLOT.into());
+        assert!(ctx.starter_owned(&req.profile, BOW, Some(&weapon_slot)));
+        assert!(!ctx.starter_owned(&req.profile, ARROW, Some(&ammo_slot)));
+        assert!(!ctx.starter_owned(&req.profile, KNIFE, Some(&weapon_slot)));
+        assert!(!ctx.starter_owned(&req.profile, ARROW, None));
+        assert!(!ctx.starter_owned(&req.profile, KNIFE, None));
+
+        let path = Path::new(&req);
+        let funded = ctx
+            .training_ammo(&path, RANGED)
+            .expect("training_ammo must restock depleted arrows");
+        assert!(
+            funded.ledger.profile.owned_pool.consumable_quantity(ARROW) > 0,
+            "training_ammo must acquire positive arrow stock instead of treating 0-stock owned_items as ready"
+        );
+
+        let mut starter_path = Path::new(&req);
+        ctx.make_starter(&mut starter_path, ARROW, "shop:MelvorBase:BuyArrow", SEED)
+            .expect("make_starter must purchase depleted arrows");
+        assert!(
+            starter_path
+                .ledger
+                .profile
+                .owned_pool
+                .consumable_quantity(ARROW)
+                > 0,
+            "make_starter must not short-circuit when consumable_quantity == 0"
+        );
+    }
+
+    #[test]
+    fn extend_training_recalibrates_hunting_trap_buffer_from_pre_split_level() {
+        const HUNTING: &str = "MelvorBase:Hunting";
+        const TRAP: &str = "MelvorBase:BasicTrap";
+        const ANIMAL: &str = "MelvorBase:Rabbit";
+
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            HUNTING.into(),
+            mi2_data::Skill {
+                id: HUNTING.into(),
+                display_name: "Hunting".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        catalog.items.insert(
+            TRAP.into(),
+            mi2_data::Item {
+                id: TRAP.into(),
+                display_name: "Basic Trap".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 0,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+                capabilities: mi2_data::ItemCapabilities {
+                    hunting_trap: Some(mi2_data::HuntingTrapCapability {
+                        trap_type: "MelvorBase:Snare".into(),
+                        trap_bonuses: vec![],
+                        fail_bonuses: vec![],
+                    }),
+                    ..Default::default()
+                },
+            },
+        );
+        catalog.shop_purchases.insert(
+            "MelvorBase:BuyTrap".into(),
+            mi2_data::ShopPurchase {
+                id: "MelvorBase:BuyTrap".into(),
+                display_name: "Buy Basic Trap".into(),
+                description: None,
+                icon: String::new(),
+                subcategory: "MelvorBase:General".into(),
+                costs: mi2_data::CostBundle {
+                    currencies: vec![mi2_data::CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 1,
+                    }],
+                    items: vec![],
+                },
+                provides: mi2_data::ShopProvides {
+                    items: vec![mi2_data::ItemQty {
+                        item_id: TRAP.into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                    bonuses: None,
+                },
+                requirements: vec![],
+                display_requirements: vec![],
+                allow_bulk_purchase: true,
+                default_buy_limit: 0,
+            },
+        );
+        catalog.hunting_animals.insert(
+            ANIMAL.into(),
+            mi2_data::HuntingAnimal {
+                id: ANIMAL.into(),
+                display_name: "Rabbit".into(),
+                icon: String::new(),
+                location: String::new(),
+                tool: None,
+                preferred_bait: None,
+                bait_modifier_template: vec![],
+                trap_type: Some("MelvorBase:Snare".into()),
+                base_experience: 10.0,
+                log_to_journal: false,
+                base_journal_tracking_experience: 0.0,
+                base_journal_trapping_experience: 0.0,
+                base_min_tracking_steps: 1,
+                base_max_tracking_steps: 1,
+                base_min_track_interval: 1000.0,
+                base_max_track_interval: 1000.0,
+                base_min_trap_interval: 1000.0,
+                base_max_trap_interval: 1000.0,
+                base_track_success_chance: 100.0,
+                base_trap_success_chance: 80.0,
+                products: vec![],
+                surveying_products: vec![],
+                rare_species: vec![],
+                base_rare_species_chance: 0.0,
+                enable_trapless: false,
+                trapless_bonuses: vec![],
+                trapless_requirements: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level(HUNTING, 1);
+        profile
+            .owned_pool
+            .set_currency("MelvorBase:GoldPieces", 10_000);
+        let lo = SkillLoadout {
+            trap: Some(mi2_data::profile::ConsumableSlotConfig::new(
+                TRAP,
+                mi2_data::profile::DepletionMode::SelfSustain,
+            )),
+            ..Default::default()
+        };
+        profile.skill_loadouts.insert(HUNTING.into(), lo.clone());
+
+        let req = PlannerRequest {
+            profile: profile.clone(),
+            goal: Goal::Level {
+                skill_id: HUNTING.into(),
+                level: 4,
+                pin: None,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
+        };
+        let runner = SimRunner::new(catalog.into(), profile);
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        let prefix = Path::new(&req);
+
+        // Stage 1: train Hunting 1 -> 3
+        let mut op_to_3 = method(
+            ChainTarget::SkillAction(SkillActionTarget::Hunting {
+                animal_id: ANIMAL.into(),
+            }),
+            Some(lo.clone()),
+            "Hunt Rabbit".into(),
+            HUNTING,
+            3,
+            &prefix.ledger.profile,
+        );
+        if let Op::Skill(batch) = &mut op_to_3 {
+            batch
+                .calibrate(&ctx, &prefix.ledger.profile)
+                .expect("calibrate 1 -> 3");
+        }
+        let path_at_3 = run_ops(&ctx, &prefix, &[op_to_3], SEED).expect("run Hunting 1 -> 3");
+        assert!(path_at_3.ledger.profile.skill_level(HUNTING) >= 3);
+
+        // Stage 2: calibrate Hunting 3 -> 4 at level 3 (buffer only covers 3 -> 4, far too small for 1 -> 4).
+        let mut op_to_4 = method(
+            ChainTarget::SkillAction(SkillActionTarget::Hunting {
+                animal_id: ANIMAL.into(),
+            }),
+            Some(lo),
+            "Hunt Rabbit".into(),
+            HUNTING,
+            4,
+            &path_at_3.ledger.profile,
+        );
+        let stale_traps = if let Op::Skill(batch) = &mut op_to_4 {
+            batch
+                .calibrate(&ctx, &path_at_3.ledger.profile)
+                .expect("calibrate 3 -> 4");
+            batch
+                .buffer
+                .as_ref()
+                .and_then(|b| b.recommended.get(TRAP))
+                .copied()
+                .unwrap_or(0)
+        } else {
+            unreachable!()
+        };
+        assert!(stale_traps > 0);
+
+        let merged = extend_training(&ctx, &prefix, &path_at_3, &op_to_4)
+            .expect("extend_training should merge adjacent Hunting batches")
+            .expect("merged Hunting 1 -> 4 must recalibrate trap buffer from level 1 without depleting traps");
+        assert!(merged.ledger.profile.skill_level(HUNTING) >= 4);
+        let merged_traps = merged
+            .ops
+            .last()
+            .and_then(|op| match op {
+                Op::Skill(b) => b
+                    .buffer
+                    .as_ref()
+                    .and_then(|buf| buf.recommended.get(TRAP))
+                    .copied(),
+                _ => None,
+            })
+            .unwrap_or(0);
+        assert!(
+            merged_traps > stale_traps,
+            "recalibrated 1->4 buffer ({merged_traps}) must exceed stale 3->4 buffer ({stale_traps})"
+        );
+    }
+
+    #[test]
+    fn prepare_recipe_sizes_inputs_for_remaining_deficit_and_finish_supply_unlocks_partial_ingredient()
+     {
+        const MINING: &str = "MelvorBase:Mining";
+        const SMITHING: &str = "MelvorBase:Smithing";
+        const PEBBLE: &str = "MelvorBase:Pebble";
+        const ORE: &str = "MelvorBase:CopperOre";
+        const BAR: &str = "MelvorBase:CopperBar";
+
+        let mut catalog = GameCatalog::default();
+        for (id, name) in [(MINING, "Mining"), (SMITHING, "Smithing")] {
+            catalog.skills.insert(
+                id.into(),
+                mi2_data::Skill {
+                    id: id.into(),
+                    display_name: name.into(),
+                    icon: String::new(),
+                    category: None,
+                    is_combat: false,
+                    requirements: vec![],
+                },
+            );
+        }
+        for (id, name) in [(PEBBLE, "Pebble"), (ORE, "Copper Ore"), (BAR, "Copper Bar")] {
+            catalog.items.insert(
+                id.into(),
+                mi2_data::Item {
+                    id: id.into(),
+                    display_name: name.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: mi2_data::CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 0,
+                    },
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                    capabilities: Default::default(),
+                },
+            );
+        }
+        catalog.mining_recipes.insert(
+            "MelvorBase:MinePebble".into(),
+            mi2_data::MiningRecipe {
+                id: "MelvorBase:MinePebble".into(),
+                display_name: "Mine Pebble".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 100.0,
+                base_interval: 1000.0,
+                base_product_chance: 1.0,
+                product: mi2_data::ItemQty {
+                    item_id: PEBBLE.into(),
+                    quantity: 1,
+                },
+                random_products_per_hit: vec![],
+                bar_item: None,
+                stone_item: None,
+                essence_item: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.mining_recipes.insert(
+            "MelvorBase:MineCopper".into(),
+            mi2_data::MiningRecipe {
+                id: "MelvorBase:MineCopper".into(),
+                display_name: "Mine Copper".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 50.0,
+                base_interval: 1000.0,
+                base_product_chance: 1.0,
+                product: mi2_data::ItemQty {
+                    item_id: ORE.into(),
+                    quantity: 1,
+                },
+                random_products_per_hit: vec![],
+                bar_item: None,
+                stone_item: None,
+                essence_item: None,
+                requirements: vec![mi2_data::requirements::Requirement {
+                    is_or: false,
+                    kind: mi2_data::requirements::RequirementKind::Level {
+                        skill_id: MINING.into(),
+                        level: 2,
+                    },
+                }],
+                display_requirements: vec![],
+            },
+        );
+        catalog.artisan_recipes.insert(
+            "MelvorBase:SmeltCopper".into(),
+            mi2_data::ArtisanRecipe {
+                id: "MelvorBase:SmeltCopper".into(),
+                skill_id: SMITHING.into(),
+                display_name: "Smelt Copper".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1000.0,
+                steps: 1,
+                ingredients: mi2_data::CostBundle {
+                    currencies: vec![],
+                    items: vec![mi2_data::ItemQty {
+                        item_id: ORE.into(),
+                        quantity: 2,
+                    }],
+                },
+                products: vec![mi2_data::ChanceItemQty {
+                    item_id: BAR.into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let catalog = std::sync::Arc::new(catalog);
+        let bar_target = ChainTarget::Item {
+            item_id: BAR.into(),
+        };
+
+        // Part A: prepare_recipe with 90/100 bars already in bank must procure ore only for 10 bars (20 ore), not 100 (200 ore).
+        let mut profile_a = PlayerProfile::default();
+        profile_a.set_skill_level(MINING, 2);
+        profile_a.set_skill_level(SMITHING, 1);
+        profile_a.owned_pool.bank_quantities.insert(BAR.into(), 90);
+        let bar_source = catalog
+            .acquisition_index
+            .planning_sources_for_item(BAR, &profile_a)
+            .into_iter()
+            .find(|s| s.source_id.contains("SmeltCopper"))
+            .expect("SmeltCopper source");
+        let req_a = PlannerRequest {
+            profile: profile_a.clone(),
+            goal: Goal::Item {
+                item_id: BAR.into(),
+                quantity: 100,
+                final_bank: true,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
+        };
+        let runner_a = SimRunner::new(catalog.clone(), profile_a);
+        let ctx_a = Context {
+            runner: &runner_a,
+            req: &req_a,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req_a.goal),
+        };
+        let start_a = Path::new(&req_a);
+        let out_a = ctx_a
+            .prepare_recipe(&start_a, &bar_source, &bar_target, 100, SEED)
+            .expect("prepare_recipe should cover the 10-bar deficit");
+        assert!(out_a.ledger.profile.owned_pool.bank_quantity(BAR) >= 100);
+        let ore_mined: u64 = out_a
+            .ledger
+            .steps
+            .iter()
+            .filter_map(|s| s.step.outputs.get(ORE))
+            .sum();
+        assert!(
+            ore_mined <= 30,
+            "prepare_recipe must procure ore for the 10-bar deficit (~20 ore), not 100 bars (200 ore); got {ore_mined}"
+        );
+
+        // Part B: finish_supply with >=1 action of ore banked (2 >= 2) but < full remaining (20)
+        // and Mining Lv 1 (CopperOre locked behind Mining Lv 2) must route through prepare_recipe
+        // to train Mining 1 -> 2 and finish all 10 bars.
+        let mut profile_b = PlayerProfile::default();
+        profile_b.set_skill_level(MINING, 1);
+        profile_b.set_skill_level(SMITHING, 1);
+        profile_b.owned_pool.bank_quantities.insert(ORE.into(), 2);
+        let req_b = PlannerRequest {
+            profile: profile_b.clone(),
+            goal: Goal::Item {
+                item_id: BAR.into(),
+                quantity: 10,
+                final_bank: true,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
+        };
+        let runner_b = SimRunner::new(catalog, profile_b);
+        let ctx_b = Context {
+            runner: &runner_b,
+            req: &req_b,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req_b.goal),
+        };
+        let mut path_b = Path::new(&req_b);
+        ctx_b
+            .finish_supply(&mut path_b, &bar_source, &bar_target, 10, SEED)
+            .expect("finish_supply must unlock CopperOre via prepare_recipe even when >=1 action of ore is banked");
+        assert!(path_b.ledger.profile.skill_level(MINING) >= 2);
+        assert!(path_b.ledger.profile.owned_pool.bank_quantity(BAR) >= 10);
     }
 }

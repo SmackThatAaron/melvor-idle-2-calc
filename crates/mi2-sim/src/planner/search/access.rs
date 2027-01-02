@@ -349,7 +349,7 @@ impl Context<'_> {
             {
                 continue;
             }
-            if upgrades::profile_owns(profile, &item.id) {
+            if upgrades::gear_owned(profile, item, &slot) {
                 return Ok(prefix.clone());
             }
             let sources = catalog
@@ -397,7 +397,7 @@ impl Context<'_> {
         let mut why = format!("Missing a usable {} weapon", short(skill));
         for (_, _, _, id) in starters.into_iter().take(4) {
             self.check()?;
-            if let Some(direct) = self.direct_starter(prefix, id)? {
+            if let Some(direct) = self.direct_starter(prefix, id, &slot)? {
                 return Ok(direct);
             }
             let op = Op::BulkRaw {
@@ -405,7 +405,7 @@ impl Context<'_> {
                 target: BTreeMap::from([(id.clone(), 1)]),
             };
             match run_ops(self, prefix, &[op], SEED) {
-                Ok(p) if upgrades::profile_owns(&p.ledger.profile, id) => return Ok(p),
+                Ok(p) if self.starter_owned(&p.ledger.profile, id, Some(&slot)) => return Ok(p),
                 Err(SimError::Cancelled) => return Err(SimError::Cancelled),
                 Err(e) => why = format!("{}: {}", short(id), message(e)),
                 _ => {}
@@ -414,9 +414,47 @@ impl Context<'_> {
         Err(invalid(why))
     }
 
+    pub(super) fn starter_owned(
+        &self,
+        profile: &PlayerProfile,
+        id: &str,
+        slot: Option<&upgrades::UpgradeSlot>,
+    ) -> bool {
+        let catalog = self.catalog();
+        let Some(item) = catalog.items.get(id) else {
+            return upgrades::profile_owns(profile, id);
+        };
+        if let Some(slot) = slot {
+            return upgrades::gear_owned(profile, item, slot);
+        }
+        let inferred = item.capabilities.equipment.as_ref().map(|eq| {
+            let slot_id = if eq.ammo_type.is_some()
+                || catalog
+                    .equipment_slots
+                    .get("MelvorBase:Ammo")
+                    .is_some_and(|s| s.fits_type == eq.equipment_type)
+            {
+                "MelvorBase:Ammo"
+            } else {
+                "MelvorBase:Weapon"
+            };
+            upgrades::UpgradeSlot::Equipment(slot_id.into())
+        });
+        if let Some(slot) = inferred {
+            upgrades::gear_owned(profile, item, &slot)
+        } else {
+            upgrades::profile_owns(profile, id)
+        }
+    }
+
     // A visible drop does not imply a sustainable supply. Try a legal
     // crafting route first, including navigation and nested ingredient gates.
-    fn direct_starter(&self, prefix: &Path, id: &str) -> Result<Option<Path>> {
+    fn direct_starter(
+        &self,
+        prefix: &Path,
+        id: &str,
+        slot: &upgrades::UpgradeSlot,
+    ) -> Result<Option<Path>> {
         let profile = &prefix.ledger.profile;
         let sources = self
             .catalog()
@@ -443,7 +481,9 @@ impl Context<'_> {
                 source: source.source_id.clone(),
             };
             match run_ops(self, &opened, &[op], SEED) {
-                Ok(p) if upgrades::profile_owns(&p.ledger.profile, id) => return Ok(Some(p)),
+                Ok(p) if self.starter_owned(&p.ledger.profile, id, Some(slot)) => {
+                    return Ok(Some(p));
+                }
                 Err(SimError::Cancelled) => return Err(SimError::Cancelled),
                 _ => {}
             }
@@ -458,7 +498,7 @@ impl Context<'_> {
         source: &str,
         seed: u64,
     ) -> Result<()> {
-        if upgrades::profile_owns(&p.ledger.profile, id) {
+        if self.starter_owned(&p.ledger.profile, id, None) {
             return Ok(());
         }
         let option = self
@@ -489,7 +529,7 @@ impl Context<'_> {
             seed,
         )?;
         p.acquiring.remove(id);
-        if !upgrades::profile_owns(&p.ledger.profile, id) {
+        if !self.starter_owned(&p.ledger.profile, id, None) {
             return Err(invalid(format!("Did not acquire {}", short(id))));
         }
         Ok(())
@@ -497,7 +537,7 @@ impl Context<'_> {
 
     // A bow alone never enters the owned-only guild shortlist. Pay for one
     // compatible round first. Later combat orders price their entire demand.
-    fn training_ammo(&self, prefix: &Path, skill: &str) -> Result<Path> {
+    pub(super) fn training_ammo(&self, prefix: &Path, skill: &str) -> Result<Path> {
         let catalog = self.catalog();
         let profile = &prefix.ledger.profile;
         let weapon_slot = upgrades::UpgradeSlot::Equipment("MelvorBase:Weapon".into());
@@ -507,7 +547,7 @@ impl Context<'_> {
             let Some(w) = &item.capabilities.weapon else {
                 continue;
             };
-            if !upgrades::profile_owns(profile, &item.id)
+            if !upgrades::gear_owned(profile, item, &weapon_slot)
                 || !upgrades::gear_requirements_met(
                     catalog,
                     profile,
@@ -558,7 +598,7 @@ impl Context<'_> {
             {
                 continue;
             }
-            if upgrades::profile_owns(profile, &item.id) {
+            if upgrades::gear_owned(profile, item, &ammo_slot) {
                 return Ok(prefix.clone());
             }
             let ready = crate::optimizer::ammo::refill(
@@ -575,7 +615,7 @@ impl Context<'_> {
         // thousands of later kills for ammunition. Price the actual recipe
         // with its ingredients before falling back to a one-off drop.
         for &(_, id) in &options {
-            if let Some(direct) = self.direct_starter(prefix, id)? {
+            if let Some(direct) = self.direct_starter(prefix, id, &ammo_slot)? {
                 return Ok(direct);
             }
         }
@@ -586,7 +626,9 @@ impl Context<'_> {
                 target: BTreeMap::from([(id.clone(), 1)]),
             };
             match run_ops(self, prefix, &[op], SEED) {
-                Ok(p) if upgrades::profile_owns(&p.ledger.profile, id) => return Ok(p),
+                Ok(p) if self.starter_owned(&p.ledger.profile, id, Some(&ammo_slot)) => {
+                    return Ok(p);
+                }
                 Err(SimError::Cancelled) => return Err(SimError::Cancelled),
                 _ => {}
             }
