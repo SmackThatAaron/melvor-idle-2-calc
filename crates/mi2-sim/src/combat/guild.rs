@@ -22,6 +22,16 @@ fn within(value: i64, d: &Value, min: &str, max: &str) -> bool {
     d[min].as_i64().is_none_or(|n| value >= n) && d[max].as_i64().is_none_or(|n| value <= n)
 }
 
+fn has_within(value: i64, d: &Value, min: &str, max: &str) -> bool {
+    let lo = d[min].as_i64();
+    let hi = d[max].as_i64();
+    if lo.is_none() && hi.is_none() {
+        value > 0
+    } else {
+        lo.is_none_or(|n| value >= n) && hi.is_none_or(|n| value <= n)
+    }
+}
+
 impl Matchup {
     fn condition(&self, c: &Value, cost: i64) -> bool {
         let d = &c["Data"];
@@ -36,9 +46,16 @@ impl Matchup {
             }
             "MelvorBase:CharacterUsingCombatStyle" => d["Style"] == who.combat_style,
             "MelvorBase:CharacterUsingStance" => d["Stance"] == who.attack_stance,
-            "MelvorBase:CharacterHasArmour" => within(who.base_armour, d, "MinArmour", "MaxArmour"),
-            "MelvorBase:CharacterHasWard" => within(who.base_max_ward, d, "MinWard", "MaxWard"),
-            "MelvorBase:FightingSlayerTask" => self.slayer,
+            "MelvorBase:CharacterHasArmour" => {
+                has_within(who.base_armour, d, "MinArmour", "MaxArmour")
+            }
+            "MelvorBase:CharacterHasWard" => has_within(who.base_max_ward, d, "MinWard", "MaxWard"),
+            "MelvorBase:FightingSlayerTask" => {
+                self.slayer
+                    && d["PlayerStyle"]
+                        .as_str()
+                        .is_none_or(|s| s == self.player.combat_style)
+            }
             "MelvorBase:TotalPrayerCostActive" => {
                 d["PrayerCurrency"]
                     .as_str()

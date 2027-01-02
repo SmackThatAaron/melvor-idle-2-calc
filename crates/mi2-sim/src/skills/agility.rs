@@ -153,7 +153,11 @@ fn build_agility_cache(
         let effective_difficulty = (obs.difficulty + flat_diff).max(0.0);
 
         let pct_dmg = obs_stats.component_value("MelvorBase:Agility", "PercentDamageTaken");
-        let max_damage = (obs.damage * (1.0 + pct_dmg)).floor().max(1.0) as i64;
+        let max_damage = if obs.damage > 0.0 {
+            (obs.damage * (1.0 + pct_dmg)).floor().max(1.0) as i64
+        } else {
+            0
+        };
 
         let inc_rew_c =
             obs_stats.component_value("MelvorBase:Agility", "IncreasedObstacleRewardChance");
@@ -1056,7 +1060,7 @@ pub(crate) fn simulate_agility(
                 current_obstacle_reward = None;
             }
             let mut died_and_stop = false;
-            if !roll_chance(rng, obs_c.avoid_damage_chance) {
+            if obs_c.max_damage > 0 && !roll_chance(rng, obs_c.avoid_damage_chance) {
                 let dmg = next_inclusive_i64(rng, 1, obs_c.max_damage) as f64;
                 let died = rt.apply_player_damage(dmg, &obs_c.stats, rng);
                 if died && cfg.stop_on_death {

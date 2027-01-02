@@ -845,6 +845,19 @@ impl ActiveEffect {
             _ => 1.0,
         }
     }
+
+    /// Returns `true` when this is a timer-driven DoT/Bleed that already fired its final proc
+    /// and is awaiting [`CombatEffectsState::purge_expired_dots`].
+    pub(crate) fn is_expired_dot(&self) -> bool {
+        matches!(
+            self.state,
+            ActiveEffectState::DamageOverTime {
+                proc_count,
+                procs_done,
+                ..
+            } if procs_done >= proc_count
+        )
+    }
 }
 
 /// Event emitted when ticking or updating active combat effects, resolved by the tick loop
@@ -1035,7 +1048,7 @@ impl CombatEffectsStore {
         if let Some(existing) = self
             .list_mut(target)
             .iter_mut()
-            .find(|a| a.effect_id == def.id)
+            .find(|a| a.effect_id == def.id && !a.is_expired_dot())
         {
             let reapplied = match &mut existing.state {
                 ActiveEffectState::DamageOverTime {
@@ -1400,16 +1413,7 @@ impl CombatEffectsStore {
         for side in [CombatSide::Player, CombatSide::Enemy] {
             let list = self.list_mut(side);
             let before = list.len();
-            list.retain(|item| {
-                !matches!(
-                    item.state,
-                    ActiveEffectState::DamageOverTime {
-                        proc_count,
-                        procs_done,
-                        ..
-                    } if procs_done >= proc_count
-                )
-            });
+            list.retain(|item| !item.is_expired_dot());
             if list.len() != before {
                 mutated = true;
             }

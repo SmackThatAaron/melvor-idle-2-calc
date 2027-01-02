@@ -4670,7 +4670,7 @@ impl AutoEatConfig {
 /// receive any amount even when no free slots remain. Track only changed
 /// balances so a trial never copies an entire large bank.
 #[derive(Clone, Debug)]
-pub(crate) struct BankCapacity {
+pub struct BankCapacity {
     original: mi2_data::profile::Shared<BTreeMap<String, u64>>,
     placeholders: mi2_data::profile::Shared<BTreeSet<String>>,
     changed: FxHashMap<String, u64>,
@@ -4704,7 +4704,7 @@ impl BankCapacity {
         100_i64.saturating_add(extra as i64).max(1) as usize
     }
 
-    pub(crate) fn new(catalog: &GameCatalog, profile: &PlayerProfile) -> Self {
+    pub fn new(catalog: &GameCatalog, profile: &PlayerProfile) -> Self {
         let original = profile.owned_pool.bank_quantities.clone();
         let placeholders = profile.bank_placeholders.clone();
         Self {
@@ -4720,11 +4720,18 @@ impl BankCapacity {
         }
     }
 
-    pub(crate) fn free_slots(&self) -> usize {
+    fn current_qty(&self, id: &str) -> u64 {
+        self.changed
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| self.original.get(id).copied().unwrap_or(0))
+    }
+
+    pub fn free_slots(&self) -> usize {
         self.limit.saturating_sub(self.used)
     }
 
-    pub(crate) fn would_free_stack(&self, id: &str, qty: u64) -> bool {
+    pub fn would_free_stack(&self, id: &str, qty: u64) -> bool {
         qty > 0
             && self
                 .changed
@@ -4734,14 +4741,15 @@ impl BankCapacity {
             && !self.placeholders.contains(id)
     }
 
-    /// Overlay quantities replace original stacks. A zero means the stack
+    /// Overlay quantities replace current stacks. A zero means the stack
     /// was already consumed, except where the player reserved it.
-    pub(crate) fn accepts_after(&self, id: &str, overrides: &BTreeMap<String, u64>) -> bool {
+    pub fn accepts_after(&self, id: &str, overrides: &BTreeMap<String, u64>) -> bool {
         if self.placeholders.contains(id)
             || overrides
                 .get(id)
-                .or_else(|| self.original.get(id))
-                .is_some_and(|&n| n > 0)
+                .copied()
+                .unwrap_or_else(|| self.current_qty(id))
+                > 0
         {
             return true;
         }
@@ -4750,18 +4758,18 @@ impl BankCapacity {
             if self.placeholders.contains(key) {
                 continue;
             }
-            let initial = self.original.get(key).copied().unwrap_or(0);
-            if initial == 0 && qty > 0 {
+            let current = self.current_qty(key);
+            if current == 0 && qty > 0 {
                 used += 1;
             }
-            if initial > 0 && qty == 0 {
+            if current > 0 && qty == 0 {
                 used -= 1;
             }
         }
         used < self.limit
     }
 
-    pub(crate) fn credit(&mut self, id: &str, qty: u64) -> bool {
+    pub fn credit(&mut self, id: &str, qty: u64) -> bool {
         if qty == 0 {
             return true;
         }
@@ -4786,7 +4794,7 @@ impl BankCapacity {
         true
     }
 
-    pub(crate) fn consume(&mut self, id: &str, qty: u64) {
+    pub fn consume(&mut self, id: &str, qty: u64) {
         let n = if let Some(n) = self.changed.get_mut(id) {
             n
         } else {

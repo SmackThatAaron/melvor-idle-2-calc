@@ -403,7 +403,8 @@ pub fn evaluate_thieving_analytical(
     loadout: &SkillLoadout,
     recipe: &mi2_data::ThievingRecipe,
 ) -> ThievingAnalyticalSummary {
-    let st = compute_analytical_stats(catalog, profile, loadout, recipe);
+    let eff_loadout = strip_zero_stock_bare_toolbelt_consumables(catalog, profile, loadout);
+    let st = compute_analytical_stats(catalog, profile, eff_loadout.as_ref(), recipe);
     let expected_ms_per_attempt =
         st.interval_ms + (1.0 - st.success_chance) * (1.0 - st.stun_avoidance_chance) * st.stun_ms;
     let attempts_per_hr = 3_600_000.0 / expected_ms_per_attempt.max(TICK_INTERVAL_MS);
@@ -439,12 +440,12 @@ pub fn evaluate_thieving_analytical(
 
     if st.same_area_pickpocket_chance > 0.0 {
         let synced_profile: std::borrow::Cow<'_, PlayerProfile> =
-            if profile.skill_loadouts.get("MelvorBase:Thieving") == Some(loadout) {
+            if profile.skill_loadouts.get("MelvorBase:Thieving") == Some(eff_loadout.as_ref()) {
                 std::borrow::Cow::Borrowed(profile)
             } else {
                 let mut p = profile.clone();
                 p.skill_loadouts
-                    .insert("MelvorBase:Thieving".into(), loadout.clone());
+                    .insert("MelvorBase:Thieving".into(), eff_loadout.as_ref().clone());
                 std::borrow::Cow::Owned(p)
             };
         let req_profile = synced_profile.as_ref();
@@ -463,7 +464,7 @@ pub fn evaluate_thieving_analytical(
             {
                 continue;
             }
-            let other_st = compute_analytical_stats(catalog, profile, loadout, other);
+            let other_st = compute_analytical_stats(catalog, profile, eff_loadout.as_ref(), other);
             let scale = st.same_area_pickpocket_chance * other_st.success_chance;
             accumulate_pickpocket_ev(
                 other,

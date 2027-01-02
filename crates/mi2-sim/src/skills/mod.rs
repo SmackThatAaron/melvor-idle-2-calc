@@ -2538,6 +2538,7 @@ impl<'a> SimRuntime<'a> {
         let prev_consumed = ae.total_food_consumed;
         let outcome = ae.apply_damage_with_roll(actual_dmg, &ae_cfg, |p| roll_chance(rng, p));
         let newly_consumed = ae.total_food_consumed.saturating_sub(prev_consumed);
+        let food_remaining = ae.food_remaining;
         if outcome.lethal_oneshot {
             self.lethal_oneshot_warning = true;
         }
@@ -2563,6 +2564,7 @@ impl<'a> SimRuntime<'a> {
 
         // Remove food passive bonuses immediately if finite food stock hits 0 (`docs/formula-spec.md` §4.2).
         if outcome.food_exhausted
+            && food_remaining == 0
             && let Some(f) = self.working_loadout.food.as_mut()
             && f.enabled
             && f.depletion_mode == DepletionMode::Deplete

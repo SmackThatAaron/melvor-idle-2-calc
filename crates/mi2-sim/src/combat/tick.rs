@@ -7294,6 +7294,7 @@ fn run_enemy_encounter_inner(
                 );
                 let immune_zero_dmg = turn_result == TurnStepStatus::Attacked
                     && !player_is_dying
+                    && !enemy_is_dying
                     && e_stats.immunity_from > 0.0
                     && sample.total_damage_dealt_to_enemy == dmg_before;
                 if turn_result == TurnStepStatus::CannotAttack {
@@ -7305,7 +7306,10 @@ fn run_enemy_encounter_inner(
                     }
                     let no_net_hp_progress = stalled_turns >= 2 * MAX_STALLED_TURNS
                         && stall_ref_enemy_hp.is_some_and(|ref_hp| enemy_hp >= ref_hp);
-                    if (stalled_turns >= MAX_STALLED_TURNS && !has_player_dot) || no_net_hp_progress
+                    if !player_is_dying
+                        && !enemy_is_dying
+                        && ((stalled_turns >= MAX_STALLED_TURNS && !has_player_dot)
+                            || no_net_hp_progress)
                     {
                         unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
                         session.player_effects.on_fight_ended(CombatSide::Player);
