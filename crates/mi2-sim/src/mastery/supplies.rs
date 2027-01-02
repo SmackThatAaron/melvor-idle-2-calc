@@ -1009,14 +1009,13 @@ pub(super) fn starting_bank_snapshot(
 ) -> BTreeMap<String, u64> {
     let mut bank = BTreeMap::new();
     for (id, &qty) in &profile.owned_pool.bank_quantities {
-        if qty > 0 {
+        if qty > 0 && !profile.owned_pool.consumable_quantities.contains_key(id) {
             bank.insert(id.clone(), qty);
         }
     }
     for (id, &qty) in &profile.owned_pool.consumable_quantities {
         if qty > 0 {
-            let entry = bank.entry(id.clone()).or_insert(0);
-            *entry = (*entry).max(qty);
+            bank.insert(id.clone(), qty);
         }
     }
     let wallet = &profile.owned_pool.currencies;
@@ -4540,5 +4539,38 @@ pub(super) mod batch_tests {
         assert!((recovered.hours * 3600. - 5.0).abs() < 1e-6);
         assert_eq!(recovered.stock, fresh.stock);
         assert!(est_comp.req.is_some());
+    }
+
+    #[test]
+    fn starting_bank_snapshot_honors_consumable_override_and_returned_net_spend() {
+        let cat = GameCatalog::default();
+        let mut p = PlayerProfile::default();
+        p.owned_pool.bank_quantities.insert("item_zeroed".into(), 100);
+        p.owned_pool
+            .consumable_quantities
+            .insert("item_zeroed".into(), 0);
+        p.owned_pool.bank_quantities.insert("item_lowered".into(), 100);
+        p.owned_pool
+            .consumable_quantities
+            .insert("item_lowered".into(), 5);
+        p.owned_pool.bank_quantities.insert("item_plain".into(), 10);
+
+        let start = starting_bank_snapshot(&cat, &p);
+        assert_eq!(start.get("item_zeroed").copied().unwrap_or(0), 0);
+        assert_eq!(start.get("item_lowered").copied().unwrap_or(0), 5);
+        assert_eq!(start.get("item_plain").copied().unwrap_or(0), 10);
+
+        // Simulate a Bill::commit drawing stock=10 with returned=8 (net spend = 2).
+        let mut bill = Bill::default();
+        bill.stock.insert("item_plain".into(), 10);
+        bill.returned.insert("item_plain".into(), 8);
+        let mut working = p.clone();
+        bill.commit(&cat, &mut working, &Bill::default());
+        let final_snap = starting_bank_snapshot(&cat, &working);
+        assert_eq!(final_snap.get("item_plain").copied().unwrap_or(0), 8);
+        assert_eq!(
+            start["item_plain"].saturating_sub(final_snap["item_plain"]),
+            2
+        );
     }
 }

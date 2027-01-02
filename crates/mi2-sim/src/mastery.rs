@@ -7210,7 +7210,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
 
     if points_needed > 0 {
         let starting_bank = if req.use_bank_stock {
-            supplies::starting_bank_snapshot(catalog, &req.profile)
+            supplies::starting_bank_snapshot(catalog, &working_profile)
         } else {
             BTreeMap::new()
         };
@@ -8112,8 +8112,9 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
             }
         }
         if req.use_bank_stock {
+            let final_bank = supplies::starting_bank_snapshot(catalog, &working_profile);
             for (id, &start_qty) in &starting_bank {
-                let rem = remaining_starting_bank.get(id).copied().unwrap_or(0);
+                let rem = final_bank.get(id).copied().unwrap_or(0);
                 let spent = start_qty.saturating_sub(rem);
                 if spent > 0 {
                     starting_bank_spent.insert(id.clone(), spent);
