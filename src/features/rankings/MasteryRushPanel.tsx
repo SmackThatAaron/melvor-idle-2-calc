@@ -1288,8 +1288,13 @@ export function MasteryRushPanel({
           {/* Full Incomplete Tasks Comparison Table */}
           <section className="mi2-card" aria-label="All incomplete mastery tasks">
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-[5px] border-b border-[var(--mi2-border)] px-4 py-2.5">
-              <div className="text-xs font-semibold text-[var(--mi2-text)]">
-                All Incomplete Tasks ({filteredTasks.length})
+              <div>
+                <div className="text-xs font-semibold text-[var(--mi2-text)]">
+                  All Incomplete Tasks ({filteredTasks.length})
+                </div>
+                <div className="text-[10.5px] text-[var(--mi2-text-dim)]">
+                  ★ Planned rows reflect sequential route bank stock; other rows are standalone estimates from current bank.
+                </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">

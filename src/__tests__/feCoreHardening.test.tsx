@@ -1068,7 +1068,7 @@ describe("Frontend Core hardening regressions", () => {
       return null;
     });
 
-    await prewarmProfileCache({
+    const prewarmRes = await prewarmProfileCache({
       profile,
       catalog,
       previewLocked: false,
@@ -1076,8 +1076,9 @@ describe("Frontend Core hardening regressions", () => {
       onStatus: () => {},
     });
 
-    expect(roiTargets.length).toBeGreaterThan(0);
-    expect(roiTargets[0]).toEqual(validRow.target);
+    // Startup prewarm runs Gold & XP rankings only (never background ROI or mastery rush).
+    expect(prewarmRes.populated).toBe(4);
+    expect(roiTargets).toHaveLength(0);
 
     // Nullable FoodModifier.condition.data must not throw.
     const foodItem: ItemSummaryDto = {

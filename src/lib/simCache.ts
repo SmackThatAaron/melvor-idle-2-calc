@@ -44,7 +44,7 @@ function isTauriDesktop(): boolean {
 }
 
 // Reports from earlier engines cannot be used as provisional results either.
-const CACHE_VERSION = 52;
+const CACHE_VERSION = 53;
 const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
 const DISK_BUCKET_PREFIX = `v${CACHE_VERSION}_`;
 
@@ -274,7 +274,7 @@ function roiReqSig(req: UpgradeRoiRequest): string {
 function masteryRushReqSig(req: MasteryRushRequest): string {
   return stableHash({
     skill_id: req.skill_id,
-    mastery_model: 10,
+    mastery_model: 11,
     // Toggling schedules must not evict the last compatible estimate.
     // Bank and XP changes still replace the corresponding schedule's slot.
     schedule: req.profile.afk_schedule,

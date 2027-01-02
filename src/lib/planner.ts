@@ -541,7 +541,7 @@ export function initialSpecificRoute(
     : previous;
 }
 
-export const GUIDE_MODEL = 17;
+export const GUIDE_MODEL = 18;
 
 export function guideConditions(profile: PlayerProfile, fingerprint?: CatalogIndexDto["fingerprint"]) {
   return stableHash({

@@ -1258,6 +1258,124 @@ impl<'a> QuestPlanCache<'a> {
         };
         entry.map(|(elapsed_hours, completed)| qty as f64 * elapsed_hours / completed as f64)
     }
+
+    /// Estimates hours for `target` AND recursively debits recipe ingredients from
+    /// `remaining_bank` (when `use_bank_stock` is enabled), adding upstream gather/craft
+    /// hours for any ingredient shortfall so sequential quest steps never double-count
+    /// the same limited bank stock or ignore upstream crafting time.
+    #[allow(clippy::too_many_arguments)]
+    fn eta_hours_with_ingredients_opt(
+        &self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        target: &ChainTarget,
+        qty: u64,
+        item_filter: Option<&str>,
+        step_scope: Option<(&str, u32)>,
+        use_bank_stock: bool,
+        remaining_bank: &mut BTreeMap<String, u64>,
+        depth: u8,
+        visited: &mut BTreeSet<String>,
+    ) -> Option<f64> {
+        let mut total_h = self.eta_hours_opt(
+            catalog,
+            profile,
+            target,
+            qty,
+            item_filter,
+            step_scope,
+        )?;
+        if qty == 0 || depth >= 6 {
+            return Some(total_h);
+        }
+        let ChainTarget::SkillAction(sa) = target else {
+            return Some(total_h);
+        };
+        let (ingredients, prod_per_action): (&[mi2_data::ItemQty], u64) = match sa {
+            SkillActionTarget::Artisan { recipe_id, .. } => {
+                let Some(r) = catalog.artisan_recipes.get(recipe_id) else {
+                    return Some(total_h);
+                };
+                let per = item_filter
+                    .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
+                    .map_or(1, |p| p.quantity.max(1) as u64);
+                (&r.ingredients.items, per)
+            }
+            SkillActionTarget::Cooking { recipe_id } => {
+                let Some(r) = catalog.cooking_recipes.get(recipe_id) else {
+                    return Some(total_h);
+                };
+                let per = item_filter
+                    .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
+                    .map_or(1, |p| p.quantity.max(1) as u64);
+                (&r.ingredients.items, per)
+            }
+            SkillActionTarget::Herblore { recipe_id } => {
+                let Some(r) = catalog.herblore_recipes.get(recipe_id) else {
+                    return Some(total_h);
+                };
+                let per = item_filter
+                    .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
+                    .map_or(1, |p| p.quantity.max(1) as u64);
+                (&r.ingredients.items, per)
+            }
+            SkillActionTarget::Firemaking { recipe_id } => {
+                let Some(r) = catalog.firemaking_recipes.get(recipe_id) else {
+                    return Some(total_h);
+                };
+                (&r.ingredients.items, 1)
+            }
+            _ => return Some(total_h),
+        };
+        if ingredients.is_empty() {
+            return Some(total_h);
+        }
+        let actions_needed = if item_filter.is_some() {
+            qty.div_ceil(prod_per_action.max(1))
+        } else {
+            qty
+        };
+        let (qid, step_u32) = step_scope.unwrap_or(("", 0));
+        for ing in ingredients {
+            if ing.quantity <= 0 {
+                continue;
+            }
+            let need = actions_needed.saturating_mul(ing.quantity as u64);
+            if need == 0 {
+                continue;
+            }
+            let avail = remaining_bank
+                .entry(ing.item_id.clone())
+                .or_insert_with(|| profile.owned_pool.consumable_quantity(&ing.item_id));
+            let shortfall = if use_bank_stock {
+                let used = need.min(*avail);
+                *avail = avail.saturating_sub(used);
+                need.saturating_sub(used)
+            } else {
+                need
+            };
+            if shortfall == 0 || !visited.insert(ing.item_id.clone()) {
+                continue;
+            }
+            let ing_target = self.resolve_item_target_for_step(&ing.item_id, qid, step_u32, None);
+            if let Some(ing_h) = self.eta_hours_with_ingredients_opt(
+                catalog,
+                profile,
+                &ing_target,
+                shortfall,
+                Some(&ing.item_id),
+                step_scope,
+                use_bank_stock,
+                remaining_bank,
+                depth + 1,
+                visited,
+            ) {
+                total_h += ing_h;
+            }
+            visited.remove(&ing.item_id);
+        }
+        Some(total_h)
+    }
 }
 
 #[cfg(test)]
@@ -2146,13 +2264,18 @@ pub fn plan_quest_progression(
                         let eta_opt = if step_done || rem == 0 || uncharged_rem == 0 {
                             Some(0.0)
                         } else {
-                            plan_cache.eta_hours_opt(
+                            let mut visited = BTreeSet::from([ci.item_id.clone()]);
+                            plan_cache.eta_hours_with_ingredients_opt(
                                 catalog,
                                 step_profile,
                                 &target,
                                 uncharged_rem,
                                 Some(&ci.item_id),
                                 step_scope,
+                                req.use_bank_stock,
+                                &mut remaining_bank,
+                                0,
+                                &mut visited,
                             )
                         };
                         let eta = eta_opt.unwrap_or(0.0);
@@ -2463,13 +2586,17 @@ pub fn plan_quest_progression(
                                     let eta_opt = if step_done {
                                         Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours_opt(
+                                        plan_cache.eta_hours_with_ingredients_opt(
                                             catalog,
                                             step_profile,
                                             &target,
                                             max_p,
                                             None,
                                             step_scope,
+                                            req.use_bank_stock,
+                                            &mut remaining_bank,
+                                            0,
+                                            &mut BTreeSet::new(),
                                         )
                                     };
                                     let eta = eta_opt.unwrap_or(0.0);
@@ -2502,7 +2629,11 @@ pub fn plan_quest_progression(
                             "MelvorBase:ActionGainItem" => {
                                 if let Some(iid) = d_str("Item") {
                                     let (iname, icon) = item_name_and_icon(catalog, iid);
-                                    let bank = profile.owned_pool.consumable_quantity(iid);
+                                    let bank = *remaining_bank
+                                        .entry(iid.to_string())
+                                        .or_insert_with(|| {
+                                            profile.owned_pool.consumable_quantity(iid)
+                                        });
                                     let comp_entity_id = data
                                         .and_then(|d| d.get("Component"))
                                         .and_then(|c| c.get("Entity"))
@@ -2527,13 +2658,18 @@ pub fn plan_quest_progression(
                                     let eta_opt = if step_done {
                                         Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours_opt(
+                                        let mut visited = BTreeSet::from([iid.to_string()]);
+                                        plan_cache.eta_hours_with_ingredients_opt(
                                             catalog,
                                             step_profile,
                                             &target,
                                             max_p,
                                             Some(iid),
                                             step_scope,
+                                            req.use_bank_stock,
+                                            &mut remaining_bank,
+                                            0,
+                                            &mut visited,
                                         )
                                     };
                                     let eta = eta_opt.unwrap_or(0.0);
@@ -2585,13 +2721,21 @@ pub fn plan_quest_progression(
                                     let eta_opt = if step_done {
                                         Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours_opt(
+                                        let mut visited = BTreeSet::new();
+                                        if let Some(fid) = item_filter {
+                                            visited.insert(fid.to_string());
+                                        }
+                                        plan_cache.eta_hours_with_ingredients_opt(
                                             catalog,
                                             step_profile,
                                             &target,
                                             max_p,
                                             item_filter,
                                             step_scope,
+                                            req.use_bank_stock,
+                                            &mut remaining_bank,
+                                            0,
+                                            &mut visited,
                                         )
                                     };
                                     let eta = eta_opt.unwrap_or(0.0);
@@ -2624,13 +2768,17 @@ pub fn plan_quest_progression(
                                     let eta_opt = if step_done {
                                         Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours_opt(
+                                        plan_cache.eta_hours_with_ingredients_opt(
                                             catalog,
                                             step_profile,
                                             &target,
                                             max_p,
                                             None,
                                             step_scope,
+                                            req.use_bank_stock,
+                                            &mut remaining_bank,
+                                            0,
+                                            &mut BTreeSet::new(),
                                         )
                                     };
                                     let eta = eta_opt.unwrap_or(0.0);
@@ -2663,13 +2811,17 @@ pub fn plan_quest_progression(
                                     let eta_opt = if step_done {
                                         Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours_opt(
+                                        plan_cache.eta_hours_with_ingredients_opt(
                                             catalog,
                                             step_profile,
                                             &target,
                                             max_p,
                                             None,
                                             step_scope,
+                                            req.use_bank_stock,
+                                            &mut remaining_bank,
+                                            0,
+                                            &mut BTreeSet::new(),
                                         )
                                     };
                                     let eta = eta_opt.unwrap_or(0.0);
@@ -2702,13 +2854,17 @@ pub fn plan_quest_progression(
                                     let eta_opt = if step_done {
                                         Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours_opt(
+                                        plan_cache.eta_hours_with_ingredients_opt(
                                             catalog,
                                             step_profile,
                                             &target,
                                             max_p,
                                             None,
                                             step_scope,
+                                            req.use_bank_stock,
+                                            &mut remaining_bank,
+                                            0,
+                                            &mut BTreeSet::new(),
                                         )
                                     };
                                     let eta = eta_opt.unwrap_or(0.0);
@@ -2858,13 +3014,17 @@ pub fn plan_quest_progression(
                                     let eta_opt = if step_done {
                                         Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours_opt(
+                                        plan_cache.eta_hours_with_ingredients_opt(
                                             catalog,
                                             step_profile,
                                             &target,
                                             max_p,
                                             None,
                                             step_scope,
+                                            req.use_bank_stock,
+                                            &mut remaining_bank,
+                                            0,
+                                            &mut BTreeSet::new(),
                                         )
                                     };
                                     let eta = eta_opt.unwrap_or(0.0);

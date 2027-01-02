@@ -31,8 +31,12 @@ function ordered(rows: Map<string, Ingredient>) {
 
 export function rushIngredients(steps: MasteryRushTaskRow[]) {
   const rows = new Map<string, Ingredient>();
-  // These bills are incremental across linked milestones. Direct bank allocations
-  // and the supply chain for the remainder are separate, disjoint quantities.
+  const produced = new Map<string, number>();
+  const prepDemand = new Map<string, number>();
+  // These bills are incremental across linked milestones. Direct starting-bank
+  // allocations and the supply chain for the remainder are separate quantities;
+  // in-plan carryover from earlier steps' reserves or lot surplus counts toward
+  // demand without inflating starting-bank coverage.
   for (const step of steps) {
     for (const input of step.bank_inputs ?? []) {
       if (!(input.qty_from_bank > 0)) continue;
@@ -40,6 +44,13 @@ export function rushIngredients(steps: MasteryRushTaskRow[]) {
       row.name = input.item_name;
       row.icon = input.icon;
       row.covered += input.qty_from_bank;
+    }
+    for (const carried of step.carryover_inputs ?? []) {
+      if (!(carried.qty_from_bank > 0)) continue;
+      prepDemand.set(
+        carried.item_id,
+        (prepDemand.get(carried.item_id) ?? 0) + carried.qty_from_bank,
+      );
     }
     for (const prep of step.prep_steps ?? []) {
       const fromBank = prep.qty_from_bank > 0 ? prep.qty_from_bank : 0;
@@ -50,17 +61,21 @@ export function rushIngredients(steps: MasteryRushTaskRow[]) {
       row.icon = prep.icon;
       row.covered += fromBank;
       if (!toProduce) continue;
-      // A whole lot can yield a surplus. Only list the units the recipe calls for.
       const needed = prep.qty_needed > 0 ? prep.qty_needed : 0;
-      const demand = Math.max(0, needed - fromBank);
-      const missing = needed > 0 ? Math.min(toProduce, demand) : toProduce;
-      if (!(missing > 0)) continue;
-      row.missing += missing;
+      const demand = needed > 0 ? Math.max(0, needed - fromBank) : toProduce;
+      produced.set(prep.item_id, (produced.get(prep.item_id) ?? 0) + toProduce);
+      prepDemand.set(prep.item_id, (prepDemand.get(prep.item_id) ?? 0) + demand);
       row.sources.add(prep.source_label);
       row.craft ||= prep.kind === "craft" || prep.kind === "cook";
       row.depth = Math.max(row.depth, prep.depth);
       row.target ??= prep.target;
     }
+  }
+  for (const [id, prod] of produced) {
+    const row = rows.get(id);
+    if (!row) continue;
+    const demand = prepDemand.get(id) ?? prod;
+    row.missing = Math.min(prod, demand);
   }
   return ordered(rows);
 }

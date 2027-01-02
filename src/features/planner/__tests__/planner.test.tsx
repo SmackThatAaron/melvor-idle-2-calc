@@ -246,8 +246,8 @@ describe("planner cache", () => {
     profile.afk_schedule = { Repeating: [4, 8] };
     expect(buildPlannerCacheKey(req, catalog)).not.toBe(original);
   });
-  it("precomputes remembered goals once and refreshes when a supplier guild changes", async () => {
-    const { profile, settings, req } = fixture();
+  it("does not prewarm mastery routes or mastery rush sims on startup or forced background refresh", async () => {
+    const { profile, settings } = fixture();
     settings.goal = { Mastery: { skill_id: sid } };
     rememberRoute(profile.id, settings);
     expect(rememberedRoutes("other")).toEqual([]);
@@ -262,32 +262,12 @@ describe("planner cache", () => {
       name === "plan_route" ? { ...report, deep: args.req.deep } : [],
     );
     await prewarmProfileCache(opts);
-    await prewarmProfileCache(opts);
-    const calls = () => invoke.mock.calls.filter(([n]) => n === "plan_route");
-    expect(calls().map(([, v]) => [v.req.deep, v.background])).toEqual([
-      [false, true],
-      [true, true],
-    ]);
-    profile.mastery_guild_task_progress = {
-      "game:Mining": {
-        x: { progress: 2, completed: false, trigger_met: false },
-      },
-    };
-    await prewarmProfileCache(opts);
-    expect(calls()).toHaveLength(4);
-    profile.mastery_guild_task_progress[sid] = {
-      x: { progress: 1, completed: false, trigger_met: false },
-    };
-    await prewarmProfileCache(opts);
-    expect(calls()).toHaveLength(6);
-    expect(
-      lookupPlanner(
-        buildPlannerCacheKey({ ...req, ...settings }, catalog),
-        profile,
-      )?.stale,
-    ).toBe(false);
+    await prewarmProfileCache({ ...opts, forceRefresh: true });
+    expect(invoke.mock.calls.filter(([n]) => n === "plan_route")).toHaveLength(0);
+    expect(invoke.mock.calls.filter(([n]) => n === "prewarm_mastery_rush")).toHaveLength(0);
+    expect(invoke.mock.calls.every(([n]) => n === "prewarm_skill_rankings")).toBe(true);
   });
-  it("skips all-skills searches during startup, import and forced background refresh", async () => {
+  it("runs only Gold and XP ranking sims during startup, import and forced background refresh", async () => {
     const { profile, settings } = fixture();
     profile.id = "next-prewarm";
     rememberRoute(profile.id, settings);
@@ -302,12 +282,12 @@ describe("planner cache", () => {
     profile.owned_pool.bank_quantities["game:Ore"]++;
     await prewarmProfileCache(opts);
     await prewarmProfileCache({ ...opts, forceRefresh: true });
-    const calls = invoke.mock.calls.filter(([name]) => name === "plan_route");
-    expect(calls).toHaveLength(6);
-    for (const [, args] of calls) {
-      expect(args.background).toBe(true);
-      expect(args.req.goal).toEqual(settings.goal);
-    }
+    expect(invoke.mock.calls.filter(([name]) => name === "plan_route")).toHaveLength(0);
+    expect(invoke.mock.calls.filter(([name]) => name === "prewarm_mastery_rush")).toHaveLength(0);
+    expect(invoke.mock.calls.filter(([name]) => name === "prewarm_quest_progression")).toHaveLength(0);
+    expect(invoke.mock.calls.filter(([name]) => name === "prewarm_upgrade_roi")).toHaveLength(0);
+    const rankingCalls = invoke.mock.calls.filter(([name]) => name === "prewarm_skill_rankings");
+    expect(rankingCalls.length).toBeGreaterThanOrEqual(8);
   });
 });
 

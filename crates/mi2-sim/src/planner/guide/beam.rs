@@ -689,7 +689,7 @@ where
                         if next.lp.deficits.len() >= current.lp.deficits.len() {
                             limit = limit.min(accepted.net_hours + prior);
                         }
-                        super::unlocks::guild::price(
+                        let bank_spent = super::unlocks::guild::price(
                             runner,
                             &current.profile,
                             &mut accepted.unlock,
@@ -700,11 +700,51 @@ where
                         )?;
                         let extra = accepted.unlock.direct_setup_hours - prior;
                         next.overlay.fixed_setup_hours += extra;
-                        next.lp.total_hours += extra;
                         accepted.setup_hours += extra;
-                        accepted.net_hours -= extra;
-                        if next.lp.deficits.len() >= current.lp.deficits.len()
-                            && accepted.net_hours <= 0.05
+                        if use_bank_stock && !bank_spent.is_empty() {
+                            let catalog = runner.catalog();
+                            let pool = &mut next.profile.owned_pool;
+                            for (id, qty) in bank_spent {
+                                if qty == 0 {
+                                    continue;
+                                }
+                                if catalog.currencies.contains_key(&id)
+                                    || crate::chain::is_gp_currency(&id)
+                                {
+                                    let left = (pool.currency(&id).max(0) as u64).saturating_sub(qty);
+                                    pool.set_currency(&id, left.min(i64::MAX as u64) as i64);
+                                    let mat_key = if crate::chain::is_gp_currency(&id) {
+                                        "MelvorBase:GoldPieces".to_string()
+                                    } else {
+                                        id
+                                    };
+                                    if let Some(cur) = next.matrix.starting_currencies.get_mut(&mat_key) {
+                                        *cur = (*cur - qty as f64).max(0.0);
+                                    }
+                                } else {
+                                    let left = pool.consumable_quantity(&id).saturating_sub(qty);
+                                    if pool.consumable_quantities.contains_key(&id) {
+                                        pool.set_consumable_quantity(&id, left);
+                                    }
+                                    if left > 0 || pool.bank_quantities.contains_key(&id) {
+                                        pool.set_bank_quantity(&id, left);
+                                    }
+                                    if let Some(cur) = next.matrix.starting_bank.get_mut(&id) {
+                                        *cur = (*cur - qty as f64).max(0.0);
+                                    }
+                                }
+                            }
+                            next.lp = solve_macro_lp(&next.matrix, &next.overlay, true).ok()?;
+                            accepted.net_hours = current.lp.total_hours - next.lp.total_hours;
+                            accepted.saved_hours = (accepted.net_hours + accepted.setup_hours).max(0.0);
+                        } else {
+                            next.lp.total_hours += extra;
+                            accepted.net_hours -= extra;
+                        }
+                        if next.lp.deficits.len() > current.lp.deficits.len()
+                            || (next.lp.deficits.len() == current.lp.deficits.len()
+                                && ((!current.lp.had_deficit && next.lp.had_deficit)
+                                    || accepted.net_hours <= 0.05))
                         {
                             return None;
                         }

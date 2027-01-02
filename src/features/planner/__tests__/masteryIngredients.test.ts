@@ -17,7 +17,7 @@ describe("Mastery ingredients", () => {
     const rows = rushIngredients([
       { prep_steps: [prep("bar", "craft", 500, 0, 0), prep("ore", "gather", 500, 50, 1)] },
       { prep_steps: [prep("bar", "craft", 500, 0, 0), prep("ore", "gather", 500, 0, 1)] },
-    ] as MasteryRushTaskRow[]);
+    ] as unknown as MasteryRushTaskRow[]);
     expect(rows).toMatchObject([
       { id: "ore", missing: 950, covered: 50 },
       { id: "bar", missing: 1000, covered: 0 },
@@ -49,6 +49,119 @@ describe("Mastery ingredients", () => {
       step({ bar: 5 }, { bar: 5 }, "b")];
     expect(routeIngredients(steps, profile, true)).toMatchObject([
       { id: "ore", missing: 5 }, { id: "bar", missing: 5, covered: 5 },
+    ]);
+  });
+
+  it("accounts for carried-over lot surplus and reserves without inflating starting bank stock", () => {
+    // Starting bank has 0 soup_base; step 1 crafts 15 (lot surplus of 5 for 10 needed),
+    // step 2 consumes the 5 carried-over soup_base and crafts 5 more (plus depth-1 banked onion).
+    const rows = rushIngredients([
+      {
+        bank_inputs: [],
+        carryover_inputs: [],
+        prep_steps: [
+          {
+            item_id: "soup_base",
+            item_name: "Soup Base",
+            kind: "cook",
+            source_label: "Cooking: Soup Base",
+            depth: 0,
+            qty_needed: 10,
+            qty_from_bank: 0,
+            qty_to_produce: 15,
+          } as MasteryPrepStep,
+          {
+            item_id: "onion",
+            item_name: "Onion",
+            kind: "bank",
+            source_label: "Onion (from bank)",
+            depth: 1,
+            qty_needed: 15,
+            qty_from_bank: 15,
+            qty_to_produce: 0,
+          } as MasteryPrepStep,
+        ],
+      },
+      {
+        bank_inputs: [],
+        carryover_inputs: [
+          {
+            item_id: "soup_base",
+            item_name: "Soup Base",
+            icon: "",
+            qty_needed: 5,
+            qty_from_bank: 5,
+          },
+        ],
+        prep_steps: [
+          {
+            item_id: "soup_base",
+            item_name: "Soup Base",
+            kind: "cook",
+            source_label: "Cooking: Soup Base",
+            depth: 0,
+            qty_needed: 5,
+            qty_from_bank: 0,
+            qty_to_produce: 5,
+          } as MasteryPrepStep,
+        ],
+      },
+    ] as unknown as MasteryRushTaskRow[]);
+    expect(rows).toMatchObject([
+      { id: "onion", covered: 15, missing: 0 },
+      { id: "soup_base", covered: 0, missing: 20 },
+    ]);
+  });
+
+  it("does not double-count partial carryover when a later prep step also crafts a new lot", () => {
+    // Step 1 crafts 15 Herb for 10 needed (5 surplus, starting bank 0).
+    // Step 2 needs 6 Herb: reconcile_starting_bank moves 5 into carryover_inputs and
+    // decrements ps.qty_needed from 6 -> 1 (qty_from_bank -> 0, qty_to_produce = 10).
+    // Total missing demand across both steps must be 10 + 5 + 1 = 16 (not 21), covered = 0.
+    const rows = rushIngredients([
+      {
+        bank_inputs: [],
+        carryover_inputs: [],
+        prep_steps: [
+          {
+            item_id: "herb",
+            item_name: "Herb",
+            kind: "farm",
+            source_label: "Farming: Herb",
+            depth: 1,
+            qty_needed: 10,
+            qty_from_bank: 0,
+            qty_to_produce: 15,
+          } as MasteryPrepStep,
+        ],
+      },
+      {
+        bank_inputs: [],
+        carryover_inputs: [
+          {
+            item_id: "herb",
+            item_name: "Herb",
+            icon: "",
+            qty_needed: 5,
+            qty_from_bank: 5,
+          },
+        ],
+        prep_steps: [
+          {
+            item_id: "herb",
+            item_name: "Herb",
+            kind: "farm",
+            source_label: "Farming: Herb",
+            depth: 1,
+            qty_needed: 1,
+            qty_from_bank: 0,
+            qty_to_produce: 10,
+          } as MasteryPrepStep,
+        ],
+      },
+    ] as unknown as MasteryRushTaskRow[]);
+    expect(rows).toMatchObject([
+      { id: "herb", covered: 0, missing: 16 },
     ]);
   });
 });

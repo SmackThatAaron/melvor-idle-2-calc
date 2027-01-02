@@ -193,7 +193,7 @@ function referenceFingerprint(
     normalizedMasteryRanks[k] = sortedStrings(v);
   }
   const payload = {
-    v: 52,
+    v: 53,
     catalog: catalog?.fingerprint
       ? { namespace: catalog.namespace, ...catalog.fingerprint }
       : catalog
@@ -787,8 +787,10 @@ describe("Streaming Fingerprint, Prewarm Key Plan & Cache Accuracy", () => {
       isCancelled: () => false,
       onStatus: () => {},
     });
-    // 4 rankings + 2 ROI + 5 mastery skills + 1 quest + 2 planner passes = 14
-    expect(first.populated).toBe(14);
+    // Startup prewarm runs Gold & XP rankings ONLY (4 specs: Combat XP, Combat GP, Money Use Bank, Money No Bank).
+    // Masteries, quests, upgrades ROI, and routes are computed on demand when requested.
+    expect(first.populated).toBe(4);
+    expect(mockInvoke.mock.calls.every(([cmd]) => cmd === "prewarm_skill_rankings")).toBe(true);
 
     // Warm hit: zero IPC calls
     mockInvoke.mockClear();
@@ -802,19 +804,18 @@ describe("Streaming Fingerprint, Prewarm Key Plan & Cache Accuracy", () => {
     expect(warm.populated).toBe(0);
     expect(mockInvoke).not.toHaveBeenCalled();
 
-    // A clock-only tick can update the unprojected quest report but must
-    // leave both planner depths, every skill, ROI and the rankings alone.
+    // A clock-only tick or mastery-only counter edit must NOT trigger any background mastery/quest/route prewarm.
     const clock = "MelvorBase:HuntingTotalTimeSpent";
     catalog.statistic_inputs!.unreferenced_activity_timers = [clock];
     profile.simple_statistics![clock] = 600_000;
     const tick = await prewarmProfileCache({
       profile, catalog, previewLocked: false, isCancelled: () => false, onStatus: () => {},
     });
-    expect(tick.populated).toBe(1);
-    expect(mockInvoke.mock.calls.map(([cmd]) => cmd)).toEqual(["prewarm_quest_progression"]);
+    expect(tick.populated).toBe(0);
+    expect(mockInvoke).not.toHaveBeenCalled();
     expect(profile.simple_statistics![clock]).toBe(600_000);
 
-    // Crafting task counters affect its rush, any funded route and quest progression.
+    // Editing a crafting mastery counter alone does not trigger background mastery or route prewarm.
     profile.item_statistics["MelvorBase:ItemsGained"]["MelvorBase:CraftTaskItem"] += 1;
     mockInvoke.mockClear();
     const partial = await prewarmProfileCache({
@@ -824,9 +825,21 @@ describe("Streaming Fingerprint, Prewarm Key Plan & Cache Accuracy", () => {
       isCancelled: () => false,
       onStatus: () => {},
     });
-    expect(partial.populated).toBe(4);
-    const cmds = mockInvoke.mock.calls.map(([c]) => c).sort();
-    expect(cmds).toEqual(["plan_route", "plan_route", "prewarm_mastery_rush", "prewarm_quest_progression"]);
+    expect(partial.populated).toBe(0);
+    expect(mockInvoke).not.toHaveBeenCalled();
+
+    // Changing bank stock refreshes bank-sensitive Gold & XP rankings only (still zero mastery calls).
+    profile.owned_pool.bank_quantities["MelvorBase:RawInput"] += 25;
+    mockInvoke.mockClear();
+    const bankChanged = await prewarmProfileCache({
+      profile,
+      catalog,
+      previewLocked: false,
+      isCancelled: () => false,
+      onStatus: () => {},
+    });
+    expect(bankChanged.populated).toBeGreaterThan(0);
+    expect(mockInvoke.mock.calls.every(([cmd]) => cmd === "prewarm_skill_rankings")).toBe(true);
   });
 
   it("hashes active_quest_step_progress with streaming-vs-reference parity and invalidates on intra-step task change", () => {

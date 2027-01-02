@@ -5931,6 +5931,9 @@ fn estimate_source_unit_standalone(
     (est, item_deps, curr_deps)
 }
 
+type BankReservations = (BTreeMap<String, u64>, BTreeMap<String, u64>);
+type BankDrawList = (Vec<(String, u64)>, Vec<(String, u64)>);
+
 /// Memoized unconstrained optimal subtree summary for an item or currency.
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
@@ -5943,6 +5946,10 @@ struct MemoUnitResult {
     used_sources: Vec<String>,
     /// True when this result was verified independent of finite order size and stock.
     quantity_invariant: bool,
+    /// Item bank draws consumed by this finite subtree (empty for steady/quantity-invariant entries).
+    bank_items_used: Vec<(String, u64)>,
+    /// Currency bank draws consumed by this finite subtree (empty for steady/quantity-invariant entries).
+    bank_currencies_used: Vec<(String, u64)>,
 }
 
 fn push_unique_str(vec: &mut Vec<String>, val: &str) {
@@ -6239,6 +6246,10 @@ struct DagOptimizer<'a> {
     seeding_currencies: rustc_hash::FxHashSet<(String, u8)>,
     /// Guard preventing recursive unconstrained item memo seeding on cycles.
     seeding_items: rustc_hash::FxHashSet<(String, u8)>,
+    /// Item bank stock already reserved by earlier sibling subtrees in the current finite pass.
+    active_item_bank_used: BTreeMap<String, u64>,
+    /// Currency bank stock already reserved by earlier sibling subtrees in the current finite pass.
+    active_currency_bank_used: BTreeMap<String, u64>,
 }
 
 /// Quotes for the acquisition of Hunting supplies. A trap can require a hunt
@@ -6402,6 +6413,8 @@ impl<'a> DagOptimizer<'a> {
         let finite_currencies = std::mem::take(&mut self.finite_curr_memo);
         let finite_items_len = std::mem::take(&mut self.finite_item_memo_len);
         let finite_currencies_len = std::mem::take(&mut self.finite_curr_memo_len);
+        let saved_item_bank = std::mem::take(&mut self.active_item_bank_used);
+        let saved_curr_bank = std::mem::take(&mut self.active_currency_bank_used);
         let prev_depth = self.hunting.depth;
         self.hunting.pricing_supplies = true;
 
@@ -6487,6 +6500,8 @@ impl<'a> DagOptimizer<'a> {
                                 used_items,
                                 used_sources,
                                 quantity_invariant: false,
+                                bank_items_used: Vec::new(),
+                                bank_currencies_used: Vec::new(),
                             },
                             tier_depth,
                         ),
@@ -6540,6 +6555,8 @@ impl<'a> DagOptimizer<'a> {
         self.finite_curr_memo = finite_currencies;
         self.finite_item_memo_len = finite_items_len;
         self.finite_curr_memo_len = finite_currencies_len;
+        self.active_item_bank_used = saved_item_bank;
+        self.active_currency_bank_used = saved_curr_bank;
     }
 }
 
@@ -6587,6 +6604,8 @@ impl<'a> DagOptimizer<'a> {
             price_shortfall: true,
             seeding_currencies: rustc_hash::FxHashSet::default(),
             seeding_items: rustc_hash::FxHashSet::default(),
+            active_item_bank_used: BTreeMap::new(),
+            active_currency_bank_used: BTreeMap::new(),
         }
     }
 
@@ -6605,6 +6624,109 @@ impl<'a> DagOptimizer<'a> {
         self.finite_item_memo_len = 0;
         self.finite_curr_memo_len = 0;
         self.finite_eval_budget = MAX_FINITE_EVAL_BUDGET;
+        self.active_item_bank_used.clear();
+        self.active_currency_bank_used.clear();
+    }
+
+    fn remaining_bank_stock(&self, item_id: &str, is_currency: bool) -> u64 {
+        if is_currency {
+            let wallet_key = mi2_data::profile::currency_balance_key(
+                &self.req.profile.owned_pool.currencies,
+                item_id,
+            );
+            (self.req.profile.owned_pool.currency(item_id).max(0) as u64).saturating_sub(
+                self.active_currency_bank_used
+                    .get(wallet_key)
+                    .copied()
+                    .unwrap_or(0),
+            )
+        } else {
+            self.req
+                .profile
+                .owned_pool
+                .consumable_quantity(item_id)
+                .saturating_sub(self.active_item_bank_used.get(item_id).copied().unwrap_or(0))
+        }
+    }
+
+    fn record_bank_draw(&mut self, item_id: &str, is_currency: bool, qty: u64) {
+        if qty == 0 {
+            return;
+        }
+        if is_currency {
+            let wallet_key = mi2_data::profile::currency_balance_key(
+                &self.req.profile.owned_pool.currencies,
+                item_id,
+            )
+            .to_owned();
+            let e = self.active_currency_bank_used.entry(wallet_key).or_insert(0);
+            *e = e.saturating_add(qty);
+        } else {
+            let e = self
+                .active_item_bank_used
+                .entry(item_id.to_owned())
+                .or_insert(0);
+            *e = e.saturating_add(qty);
+        }
+    }
+
+    fn has_active_bank_reservations(&self) -> bool {
+        !self.active_item_bank_used.is_empty() || !self.active_currency_bank_used.is_empty()
+    }
+
+    fn snapshot_bank_reservations(&self) -> BankReservations {
+        (
+            self.active_item_bank_used.clone(),
+            self.active_currency_bank_used.clone(),
+        )
+    }
+
+    fn restore_bank_reservations(&mut self, snap: BankReservations) {
+        self.active_item_bank_used = snap.0;
+        self.active_currency_bank_used = snap.1;
+    }
+
+    fn clear_bank_reservations(&mut self) {
+        self.active_item_bank_used.clear();
+        self.active_currency_bank_used.clear();
+    }
+
+    fn diff_bank_reservations(&self, base: &BankReservations) -> BankDrawList {
+        let items = self
+            .active_item_bank_used
+            .iter()
+            .filter_map(|(k, &v)| {
+                let d = v.saturating_sub(base.0.get(k).copied().unwrap_or(0));
+                (d > 0).then(|| (k.clone(), d))
+            })
+            .collect();
+        let currs = self
+            .active_currency_bank_used
+            .iter()
+            .filter_map(|(k, &v)| {
+                let d = v.saturating_sub(base.1.get(k).copied().unwrap_or(0));
+                (d > 0).then(|| (k.clone(), d))
+            })
+            .collect();
+        (items, currs)
+    }
+
+    fn replay_bank_draws(&mut self, items: &[(String, u64)], currs: &[(String, u64)]) {
+        for (id, qty) in items {
+            if *qty > 0 {
+                let e = self.active_item_bank_used.entry(id.clone()).or_insert(0);
+                *e = e.saturating_add(*qty);
+            }
+        }
+        for (id, qty) in currs {
+            if *qty > 0 {
+                let e = self
+                    .active_currency_bank_used
+                    .entry(id.clone())
+                    .or_insert(0);
+                *e = e.saturating_add(*qty);
+            }
+        }
     }
 
     // A limited pack or a pending claim can supply a finite order, never
@@ -6741,7 +6863,7 @@ impl<'a> DagOptimizer<'a> {
         let available = if finite_demand.is_some_and(|fd| fd.bank_drawn) {
             0
         } else {
-            available_stock(&self.req.profile, item_id, is_curr)
+            self.remaining_bank_stock(item_id, is_curr)
         };
         let needed = finite_demand.map_or(1, |fd| ceil_finite(fd.units).max(1));
         let usable = available >= needed
@@ -7111,7 +7233,12 @@ impl<'a> DagOptimizer<'a> {
                 && finite_demand.is_none()
                 && self.shortcut_hunting_tiers();
             let mut kit_orders = KitOrders::default();
+            let entry_bank = finite_demand.map(|_| self.snapshot_bank_reservations());
+            let mut best_bank: Option<BankReservations> = None;
             for (_, kit) in setups.iter() {
+                if let Some(snap) = &entry_bank {
+                    self.restore_bank_reservations(snap.clone());
+                }
                 let adjusted;
                 let kit = if ov.is_some() || self.req.no_bank_consumables {
                     adjusted = effective_loadout_for_source(
@@ -7174,13 +7301,20 @@ impl<'a> DagOptimizer<'a> {
                     best_score = score;
                     entry.0.hunt_setup = Some(Box::new(kit.clone()));
                     best = Some(entry);
+                    best_bank = finite_demand.map(|_| self.snapshot_bank_reservations());
                 }
             }
             let price = if let Some(mut entry) = best {
+                if let Some(snap) = best_bank.or(entry_bank) {
+                    self.restore_bank_reservations(snap);
+                }
                 entry.3 = external;
                 entry.4 = qty_sens;
                 entry
             } else if check_supply && !setups.is_empty() {
+                if let Some(snap) = entry_bank {
+                    self.restore_bank_reservations(snap);
+                }
                 // Every offered kit was missing an input. The default
                 // loadout cannot stand in for a funded kit.
                 (
@@ -7194,6 +7328,9 @@ impl<'a> DagOptimizer<'a> {
                     qty_sens,
                 )
             } else {
+                if let Some(snap) = entry_bank {
+                    self.restore_bank_reservations(snap);
+                }
                 self.evaluate_with_setup(
                     item_id,
                     cand,
@@ -7262,8 +7399,15 @@ impl<'a> DagOptimizer<'a> {
                 lookup_path,
                 finite_demand,
             );
+            if est.active_hours == 0.0
+                && let Some(fd) = finite_demand
+                && !fd.bank_drawn
+            {
+                self.record_bank_draw(item_id, is_currency_item, ceil_finite(fd.units).max(1));
+            }
             let qty_sens = finite_demand.is_some()
-                && available_stock(&self.req.profile, item_id, is_currency_item) > 0;
+                && (available_stock(&self.req.profile, item_id, is_currency_item) > 0
+                    || self.has_active_bank_reservations());
             return (
                 est,
                 vec![item_id.to_string()],
@@ -7540,11 +7684,12 @@ impl<'a> DagOptimizer<'a> {
                 let use_bank =
                     should_use_bank_first(self.req, false, dep_ov, false, dep_bank_pinned);
                 let stock = if use_bank {
-                    self.req.profile.owned_pool.consumable_quantity(dep_id)
+                    self.remaining_bank_stock(dep_id, false)
                 } else {
                     0
                 };
-                if consumable_input || (use_bank && stock > 0) {
+                if consumable_input || (use_bank && (stock > 0 || self.has_active_bank_reservations()))
+                {
                     sub_qty_sensitive = true;
                 }
                 let drawn_u64 = if use_bank {
@@ -7552,6 +7697,9 @@ impl<'a> DagOptimizer<'a> {
                 } else {
                     0
                 };
+                if drawn_u64 > 0 {
+                    self.record_bank_draw(dep_id, false, drawn_u64);
+                }
                 let shortfall_u64 = total_needed_u64.saturating_sub(drawn_u64);
                 if shortfall_u64 == 0 {
                     if price_order
@@ -7723,6 +7871,7 @@ impl<'a> DagOptimizer<'a> {
                     kit_orders.as_deref_mut()
                     && self.finite_eval_budget > 0
                     && !self.hunting.pricing_supplies
+                    && !self.has_active_bank_reservations()
                 {
                     let key = (
                         dep_id.to_owned(),
@@ -7737,6 +7886,7 @@ impl<'a> DagOptimizer<'a> {
                         if quote.3
                             && self.finite_eval_budget > 0
                             && self.hunting.priced.len() == key.3
+                            && !self.has_active_bank_reservations()
                         {
                             orders.insert(key, quote.clone());
                         }
@@ -7947,11 +8097,11 @@ impl<'a> DagOptimizer<'a> {
                 let use_bank =
                     should_use_bank_first(self.req, false, dep_ov, false, dep_bank_pinned);
                 let wallet = if use_bank {
-                    self.req.profile.owned_pool.currency(cid).max(0) as u64
+                    self.remaining_bank_stock(cid, true)
                 } else {
                     0
                 };
-                if use_bank && wallet > 0 {
+                if use_bank && (wallet > 0 || self.has_active_bank_reservations()) {
                     sub_qty_sensitive = true;
                 }
                 let drawn_u64 = if use_bank {
@@ -7959,6 +8109,9 @@ impl<'a> DagOptimizer<'a> {
                 } else {
                     0
                 };
+                if drawn_u64 > 0 {
+                    self.record_bank_draw(cid, true, drawn_u64);
+                }
                 let shortfall_u64 = total_needed_u64.saturating_sub(drawn_u64);
                 if shortfall_u64 == 0 {
                     if price_order
@@ -8120,13 +8273,21 @@ impl<'a> DagOptimizer<'a> {
             ancestor_sources,
             finite_demand,
         ) {
-            return (
+            let res = (
                 cached.estimate.clone(),
                 cached.used_items.clone(),
                 cached.used_sources.clone(),
                 false,
                 qty_sens,
             );
+            if finite_demand.is_some()
+                && (!cached.bank_items_used.is_empty() || !cached.bank_currencies_used.is_empty())
+            {
+                let items = cached.bank_items_used.clone();
+                let currs = cached.bank_currencies_used.clone();
+                self.replay_bank_draws(&items, &currs);
+            }
+            return res;
         }
         // Downgrade budget-exhausted finite demand before steady memo / context lookup
         // so subsequent diamond calls reuse steady_map and hunting.contexts instead of
@@ -8310,13 +8471,21 @@ impl<'a> DagOptimizer<'a> {
             ancestor_sources,
             finite_demand,
         ) {
-            return (
+            let res = (
                 cached.estimate.clone(),
                 cached.used_items.clone(),
                 cached.used_sources.clone(),
                 false,
                 qty_sens,
             );
+            if finite_demand.is_some()
+                && (!cached.bank_items_used.is_empty() || !cached.bank_currencies_used.is_empty())
+            {
+                let items = cached.bank_items_used.clone();
+                let currs = cached.bank_currencies_used.clone();
+                self.replay_bank_draws(&items, &currs);
+            }
+            return res;
         }
         let mut downgraded = false;
         let finite_demand = match finite_demand {
@@ -8511,6 +8680,9 @@ impl<'a> DagOptimizer<'a> {
             {
                 return Some((cached, false));
             }
+            if self.has_active_bank_reservations() {
+                return None;
+            }
             let finite_map = if is_currency {
                 &self.finite_curr_memo
             } else {
@@ -8702,6 +8874,13 @@ impl<'a> DagOptimizer<'a> {
                 false,
                 qty_sens,
             );
+            if finite_demand.is_some()
+                && (!cached.bank_items_used.is_empty() || !cached.bank_currencies_used.is_empty())
+            {
+                let items = cached.bank_items_used.clone();
+                let currs = cached.bank_currencies_used.clone();
+                self.replay_bank_draws(&items, &currs);
+            }
             self.quantity_sensitive |= qty_sens;
             return res;
         }
@@ -8738,8 +8917,11 @@ impl<'a> DagOptimizer<'a> {
             other => other,
         };
 
+        let entry_bank = self.snapshot_bank_reservations();
+        let had_reservations = self.has_active_bank_reservations();
         let mut hit_external_cycle = false;
         let mut sub_qty_sensitive = downgraded
+            || had_reservations
             || (finite_demand.is_some()
                 && available_stock(&self.req.profile, item_id, is_currency) > 0);
 
@@ -8779,13 +8961,20 @@ impl<'a> DagOptimizer<'a> {
                 let any_ext = hit_external_cycle || sub_hit_ext;
                 sub_qty_sensitive |= cand_sens;
                 self.quantity_sensitive |= sub_qty_sensitive;
-                if !is_root && !self.has_path_overrides && !any_ext {
+                if !is_root && !self.has_path_overrides && !any_ext && !had_reservations {
+                    let (bank_items_used, bank_currencies_used) = if finite_demand.is_some() {
+                        self.diff_bank_reservations(&entry_bank)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                     let entry = MemoUnitResult {
                         source_id: cand.source_id.clone(),
                         estimate: est.clone(),
                         used_items: used_items.clone(),
                         used_sources: used_sources.clone(),
                         quantity_invariant: false,
+                        bank_items_used,
+                        bank_currencies_used,
                     };
                     self.store_memo(
                         item_id,
@@ -8844,13 +9033,20 @@ impl<'a> DagOptimizer<'a> {
                 let any_ext = hit_external_cycle || sub_hit_ext;
                 sub_qty_sensitive |= cand_sens;
                 self.quantity_sensitive |= sub_qty_sensitive;
-                if !is_root && !self.has_path_overrides && !any_ext {
+                if !is_root && !self.has_path_overrides && !any_ext && !had_reservations {
+                    let (bank_items_used, bank_currencies_used) = if finite_demand.is_some() {
+                        self.diff_bank_reservations(&entry_bank)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                     let entry = MemoUnitResult {
                         source_id: cand.source_id.clone(),
                         estimate: est.clone(),
                         used_items: used_items.clone(),
                         used_sources: used_sources.clone(),
                         quantity_invariant: false,
+                        bank_items_used,
+                        bank_currencies_used,
                     };
                     self.store_memo(
                         item_id,
@@ -8931,18 +9127,31 @@ impl<'a> DagOptimizer<'a> {
                 path_key.unwrap_or(item_id),
                 finite_demand,
             );
+            if est.active_hours == 0.0
+                && let Some(fd) = finite_demand
+                && !fd.bank_drawn
+            {
+                self.record_bank_draw(item_id, is_currency, ceil_finite(fd.units).max(1));
+            }
             let used_items = vec![item_id.to_string()];
             let used_sources = vec!["bank_stock".to_string()];
             sub_qty_sensitive |= finite_demand.is_some()
                 && available_stock(&self.req.profile, item_id, is_currency) > 0;
             self.quantity_sensitive |= sub_qty_sensitive;
-            if !is_root && !self.has_path_overrides && !hit_external_cycle {
+            if !is_root && !self.has_path_overrides && !hit_external_cycle && !had_reservations {
+                let (bank_items_used, bank_currencies_used) = if finite_demand.is_some() {
+                    self.diff_bank_reservations(&entry_bank)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 let entry = MemoUnitResult {
                     source_id: "bank_stock".to_string(),
                     estimate: est.clone(),
                     used_items: used_items.clone(),
                     used_sources: used_sources.clone(),
                     quantity_invariant: false,
+                    bank_items_used,
+                    bank_currencies_used,
                 };
                 self.store_memo(
                     item_id,
@@ -8971,12 +9180,13 @@ impl<'a> DagOptimizer<'a> {
         }
 
         let mut best: Option<(MemoUnitResult, f64)> = None;
+        let mut best_bank: Option<BankReservations> = None;
         // For FastestTime finite queries, pre-evaluate the already-known steady winner
         // (if present past index 0) solely to seed a tight `time_bound` before scanning
         // slower candidates, while still folding `best` in exact original order.
         type CandidateEval = (UnitEstimate, Vec<String>, Vec<String>, bool, bool);
         let mut seed_bound: Option<f64> = None;
-        let mut pre_eval: Option<(usize, CandidateEval)> = None;
+        let mut pre_eval: Option<(usize, CandidateEval, BankReservations)> = None;
         if self.req.objective == ObjectiveMetric::FastestTime
             && finite_demand.is_some()
             && repeatable.len() > 2
@@ -9019,6 +9229,7 @@ impl<'a> DagOptimizer<'a> {
                     .position(|c| c.source_id == sid)
                     .filter(|&p| p > 0)
             {
+                self.restore_bank_reservations(entry_bank.clone());
                 let res = self.evaluate_candidate_unit(
                     item_id,
                     repeatable[pos],
@@ -9030,6 +9241,8 @@ impl<'a> DagOptimizer<'a> {
                     finite_demand,
                     None,
                 );
+                let pre_bank = self.snapshot_bank_reservations();
+                self.restore_bank_reservations(entry_bank.clone());
                 if res.0.active_hours.is_finite()
                     && res.0.passive_hours.is_finite()
                     && res.0.net_gp.is_finite()
@@ -9041,7 +9254,7 @@ impl<'a> DagOptimizer<'a> {
                         seed_bound = Some(-sc);
                     }
                 }
-                pre_eval = Some((pos, res));
+                pre_eval = Some((pos, res, pre_bank));
             }
         }
         for (cand_idx, cand) in repeatable.into_iter().enumerate() {
@@ -9060,9 +9273,14 @@ impl<'a> DagOptimizer<'a> {
                 (a, b) => a.or(b),
             };
             let (est, used_items, used_sources, sub_hit_ext, cand_sens) =
-                if pre_eval.as_ref().is_some_and(|(pos, _)| *pos == cand_idx) {
-                    pre_eval.take().unwrap().1
+                if pre_eval.as_ref().is_some_and(|(pos, _, _)| *pos == cand_idx) {
+                    let (_, res, pre_bank) = pre_eval.take().unwrap();
+                    self.restore_bank_reservations(pre_bank);
+                    res
                 } else {
+                    if finite_demand.is_some() {
+                        self.restore_bank_reservations(entry_bank.clone());
+                    }
                     self.evaluate_candidate_unit(
                         item_id,
                         cand,
@@ -9103,6 +9321,9 @@ impl<'a> DagOptimizer<'a> {
                 }
             };
             if replace {
+                if finite_demand.is_some() {
+                    best_bank = Some(self.snapshot_bank_reservations());
+                }
                 best = Some((
                     MemoUnitResult {
                         source_id: cand.source_id.clone(),
@@ -9110,6 +9331,8 @@ impl<'a> DagOptimizer<'a> {
                         used_items,
                         used_sources,
                         quantity_invariant: false,
+                        bank_items_used: Vec::new(),
+                        bank_currencies_used: Vec::new(),
                     },
                     score,
                 ));
@@ -9122,6 +9345,9 @@ impl<'a> DagOptimizer<'a> {
             .as_ref()
             .is_none_or(|(_, score)| *score == -1e30)
             .then(|| {
+                if finite_demand.is_some() {
+                    self.restore_bank_reservations(entry_bank.clone());
+                }
                 self.estimate_bank_unit(
                     item_id,
                     is_currency,
@@ -9131,31 +9357,57 @@ impl<'a> DagOptimizer<'a> {
                 )
             });
         let (chosen_id, est, used_items, used_sources) = match best {
-            Some((entry, _)) if bank.as_ref().is_none_or(|b| b.active_hours > 0.0) => (
-                entry.source_id,
-                entry.estimate,
-                entry.used_items,
-                entry.used_sources,
-            ),
+            Some((entry, _)) if bank.as_ref().is_none_or(|b| b.active_hours > 0.0) => {
+                if finite_demand.is_some() {
+                    if let Some(b) = best_bank {
+                        self.restore_bank_reservations(b);
+                    } else {
+                        self.restore_bank_reservations(entry_bank.clone());
+                    }
+                }
+                (
+                    entry.source_id,
+                    entry.estimate,
+                    entry.used_items,
+                    entry.used_sources,
+                )
+            }
             _ => {
+                if finite_demand.is_some() {
+                    self.restore_bank_reservations(entry_bank.clone());
+                }
+                let bank_est = bank.expect("missing candidate requires a bank estimate");
+                if bank_est.active_hours == 0.0
+                    && let Some(fd) = finite_demand
+                    && !fd.bank_drawn
+                {
+                    self.record_bank_draw(item_id, is_currency, ceil_finite(fd.units).max(1));
+                }
                 sub_qty_sensitive |= finite_demand.is_some()
                     && available_stock(&self.req.profile, item_id, is_currency) > 0;
                 (
                     "bank_stock".to_string(),
-                    bank.expect("missing candidate requires a bank estimate"),
+                    bank_est,
                     vec![item_id.to_string()],
                     vec!["bank_stock".to_string()],
                 )
             }
         };
         self.quantity_sensitive |= sub_qty_sensitive;
-        if !is_root && !self.has_path_overrides && !hit_external_cycle {
+        if !is_root && !self.has_path_overrides && !hit_external_cycle && !had_reservations {
+            let (bank_items_used, bank_currencies_used) = if finite_demand.is_some() {
+                self.diff_bank_reservations(&entry_bank)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let entry = MemoUnitResult {
                 source_id: chosen_id.clone(),
                 estimate: est.clone(),
                 used_items: used_items.clone(),
                 used_sources: used_sources.clone(),
                 quantity_invariant: false,
+                bank_items_used,
+                bank_currencies_used,
             };
             self.store_memo(
                 item_id,
@@ -10107,6 +10359,7 @@ fn select_source_for_node(
     }
 
     // Priority (c): Bottom-up memoized optimization over unlocked non-cyclic sources
+    let saved_bank = optimizer.snapshot_bank_reservations();
     let (mut best_sid, best_est, _, _, _, _) = optimizer.pick_best_candidate(
         item_id,
         is_currency,
@@ -10117,9 +10370,11 @@ fn select_source_for_node(
         ancestor_sources,
         finite_demand,
     );
+    optimizer.restore_bank_reservations(saved_bank.clone());
     if !is_root && optimizer.optimistic_hunts && best_est.unpriced_hunt {
         optimizer.optimistic_hunts = false;
         optimizer.clear_memo();
+        optimizer.restore_bank_reservations(saved_bank.clone());
         let (sid, _, _, _, _, _) = optimizer.pick_best_candidate(
             item_id,
             is_currency,
@@ -10130,6 +10385,7 @@ fn select_source_for_node(
             ancestor_sources,
             finite_demand,
         );
+        optimizer.restore_bank_reservations(saved_bank);
         best_sid = sid;
     }
     let chosen = candidates
@@ -10403,6 +10659,7 @@ fn price_order(
     let mut nodes: Vec<ResolvedDagNode> = Vec::new();
     let mut anc_items: Vec<String> = Vec::new();
     let mut anc_sources: Vec<String> = Vec::new();
+    optimizer.clear_bank_reservations();
 
     let root_idx = expand_dag_node(
         catalog,
@@ -10618,7 +10875,11 @@ fn expand_dag_node(
             let prod = if !bank_is_pinned(req, &item_id, ov.as_ref())
                 && should_use_bank_first(req, true, ov.as_ref(), false, false)
             {
-                let stock = available_stock(&req.profile, &item_id, is_currency);
+                let stock = optimizer.remaining_bank_stock(&item_id, is_currency);
+                let drawn = ceil_finite(total_d).min(stock);
+                if drawn > 0 {
+                    optimizer.record_bank_draw(&item_id, is_currency, drawn);
+                }
                 (total_d - stock as f64).max(0.0)
             } else {
                 total_d
@@ -10629,9 +10890,13 @@ fn expand_dag_node(
             let bank_first = !dedicated_harvest
                 && should_use_bank_first(req, false, ov.as_ref(), false, bank_pinned);
             if bank_first {
-                let stock = available_stock(&req.profile, &item_id, is_currency);
+                let stock = optimizer.remaining_bank_stock(&item_id, is_currency);
                 if stock > 0 {
                     optimizer.quantity_sensitive = true;
+                }
+                let drawn = ceil_finite(total_d).min(stock);
+                if drawn > 0 {
+                    optimizer.record_bank_draw(&item_id, is_currency, drawn);
                 }
                 let shortfall = (total_d - stock as f64).max(0.0);
                 if shortfall <= 1e-9 {
@@ -10796,6 +11061,7 @@ fn expand_dag_node(
         && !(is_root && matches!(req.target, ChainTarget::SkillAction(_)))
     {
         let proper = ancestor_items.len();
+        let saved_bank = optimizer.snapshot_bank_reservations();
         ancestor_items.push(item_id.clone());
         let (mut estimate, _, _, _, _) = optimizer.evaluate_candidate_unit(
             &item_id,
@@ -10811,6 +11077,7 @@ fn expand_dag_node(
         if optimizer.optimistic_hunts && estimate.unpriced_hunt {
             optimizer.optimistic_hunts = false;
             optimizer.clear_memo();
+            optimizer.restore_bank_reservations(saved_bank.clone());
             let (est, _, _, _, _) = optimizer.evaluate_candidate_unit(
                 &item_id,
                 &cand,
@@ -10824,6 +11091,7 @@ fn expand_dag_node(
             );
             estimate = est;
         }
+        optimizer.restore_bank_reservations(saved_bank);
         ancestor_items.pop();
         estimate.hunt_setup
     } else {
@@ -18548,6 +18816,8 @@ mod tests {
             used_items: vec!["ItemX".into()],
             used_sources: vec!["memo_sentinel".into()],
             quantity_invariant: false,
+            bank_items_used: Vec::new(),
+            bank_currencies_used: Vec::new(),
         };
         opt.item_memo.insert("ItemX".into(), memo_sentinel.clone());
         opt.curr_memo.insert(
@@ -18982,6 +19252,8 @@ mod tests {
             used_items: vec!["DeepItem".into()],
             used_sources: vec!["deep_memo".into()],
             quantity_invariant: false,
+            bank_items_used: Vec::new(),
+            bank_currencies_used: Vec::new(),
         };
         opt.item_memo
             .insert("DeepItem".into(), memo_sentinel.clone());

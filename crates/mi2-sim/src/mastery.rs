@@ -167,8 +167,12 @@ pub struct MasteryRushTaskRow {
     pub prep_hours: f64,
     #[serde(default)]
     pub bank_inputs: Vec<MasteryBankInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carryover_inputs: Vec<MasteryBankInput>,
     #[serde(default)]
     pub prep_steps: Vec<MasteryPrepStep>,
+    #[serde(skip)]
+    pub(crate) base_detail: String,
     pub in_recommended_plan: bool,
     /// Cumulative hours/points along `recommended_steps`.
     pub cumulative_hours: f64,
@@ -205,6 +209,9 @@ pub struct MasteryRushReport {
     /// Coherent input sets for blocked activities, for the goal planner only.
     #[serde(skip)]
     pub(crate) blocked_inputs: BTreeSet<Vec<String>>,
+    /// Net starting bank and currency quantities spent by this rush, for the goal planner only.
+    #[serde(skip)]
+    pub(crate) starting_bank_spent: BTreeMap<String, u64>,
     pub skill_id: String,
     pub skill_name: String,
     pub total_points: i64,
@@ -6881,6 +6888,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                         lock_reason = Some(detail.clone());
                     }
                 }
+                let base_detail = detail.clone();
                 supply_bill.annotate(&mut detail);
                 let estimated_hours = active_hours + supply_bill.hours;
                 let rate_hr = if estimated_hours > 0.0 {
@@ -6956,7 +6964,9 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                         },
                         prep_hours: supply_bill.hours,
                         bank_inputs: supply_bill.bank_inputs.clone(),
+                        carryover_inputs: supply_bill.carryover_inputs.clone(),
                         prep_steps: supply_bill.prep_steps.clone(),
+                        base_detail,
                         supply_bill,
                         in_recommended_plan: false,
                         cumulative_hours: 0.0,
@@ -7196,8 +7206,15 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
     let mut can_reach_target = points_needed == 0;
     let mut projected_skill_level = starting_skill_level;
     let mut mid_plan_unlocks_count = 0usize;
+    let mut starting_bank_spent: BTreeMap<String, u64> = BTreeMap::new();
 
     if points_needed > 0 {
+        let starting_bank = if req.use_bank_stock {
+            supplies::starting_bank_snapshot(catalog, &req.profile)
+        } else {
+            BTreeMap::new()
+        };
+        let mut remaining_starting_bank = starting_bank.clone();
         let mut working_goal_prog = goal_prog.clone();
         let mut working_xp = starting_skill_xp;
         let mut working_level = starting_skill_level;
@@ -7299,7 +7316,9 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                                 active_hours: 0.0,
                                 prep_hours: 0.0,
                                 bank_inputs: Vec::new(),
+                                carryover_inputs: Vec::new(),
                                 prep_steps: Vec::new(),
+                                base_detail: "Completed while training".into(),
                                 in_recommended_plan: true,
                                 cumulative_hours: cum_h,
                                 cumulative_points: cum_pts,
@@ -7551,6 +7570,20 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                         );
                     }
                     let mut incremental_bill = current.supply_bill.clone();
+                    let had_previous = !previous_bill.needs.is_empty()
+                        || !previous_bill.stock.is_empty()
+                        || !previous_bill.bank_inputs.is_empty()
+                        || !previous_bill.prep_steps.is_empty()
+                        || previous_bill.hours > 0.0;
+                    let mut stock_delta: BTreeMap<String, u64> = BTreeMap::new();
+                    for (id, &qty) in &current.supply_bill.stock {
+                        let d = qty.saturating_sub(
+                            previous_bill.stock.get(id).copied().unwrap_or(0),
+                        );
+                        if d > 0 {
+                            stock_delta.insert(id.clone(), d);
+                        }
+                    }
                     incremental_bill.pens = incremental_bill
                         .passive_result
                         .take()
@@ -7564,6 +7597,11 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                         (incremental_bill.actions - previous_bill.actions).max(0.);
                     incremental_bill.hours = (incremental_bill.hours - previous_bill.hours).max(0.);
                     incremental_bill.subtract_breakdown(&previous_bill);
+                    let reconciled_carryover = incremental_bill.reconcile_starting_bank(
+                        &req.profile.owned_pool.currencies,
+                        &mut remaining_starting_bank,
+                        &stock_delta,
+                    );
                     if let Some((animal, xp)) = &mut incremental_bill.journal
                         && let Some((prev, prev_xp)) = &previous_bill.journal
                         && prev == animal
@@ -7723,7 +7761,15 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                     } else {
                         0.0
                     };
+                    if had_previous || reconciled_carryover {
+                        incremental_bill.rebuild_detail_lines(catalog);
+                        if !step_row.base_detail.is_empty() {
+                            step_row.detail = step_row.base_detail.clone();
+                            incremental_bill.annotate(&mut step_row.detail);
+                        }
+                    }
                     step_row.bank_inputs = incremental_bill.bank_inputs.clone();
+                    step_row.carryover_inputs = incremental_bill.carryover_inputs.clone();
                     step_row.prep_steps = incremental_bill.prep_steps.clone();
                     incremental_bill.remember_supplier_levels(&working_profile, skill_id);
                     step_row.supply_bill = incremental_bill;
@@ -7930,8 +7976,17 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                                 None,
                             );
                         }
-                        let mut detail =
+                        let bridge_stock_delta = supply_bill.stock.clone();
+                        if supply_bill.reconcile_starting_bank(
+                            &req.profile.owned_pool.currencies,
+                            &mut remaining_starting_bank,
+                            &bridge_stock_delta,
+                        ) {
+                            supply_bill.rebuild_detail_lines(catalog);
+                        }
+                        let base_detail =
                             format!("{} ({:.0} XP/hr)", xp_act.display_name, bridge_xp_per_hr);
+                        let mut detail = base_detail.clone();
                         supply_bill.annotate(&mut detail);
                         cum_h += bridge_h;
                         let xp_gain = xp_act
@@ -7971,7 +8026,9 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                             active_hours: supply_bill.active_hours,
                             prep_hours: supply_bill.hours,
                             bank_inputs: supply_bill.bank_inputs.clone(),
+                            carryover_inputs: supply_bill.carryover_inputs.clone(),
                             prep_steps: supply_bill.prep_steps.clone(),
+                            base_detail,
                             supply_bill,
                             in_recommended_plan: true,
                             cumulative_hours: cum_h,
@@ -8008,7 +8065,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
             }
         }
 
-        // Sync recommended-plan flags & mid-plan unlock metadata back onto `rows` (`all_tasks`)
+        // Sync recommended-plan flags, sequential supply details, and timing back onto `rows` (`all_tasks`)
         let step_by_id: HashMap<&str, &MasteryRushTaskRow> = recommended_steps
             .iter()
             .map(|s| (s.task_id.as_str(), s))
@@ -8016,34 +8073,50 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
         for r in &mut rows {
             if let Some(step) = step_by_id.get(r.task_id.as_str()) {
                 r.in_recommended_plan = true;
-                if step.supply_bill.pens.is_some() {
-                    r.detail.clone_from(&step.detail);
-                }
+                r.detail.clone_from(&step.detail);
+                r.includes_upstream_crafting = step.includes_upstream_crafting;
+                r.upstream_time_share = step.upstream_time_share;
+                r.active_hours = step.active_hours;
+                r.prep_hours = step.prep_hours;
+                r.bank_inputs = step.bank_inputs.clone();
+                r.carryover_inputs = step.carryover_inputs.clone();
+                r.prep_steps = step.prep_steps.clone();
                 r.incremental_hours = step.incremental_hours;
                 r.cumulative_hours = step.cumulative_hours;
                 r.cumulative_points = step.cumulative_points;
                 r.unlocked_at_level = step.unlocked_at_level;
                 r.level_after_step = step.level_after_step;
                 r.xp_gained_during_step = step.xp_gained_during_step;
+                r.progress_per_hour = step.progress_per_hour;
+                r.thieving_advisory = step.thieving_advisory.clone();
+                r.best_activity_name = step.best_activity_name.clone();
+                r.best_activity_icon = step.best_activity_icon.clone();
+                r.best_activity_target = step.best_activity_target.clone();
+                r.priority_fish_name = step.priority_fish_name.clone();
+                r.estimated_hours = step.incremental_hours;
+                if step.incremental_hours > 0.0 && step.incremental_hours.is_finite() {
+                    r.points_per_hour = r.points as f64 / step.incremental_hours;
+                    r.hours_per_point = if r.points > 0 {
+                        step.incremental_hours / r.points as f64
+                    } else {
+                        0.0
+                    };
+                } else {
+                    r.points_per_hour = step.points_per_hour;
+                    r.hours_per_point = step.hours_per_point;
+                }
                 if r.status == MasteryTaskStatus::Locked && step.unlocked_at_level.is_some() {
                     r.status = MasteryTaskStatus::Ready;
                     r.lock_reason = None;
-                    r.progress_per_hour = step.progress_per_hour;
-                    r.includes_upstream_crafting = step.includes_upstream_crafting;
-                    r.upstream_time_share = step.upstream_time_share;
-                    r.active_hours = step.active_hours;
-                    r.prep_hours = step.prep_hours;
-                    r.bank_inputs = step.bank_inputs.clone();
-                    r.prep_steps = step.prep_steps.clone();
-                    r.thieving_advisory = step.thieving_advisory.clone();
-                    r.estimated_hours = step.estimated_hours;
-                    r.points_per_hour = step.points_per_hour;
-                    r.hours_per_point = step.hours_per_point;
-                    r.detail = step.detail.clone();
-                    r.best_activity_name = step.best_activity_name.clone();
-                    r.best_activity_icon = step.best_activity_icon.clone();
-                    r.best_activity_target = step.best_activity_target.clone();
-                    r.priority_fish_name = step.priority_fish_name.clone();
+                }
+            }
+        }
+        if req.use_bank_stock {
+            for (id, &start_qty) in &starting_bank {
+                let rem = remaining_starting_bank.get(id).copied().unwrap_or(0);
+                let spent = start_qty.saturating_sub(rem);
+                if spent > 0 {
+                    starting_bank_spent.insert(id.clone(), spent);
                 }
             }
         }
@@ -8107,6 +8180,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
     Ok(MasteryRushReport {
         pending_pets,
         blocked_inputs,
+        starting_bank_spent,
         skill_id: skill_id.to_string(),
         skill_name,
         total_points,

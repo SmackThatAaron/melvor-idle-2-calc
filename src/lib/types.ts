@@ -1525,6 +1525,7 @@ export interface MasteryRushTaskRow {
   active_hours?: number;
   prep_hours?: number;
   bank_inputs?: MasteryBankInput[];
+  carryover_inputs?: MasteryBankInput[];
   prep_steps?: MasteryPrepStep[];
   in_recommended_plan: boolean;
   cumulative_hours: number;

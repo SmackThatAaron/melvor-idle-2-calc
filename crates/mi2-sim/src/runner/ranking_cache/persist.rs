@@ -16,7 +16,7 @@ use tempfile::Builder as TempFileBuilder;
 /// Bump whenever persisted schema or dependency semantics change.
 pub(crate) const RANKING_CACHE_FORMAT_VERSION: u32 = 10;
 /// Bump whenever simulation engine / RNG / ranking math changes (mirrors frontend `CACHE_VERSION`).
-pub(crate) const RANKING_ENGINE_VERSION: u32 = 51;
+pub(crate) const RANKING_ENGINE_VERSION: u32 = 53;
 
 pub(crate) const MAX_PERSISTED_ROWS: usize = 2048;
 pub(crate) const MAX_PERSISTED_COMBAT_SCREENS: usize = 1024;

@@ -284,6 +284,8 @@ pub(crate) struct Bill {
     pub purchases: Stock,
     pub detail: Vec<String>,
     pub bank_inputs: Vec<MasteryBankInput>,
+    pub carryover_inputs: Vec<MasteryBankInput>,
+    pub(super) direct_carryover: Stock,
     pub prep_steps: Vec<MasteryPrepStep>,
     pub journal: Option<(String, f64)>,
 }
@@ -405,13 +407,9 @@ fn collect_prep_steps(
         let hours = result.active_hours.max(result.passive_wall_hours) * scale_factor;
         let gp_cost = result.direct_gp_cost * scale_factor;
         let is_bank = matches!(node.source_kind, SourceKind::UseBankStock);
-        let should_emit = if depth == 0 {
-            qty_to_produce > 0 || qty_from_bank > 0 || hours > 0.0 || gp_cost > 0.0
-        } else if is_bank {
-            qty_from_bank > 0
-        } else {
-            qty_to_produce > 0 || hours > 0.0 || gp_cost > 0.0
-        };
+        let is_bank_only_leaf =
+            is_bank || (depth > 0 && qty_to_produce == 0 && hours <= 0.0 && gp_cost <= 0.0 && qty_from_bank > 0);
+        let should_emit = qty_to_produce > 0 || qty_from_bank > 0 || hours > 0.0 || gp_cost > 0.0;
         let label = entity_name(catalog, &node.item_id);
         if should_emit {
             let skill_name = node.skill_id.as_deref().map(|sid| {
@@ -431,7 +429,7 @@ fn collect_prep_steps(
             } else {
                 None
             };
-            let source_label = if is_bank {
+            let source_label = if is_bank_only_leaf {
                 format!("{label} (from bank)")
             } else if node.source_label.trim().is_empty() {
                 label.clone()
@@ -445,7 +443,11 @@ fn collect_prep_steps(
                 source_label,
                 skill_id: node.skill_id.clone(),
                 skill_name,
-                kind: prep_step_kind(&node.source_kind).to_string(),
+                kind: if is_bank_only_leaf {
+                    "bank".to_string()
+                } else {
+                    prep_step_kind(&node.source_kind).to_string()
+                },
                 qty_needed,
                 qty_from_bank,
                 qty_to_produce,
@@ -838,6 +840,202 @@ impl Bill {
             }
         }
     }
+
+    /// Reconcile `bank_inputs` and `prep_steps[*].qty_from_bank` against the true
+    /// remaining starting bank stock so in-plan carryover (preservation reserves and
+    /// lot/pack surplus from earlier steps) is never reported as starting bank stock.
+    /// Returns `true` if any carryover adjustment occurred.
+    pub fn reconcile_starting_bank(
+        &mut self,
+        wallet: &BTreeMap<String, i64>,
+        remaining_starting_bank: &mut BTreeMap<String, u64>,
+        stock_delta: &BTreeMap<String, u64>,
+    ) -> bool {
+        let mut adjusted = false;
+        let mut allocated: BTreeMap<String, u64> = BTreeMap::new();
+        let mut carryover_map: BTreeMap<String, MasteryBankInput> = BTreeMap::new();
+
+        for bi in &mut self.bank_inputs {
+            if bi.qty_from_bank == 0 {
+                continue;
+            }
+            let key = currency_balance_key(wallet, &bi.item_id).to_owned();
+            let avail = remaining_starting_bank
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(allocated.get(&key).copied().unwrap_or(0));
+            let actual = bi.qty_from_bank.min(avail);
+            let carryover = bi.qty_from_bank.saturating_sub(actual);
+            if actual > 0 {
+                *allocated.entry(key).or_default() += actual;
+            }
+            if carryover > 0 {
+                adjusted = true;
+                bi.qty_from_bank = actual;
+                let direct_entry = self
+                    .direct_carryover
+                    .entry(bi.item_id.clone())
+                    .or_insert(0);
+                *direct_entry = direct_entry.saturating_add(carryover);
+                let entry = carryover_map
+                    .entry(bi.item_id.clone())
+                    .or_insert_with(|| MasteryBankInput {
+                        item_id: bi.item_id.clone(),
+                        item_name: bi.item_name.clone(),
+                        icon: bi.icon.clone(),
+                        qty_needed: 0,
+                        qty_from_bank: 0,
+                    });
+                entry.qty_needed = entry.qty_needed.saturating_add(carryover);
+                entry.qty_from_bank = entry.qty_from_bank.saturating_add(carryover);
+            }
+        }
+        self.bank_inputs.retain(|bi| bi.qty_from_bank > 0);
+
+        for ps in &mut self.prep_steps {
+            if ps.qty_from_bank == 0 {
+                continue;
+            }
+            let key = currency_balance_key(wallet, &ps.item_id).to_owned();
+            let avail = remaining_starting_bank
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(allocated.get(&key).copied().unwrap_or(0));
+            let actual = ps.qty_from_bank.min(avail);
+            let carryover = ps.qty_from_bank.saturating_sub(actual);
+            if actual > 0 {
+                *allocated.entry(key).or_default() += actual;
+            }
+            if carryover > 0 {
+                adjusted = true;
+                ps.qty_from_bank = actual;
+                ps.qty_needed = ps.qty_needed.saturating_sub(carryover);
+                let entry = carryover_map
+                    .entry(ps.item_id.clone())
+                    .or_insert_with(|| MasteryBankInput {
+                        item_id: ps.item_id.clone(),
+                        item_name: ps.item_name.clone(),
+                        icon: ps.icon.clone(),
+                        qty_needed: 0,
+                        qty_from_bank: 0,
+                    });
+                entry.qty_needed = entry.qty_needed.saturating_add(carryover);
+                entry.qty_from_bank = entry.qty_from_bank.saturating_add(carryover);
+            }
+        }
+        self.prep_steps.retain(|ps| {
+            ps.qty_to_produce > 0 || ps.qty_from_bank > 0 || ps.hours > 1e-9 || ps.gp_cost > 1e-9
+        });
+        for item in carryover_map.into_values() {
+            if let Some(existing) = self
+                .carryover_inputs
+                .iter_mut()
+                .find(|e| e.item_id == item.item_id)
+            {
+                existing.qty_needed = existing.qty_needed.saturating_add(item.qty_needed);
+                existing.qty_from_bank = existing.qty_from_bank.saturating_add(item.qty_from_bank);
+            } else {
+                self.carryover_inputs.push(item);
+            }
+        }
+
+        // Debit the true starting-bank pool by the greater of breakdown allocations
+        // and committed stock delta (which also covers indirect bank draws).
+        let mut keys: BTreeSet<String> = allocated.keys().cloned().collect();
+        keys.extend(stock_delta.keys().cloned());
+        for key in keys {
+            let used = allocated
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .max(stock_delta.get(&key).copied().unwrap_or(0));
+            if used > 0
+                && let Some(rem) = remaining_starting_bank.get_mut(&key)
+            {
+                *rem = rem.saturating_sub(used);
+            }
+        }
+        adjusted
+    }
+
+    /// Rebuilds human-readable supply summary lines from the incremental `needs`,
+    /// `bank_inputs`, and `carryover_inputs` after linked-step subtraction or
+    /// starting-bank carryover reconciliation.
+    pub fn rebuild_detail_lines(&mut self, catalog: &GameCatalog) {
+        if self.needs.is_empty() && self.bank_inputs.is_empty() && self.carryover_inputs.is_empty()
+        {
+            self.detail.clear();
+            return;
+        }
+        let mut lines = Vec::new();
+        for (id, &qty) in &self.needs {
+            if qty == 0 {
+                continue;
+            }
+            let have = self
+                .bank_inputs
+                .iter()
+                .find(|b| b.item_id == *id)
+                .map_or(0, |b| b.qty_from_bank)
+                .min(qty);
+            let carry = self
+                .direct_carryover
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+                .min(qty.saturating_sub(have));
+            let need = qty.saturating_sub(have).saturating_sub(carry);
+            if carry > 0 {
+                lines.push(format!(
+                    "{} ×{qty} ({have} bank, {carry} carried, {need} to get)",
+                    item_name(catalog, id)
+                ));
+            } else {
+                lines.push(format!(
+                    "{} ×{qty} ({have} bank, {need} to get)",
+                    item_name(catalog, id)
+                ));
+            }
+        }
+        self.detail = lines;
+    }
+}
+
+pub(super) fn starting_bank_snapshot(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+) -> BTreeMap<String, u64> {
+    let mut bank = BTreeMap::new();
+    for (id, &qty) in &profile.owned_pool.bank_quantities {
+        if qty > 0 {
+            bank.insert(id.clone(), qty);
+        }
+    }
+    for (id, &qty) in &profile.owned_pool.consumable_quantities {
+        if qty > 0 {
+            let entry = bank.entry(id.clone()).or_insert(0);
+            *entry = (*entry).max(qty);
+        }
+    }
+    let wallet = &profile.owned_pool.currencies;
+    for (id, &qty) in wallet {
+        if qty > 0 {
+            let key = currency_balance_key(wallet, id).to_owned();
+            let entry = bank.entry(key).or_insert(0);
+            *entry = (*entry).max(qty as u64);
+        }
+    }
+    for cid in catalog.currencies.keys() {
+        let qty = profile.owned_pool.currency(cid);
+        if qty > 0 {
+            let key = currency_balance_key(wallet, cid).to_owned();
+            let entry = bank.entry(key).or_insert(0);
+            *entry = (*entry).max(qty as u64);
+        }
+    }
+    bank
 }
 
 // One estimator owns one immutable scoring state. Reuse a pilot only
@@ -1885,7 +2083,9 @@ impl<'a> Estimator<'a> {
                     }
                     if result.qty_from_bank > 0.0 {
                         let balance = currency_balance_key(wallet, &node.item_id);
-                        *bill.stock.entry(balance.to_owned()).or_default() += (result.qty_from_bank
+                        *bill.stock.entry(balance.to_owned()).or_default() += (result
+                            .qty_from_bank
+                            .round()
                             as u64)
                             .saturating_sub(result.qty_returned_to_bank);
                     }

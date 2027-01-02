@@ -371,11 +371,12 @@ describe("IPC-12: prewarmProfileCache guarantees onStatus(null) on early route a
     vi.resetModules();
   });
 
-  it("calls onStatus(null) when aborted during remembered-route prewarm", async () => {
+  it("calls onStatus(null) when aborted during Gold/XP ranking prewarm", async () => {
     let aborted = false;
-    const planRoute = vi.fn(async () => {
+    const planRoute = vi.fn(async () => ({ rejected: [], fastest: null, fewer_switches: null }));
+    const prewarmSkillRankings = vi.fn(async () => {
       aborted = true;
-      return { rejected: [], fastest: null, fewer_switches: null };
+      return [];
     });
     vi.doMock("../ipc", () => ({
       isTauriRuntime: () => false,
@@ -383,7 +384,7 @@ describe("IPC-12: prewarmProfileCache guarantees onStatus(null) on early route a
       planRoute,
       prewarmMasteryRush: vi.fn(async () => null),
       prewarmQuestProgression: vi.fn(async () => null),
-      prewarmSkillRankings: vi.fn(async () => []),
+      prewarmSkillRankings,
       prewarmUpgradeRoi: vi.fn(async () => ({ entries: [] })),
     }));
 
@@ -462,7 +463,8 @@ describe("IPC-12: prewarmProfileCache guarantees onStatus(null) on early route a
       onStatus: (s) => statuses.push(s),
     });
 
-    expect(planRoute).toHaveBeenCalledTimes(1);
+    expect(prewarmSkillRankings).toHaveBeenCalledTimes(1);
+    expect(planRoute).not.toHaveBeenCalled();
     expect(statuses[statuses.length - 1]).toBeNull();
   });
 });

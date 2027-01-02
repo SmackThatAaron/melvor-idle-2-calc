@@ -1632,7 +1632,7 @@ function GlobalPrewarmStatusControl({
       <button
         type="button"
         onClick={onRefreshAllSims}
-        title="Refresh money, combat, mastery, quest, top upgrades and recent individual routes. Run all-skills guides in the planner."
+        title="Refresh Gold & XP rankings (Money Guide and Combat XP/GP). Mastery plans run on demand when requested."
         className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text-muted)] transition hover:border-emerald-500/45 hover:text-emerald-200"
       >
         <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />

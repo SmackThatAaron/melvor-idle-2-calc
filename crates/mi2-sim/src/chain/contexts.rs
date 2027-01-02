@@ -333,6 +333,8 @@ mod tests {
             used_items: blocked.to_vec(),
             used_sources: vec![],
             quantity_invariant: true,
+            bank_items_used: vec![],
+            bank_currencies_used: vec![],
         };
         assert!(c.enter("Trap", None, 1, &blocked, &[]).is_none());
         assert!(!c.tracking().unwrap().compatible(&rejected, &blocked, &[]));

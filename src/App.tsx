@@ -1170,8 +1170,7 @@ export function App() {
   );
 
   const resumeRecentPlanner = useCallback(() => {
-    // Leaving an unfinished goal hands it back to the shared prewarm queue.
-    if (activeTabRef.current !== "planner") prewarmPausedByForegroundRef.current = true;
+    // Background prewarm runs Gold & XP rankings only; routes & masteries run on demand.
   }, []);
 
   const requestCancelPrewarm = useCallback((channel: "prewarm" | "all" = "prewarm") => {
@@ -1263,7 +1262,7 @@ export function App() {
             if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
             if (refresh) {
               const failed = res.failed.length;
-              const summary = `Refreshed ${refresh.keys.size} background estimates for "${targetProfile.name}".`;
+              const summary = `Refreshed ${refresh.keys.size} Gold & XP background estimates for "${targetProfile.name}".`;
               setStatusNotice({
                 kind: failed ? "error" : "info",
                 text: failed

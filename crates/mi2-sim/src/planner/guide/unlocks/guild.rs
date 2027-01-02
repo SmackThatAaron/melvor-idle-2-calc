@@ -151,7 +151,7 @@ pub(in crate::planner::guide) fn price(
     use_bank_stock: bool,
     token: &SimJobToken,
     quote_limit: f64,
-) -> Option<()> {
+) -> Option<BTreeMap<String, u64>> {
     let UnlockEffect::MasteryGuild {
         skill_id,
         rank_id,
@@ -159,10 +159,10 @@ pub(in crate::planner::guide) fn price(
         ..
     } = &unlock.effect
     else {
-        return Some(());
+        return Some(BTreeMap::new());
     };
     if *points_needed == 0 {
-        return Some(());
+        return Some(BTreeMap::new());
     }
     if quote_limit.is_nan() || quote_limit < 0. {
         return None;
@@ -206,7 +206,11 @@ pub(in crate::planner::guide) fn price(
         return None;
     }
     unlock.direct_setup_hours = rush.total_rush_hours;
-    Some(())
+    Some(if use_bank_stock {
+        rush.starting_bank_spent
+    } else {
+        BTreeMap::new()
+    })
 }
 
 #[cfg(test)]

@@ -937,22 +937,22 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
       return calls.map(([cmd]) => cmd);
     };
     const cold = await warm();
-    expect(cold).toHaveLength(12); // 4 rankings, 2 ROI, 3 mastery, quests, quick + deep
+    expect(cold).toHaveLength(4); // 4 Gold & XP rankings only (no mastery/quest/ROI/routes on loadup)
+    expect(cold.every((cmd) => cmd === "prewarm_skill_rankings")).toBe(true);
     profile.updated_at_epoch_ms++;
     expect(await warm()).toEqual([]);
     profile.source_save_version = 123;
     expect(await warm()).toEqual([]);
     bank.Junk++;
-    expect(await warm()).toEqual(["prewarm_quest_progression"]);
+    expect(await warm()).toEqual([]);
     expect(bank.Junk).toBe(3);
     profile.mastery_guild_task_progress = {
       "MelvorBase:Hunting": { task: { progress: 1, completed: false, trigger_met: false } },
     };
-    expect((await warm()).sort()).toEqual(["plan_route", "plan_route", "prewarm_mastery_rush"]);
-    expect(mockInvoke.mock.calls.find(([command]) => command === "prewarm_mastery_rush")?.[1].req.skill_id)
-      .toBe("MelvorBase:Hunting");
+    // Mastery task edits never trigger background mastery or route prewarm
+    expect(await warm()).toEqual([]);
     bank.Goal++;
-    expect((await warm()).sort()).toEqual(["plan_route", "plan_route", "prewarm_quest_progression"]);
+    expect(await warm()).toEqual([]);
     delete bank.Junk;
     expect(await warm()).toEqual(cold);
     bank.Ore = 2;
@@ -1071,9 +1071,9 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     });
 
     expect(prewarmRankCalls).toBe(4);
-    expect(prewarmRoiModes).toEqual([true, false]);
-    expect(prewarmMasteryCalls).toBe(3); // Hunting, Crafting, Attack in mock catalog
-    expect(first.populated).toBe(9);
+    expect(prewarmRoiModes).toEqual([]);
+    expect(prewarmMasteryCalls).toBe(0);
+    expect(first.populated).toBe(4);
     expect(statuses.some((s) => s?.running === true)).toBe(true);
     expect(statuses[statuses.length - 1]).toBeNull();
 
@@ -1086,11 +1086,11 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
       onStatus: () => {},
     });
     expect(prewarmRankCalls).toBe(4);
-    expect(prewarmRoiModes).toEqual([true, false]);
-    expect(prewarmMasteryCalls).toBe(3);
+    expect(prewarmRoiModes).toEqual([]);
+    expect(prewarmMasteryCalls).toBe(0);
     expect(second.populated).toBe(0);
 
-    // Force refresh (Refresh All Sims button) -> recalculates all buckets fresh
+    // Force refresh -> recalculates all 4 Gold & XP ranking buckets fresh (still zero masteries)
     const third = await prewarmProfileCache({
       profile,
       catalog,
@@ -1100,40 +1100,39 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
       onStatus: () => {},
     });
     expect(prewarmRankCalls).toBe(8);
-    expect(prewarmRoiModes).toEqual([true, false, true, false]);
-    expect(prewarmMasteryCalls).toBe(6);
-    expect(third.populated).toBe(9);
+    expect(prewarmRoiModes).toEqual([]);
+    expect(prewarmMasteryCalls).toBe(0);
+    expect(third.populated).toBe(4);
   });
 
-  it("counts quests and only missing skills and reports real method progress and per-job failures", async () => {
+  it("reports real method progress and per-job failures across Gold & XP prewarm jobs", async () => {
     const catalog = buildCatalog();
     catalog.quests = [{ id: "Quest" } as CatalogIndexDto["quests"][number]];
     const profile = createDefaultProfile("progress", "Player", catalog);
     const statuses: PrewarmStatus[] = [];
     const opts = {
       profile, catalog, previewLocked: false, isCancelled: () => false,
-      priority: { activeTab: "quests" as const },
+      priority: { activeTab: "rankings" as const },
       onStatus: (status: PrewarmStatus | null) => { if (status) statuses.push(status); },
     };
     let attempt = 0;
     mockInvoke.mockImplementation(async (cmd: string, { req }) => {
-      if (cmd === "prewarm_quest_progression") return { quests: [] };
-      if (cmd === "prewarm_skill_rankings") return buildRows();
-      if (cmd === "prewarm_upgrade_roi") return { entries: [] };
-      if (cmd === "prewarm_mastery_rush") {
-        emitEvent("prewarm:progress", { done: 5, total: 10, current_name: "Selecting tasks" });
-        if (req.skill_id === "MelvorBase:Crafting" && attempt++ === 0) throw new Error("Retry");
-        return { skill_id: req.skill_id };
+      if (cmd === "prewarm_skill_rankings") {
+        emitEvent("prewarm:progress", { done: 5, total: 10, current_name: "Evaluating methods" });
+        if (req.skill_id === null && req.use_bank_stock === false && attempt++ === 0) {
+          throw new Error("Retry");
+        }
+        return buildRows();
       }
       throw new Error(cmd);
     });
     const first = await prewarmProfileCache(opts);
-    expect(first.failed).toEqual(["Mastery Rush · Crafting"]);
-    expect(statuses[0]).toMatchObject({ currentLabel: "Quest progression", totalSteps: 10 });
+    expect(first.failed).toEqual(["Money Guide (No Bank)"]);
+    expect(statuses[0]).toMatchObject({ currentLabel: "Money Guide (Use Bank)", totalSteps: 4 });
     statuses.length = 0;
     const retry = await prewarmProfileCache(opts);
     expect(retry).toMatchObject({ populated: 1, failed: [] });
-    expect(statuses[0]).toMatchObject({ currentLabel: "Mastery Rush · Crafting", totalSteps: 1, completedSteps: 0 });
+    expect(statuses[0]).toMatchObject({ currentLabel: "Money Guide (No Bank)", totalSteps: 1, completedSteps: 0 });
     expect(statuses[1]).toMatchObject({ stepDone: 5, stepTotal: 10, overallPercent: 50 });
   });
 
@@ -1963,12 +1962,10 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
       isCancelled: () => false,
       onStatus: () => {},
     });
-    const firstMasteryIdx = calcCallOrder.findIndex((c) => c.startsWith("mr:"));
-    const firstMoneyIdx = calcCallOrder.findIndex((c) => c.startsWith("rk:all:"));
-    expect(firstMasteryIdx).toBe(0);
-    expect(calcCallOrder[1]).toBe("rk:MelvorBase:Combat:bank");
-    expect(firstMasteryIdx).toBeLessThan(firstMoneyIdx);
-    expect(calcCallOrder[firstMasteryIdx]).toBe("mr:MelvorBase:Crafting");
+    // No mastery rush prewarm runs on startup/loadup; Combat XP/GP comes before Money Guide on non-rankings tabs.
+    expect(calcCallOrder.filter((c) => c.startsWith("mr:"))).toEqual([]);
+    expect(calcCallOrder[0]).toBe("rk:MelvorBase:Combat:bank");
+    expect(calcCallOrder.some((c) => c.startsWith("rk:all:"))).toBe(true);
 
     // 2. Foreground preemption: pausing background prewarm on RankingsView launch and resuming after completion
     invalidateSimCacheForProfile(profile.id);
