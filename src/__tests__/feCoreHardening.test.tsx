@@ -19,7 +19,9 @@ import * as updater from "../lib/updater";
 import {
   createDefaultProfile,
   createEmptySkillLoadout,
+  equippedItemQuantityLocal,
   evaluateRequirementsLocal,
+  toolbeltEquippedQuantityLocal,
   type CatalogIndexDto,
   type ItemSummaryDto,
   type SkillRankingRow,
@@ -1068,5 +1070,37 @@ describe("Frontend Core hardening regressions", () => {
       toolbelt_requirements: [],
     };
     expect(foodStats(foodItem)).toContain("In Combat");
+  });
+
+  it("prevents stale cross-slot consumable configs from overriding equippedItemQuantityLocal and toolbeltEquippedQuantityLocal (#74 parity)", () => {
+    const profile = createDefaultProfile("slot-parity", "Slot Parity");
+
+    const wc = createEmptySkillLoadout();
+    wc.toolbelt = {
+      "MelvorBase:WoodcuttingUtility2": "MelvorBase:ItemA",
+      "MelvorBase:WoodcuttingPotionSlot": "MelvorBase:NewPotion",
+    };
+    wc.potion = {
+      item_id: "MelvorBase:ItemA",
+      depletion_mode: "Deplete",
+      quantity_override: 50,
+      enabled: true,
+    };
+    profile.skill_loadouts["MelvorBase:Woodcutting"] = wc;
+    expect(toolbeltEquippedQuantityLocal(profile, "MelvorBase:Woodcutting", "MelvorBase:ItemA")).toBe(1);
+
+    const combat = createEmptySkillLoadout();
+    combat.equipment = {
+      "MelvorBase:Weapon": "MelvorBase:ItemA",
+      "MelvorBase:Ammo": "MelvorBase:OtherAmmo",
+    };
+    combat.ammo = {
+      item_id: "MelvorBase:ItemA",
+      depletion_mode: "Deplete",
+      quantity_override: 50,
+      enabled: true,
+    };
+    profile.skill_loadouts["MelvorBase:Combat"] = combat;
+    expect(equippedItemQuantityLocal(profile, "MelvorBase:ItemA")).toBe(1);
   });
 });

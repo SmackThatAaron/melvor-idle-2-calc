@@ -847,6 +847,7 @@ export function App() {
 
   const handleChangeProfile = useCallback(
     (next: PlayerProfile) => {
+      if (next === activeProfileRef.current) return;
       profileLoadSeqRef.current += 1;
       profileRevisionRef.current += 1;
       activeProfileRef.current = next;
@@ -866,6 +867,12 @@ export function App() {
         await saveProfile(target);
         if (!isMountedRef.current) return;
         if (profileRevisionRef.current === saveRev) {
+          if (overrideProfile && activeProfileRef.current !== overrideProfile) {
+            profileLoadSeqRef.current += 1;
+            profileRevisionRef.current += 1;
+            activeProfileRef.current = overrideProfile;
+            setActiveProfile(overrideProfile);
+          }
           setDirtyState(false);
           setUpdateState((prev) =>
             prev.status === "error" &&

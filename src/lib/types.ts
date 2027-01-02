@@ -2602,12 +2602,18 @@ export function equippedItemQuantityLocal(
     if (eqId === itemId) slotsEquipped += 1;
   }
 
+  const hasConflictingAmmoSlot = Object.entries(combatLo.equipment).some(
+    ([slotId, eqId]) => {
+      const local = slotLocalName(slotId);
+      return (local === "Ammo" || local === "AmmoSlot" || local === "Quiver") && eqId !== itemId;
+    },
+  );
+
   let matchingConsumable: ConsumableSlotConfig | null = null;
   if (
     combatLo.ammo &&
     combatLo.ammo.item_id === itemId &&
-    (slotsEquipped > 0 ||
-      !Object.prototype.hasOwnProperty.call(combatLo.equipment, "MelvorBase:Ammo"))
+    !hasConflictingAmmoSlot
   ) {
     matchingConsumable = combatLo.ammo;
   } else {
@@ -2615,8 +2621,8 @@ export function equippedItemQuantityLocal(
       if (!isEquipmentExtraConsumableSlot(combatLo, slotId)) continue;
       if (
         cfg.item_id === itemId &&
-        (slotsEquipped > 0 ||
-          !Object.prototype.hasOwnProperty.call(combatLo.equipment, slotId))
+        (!Object.prototype.hasOwnProperty.call(combatLo.equipment, slotId) ||
+          combatLo.equipment[slotId] === itemId)
       ) {
         matchingConsumable = cfg;
         break;
@@ -2675,19 +2681,19 @@ export function toolbeltEquippedQuantityLocal(
   if (
     lo.potion &&
     lo.potion.item_id === itemId &&
-    (slotsEquipped > 0 || !hasConflictingPotionSlot)
+    !hasConflictingPotionSlot
   ) {
     matchingConsumable = lo.potion;
   } else if (
     lo.bait &&
     lo.bait.item_id === itemId &&
-    (slotsEquipped > 0 || !slotOverriddenBySuffix((s) => s.endsWith("Bait")))
+    !slotOverriddenBySuffix((s) => s.endsWith("Bait"))
   ) {
     matchingConsumable = lo.bait;
   } else if (
     lo.trap &&
     lo.trap.item_id === itemId &&
-    (slotsEquipped > 0 || !slotOverriddenBySuffix((s) => s.endsWith("Trap")))
+    !slotOverriddenBySuffix((s) => s.endsWith("Trap"))
   ) {
     matchingConsumable = lo.trap;
   } else {
@@ -2695,8 +2701,8 @@ export function toolbeltEquippedQuantityLocal(
       if (!isToolbeltExtraConsumableSlot(lo, slotId)) continue;
       if (
         cfg.item_id === itemId &&
-        (slotsEquipped > 0 ||
-          !Object.prototype.hasOwnProperty.call(lo.toolbelt, slotId))
+        (!Object.prototype.hasOwnProperty.call(lo.toolbelt, slotId) ||
+          lo.toolbelt[slotId] === itemId)
       ) {
         matchingConsumable = cfg;
         break;
