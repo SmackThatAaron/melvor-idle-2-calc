@@ -200,36 +200,6 @@ pub(super) fn prepare<'a>(
             )
             .is_unlocked()
     };
-    let potion_slot_unlocked = |item_id: &str| -> bool {
-        if ignore_unlock_requirements || catalog.toolbelt_slots.is_empty() {
-            return true;
-        }
-        let Some(tb) = catalog
-            .items
-            .get(item_id)
-            .and_then(|item| item.capabilities.toolbelt.as_ref())
-        else {
-            return true;
-        };
-        let matching: Vec<_> = catalog
-            .toolbelt_slots
-            .iter()
-            .filter(|(slot_id, slot_def)| {
-                *slot_id == &tb.fits_in_slot || slot_def.fits_type == tb.fits_in_slot
-            })
-            .map(|(_, slot_def)| slot_def)
-            .collect();
-        matching.is_empty()
-            || matching.iter().any(|slot_def| {
-                slot_def.unlock_requirements.is_empty()
-                    || mi2_data::requirements::evaluate_requirements(
-                        &slot_def.unlock_requirements,
-                        profile,
-                        catalog,
-                    )
-                    .is_unlocked()
-            })
-    };
     let rules = |id: &str| {
         catalog
             .items
@@ -246,9 +216,34 @@ pub(super) fn prepare<'a>(
             .map(|(id, c)| (Slot::Extra(id.clone()), c)),
     ) {
         let unlocked = match &slot {
-            Slot::Potion => potion_slot_unlocked(&cfg.item_id),
-            Slot::Extra(id) => !catalog.toolbelt_slots.contains_key(id) || slot_unlocked(id),
-            Slot::Toolbelt(id) => slot_unlocked(id),
+            Slot::Potion => crate::stats::toolbelt_potion_is_eligible(
+                catalog,
+                profile,
+                &cfg.item_id,
+                None,
+                ignore_unlock_requirements,
+            ),
+            Slot::Extra(id) => crate::stats::toolbelt_entry_is_eligible(
+                catalog,
+                profile,
+                id,
+                &cfg.item_id,
+                None,
+                ignore_unlock_requirements,
+                true,
+            ),
+            Slot::Toolbelt(id) => {
+                slot_unlocked(id)
+                    && crate::stats::toolbelt_entry_is_eligible(
+                        catalog,
+                        profile,
+                        id,
+                        &cfg.item_id,
+                        None,
+                        ignore_unlock_requirements,
+                        false,
+                    )
+            }
         };
         if !unlocked {
             cfg.enabled = false;
@@ -308,7 +303,17 @@ pub(super) fn prepare<'a>(
         {
             return true;
         }
-        if !slot_unlocked(slot) {
+        if !(slot_unlocked(slot)
+            && crate::stats::toolbelt_entry_is_eligible(
+                catalog,
+                profile,
+                slot,
+                item,
+                None,
+                ignore_unlock_requirements,
+                false,
+            ))
+        {
             return false;
         }
         let rules = rules(item);

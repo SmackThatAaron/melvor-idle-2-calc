@@ -137,6 +137,15 @@ impl Encounter {
             let within = |v: i64, low: &str, high: &str| {
                 d[low].as_i64().is_none_or(|n| v >= n) && d[high].as_i64().is_none_or(|n| v <= n)
             };
+            let has_within = |v: i64, low: &str, high: &str| {
+                let lo = d[low].as_i64();
+                let hi = d[high].as_i64();
+                if lo.is_none() && hi.is_none() {
+                    v > 0
+                } else {
+                    lo.is_none_or(|n| v >= n) && hi.is_none_or(|n| v <= n)
+                }
+            };
             let ok = (player && !check_player)
                 || match goal_type(c) {
                     "MelvorBase:EnemyCombatLevelCondition" => {
@@ -159,11 +168,14 @@ impl Encounter {
                             }
                     }
                     "MelvorBase:CharacterHasArmour" if !player => {
-                        within(self.armour, "MinArmour", "MaxArmour")
+                        has_within(self.armour, "MinArmour", "MaxArmour")
                     }
                     "MelvorBase:CharacterHasWard" if !player => {
-                        within(self.ward, "MinWard", "MaxWard")
+                        has_within(self.ward, "MinWard", "MaxWard")
                     }
+                    "MelvorBase:FightingSlayerTask" if check_player => d["PlayerStyle"]
+                        .as_str()
+                        .is_none_or(|s| s == self.player_style),
                     _ => true,
                 };
             if i > 0 && d["IsOr"] == true {
@@ -1086,5 +1098,88 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn encounter_matches_uses_has_within_for_armour_ward_and_checks_slayer_player_style() {
+        let base = Encounter {
+            enemy: "test:Mob".into(),
+            level: 10,
+            style: "MelvorBase:Melee".into(),
+            stance: "MelvorBase:Stab".into(),
+            armour: 0,
+            ward: 0,
+            player_style: "MelvorBase:Melee".into(),
+            player_stance: "MelvorBase:Stab".into(),
+            accuracy: 1.0,
+            player_effective_max_hit: 50,
+            enemy_hp: 100,
+            hit: 5,
+            guard: String::new(),
+            lethal: false,
+            death: false,
+        };
+        let armoured = Encounter {
+            armour: 25,
+            ward: 40,
+            ..base.clone()
+        };
+        let ranged_player = Encounter {
+            player_style: "MelvorBase:Ranged".into(),
+            ..base.clone()
+        };
+
+        let goal_with = |cond: Value| {
+            serde_json::json!({
+                "Type": "MelvorBase:CombatKillEnemy",
+                "Data": { "Conditions": [cond] }
+            })
+        };
+
+        // Omitted Min/Max requires > 0; explicit Max == 0 matches 0.
+        let any_armour = goal_with(serde_json::json!({
+            "Type": "MelvorBase:CharacterHasArmour",
+            "Data": { "Component": { "Component": "Enemy" } }
+        }));
+        assert!(!base.matches(&any_armour, false));
+        assert!(armoured.matches(&any_armour, false));
+
+        let zero_armour = goal_with(serde_json::json!({
+            "Type": "MelvorBase:CharacterHasArmour",
+            "Data": { "Component": { "Component": "Enemy" }, "MaxArmour": 0 }
+        }));
+        assert!(base.matches(&zero_armour, false));
+        assert!(!armoured.matches(&zero_armour, false));
+
+        let any_ward = goal_with(serde_json::json!({
+            "Type": "MelvorBase:CharacterHasWard",
+            "Data": { "Component": { "Component": "Enemy" } }
+        }));
+        assert!(!base.matches(&any_ward, false));
+        assert!(armoured.matches(&any_ward, false));
+
+        let zero_ward = goal_with(serde_json::json!({
+            "Type": "MelvorBase:CharacterHasWard",
+            "Data": { "Component": { "Component": "Enemy" }, "MaxWard": 0 }
+        }));
+        assert!(base.matches(&zero_ward, false));
+        assert!(!armoured.matches(&zero_ward, false));
+
+        // FightingSlayerTask honors PlayerStyle when check_player == true (still allows
+        // enemy-only candidate matching when check_player == false).
+        let slayer_ranged = goal_with(serde_json::json!({
+            "Type": "MelvorBase:FightingSlayerTask",
+            "Data": { "PlayerStyle": "MelvorBase:Ranged" }
+        }));
+        assert!(base.matches(&slayer_ranged, false));
+        assert!(!base.matches(&slayer_ranged, true));
+        assert!(ranged_player.matches(&slayer_ranged, true));
+
+        let slayer_any = goal_with(serde_json::json!({
+            "Type": "MelvorBase:FightingSlayerTask",
+            "Data": {}
+        }));
+        assert!(base.matches(&slayer_any, true));
+        assert!(ranged_player.matches(&slayer_any, true));
     }
 }

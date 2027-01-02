@@ -2662,6 +2662,7 @@ pub fn build_fight_snapshot(
             item_id,
             Some("MelvorBase:Combat"),
             cfg.ignore_unlock_requirements,
+            false,
         ) {
             continue;
         }
@@ -2730,6 +2731,7 @@ pub fn build_fight_snapshot(
             &extra_cfg.item_id,
             Some("MelvorBase:Combat"),
             cfg.ignore_unlock_requirements,
+            true,
         ) {
             continue;
         }
@@ -3554,6 +3556,7 @@ fn build_configured_supplies(
             item_id,
             Some("MelvorBase:Combat"),
             cfg.ignore_unlock_requirements,
+            false,
         ) {
             continue;
         }
@@ -3592,6 +3595,7 @@ fn build_configured_supplies(
             &extra_cfg.item_id,
             Some("MelvorBase:Combat"),
             cfg.ignore_unlock_requirements,
+            true,
         ) {
             continue;
         }
@@ -6446,6 +6450,7 @@ pub(crate) fn record_slayer_master_stat_requirements(
             item_id,
             Some("MelvorBase:Combat"),
             cfg.ignore_unlock_requirements,
+            false,
         ) {
             continue;
         }
@@ -6474,6 +6479,7 @@ pub(crate) fn record_slayer_master_stat_requirements(
             &extra.item_id,
             Some("MelvorBase:Combat"),
             cfg.ignore_unlock_requirements,
+            true,
         ) {
             continue;
         }
@@ -6873,7 +6879,7 @@ fn run_enemy_encounter_inner(
             if player_is_dying {
                 apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
                 session.player_effects.clear_all();
-                if !sample.items_lost_on_death.is_empty() {
+                if snapshot_dirty || !sample.items_lost_on_death.is_empty() {
                     snap = session.get_or_build_snapshot(
                         catalog,
                         enemy,
@@ -7483,7 +7489,7 @@ fn run_enemy_encounter_inner(
             unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
             apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
             session.player_effects.clear_all();
-            if !sample.items_lost_on_death.is_empty() {
+            if snapshot_dirty || !sample.items_lost_on_death.is_empty() {
                 snap = session.get_or_build_snapshot(
                     catalog,
                     enemy,
@@ -7570,7 +7576,7 @@ fn run_enemy_encounter_inner(
                 unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
                 apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
                 session.player_effects.clear_all();
-                if !sample.items_lost_on_death.is_empty() {
+                if snapshot_dirty || !sample.items_lost_on_death.is_empty() {
                     snap = session.get_or_build_snapshot(
                         catalog,
                         enemy,
@@ -9259,7 +9265,11 @@ fn apply_player_damage_with_side_effects(
             rng,
         );
     }
-    if ae_out.food_exhausted && session.mask.food_active {
+    if ae_out.food_exhausted
+        && session.mask.food_active
+        && !snap.auto_eat_cfg.infinite_food
+        && session.auto_eat.food_remaining == 0
+    {
         session.mask.food_active = false;
         session.invalidate_snapshots();
         *snapshot_dirty = true;

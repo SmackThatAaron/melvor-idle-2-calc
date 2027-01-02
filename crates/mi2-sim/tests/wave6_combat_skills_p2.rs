@@ -8,23 +8,26 @@ mod cov_fixtures;
 use std::collections::BTreeMap;
 
 use cov_fixtures::{
-    add_combat_foundation, combat_area, comp_mod, enemy, equip_item, item, simple_agility_course,
-    skill, slayer_master,
+    add_combat_foundation, add_rank, combat_area, comp_mod, easy_cat, enemy, equip_item, item,
+    req_level, simple_agility_course, skill, slayer_master,
 };
 use mi2_data::profile::{ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout};
 use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
-    CombatEffectDef, CombatPassive, CombatStatsBlock, EquipmentCapability, FoodCapability,
-    GameCatalog, Item, ItemCapabilities, MasteryGuildTask, ModifierBundle, ThievingRecipe,
-    ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeightedItemDrop,
+    CombatEffectDef, CombatPassive, CombatStatsBlock, CurrencyQty, EquipmentCapability,
+    FoodCapability, GameCatalog, Item, ItemCapabilities, MasteryGuildTask, ModifierBundle, Prayer,
+    PrayerSlot, ThievingRecipe, ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability,
+    WeightedItemDrop,
 };
 use mi2_sim::combat::tick::{CombatSessionState, run_enemy_encounter};
 use mi2_sim::combat::{
     CombatSimConfig, CombatStopCondition, CombatTarget, simulate_combat_trial_with_config,
 };
+use mi2_sim::mastery::{MasteryRushRequest, MasteryTaskStatus, plan_mastery_rush};
+use mi2_sim::runner::SimJobToken;
 use mi2_sim::skills::thieving::evaluate_thieving_analytical;
 use mi2_sim::skills::{SkillActionTarget, SkillSimConfig, StopCondition, simulate_skill_trial};
-use mi2_sim::stats::BankCapacity;
+use mi2_sim::stats::{BankCapacity, ModifierContext, aggregate_stats};
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde_json::json;
@@ -1102,5 +1105,833 @@ fn p2_7_agility_zero_damage_obstacle_deals_zero_damage_on_fail() {
     assert_eq!(
         out_pos.total_damage_taken, out_pos.failures,
         "obs.damage == 0.5 (> 0.0) must still floor to 1 damage per failure"
+    );
+}
+
+// =========================================================================
+// Sibling Parity P1 #1: `combat/tick.rs:9262` — Guard `ae_out.food_exhausted`
+// deactivation of `session.mask.food_active` with `!snap.auto_eat_cfg.infinite_food`
+// and `session.auto_eat.food_remaining == 0` so preserved undersized stacks and
+// infinite zero-healing food never lose their passive bonuses.
+// =========================================================================
+#[test]
+fn sibling_p1_1_combat_food_active_preserved_on_limited_heal_and_infinite_zero_heal() {
+    let mut catalog = GameCatalog::default();
+    add_combat_foundation(&mut catalog);
+
+    // 1-heal finite food with 100% preservation and +50 FlatMaxHitpoints passive.
+    catalog.items.insert(
+        "test:TinyEternalPie".into(),
+        item(
+            "test:TinyEternalPie",
+            1,
+            ItemCapabilities {
+                food: Some(FoodCapability {
+                    base_healing: 1,
+                    bonuses: Some(ModifierBundle {
+                        global: vec![],
+                        component: vec![
+                            comp_mod("MelvorBase:CombatFood", "FoodPreservationChance", 1.0),
+                            comp_mod("MelvorBase:Character", "FlatMaxHitpoints", 50.0),
+                        ],
+                        combat_effect: vec![],
+                    }),
+                    bonuses_component: None,
+                }),
+                ..Default::default()
+            },
+        ),
+    );
+    // Zero-healing infinite food with +50 FlatMaxHitpoints passive.
+    catalog.items.insert(
+        "test:PassiveSpice".into(),
+        item(
+            "test:PassiveSpice",
+            1,
+            ItemCapabilities {
+                food: Some(FoodCapability {
+                    base_healing: 0,
+                    bonuses: Some(ModifierBundle {
+                        global: vec![],
+                        component: vec![comp_mod("MelvorBase:Character", "FlatMaxHitpoints", 50.0)],
+                        combat_effect: vec![],
+                    }),
+                    bonuses_component: None,
+                }),
+                ..Default::default()
+            },
+        ),
+    );
+
+    // Fixed 15-damage DoT every 500 ms applied AtStartOfFight to Player (so damage is
+    // strictly deterministic, <= safe_max_hit = 37.5 on 150 HP, and kills player quickly).
+    let mut dot = empty_effect_def("test:ChipDot");
+    dot.is_positive = false;
+    dot.proc_count = Some(20);
+    dot.proc_interval = Some(500.0);
+    dot.max_stacks = Some(1);
+    dot.default_stacks_to_add = Some(1);
+    dot.damage_per_proc = Some(json!({
+        "Character": "Source",
+        "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 15 } }
+    }));
+    catalog
+        .damage_over_time_effects
+        .insert("test:ChipDot".into(), dot);
+
+    catalog.combat_passives.insert(
+        "test:ChipAura".into(),
+        CombatPassive {
+            id: "test:ChipAura".into(),
+            display_name: "Chip Aura".into(),
+            modifiers: ModifierBundle {
+                global: vec![],
+                component: vec![],
+                combat_effect: vec![json!({
+                    "Character": {"Component": "Enemy"},
+                    "Chance": 1.0,
+                    "Modifier": {
+                        "Trigger": {"Type": "MelvorBase:AtStartOfFight", "Data": {}},
+                        "AppliesTo": "Target",
+                        "Effect": {"Type": "MelvorBase:DamageOverTime", "Data": {"Effect": "test:ChipDot"}}
+                    }
+                })],
+            },
+        },
+    );
+
+    let mut mob = enemy("test:Chipper", 500, 1, 1, 0.0, 60_000.0);
+    mob.passives.push("test:ChipAura".into());
+    catalog.enemies.insert("test:Chipper".into(), mob.clone());
+    catalog.combat_areas.insert(
+        "test:Arena".into(),
+        combat_area("test:Arena", vec!["test:Chipper"], 0),
+    );
+
+    let mut profile = combat_profile(10); // base 100 HP (+50 from food = 150 HP)
+    profile
+        .owned_pool
+        .bank_quantities
+        .insert("test:TinyEternalPie".into(), 1);
+
+    // Case A: Finite preserved undersized food stack (qty 1, heal 1, 100% preserve).
+    let mut loadout_a = SkillLoadout::default();
+    loadout_a.food = Some(ConsumableSlotConfig {
+        item_id: "test:TinyEternalPie".into(),
+        enabled: true,
+        depletion_mode: DepletionMode::Deplete,
+        quantity_override: Some(1),
+    });
+    let cfg = CombatSimConfig::default();
+    let mut session_a = CombatSessionState::new(&catalog, &profile, &loadout_a, 150, &cfg);
+    let mut r = rng(101);
+    let (sample_a1, snap_a1) = run_enemy_encounter(
+        &catalog,
+        &mut session_a,
+        &mob,
+        Some("test:Arena"),
+        false,
+        false,
+        &cfg,
+        None,
+        &mut r,
+    );
+    assert!(!sample_a1.survived, "expected limited-heal death");
+    assert_eq!(session_a.auto_eat.food_remaining, 1);
+    assert!(
+        session_a.mask.food_active,
+        "preserved undersized food (food_remaining > 0) must keep session.mask.food_active true"
+    );
+    assert_eq!(snap_a1.base_player_live.max_hitpoints, 150);
+    let triggers_after_first = session_a.auto_eat.total_triggers;
+    assert!(triggers_after_first >= 1);
+
+    // Second encounter must still have food active (+50 HP passive & Auto-Eat triggers again).
+    let (sample_a2, snap_a2) = run_enemy_encounter(
+        &catalog,
+        &mut session_a,
+        &mob,
+        Some("test:Arena"),
+        false,
+        false,
+        &cfg,
+        None,
+        &mut r,
+    );
+    assert!(!sample_a2.survived);
+    assert!(session_a.mask.food_active);
+    assert_eq!(snap_a2.base_player_live.max_hitpoints, 150);
+    assert!(
+        session_a.auto_eat.total_triggers > triggers_after_first,
+        "Auto-Eat must keep triggering on subsequent lives"
+    );
+
+    // Case B: Infinite zero-healing food (`auto_eat_heal <= 0.0` sets `ae_out.food_exhausted = true`).
+    let mut loadout_b = SkillLoadout::default();
+    loadout_b.food = Some(ConsumableSlotConfig {
+        item_id: "test:PassiveSpice".into(),
+        enabled: true,
+        depletion_mode: DepletionMode::Infinite,
+        quantity_override: None,
+    });
+    let mut session_b = CombatSessionState::new(&catalog, &profile, &loadout_b, 150, &cfg);
+    let (sample_b, snap_b) = run_enemy_encounter(
+        &catalog,
+        &mut session_b,
+        &mob,
+        Some("test:Arena"),
+        false,
+        false,
+        &cfg,
+        None,
+        &mut r,
+    );
+    assert!(!sample_b.survived);
+    assert!(
+        session_b.mask.food_active,
+        "infinite zero-healing food must never disable session.mask.food_active"
+    );
+    assert_eq!(
+        snap_b.base_player_live.max_hitpoints, 150,
+        "passive bonus from infinite zero-healing food must stay active"
+    );
+}
+
+// =========================================================================
+// Sibling Parity P1 #2: `combat/tick.rs:6876,7486,7573` — Death exits in
+// `run_enemy_encounter_inner` must rebuild `snap` whenever `snapshot_dirty`
+// is true even when `items_lost_on_death` is empty, so `current_hp` and
+// exported `final_hp` use the post-death max HP.
+// =========================================================================
+#[test]
+fn sibling_p1_2_combat_death_rebuilds_snapshot_hp_when_snapshot_dirty_without_item_loss() {
+    let mut catalog = GameCatalog::default();
+    add_combat_foundation(&mut catalog);
+
+    catalog.prayer_slots.insert(
+        "test:PrayerSlot1".into(),
+        PrayerSlot {
+            id: "test:PrayerSlot1".into(),
+            fits_type: "MelvorBase:CombatPrayer".into(),
+            unlock_requirements: vec![],
+        },
+    );
+    catalog.prayers.insert(
+        "test:VitalityPrayer".into(),
+        Prayer {
+            id: "test:VitalityPrayer".into(),
+            display_name: "Vitality Prayer".into(),
+            icon: String::new(),
+            fits_in_slot: "MelvorBase:CombatPrayer".into(),
+            bonuses: Some(ModifierBundle {
+                global: vec![],
+                component: vec![comp_mod("MelvorBase:Character", "FlatMaxHitpoints", 50.0)],
+                combat_effect: vec![],
+            }),
+            cost: CurrencyQty {
+                currency_id: "MelvorBase:PrayerPoints".into(),
+                quantity: 1,
+            },
+            consumes_on: Some(TypedData {
+                kind: "MelvorBase:CharacterAttacked".into(),
+                data: json!({ "Character": { "Component": "Enemy" } }),
+            }),
+            unlock_requirements: vec![],
+        },
+    );
+
+    // Enemy one-shots a 150-HP player on its first attack (consuming the last prayer point
+    // on EnemyAttack; `unbuffer_all_prayers_on_fight_end` then deactivates the prayer and
+    // marks `snapshot_dirty = true` while `items_lost_on_death` stays empty since player
+    // has no equipment equipped!).
+    let mut killer = enemy("test:OneShotBoss", 500, 99, 99, 0.0, 1000.0);
+    killer
+        .stats
+        .stats
+        .insert("MelvorBase:MeleeStrengthBonus".into(), 500.0);
+    killer
+        .stats
+        .stats
+        .insert("MelvorBase:StabAttackBonus".into(), 5000.0);
+    catalog
+        .enemies
+        .insert("test:OneShotBoss".into(), killer.clone());
+    catalog.combat_areas.insert(
+        "test:Arena".into(),
+        combat_area("test:Arena", vec!["test:OneShotBoss"], 0),
+    );
+
+    let mut profile = combat_profile(10); // base 100 HP (+50 with prayer = 150 HP)
+    profile
+        .owned_pool
+        .currencies
+        .insert("MelvorBase:PrayerPoints".into(), 1);
+
+    let mut loadout = SkillLoadout::default();
+    loadout
+        .prayers
+        .insert("test:PrayerSlot1".into(), "test:VitalityPrayer".into());
+    loadout.prayer_depletion_mode = DepletionMode::Deplete;
+
+    let mut cfg = CombatSimConfig::default();
+    cfg.stop_on_death = true;
+
+    let out = simulate_combat_trial_with_config(
+        &catalog,
+        &profile,
+        &loadout,
+        &CombatTarget::Enemy("test:OneShotBoss".into()),
+        CombatStopCondition::Kills(1),
+        None,
+        &cfg,
+        &mut rng(77),
+    );
+    assert_eq!(out.deaths, 1);
+    assert!(
+        out.items_lost_on_death.is_empty(),
+        "test relies on death without item loss"
+    );
+    assert_eq!(
+        out.final_hp,
+        Some(100.0),
+        "post-death final_hp must reflect rebuilt max HP (100) after prayer deactivation, not stale 150"
+    );
+}
+
+// =========================================================================
+// Sibling Parity P1 #3: `skills/consumables.rs` — Non-combat skill trials
+// must enforce `toolbelt_potion_is_eligible` / `toolbelt_entry_is_eligible`
+// so ineligible potions, extra_consumables, and bare toolbelt items neither
+// grant stats nor consume charges / remain retained.
+// =========================================================================
+#[test]
+fn sibling_p1_3_non_combat_toolbelt_enforces_item_and_slot_eligibility() {
+    let mut catalog = GameCatalog::default();
+    add_combat_foundation(&mut catalog);
+    catalog.skills.insert(
+        "MelvorBase:Agility".into(),
+        skill("MelvorBase:Agility", "Agility", false),
+    );
+    simple_agility_course(&mut catalog, "test:Course", "test:Obs", "test:Tech", 0.0);
+    catalog
+        .agility_obstacles
+        .get_mut("test:Obs")
+        .unwrap()
+        .damage = 0.0;
+
+    catalog.toolbelt_slots.insert(
+        "test:UnlockedSlot".into(),
+        ToolbeltSlot {
+            id: "test:UnlockedSlot".into(),
+            display_name: "Unlocked Slot".into(),
+            skill_id: Some("MelvorBase:Agility".into()),
+            fits_type: "MelvorBase:SkillToolbelt".into(),
+            unlock_requirements: vec![],
+        },
+    );
+    catalog.toolbelt_slots.insert(
+        "test:LockedSlot".into(),
+        ToolbeltSlot {
+            id: "test:LockedSlot".into(),
+            display_name: "Locked Slot".into(),
+            skill_id: Some("MelvorBase:Agility".into()),
+            fits_type: "MelvorBase:LockedToolbelt".into(),
+            unlock_requirements: vec![req_level("MelvorBase:Agility", 99)],
+        },
+    );
+
+    let make_tb_consumable = |id: &str, fits_in_slot: &str, reqs: Vec<Requirement>| {
+        item(
+            id,
+            1,
+            ItemCapabilities {
+                toolbelt: Some(ToolbeltCapability {
+                    fits_in_slot: fits_in_slot.into(),
+                    requirements: reqs,
+                    bonuses: Some(ModifierBundle {
+                        global: vec![],
+                        component: vec![comp_mod("MelvorBase:Experience", "FlatXPGained", 50.0)],
+                        combat_effect: vec![],
+                    }),
+                    can_equip_quantity: true,
+                    consumes_on: vec![TypedData {
+                        kind: "MelvorBase:AgilityCourseCompleted".into(),
+                        data: json!({}),
+                    }],
+                }),
+                ..Default::default()
+            },
+        )
+    };
+
+    catalog.items.insert(
+        "test:EligibleTool".into(),
+        make_tb_consumable("test:EligibleTool", "test:UnlockedSlot", vec![]),
+    );
+
+    catalog.items.insert(
+        "test:LockedReqPotion".into(),
+        make_tb_consumable(
+            "test:LockedReqPotion",
+            "test:UnlockedSlot",
+            vec![req_level("MelvorBase:Agility", 99)],
+        ),
+    );
+    catalog.items.insert(
+        "test:LockedSlotExtra".into(),
+        make_tb_consumable("test:LockedSlotExtra", "test:LockedSlot", vec![]),
+    );
+    catalog.items.insert(
+        "test:LockedReqExtra".into(),
+        make_tb_consumable(
+            "test:LockedReqExtra",
+            "test:UnlockedSlot",
+            vec![req_level("MelvorBase:Agility", 99)],
+        ),
+    );
+    catalog.items.insert(
+        "test:LockedReqTool".into(),
+        make_tb_consumable(
+            "test:LockedReqTool",
+            "test:UnlockedSlot",
+            vec![req_level("MelvorBase:Agility", 99)],
+        ),
+    );
+    catalog.items.insert(
+        "test:UnknownSlotTool".into(),
+        make_tb_consumable("test:UnknownSlotTool", "test:UnlockedSlot", vec![]),
+    );
+
+    let mut profile = combat_profile(10);
+    profile.set_skill_level("MelvorBase:Agility", 10);
+    for id in [
+        "test:EligibleTool",
+        "test:LockedReqPotion",
+        "test:LockedSlotExtra",
+        "test:LockedReqExtra",
+        "test:LockedReqTool",
+        "test:UnknownSlotTool",
+    ] {
+        profile.owned_pool.bank_quantities.insert(id.into(), 20);
+    }
+
+    let mut loadout = SkillLoadout::default();
+    loadout.potion = Some(ConsumableSlotConfig {
+        item_id: "test:LockedReqPotion".into(),
+        enabled: true,
+        depletion_mode: DepletionMode::Deplete,
+        quantity_override: Some(20),
+    });
+    loadout.extra_consumables.insert(
+        "test:ArbitraryKey".into(),
+        ConsumableSlotConfig {
+            item_id: "test:LockedSlotExtra".into(),
+            enabled: true,
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(20),
+        },
+    );
+    loadout.extra_consumables.insert(
+        "test:UnlockedSlot".into(),
+        ConsumableSlotConfig {
+            item_id: "test:LockedReqExtra".into(),
+            enabled: true,
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(20),
+        },
+    );
+    loadout
+        .toolbelt
+        .insert("test:UnlockedSlot".into(), "test:LockedReqTool".into());
+    loadout
+        .toolbelt
+        .insert("test:UnknownSlot".into(), "test:UnknownSlotTool".into());
+
+    let target = SkillActionTarget::Agility {
+        course_id: "test:Course".into(),
+        path_id: "test:Course_path".into(),
+    };
+    let cfg = SkillSimConfig {
+        stop_condition: StopCondition::Actions(5),
+        enforce_ingredient_stock: true,
+        ignore_unlock_requirements: false,
+        ..Default::default()
+    };
+    let out = simulate_skill_trial(&catalog, &profile, &loadout, &target, &cfg, &mut rng(55));
+    assert_eq!(out.actions_completed, 5);
+    assert_eq!(
+        out.final_stats
+            .component_value("MelvorBase:Experience", "FlatXPGained"),
+        0.0,
+        "ineligible toolbelt/potion/extra items must grant 0 stats"
+    );
+    assert!(
+        out.consumables_consumed.is_empty(),
+        "ineligible toolbelt/potion/extra items must consume 0 charges (got {:?})",
+        out.consumables_consumed
+    );
+
+    // Even with `ignore_unlock_requirements: true`, an unknown `slot_id` in `loadout.toolbelt`
+    // grants 0 stats in `stats.rs` when `!catalog.toolbelt_slots.is_empty()`, so it must also
+    // consume 0 charges.
+    let mut unknown_only = SkillLoadout::default();
+    unknown_only
+        .toolbelt
+        .insert("test:UnknownSlot".into(), "test:UnknownSlotTool".into());
+    let cfg_ignore = SkillSimConfig {
+        stop_condition: StopCondition::Actions(5),
+        enforce_ingredient_stock: true,
+        ignore_unlock_requirements: true,
+        ..Default::default()
+    };
+    let out_ign = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &unknown_only,
+        &target,
+        &cfg_ignore,
+        &mut rng(56),
+    );
+    assert_eq!(out_ign.actions_completed, 5);
+    assert_eq!(
+        out_ign
+            .final_stats
+            .component_value("MelvorBase:Experience", "FlatXPGained"),
+        0.0
+    );
+    assert!(
+        out_ign.consumables_consumed.is_empty(),
+        "unknown slot_id in loadout.toolbelt must consume 0 charges even with ignore_unlock_requirements=true (got {:?})",
+        out_ign.consumables_consumed
+    );
+
+    // Positive control: an eligible item in `test:UnlockedSlot` grants +50 FlatXPGained
+    // AND consumes charges on `MelvorBase:AgilityCourseCompleted`.
+    let mut eligible_only = SkillLoadout::default();
+    eligible_only
+        .toolbelt
+        .insert("test:UnlockedSlot".into(), "test:EligibleTool".into());
+    let out_pos = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &eligible_only,
+        &target,
+        &cfg,
+        &mut rng(57),
+    );
+    assert_eq!(out_pos.actions_completed, 5);
+    assert_eq!(
+        out_pos
+            .final_stats
+            .component_value("MelvorBase:Experience", "FlatXPGained"),
+        50.0
+    );
+    assert!(
+        out_pos
+            .consumables_consumed
+            .get("test:EligibleTool")
+            .copied()
+            .unwrap_or(0)
+            >= 5,
+        "positive control: eligible toolbelt consumable must consume charges (got {:?})",
+        out_pos.consumables_consumed
+    );
+}
+
+// =========================================================================
+// Sibling Parity P2 #4: `stats.rs` & `combat/tick.rs` — `toolbelt_entry_is_eligible`
+// rejects unknown `slot_id`s for `loadout.toolbelt` (`allow_slot_fallback = false`)
+// when `!catalog.toolbelt_slots.is_empty()`, while still allowing fallback resolution
+// for `loadout.extra_consumables` (`allow_slot_fallback = true`).
+// =========================================================================
+#[test]
+fn sibling_p2_4_toolbelt_entry_unknown_slot_rejected_for_toolbelt_allowed_for_extra() {
+    let mut catalog = GameCatalog::default();
+    add_combat_foundation(&mut catalog);
+
+    catalog.toolbelt_slots.insert(
+        "test:CombatCharmSlot".into(),
+        ToolbeltSlot {
+            id: "test:CombatCharmSlot".into(),
+            display_name: "Combat Charm Slot".into(),
+            skill_id: Some("MelvorBase:Combat".into()),
+            fits_type: "MelvorBase:CombatToolbelt".into(),
+            unlock_requirements: vec![],
+        },
+    );
+    catalog.items.insert(
+        "test:CombatCharm".into(),
+        item(
+            "test:CombatCharm",
+            1,
+            ItemCapabilities {
+                toolbelt: Some(ToolbeltCapability {
+                    fits_in_slot: "test:CombatCharmSlot".into(),
+                    requirements: vec![],
+                    bonuses: Some(ModifierBundle {
+                        global: vec![],
+                        component: vec![comp_mod("MelvorBase:Character", "FlatMaxHitpoints", 25.0)],
+                        combat_effect: vec![],
+                    }),
+                    can_equip_quantity: true,
+                    consumes_on: vec![TypedData {
+                        kind: "MelvorBase:CharacterAttacked".into(),
+                        data: json!({}),
+                    }],
+                }),
+                ..Default::default()
+            },
+        ),
+    );
+    catalog.items.insert(
+        "test:Sword".into(),
+        make_melee_weapon("test:Sword", 1000.0, 50.0, 500.0),
+    );
+    let mob = enemy("test:Slime", 1, 1, 1, 0.0, 3000.0);
+    catalog.enemies.insert("test:Slime".into(), mob);
+    catalog.combat_areas.insert(
+        "test:Arena".into(),
+        combat_area("test:Arena", vec!["test:Slime"], 0),
+    );
+
+    let mut profile = combat_profile(50);
+    profile
+        .owned_pool
+        .bank_quantities
+        .insert("test:CombatCharm".into(), 20);
+
+    let target = CombatTarget::Enemy("test:Slime".into());
+    let cfg = CombatSimConfig::default();
+
+    // Case A: Placed in `loadout.toolbelt` under an unknown `slot_id` -> 0 stats AND 0 consumed.
+    let mut tb_loadout = SkillLoadout::default();
+    tb_loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Sword".into());
+    tb_loadout
+        .toolbelt
+        .insert("test:UnknownSlot".into(), "test:CombatCharm".into());
+
+    let tb_stats = aggregate_stats(
+        &catalog,
+        &profile,
+        &tb_loadout,
+        &ModifierContext {
+            skill_id: Some("MelvorBase:Combat".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        tb_stats.component_value("MelvorBase:Character", "FlatMaxHitpoints"),
+        0.0
+    );
+    let out_tb = simulate_combat_trial_with_config(
+        &catalog,
+        &profile,
+        &tb_loadout,
+        &target,
+        CombatStopCondition::Kills(3),
+        None,
+        &cfg,
+        &mut rng(201),
+    );
+    assert_eq!(out_tb.kills, 3);
+    assert_eq!(
+        out_tb
+            .consumables_consumed
+            .get("test:CombatCharm")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "unknown slot_id in loadout.toolbelt must not consume charges in combat"
+    );
+
+    // Case B: Placed in `loadout.extra_consumables` under an unknown `slot_id` -> fallback
+    // resolves `test:CombatCharmSlot`, granting +25 FlatMaxHitpoints AND consuming charges!
+    let mut extra_loadout = SkillLoadout::default();
+    extra_loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Sword".into());
+    extra_loadout.extra_consumables.insert(
+        "test:UnknownSlot".into(),
+        ConsumableSlotConfig {
+            item_id: "test:CombatCharm".into(),
+            enabled: true,
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(20),
+        },
+    );
+
+    let extra_stats = aggregate_stats(
+        &catalog,
+        &profile,
+        &extra_loadout,
+        &ModifierContext {
+            skill_id: Some("MelvorBase:Combat".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        extra_stats.component_value("MelvorBase:Character", "FlatMaxHitpoints"),
+        25.0
+    );
+    let out_extra = simulate_combat_trial_with_config(
+        &catalog,
+        &profile,
+        &extra_loadout,
+        &target,
+        CombatStopCondition::Kills(3),
+        None,
+        &cfg,
+        &mut rng(202),
+    );
+    assert_eq!(out_extra.kills, 3);
+    assert!(
+        out_extra
+            .consumables_consumed
+            .get("test:CombatCharm")
+            .copied()
+            .unwrap_or(0)
+            >= 3,
+        "extra_consumables with unknown key must fall back to fits_in_slot and consume charges"
+    );
+}
+
+// =========================================================================
+// Sibling Parity P2 #5: `mastery/matchup.rs` — `explain` uses `has_within`
+// for `CharacterHasArmour` / `CharacterHasWard` (requiring > 0 when Min/Max
+// omitted) and checks `FightingSlayerTask.PlayerStyle` when `check_player`.
+// =========================================================================
+#[test]
+fn sibling_p2_5_mastery_matchup_armour_ward_and_slayer_player_style() {
+    let mut catalog = GameCatalog::default();
+    add_combat_foundation(&mut catalog);
+    catalog
+        .mastery_guild_categories
+        .insert("easy".into(), easy_cat());
+    add_rank(&mut catalog, "MelvorBase:Attack", "r1", 1.0);
+
+    catalog.items.insert(
+        "test:Sword".into(),
+        make_melee_weapon("test:Sword", 1000.0, 50.0, 500.0),
+    );
+
+    // Single available enemy has 0 armour and 0 ward.
+    let mob = enemy("test:BareMob", 2, 1, 1, 0.0, 3000.0);
+    catalog.enemies.insert("test:BareMob".into(), mob);
+    catalog.combat_areas.insert(
+        "test:Area".into(),
+        combat_area("test:Area", vec!["test:BareMob"], 0),
+    );
+    catalog.slayer_masters.insert(
+        "test:Master".into(),
+        slayer_master("test:Master", vec!["test:Area"], vec![]),
+    );
+
+    let add_task = |cat: &mut GameCatalog, id: &str, cond: serde_json::Value| {
+        cat.mastery_guild_tasks.insert(
+            id.into(),
+            MasteryGuildTask {
+                id: id.into(),
+                skill_id: Some("MelvorBase:Attack".into()),
+                category: "easy".into(),
+                custom_description: None,
+                goal: Some(json!({
+                    "Type": "MelvorBase:CombatKillEnemy",
+                    "Data": { "Amount": 1, "Conditions": [cond] }
+                })),
+                condition_goal: None,
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+    };
+
+    // Omitted bounds require enemy armour/ward > 0 -> must report no matching opponent!
+    add_task(
+        &mut catalog,
+        "task:EnemyHasArmour",
+        json!({
+            "Type": "MelvorBase:CharacterHasArmour",
+            "Data": { "Component": { "Component": "Enemy" } }
+        }),
+    );
+    add_task(
+        &mut catalog,
+        "task:EnemyHasWard",
+        json!({
+            "Type": "MelvorBase:CharacterHasWard",
+            "Data": { "Component": { "Component": "Enemy" } }
+        }),
+    );
+    // Slayer task restricted to PlayerStyle=Ranged when player only owns Melee sword ->
+    // must report Missing required player stance or style (not ManualOrRng)!
+    add_task(
+        &mut catalog,
+        "task:SlayerRanged",
+        json!({
+            "Type": "MelvorBase:FightingSlayerTask",
+            "Data": { "PlayerStyle": "MelvorBase:Ranged" }
+        }),
+    );
+
+    let mut profile = combat_profile(50);
+    profile
+        .owned_pool
+        .bank_quantities
+        .insert("test:Sword".into(), 1);
+    let req = MasteryRushRequest {
+        profile,
+        skill_id: "MelvorBase:Attack".into(),
+        target_rank_id: Some("r1".into()),
+        use_bank_stock: true,
+        include_locked: true,
+        min_thieving_success_chance: None,
+    };
+    let report =
+        plan_mastery_rush(&catalog, &req, None, &SimJobToken::new()).expect("plan_mastery_rush");
+
+    let row = |id: &str| {
+        report
+            .all_tasks
+            .iter()
+            .find(|t| t.task_id == id)
+            .unwrap_or_else(|| panic!("missing task row {id}"))
+    };
+
+    let armour_row = row("task:EnemyHasArmour");
+    assert_eq!(armour_row.status, MasteryTaskStatus::Locked);
+    assert!(
+        armour_row
+            .lock_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("No matching opponent"),
+        "expected No matching opponent for 0-armour enemy, got {:?}",
+        armour_row.lock_reason
+    );
+
+    let ward_row = row("task:EnemyHasWard");
+    assert_eq!(ward_row.status, MasteryTaskStatus::Locked);
+    assert!(
+        ward_row
+            .lock_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("No matching opponent"),
+        "expected No matching opponent for 0-ward enemy, got {:?}",
+        ward_row.lock_reason
+    );
+
+    let slayer_row = row("task:SlayerRanged");
+    assert_eq!(slayer_row.status, MasteryTaskStatus::Locked);
+    assert!(
+        slayer_row
+            .lock_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("Missing required player stance or style"),
+        "expected Missing required player stance or style for FightingSlayerTask PlayerStyle=Ranged, got {:?}",
+        slayer_row.lock_reason
     );
 }

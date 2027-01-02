@@ -1093,6 +1093,9 @@ pub(crate) fn toolbelt_potion_is_eligible(
 
 /// Shared eligibility check for an explicit toolbelt slot + item (`loadout.toolbelt` or
 /// `loadout.extra_consumables`), enforcing both slot unlock requirements and `tb.requirements`.
+/// Pass `allow_slot_fallback = false` for `loadout.toolbelt` so unknown `slot_id`s return `false`
+/// whenever `!catalog.toolbelt_slots.is_empty()` (matching `aggregate_selected`), and `true` for
+/// `loadout.extra_consumables`.
 pub(crate) fn toolbelt_entry_is_eligible(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -1100,6 +1103,7 @@ pub(crate) fn toolbelt_entry_is_eligible(
     item_id: &str,
     preferred_skill_id: Option<&str>,
     ignore_unlocks: bool,
+    allow_slot_fallback: bool,
 ) -> bool {
     let tb_opt = catalog
         .items
@@ -1114,7 +1118,10 @@ pub(crate) fn toolbelt_entry_is_eligible(
         ) {
             return false;
         }
-    } else if let Some(tb) = tb_opt
+    } else if !allow_slot_fallback && !catalog.toolbelt_slots.is_empty() {
+        return false;
+    } else if allow_slot_fallback
+        && let Some(tb) = tb_opt
         && resolve_unlocked_toolbelt_slot(catalog, profile, tb, preferred_skill_id, ignore_unlocks)
             .is_err()
     {
