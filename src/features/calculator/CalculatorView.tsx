@@ -1411,10 +1411,10 @@ export function CalculatorView({
           });
     const seq = autoEquipSeqRef.current;
     setSavingAutoEquip(true);
-    onChangeProfile(next);
     try {
       await onSaveProfile(next);
       if (!isMountedRef.current || seq !== autoEquipSeqRef.current) return;
+      onChangeProfile(next);
       setOverrideBundle((prev) => {
         if (prev.targetKey !== currentTargetKey) return prev;
         const existing = prev.nodeOverrides[nodePathKey];
@@ -1433,7 +1433,7 @@ export function CalculatorView({
       });
       setAutoEquipBanner(null);
     } catch {
-      // Keep banner visible on failure; error surfaced via parent status notice
+      // Keep profile unchanged and banner visible on failure; error surfaced via parent status notice
     } finally {
       if (isMountedRef.current && seq === autoEquipSeqRef.current) {
         setSavingAutoEquip(false);

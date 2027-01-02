@@ -85,15 +85,20 @@ function stripItemFromLoadout(loadout: SkillLoadout, itemId: string): SkillLoado
 }
 
 /**
- * Unequips `itemId` from legacy equipped mirrors, all `skill_loadouts`, and
- * `slayer_preferences.enemy_loadouts` when an item is marked unowned.
+ * Unequips `itemId` from legacy equipped mirrors, all `skill_loadouts`,
+ * `slayer_preferences.enemy_loadouts`, and `hunting_animal_configs[*].selected_trap`
+ * when an item is marked unowned.
  */
 export function unequipRemovedOwnedItem(
   profile: PlayerProfile,
   itemId: string,
 ): Pick<
   PlayerProfile,
-  "equipped_items" | "equipped_toolbelt_items" | "skill_loadouts" | "slayer_preferences"
+  | "equipped_items"
+  | "equipped_toolbelt_items"
+  | "skill_loadouts"
+  | "slayer_preferences"
+  | "hunting_animal_configs"
 > {
   const nextEquippedItems = { ...profile.equipped_items };
   delete nextEquippedItems[itemId];
@@ -119,6 +124,19 @@ export function unequipRemovedOwnedItem(
     nextEnemyLoadouts[enemyId] = stripped;
   }
 
+  let huntingConfigsChanged = false;
+  const nextHuntingConfigs: NonNullable<PlayerProfile["hunting_animal_configs"]> = {};
+  if (profile.hunting_animal_configs) {
+    for (const [animalId, cfg] of Object.entries(profile.hunting_animal_configs)) {
+      if (cfg.selected_trap === itemId) {
+        huntingConfigsChanged = true;
+        nextHuntingConfigs[animalId] = { ...cfg, selected_trap: null };
+      } else {
+        nextHuntingConfigs[animalId] = cfg;
+      }
+    }
+  }
+
   return {
     equipped_items: nextEquippedItems,
     equipped_toolbelt_items: nextEquippedToolbeltItems,
@@ -129,5 +147,8 @@ export function unequipRemovedOwnedItem(
           enemy_loadouts: nextEnemyLoadouts,
         }
       : profile.slayer_preferences,
+    hunting_animal_configs: huntingConfigsChanged
+      ? nextHuntingConfigs
+      : profile.hunting_animal_configs,
   };
 }

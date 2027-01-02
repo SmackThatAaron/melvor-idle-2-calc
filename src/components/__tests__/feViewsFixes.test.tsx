@@ -8,16 +8,21 @@ import { ThievingAdvisoryBadge } from "../ThievingAdvisoryCard";
 import { UpdateCenter } from "../UpdateCenter";
 import { WhatsNewModal } from "../WhatsNewModal";
 import { WidgetGrid } from "../WidgetGrid";
+import { CalculatorView } from "../../features/calculator/CalculatorView";
+import { readPlan } from "../../features/calculator/savedPlan";
 import { UpgradeRoiWidget } from "../../features/calculator/UpgradeRoiWidget";
 import { AutoEatGauge } from "../../features/combat/AutoEatGauge";
+import { CombatLabView } from "../../features/combat/CombatLabView";
 import { GuideTargets } from "../../features/planner/GuideTargets";
 import { MasteryIngredients } from "../../features/planner/MasteryIngredients";
 import { PlannerView } from "../../features/planner/PlannerView";
+import { unequipRemovedOwnedItem } from "../../features/profile/legacyEquipped";
 import { QuestsView } from "../../features/quests/QuestsView";
 import { MasteryRushPanel } from "../../features/rankings/MasteryRushPanel";
 import { RankingsView } from "../../features/rankings/RankingsView";
 import {
   buildMasteryRushCacheKey,
+  buildProfileCatalogFingerprint,
   buildQuestProgressionCacheKey,
   buildRoiCacheKey,
   setCachedMasteryRush,
@@ -26,7 +31,11 @@ import {
 } from "../../lib/simCache";
 import {
   createDefaultProfile,
+  createEmptySkillLoadout,
+  type AutoEquipResult,
   type CatalogIndexDto,
+  type ChainSimulationReport,
+  type CombatLabReport,
   type MasteryRushReport,
   type PlayerProfile,
   type QuestProgressionReport,
@@ -1204,5 +1213,395 @@ describe("Frontend views, components & styles regression suite", () => {
     expect(screen.getByTestId("autoeat-margin-badge")).toHaveTextContent(
       "<0.1 HP over Auto-Eat limit",
     );
+  });
+
+  it("Wave 2 #1: CombatLabView keeps profile unchanged and Auto-Equip banner/Revert intact when Save Loadout fails", async () => {
+    const catalog = makeCatalog();
+    const profile = createDefaultProfile("p1", "Hero");
+    const recLoadout = {
+      ...createEmptySkillLoadout(),
+      equipment: { "MelvorBase:Weapon": "MelvorBase:OakLogs" },
+    };
+    const autoEquipRes: AutoEquipResult = {
+      skill_id: "MelvorBase:Combat",
+      goal: "BestCombatSafeAutoEat",
+      recommended_loadout: recLoadout,
+      active_set_bonuses: [],
+      slot_diffs: [
+        {
+          slot_id: "MelvorBase:Weapon",
+          category: "Equipment",
+          previous_item_id: null,
+          recommended_item_id: "MelvorBase:OakLogs",
+        },
+      ],
+      baseline_xp_per_hr: 100,
+      baseline_net_gp_per_hr: 10,
+      baseline_actions_per_hr: 50,
+      baseline_death_probability: 0,
+      baseline_lethal_oneshot_warning: false,
+      recommended_xp_per_hr: 200,
+      recommended_net_gp_per_hr: 20,
+      recommended_actions_per_hr: 60,
+      recommended_death_probability: 0,
+      recommended_lethal_oneshot_warning: false,
+      delta_xp_per_hr: 100,
+      delta_net_gp_per_hr: 10,
+      delta_actions_per_hr: 10,
+      delta_death_probability: 0,
+      consumables_modified: false,
+      candidates_evaluated: 1,
+      warnings: [],
+    };
+    const combatReport = {
+      target_label: "Goblin",
+      loadout_used: createEmptySkillLoadout(),
+      kills_per_hr: 100,
+      kills_per_hr_dist: { mean: 100, p10: 95, p50: 100, p90: 105, min: 90, max: 110, sample_count: 10, histogram: [] },
+      dungeon_clears_per_hr: 0,
+      net_gp_per_hr: 500,
+      gross_loot_gp_per_hr: 500,
+      consumable_gp_cost_per_hr: 0,
+      total_xp_per_hr: 1000,
+      xp_per_hr: { "MelvorBase:Attack": 1000 },
+      slayer_coins_per_hr: 0,
+      auto_eat_triggers_per_hr: 0,
+      food_per_hr: 0,
+      food_gp_cost_per_hr: 0,
+      prayer_points_per_hr: 0,
+      ammo_per_hr: 0,
+      total_runes_per_hr: 0,
+      runes_per_hr: {},
+      effects_applied_per_hr: {},
+      death_probability: 0,
+      survival_probability: 1,
+      food_exhaustion_death_rate: 0,
+      lethal_oneshot_warning: false,
+      trials_completed: 250,
+      encounter_summary: null,
+      dungeon_waves: [],
+      slayer_per_enemy: {},
+      final_stats: {
+        global_stats: {},
+        component_stats: {},
+        auto_eat_threshold: { stat_key: "ae_threshold", final_value: 0.4, contributions: [], clamped_from: null },
+        auto_eat_limit: { stat_key: "ae_limit", final_value: 0.8, contributions: [], clamped_from: null },
+        auto_eat_efficiency: { stat_key: "ae_eff", final_value: 1, contributions: [], clamped_from: null },
+        ranching_pack_satisfaction: null,
+        unmodeled_modifiers: [],
+      },
+    } as unknown as CombatLabReport;
+
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "run_combat_lab") return Promise.resolve(combatReport);
+      if (cmd === "run_auto_equip") return Promise.resolve(autoEquipRes);
+      return Promise.resolve(null);
+    });
+
+    const onChangeProfile = vi.fn();
+    let shouldFail = true;
+    const onSaveProfile = vi.fn(async () => {
+      if (shouldFail) throw new Error("disk full");
+    });
+
+    render(
+      <CombatLabView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={null}
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{ Enemy: "MelvorBase:Goblin" }}
+        onSelectTarget={vi.fn()}
+        onChangeProfile={onChangeProfile}
+        onSaveProfile={onSaveProfile}
+        onOpenCalculator={vi.fn()}
+      />,
+    );
+
+    const autoEquipBtn = await screen.findByRole("button", { name: /Auto-Equip Safe Combat/i });
+    fireEvent.click(autoEquipBtn);
+    const saveBtn = await screen.findByRole("button", { name: /Save Loadout to Profile/i });
+
+    // Click Save while disk save rejects -> profile must NOT mutate, Revert & Save must stay visible
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(onSaveProfile).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole("button", { name: /Save Loadout to Profile/i })).toBeEnabled());
+    expect(onChangeProfile).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /Revert/i })).toBeInTheDocument();
+
+    // Retry when disk save succeeds -> profile updates and preview clears
+    shouldFail = false;
+    fireEvent.click(screen.getByRole("button", { name: /Save Loadout to Profile/i }));
+    await waitFor(() => expect(onChangeProfile).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("button", { name: /Revert/i })).not.toBeInTheDocument();
+  });
+
+  it("Wave 2 #1: CalculatorView keeps profile unchanged and Auto-Equip banner intact when Save Loadout fails", async () => {
+    const catalog = makeCatalog();
+    const profile = createDefaultProfile("p1", "Hero");
+    const recLoadout = {
+      ...createEmptySkillLoadout(),
+      equipment: { "MelvorBase:Weapon": "MelvorBase:OakLogs" },
+    };
+    const autoEquipRes: AutoEquipResult = {
+      skill_id: "MelvorBase:Combat",
+      goal: "BestCombatSafeAutoEat",
+      recommended_loadout: recLoadout,
+      active_set_bonuses: [],
+      slot_diffs: [
+        {
+          slot_id: "MelvorBase:Weapon",
+          category: "Equipment",
+          previous_item_id: null,
+          recommended_item_id: "MelvorBase:OakLogs",
+        },
+      ],
+      baseline_xp_per_hr: 100,
+      baseline_net_gp_per_hr: 10,
+      baseline_actions_per_hr: 50,
+      baseline_death_probability: 0,
+      baseline_lethal_oneshot_warning: false,
+      recommended_xp_per_hr: 250,
+      recommended_net_gp_per_hr: 25,
+      recommended_actions_per_hr: 65,
+      recommended_death_probability: 0,
+      recommended_lethal_oneshot_warning: false,
+      delta_xp_per_hr: 150,
+      delta_net_gp_per_hr: 15,
+      delta_actions_per_hr: 15,
+      delta_death_probability: 0,
+      consumables_modified: false,
+      candidates_evaluated: 1,
+      warnings: [],
+    };
+    const fakeChainReport = {
+      target: { Combat: { Enemy: "MelvorBase:Goblin" } },
+      mode: "SteadyState",
+      denominator: "WallClockMax",
+      objective: "TrueNetGpPerHr",
+      denominator_hours: 1,
+      active_hours: 1,
+      passive_wall_hours: 0,
+      output_quantity: 10,
+      true_net_gp_per_hr: 500,
+      step_only_gp_per_hr: 500,
+      effective_target_xp_per_hr: 1000,
+      total_combined_xp_per_hr: 1000,
+      step_only_xp_per_hr: 1000,
+      opportunity_cost_margin_per_hr: 0,
+      opportunity_cost_margin_total: 0,
+      output_gp: 500,
+      byproduct_gp: 0,
+      direct_gp: 0,
+      banked_gp: 0,
+      gp_non_self_farmed_consumables: 0,
+      raw_farmed_inputs_gp: 0,
+      death_probability: 0,
+      lethal_oneshot_warning: false,
+      auto_eat_triggers_per_hr: 0,
+      food_per_hr: 0,
+      trials_completed: 2000,
+      xp_by_skill: { "MelvorBase:Attack": 1000 },
+      xp_per_hr_by_skill: { "MelvorBase:Attack": 1000 },
+      net_surplus_byproducts: {},
+      side_drops_credited: {},
+      displaced_farming_plots: [],
+      displaced_ranching_lands: [],
+      warnings: [],
+      time_hours_dist: { mean: 1, p10: 1, p50: 1, p90: 1, min: 1, max: 1, sample_count: 10, histogram: [] },
+      net_gp_per_hr_dist: { mean: 500, p10: 500, p50: 500, p90: 500, min: 500, max: 500, sample_count: 10, histogram: [] },
+      target_xp_per_hr_dist: { mean: 1000, p10: 1000, p50: 1000, p90: 1000, min: 1000, max: 1000, sample_count: 10, histogram: [] },
+      total_xp_per_hr_dist: { mean: 1000, p10: 1000, p50: 1000, p90: 1000, min: 1000, max: 1000, sample_count: 10, histogram: [] },
+      food_per_hr_dist: { mean: 0, p10: 0, p50: 0, p90: 0, min: 0, max: 0, sample_count: 10, histogram: [] },
+      root: {
+        node_path: [],
+        node_path_key: "root",
+        item_id: "MelvorBase:Goblin",
+        display_name: "Goblin",
+        skill_id: "MelvorBase:Combat",
+        source_id: "combat:MelvorBase:Goblin",
+        source_label: "Goblin",
+        source_kind: { CombatDrop: { enemy_id: "MelvorBase:Goblin", area_ids: ["MelvorBase:GoblinVillage"] } },
+        selection_reason: "TargetActivity",
+        requirement_status: "Unlocked",
+        qty_demanded: 10,
+        qty_produced: 10,
+        qty_from_bank: 0,
+        qty_farmed: 10,
+        qty_from_side_drops: 0,
+        actions_completed: 10,
+        active_hours: 1,
+        passive_wall_hours: 0,
+        passive_slots_allocated: 0,
+        direct_gp_cost: 0,
+        banked_gp_cost: 0,
+        non_self_farmed_consumable_gp_cost: 0,
+        death_probability: 0,
+        lethal_oneshot_warning: false,
+        auto_eat_triggers_per_hr: 0,
+        food_per_hr: 0,
+        cycle_detected: false,
+        is_self_sustain_consumable: false,
+        shared_stock_items: [],
+        xp_by_skill: { "MelvorBase:Attack": 1000 },
+        byproducts_produced: {},
+        consumables: [],
+        children: [],
+        loadout_used: createEmptySkillLoadout(),
+        stat_breakdown: null,
+      },
+    } as unknown as ChainSimulationReport;
+
+    let simJobId = 1;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "start_chain_sim") {
+        const id = simJobId++;
+        queueMicrotask(() => {
+          emitEvent("sim:complete", { job_id: id, report: fakeChainReport });
+        });
+        return Promise.resolve({ job_id: id });
+      }
+      if (cmd === "run_auto_equip") return Promise.resolve(autoEquipRes);
+      return Promise.resolve(null);
+    });
+
+    const onChangeProfile = vi.fn();
+    const onSaveProfile = vi.fn(async () => {
+      throw new Error("save failed");
+    });
+
+    render(
+      <CalculatorView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={null}
+        denominator="WallClockMax"
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{ Combat: { Enemy: "MelvorBase:Goblin" } }}
+        widgetLayout={{ preset: "osrsSplit", widgets: [{ id: "gear", span: 6 }, { id: "chain", span: 6 }] }}
+        onSelectTarget={vi.fn()}
+        onChangeProfile={onChangeProfile}
+        onSaveProfile={onSaveProfile}
+        onOpenAfkSchedule={vi.fn()}
+        onOpenCombatLab={vi.fn()}
+      />,
+    );
+
+    const autoEquipBtn = await screen.findByRole("button", { name: /Auto-Equip Best/i });
+    fireEvent.click(autoEquipBtn);
+
+    const saveBtn = await screen.findByRole("button", { name: /Save Loadout to Profile/i });
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(onSaveProfile).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole("button", { name: /Save Loadout to Profile/i })).toBeEnabled());
+    expect(onChangeProfile).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /Save Loadout to Profile/i })).toBeInTheDocument();
+  });
+
+  it("Wave 2 #2: unequipRemovedOwnedItem clears matching hunting_animal_configs selected_trap without touching other animals", () => {
+    const profile: PlayerProfile = {
+      ...createDefaultProfile("p1", "Hunter"),
+      skill_loadouts: {
+        "MelvorBase:Hunting": {
+          ...createEmptySkillLoadout(),
+          trap: { item_id: "MelvorBase:SnareTrap", enabled: true, depletion_mode: "Deplete" },
+        },
+      },
+      hunting_animal_configs: {
+        "MelvorBase:Deer": { selected_trap: "MelvorBase:SnareTrap", use_bait: true, trapless_enabled: false },
+        "MelvorBase:Fox": { selected_trap: "MelvorBase:BoxTrap", use_bait: false, trapless_enabled: false },
+      },
+    };
+
+    const stripped = unequipRemovedOwnedItem(profile, "MelvorBase:SnareTrap");
+    expect(stripped.skill_loadouts["MelvorBase:Hunting"]?.trap).toBeNull();
+    expect(stripped.hunting_animal_configs?.["MelvorBase:Deer"]?.selected_trap).toBeNull();
+    expect(stripped.hunting_animal_configs?.["MelvorBase:Fox"]?.selected_trap).toBe("MelvorBase:BoxTrap");
+
+    // Unrelated item leaves hunting_animal_configs reference unchanged
+    const untouched = unequipRemovedOwnedItem(profile, "MelvorBase:OakLogs");
+    expect(untouched.hunting_animal_configs).toBe(profile.hunting_animal_configs);
+  });
+
+  it("Wave 2 #3: readPlan rejects saved baselines missing or having non-finite total_combined_xp_per_hr or death_probability", () => {
+    const catalog = makeCatalog();
+    const profile = createDefaultProfile("p-plan", "Planner");
+    const loadoutFp = buildProfileCatalogFingerprint(profile, catalog);
+    const key = `mi2.plan.v1.${profile.id}`;
+    const target = { Item: { item_id: "MelvorBase:OakLogs" } };
+    const baseReport = {
+      target,
+      mode: "SteadyState",
+      denominator: "WallClockMax",
+      denominator_hours: 1,
+      true_net_gp_per_hr: 100,
+      effective_target_xp_per_hr: 200,
+      total_combined_xp_per_hr: 250,
+      death_probability: 0,
+      output_gp: 100,
+      byproduct_gp: 0,
+      direct_gp: 0,
+      banked_gp: 0,
+      gp_non_self_farmed_consumables: 0,
+    };
+    const makeSaved = (reportPatch: Record<string, unknown>) =>
+      JSON.stringify({
+        v: 1,
+        target,
+        mode: "SteadyState",
+        progressionMode: "FrozenSnapshot",
+        objective: "TrueNetGpPerHr",
+        selfSupply: false,
+        denominator: "WallClockMax",
+        previewLocked: false,
+        trialDepth: 2000,
+        nodeOverrides: {},
+        keepByproducts: [],
+        view: "tree",
+        fingerprint: catalog.fingerprint?.melvor_base_md5 ?? "",
+        loadoutFingerprint: loadoutFp,
+        baseline: { label: "Pinned", report: { ...baseReport, ...reportPatch } },
+      });
+
+    const store = new Map<string, string>();
+    const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, val: string) => {
+          store.set(k, val);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    });
+    try {
+      // Valid baseline loads cleanly
+      globalThis.localStorage.setItem(key, makeSaved({}));
+      expect(readPlan(profile.id, catalog, loadoutFp)?.baseline?.label).toBe("Pinned");
+
+      // Missing total_combined_xp_per_hr -> baseline rejected (null)
+      globalThis.localStorage.setItem(key, makeSaved({ total_combined_xp_per_hr: undefined }));
+      expect(readPlan(profile.id, catalog, loadoutFp)?.baseline).toBeNull();
+
+      // Missing death_probability -> baseline rejected (null)
+      globalThis.localStorage.setItem(key, makeSaved({ death_probability: undefined }));
+      expect(readPlan(profile.id, catalog, loadoutFp)?.baseline).toBeNull();
+
+      // Non-numeric death_probability -> baseline rejected (null)
+      globalThis.localStorage.setItem(key, makeSaved({ death_probability: "NaN" }));
+      expect(readPlan(profile.id, catalog, loadoutFp)?.baseline).toBeNull();
+    } finally {
+      if (prevStorage) {
+        Object.defineProperty(globalThis, "localStorage", prevStorage);
+      } else {
+        delete (globalThis as { localStorage?: unknown }).localStorage;
+      }
+    }
   });
 });

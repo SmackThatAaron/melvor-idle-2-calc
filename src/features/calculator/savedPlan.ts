@@ -250,6 +250,10 @@ function validBaselineReport(v: unknown, catalog: CatalogIndexDto): boolean {
     Number.isFinite(v.true_net_gp_per_hr) &&
     typeof v.effective_target_xp_per_hr === "number" &&
     Number.isFinite(v.effective_target_xp_per_hr) &&
+    typeof v.total_combined_xp_per_hr === "number" &&
+    Number.isFinite(v.total_combined_xp_per_hr) &&
+    typeof v.death_probability === "number" &&
+    Number.isFinite(v.death_probability) &&
     typeof v.output_gp === "number" &&
     Number.isFinite(v.output_gp) &&
     typeof v.byproduct_gp === "number" &&

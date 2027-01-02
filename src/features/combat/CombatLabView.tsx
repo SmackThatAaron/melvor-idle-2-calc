@@ -578,15 +578,17 @@ export function CombatLabView({
               "MelvorBase:Combat": activeAutoEquipResult.recommended_loadout,
             },
           });
+    const seq = autoEquipSeqRef.current;
     setSavingAutoEquip(true);
-    setLoadoutOverrideBundle(null);
-    onChangeProfile(next);
     try {
       await onSaveProfile(next);
+      if (!isMountedRef.current || seq !== autoEquipSeqRef.current) return;
+      setLoadoutOverrideBundle(null);
+      onChangeProfile(next);
     } catch {
-      // Surfaced via App status notice
+      // Keep profile unchanged and preview banner visible on failure; error surfaced via App status notice
     } finally {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && seq === autoEquipSeqRef.current) {
         setSavingAutoEquip(false);
       }
     }
