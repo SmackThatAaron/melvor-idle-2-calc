@@ -171,7 +171,13 @@ pub(in crate::planner::guide) fn price(
         .cache()
         .prices
         .checkout_ref(runner.catalog(), profile, token);
-    let probes = lease.with_excluded_skills(excluded.clone());
+    let base_probes = lease.with_excluded_skills(excluded.clone());
+    let probes = crate::planner::mastery::mastery_probes_for_profile(
+        runner.catalog(),
+        profile,
+        skill_id,
+        &base_probes,
+    );
     let rush = plan_mastery_with_handoff_cost_and_progress(
         runner.catalog(),
         &MasteryRushRequest {
@@ -185,7 +191,7 @@ pub(in crate::planner::guide) fn price(
         Some(runner.cache()),
         token,
         0.,
-        &probes,
+        probes.as_ref(),
         &Default::default(),
         0.,
         quote_limit.is_finite().then_some(quote_limit),

@@ -1368,3 +1368,137 @@ fn mastery_unused_category_potion_upgrade_is_rejected() {
     );
     assert!(route.upgrades.is_empty());
 }
+
+#[test]
+fn mastery_without_upgrade_budget_does_not_distort_task_choice_for_unbudgeted_potion() {
+    use mi2_sim::planner::{Goal, PlannerRequest, plan_route};
+    use mi2_sim::runner::{SimJobToken, SimRunner};
+
+    const COOKING: &str = "MelvorBase:Cooking";
+    const COOK_POT: &str = "MelvorBase:TestCookingPotion";
+    // Rank needs only 1 of 2 tasks (50% points):
+    // - Chicken (BasicRecipes): 25 * 10s = 250s unboosted, 25 * 3s + 18s brew = 93s with potion.
+    // - Beef (IntermediateRecipes): 25 * 6s = 150s unboosted, potion does not apply.
+    let mut catalog = cooking_mastery_potion_catalog(
+        "MelvorBase:BasicRecipes",
+        "MelvorBase:BasicRecipes",
+        3,
+        10_000.0,
+        -7_000.0,
+        0.0,
+    );
+    let beef = catalog.cooking_recipes.get_mut("test:CookBeef").unwrap();
+    beef.category = Some("MelvorBase:IntermediateRecipes".into());
+    beef.base_interval = 6_000.0;
+    catalog
+        .mastery_guild_ranks
+        .get_mut("test:ChefRank")
+        .unwrap()
+        .point_percent_required = 0.5;
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+    let runner = SimRunner::new(std::sync::Arc::new(catalog), PlayerProfile::default());
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level(HERBLORE, 3);
+    profile.owned_pool.set_bank_quantity("test:RawChicken", 100);
+    profile.owned_pool.set_bank_quantity("test:RawBeef", 100);
+
+    // Zero upgrade budget: must NOT price Chicken with an unbudgeted SelfSustain potion
+    // (which would pick Chicken and then run it unboosted in 250s instead of Beef in 150s).
+    let baseline_req = PlannerRequest {
+        profile: profile.clone(),
+        goal: Goal::Mastery {
+            skill_id: COOKING.into(),
+            rank_id: Some("test:ChefRank".into()),
+            min_thieving_success_chance: None,
+        },
+        max_upgrades: 0,
+        setup_hours: 0.0,
+        excluded_skills: BTreeSet::new(),
+        deep: false,
+    };
+    let baseline = plan_route(&runner, &baseline_req, &SimJobToken::new())
+        .unwrap()
+        .fastest
+        .expect("baseline route");
+    assert!(baseline.steps.iter().all(|s| s.step.skill_id != HERBLORE));
+    assert!(
+        baseline
+            .steps
+            .iter()
+            .any(|s| s.step.activity_id == "test:CookBeef"),
+        "Without potion budget, planner must choose faster unboosted Beef (150s), got {:?}",
+        baseline
+            .steps
+            .iter()
+            .map(|s| (&s.step.activity_id, &s.step.label))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        baseline
+            .steps
+            .iter()
+            .all(|s| !s.step.label.contains("Test Cooking Potion")),
+        "Unboosted baseline must not leak synthetic potion tag in step labels: {:?}",
+        baseline
+            .steps
+            .iter()
+            .map(|s| &s.step.label)
+            .collect::<Vec<_>>()
+    );
+
+    // Generous deep upgrade budget: must select the paid full-stack potion + Chicken (~93s < 150s).
+    let funded_req = PlannerRequest {
+        max_upgrades: 1,
+        setup_hours: 1.0,
+        deep: true,
+        ..baseline_req.clone()
+    };
+    let funded = plan_route(&runner, &funded_req, &SimJobToken::new())
+        .unwrap()
+        .fastest
+        .expect("funded route");
+    let brewed: u64 = funded
+        .steps
+        .iter()
+        .filter(|s| s.step.skill_id == HERBLORE)
+        .filter_map(|s| s.step.outputs.get(COOK_POT).copied())
+        .sum();
+    let used: u64 = funded
+        .steps
+        .iter()
+        .filter_map(|s| s.step.inputs.get(COOK_POT).copied())
+        .sum();
+    assert!(
+        brewed >= 25 && used == 25,
+        "Funded deep route should brew and use full 25-potion stack for Chicken, got brewed={brewed}, used={used}"
+    );
+    assert!(
+        !funded.upgrades.is_empty(),
+        "Funded potion must be recorded as an upgrade"
+    );
+    assert!(
+        funded.hours < baseline.hours,
+        "Funded potion route ({:.4}h) must beat unboosted Beef ({:.4}h)",
+        funded.hours,
+        baseline.hours
+    );
+
+    // Tight setup budget (4s): must reject the 18s potion stack and pick unboosted Beef (150s).
+    let tight_req = PlannerRequest {
+        setup_hours: 4.0 / 3600.0,
+        ..funded_req
+    };
+    let tight = plan_route(&runner, &tight_req, &SimJobToken::new())
+        .unwrap()
+        .fastest
+        .expect("tight route");
+    assert!(tight.steps.iter().all(|s| s.step.skill_id != HERBLORE));
+    assert!(tight.upgrades.is_empty());
+    assert!(
+        tight
+            .steps
+            .iter()
+            .any(|s| s.step.activity_id == "test:CookBeef")
+    );
+}

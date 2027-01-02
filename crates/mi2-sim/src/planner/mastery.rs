@@ -40,6 +40,218 @@ struct Milestone {
     tasks: std::sync::Arc<[(String, f64, i64)]>,
 }
 
+fn mastery_slot_skill<'a>(catalog: &GameCatalog, skill: &'a str) -> &'a str {
+    if catalog.skills.get(skill).is_some_and(|s| s.is_combat) {
+        "MelvorBase:Combat"
+    } else {
+        skill
+    }
+}
+
+fn row_base_loadout(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+    target: Option<&ChainTarget>,
+) -> SkillLoadout {
+    match target {
+        Some(ChainTarget::Combat(
+            CombatTarget::EnemyInArea { enemy_id, .. } | CombatTarget::Enemy(enemy_id),
+        )) => profile.loadout_for_enemy(enemy_id),
+        Some(ChainTarget::Combat(_)) => profile.loadout_for_skill("MelvorBase:Combat"),
+        Some(ChainTarget::SkillAction(sa)) => profile.loadout_for_skill(sa.skill_id()),
+        Some(ChainTarget::Passive(pt)) => profile.loadout_for_skill(pt.skill_id()),
+        _ => profile.loadout_for_skill(mastery_slot_skill(catalog, skill)),
+    }
+}
+
+/// Prevent `plan_mastery_with_handoff_cost` from pricing unbudgeted Herblore
+/// potion brews when called from the Goal Planner. Legitimate `SelfSustain`
+/// potions already equipped on `profile` remain funded, while optional paid
+/// potion upgrades are discovered, full-stack sized, and budget-checked by
+/// `planner::search`.
+pub(in crate::planner) fn mastery_probes_for_profile<'a>(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+    base: &'a crate::chain::probes::ProbeBook,
+) -> std::borrow::Cow<'a, crate::chain::probes::ProbeBook> {
+    use mi2_data::profile::DepletionMode;
+    if skill == "MelvorBase:Herblore" || catalog.herblore_recipes.is_empty() {
+        return std::borrow::Cow::Borrowed(base);
+    }
+    let slot_skill = mastery_slot_skill(catalog, skill);
+    let mut sustained: BTreeSet<String> = BTreeSet::new();
+    let mut collect_sustained = |lo: &SkillLoadout| {
+        if let Some(p) = lo
+            .potion
+            .as_ref()
+            .filter(|p| p.enabled && p.depletion_mode == DepletionMode::SelfSustain)
+        {
+            sustained.insert(p.item_id.clone());
+        }
+    };
+    collect_sustained(&profile.loadout_for_skill(slot_skill));
+    if slot_skill == "MelvorBase:Combat" {
+        for lo in profile.slayer_preferences.enemy_loadouts.values() {
+            collect_sustained(lo);
+        }
+    }
+    let mut avoid = Vec::new();
+    for (id, recipe) in &catalog.herblore_recipes {
+        if recipe.products.is_empty() {
+            continue;
+        }
+        let all_unauthorized_potions = recipe.products.iter().all(|prod| {
+            !sustained.contains(prod.item_id.as_str())
+                && catalog
+                    .items
+                    .get(&prod.item_id)
+                    .and_then(|item| item.capabilities.toolbelt.as_ref())
+                    .is_some_and(|tool| {
+                        catalog.toolbelt_slots.iter().any(|(sid, slot)| {
+                            (slot.fits_type == tool.fits_in_slot || sid == &tool.fits_in_slot)
+                                && (sid.contains("Potion") || slot.fits_type.contains("Potion"))
+                        })
+                    })
+        });
+        if !all_unauthorized_potions {
+            continue;
+        }
+        let needed_as_ingredient = recipe.products.iter().any(|prod| {
+            let pid = &prod.item_id;
+            catalog
+                .artisan_recipes
+                .values()
+                .any(|r| r.ingredients.items.iter().any(|i| &i.item_id == pid))
+                || catalog
+                    .cooking_recipes
+                    .values()
+                    .any(|r| r.ingredients.items.iter().any(|i| &i.item_id == pid))
+                || catalog
+                    .firemaking_recipes
+                    .values()
+                    .any(|r| r.ingredients.items.iter().any(|i| &i.item_id == pid))
+                || catalog.farming_recipes.values().any(|r| {
+                    r.ingredients.items.iter().any(|i| &i.item_id == pid)
+                        || r.automation_costs.items.iter().any(|i| &i.item_id == pid)
+                })
+                || catalog.ranching_animals.values().any(|a| {
+                    a.eats.iter().any(|i| &i.item_id == pid)
+                        || a.purchase_costs.items.iter().any(|i| &i.item_id == pid)
+                        || a.treats.iter().any(|t| &t.item_id == pid)
+                })
+                || catalog
+                    .shop_purchases
+                    .values()
+                    .any(|sp| sp.costs.items.iter().any(|i| &i.item_id == pid))
+                || catalog.agility_obstacles.values().any(|obs| {
+                    obs.shortcut_costs
+                        .as_ref()
+                        .is_some_and(|c| c.items.iter().any(|i| &i.item_id == pid))
+                })
+        });
+        if !needed_as_ingredient {
+            let src = format!("recipe:MelvorBase:Herblore:{id}");
+            if !base.avoided_sources.contains(&src) {
+                avoid.push(src);
+            }
+        }
+    }
+    if avoid.is_empty() {
+        return std::borrow::Cow::Borrowed(base);
+    }
+    let mut probes = base.clone();
+    probes.avoided_sources.extend(avoid);
+    std::borrow::Cow::Owned(probes)
+}
+
+fn is_potion_toolbelt_slot(catalog: &GameCatalog, slot_id: &str) -> bool {
+    catalog
+        .toolbelt_slots
+        .get(slot_id)
+        .is_some_and(|slot| slot_id.contains("Potion") || slot.fits_type.contains("Potion"))
+}
+
+fn restore_profile_potion(
+    catalog: &GameCatalog,
+    base: &SkillLoadout,
+    setup: &mut SkillLoadout,
+    label: Option<&mut String>,
+) {
+    let toolbelt_potion_changed =
+        setup
+            .toolbelt
+            .iter()
+            .chain(base.toolbelt.iter())
+            .any(|(slot_id, _)| {
+                is_potion_toolbelt_slot(catalog, slot_id)
+                    && setup.toolbelt.get(slot_id) != base.toolbelt.get(slot_id)
+            });
+    if setup.potion == base.potion && !toolbelt_potion_changed {
+        return;
+    }
+    let setup_potion_id = setup
+        .potion
+        .as_ref()
+        .filter(|p| p.enabled)
+        .map(|p| p.item_id.as_str());
+    if let Some(name) = label {
+        if let Some(sp_id) = setup_potion_id {
+            if let Some(item) = catalog.items.get(sp_id) {
+                let tag = format!(" · {}", item.display_name);
+                if let Some(stripped) = name.strip_suffix(&tag) {
+                    *name = stripped.to_owned();
+                } else if name.contains(&tag) {
+                    *name = name.replace(&tag, "");
+                }
+            }
+        } else if let Some(stripped) = name.strip_suffix(" · no potion") {
+            *name = stripped.to_owned();
+        } else if name.contains(" · no potion") {
+            *name = name.replace(" · no potion", "");
+        }
+    }
+    crate::optimizer::strip_toolbelt_potion_slots(catalog, setup);
+    for (slot_id, item_id) in &base.toolbelt {
+        if is_potion_toolbelt_slot(catalog, slot_id) {
+            setup.toolbelt.insert(slot_id.clone(), item_id.clone());
+        }
+    }
+    setup.potion = base.potion.clone();
+}
+
+/// Reconcile any synthetic potion override returned by `mastery.rs` back to
+/// `profile`'s configured potion slot while preserving non-potion choices
+/// (owned combat gear/stance, hunting traps/bait).
+pub(in crate::planner) fn reconcile_row_potion(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+    row: &mut MasteryRushTaskRow,
+) {
+    if let Some(setup) = &mut row.supply_bill.setup {
+        let base = row_base_loadout(catalog, profile, skill, row.best_activity_target.as_ref());
+        restore_profile_potion(catalog, &base, setup, row.best_activity_name.as_mut());
+        if *setup == base {
+            row.supply_bill.setup = None;
+        }
+    }
+    if let Some(work) = &mut row.supply_bill.training
+        && work.legs.iter().any(|leg| leg.setup.is_some())
+    {
+        for leg in &mut std::sync::Arc::make_mut(work).legs {
+            if let Some(setup) = &mut leg.setup {
+                let base = profile.loadout_for_skill(leg.target.skill_id());
+                restore_profile_potion(catalog, &base, setup, Some(&mut leg.label));
+                if *setup == base {
+                    leg.setup = None;
+                }
+            }
+        }
+    }
+}
+
 fn condition<'a>(catalog: &'a GameCatalog, id: &str) -> Option<&'a serde_json::Value> {
     catalog.mastery_guild_tasks.get(id)?.condition_goal.as_ref()
 }
@@ -966,7 +1178,13 @@ impl Context<'_> {
             + ingredient_restart
         {
             self.check()?;
-            let report = plan_mastery_with_handoff_cost(
+            let mastery_probes = mastery_probes_for_profile(
+                self.catalog(),
+                &path.ledger.profile,
+                skill,
+                &self.plans.probes,
+            );
+            let mut report = plan_mastery_with_handoff_cost(
                 self.catalog(),
                 &MasteryRushRequest {
                     profile: path.ledger.profile.clone(),
@@ -979,10 +1197,13 @@ impl Context<'_> {
                 Some(self.runner.cache()),
                 self.token,
                 handoff_cost,
-                &self.plans.probes,
+                mastery_probes.as_ref(),
                 &path.ledger.ranching,
                 path.ready(),
             )?;
+            for row in &mut report.recommended_steps {
+                reconcile_row_potion(self.catalog(), &path.ledger.profile, skill, row);
+            }
             let goal = report
                 .target_rank
                 .as_ref()
@@ -3174,6 +3395,54 @@ mod tests {
             ) >= 2.0,
             "v44 P1 #3: final Chicken stat must satisfy exact >= 2.0 without tolerance"
         );
+    }
+
+    #[test]
+    fn reconcile_row_potion_restores_legacy_toolbelt_potion_and_strips_tag() {
+        use mi2_data::{CurrencyQty, Item, ItemCapabilities, ToolbeltSlot};
+        let mut catalog = GameCatalog::default();
+        catalog.toolbelt_slots.insert(
+            "MelvorBase:CookingPotion".into(),
+            ToolbeltSlot {
+                id: "MelvorBase:CookingPotion".into(),
+                display_name: "Cooking Potion".into(),
+                skill_id: Some("MelvorBase:Cooking".into()),
+                fits_type: "MelvorBase:CookingPotion".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        catalog.items.insert(
+            "test:Pot".into(),
+            Item {
+                id: "test:Pot".into(),
+                display_name: "Speed Stew Potion".into(),
+                display_name_plural: None,
+                icon: String::new(),
+                description: None,
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 0,
+                },
+                bank_tags: vec![],
+                capabilities: ItemCapabilities::default(),
+                ignore_completion: false,
+            },
+        );
+        let mut base = SkillLoadout::default();
+        base.toolbelt
+            .insert("MelvorBase:CookingPotion".into(), "test:Pot".into());
+        let mut stripped = SkillLoadout::default();
+        let mut label = "Beef · no potion".to_string();
+        restore_profile_potion(&catalog, &base, &mut stripped, Some(&mut label));
+        assert_eq!(
+            stripped
+                .toolbelt
+                .get("MelvorBase:CookingPotion")
+                .map(String::as_str),
+            Some("test:Pot"),
+            "legacy toolbelt potion slot must be restored even when setup.potion == base.potion == None"
+        );
+        assert_eq!(label, "Beef");
     }
 }
 

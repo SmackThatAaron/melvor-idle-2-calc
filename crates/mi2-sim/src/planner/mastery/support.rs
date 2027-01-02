@@ -943,6 +943,12 @@ pub(super) fn choose(
             if limit <= 0. {
                 return Ok(None);
             }
+            let mastery_probes = super::mastery_probes_for_profile(
+                ctx.catalog(),
+                &pilot.ledger.profile,
+                &r.skill_id,
+                &ctx.plans.probes,
+            );
             let next = crate::mastery::plan_mastery_with_handoff_cost_and_progress(
                 ctx.catalog(),
                 &MasteryRushRequest {
@@ -956,7 +962,7 @@ pub(super) fn choose(
                 Some(ctx.runner.cache()),
                 ctx.token,
                 0.,
-                &ctx.plans.probes,
+                mastery_probes.as_ref(),
                 &pilot.ledger.ranching,
                 pilot.ready(),
                 Some(limit),

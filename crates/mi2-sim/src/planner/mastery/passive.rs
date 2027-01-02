@@ -355,6 +355,30 @@ impl Context<'_> {
                         }
                     }
                 }
+                let effective_potion = row.supply_bill.setup.as_ref().map_or_else(
+                    || profile.loadout_for_skill(skill).potion,
+                    |lo| lo.potion.clone(),
+                );
+                if let Some(potion) = effective_potion.as_ref().filter(|p| {
+                    p.enabled && p.depletion_mode == mi2_data::profile::DepletionMode::Deplete
+                }) && let Some(&spent) = res.consumables_consumed.get(&potion.item_id)
+                    && spent > 0
+                {
+                    let id = &potion.item_id;
+                    let cur = available
+                        .owned_pool
+                        .consumable_quantities
+                        .get(id)
+                        .copied()
+                        .unwrap_or_else(|| available.owned_pool.bank_quantity(id));
+                    let left = cur.saturating_sub(spent);
+                    let pool = &mut available.to_mut().owned_pool;
+                    pool.set_bank_quantity(id, left);
+                    if pool.consumable_quantities.contains_key(id) {
+                        pool.set_consumable_quantity(id, left);
+                    }
+                    *bank_only.entry(id.clone()).or_default() += spent;
+                }
                 quoted.push((row, plan, res, needed));
             }
             let mut batches = Vec::with_capacity(quoted.len());
@@ -674,6 +698,22 @@ impl Context<'_> {
                         *count = count.saturating_add(n);
                     }
                 }
+                for (row, _, _, _) in &quoted {
+                    let effective_potion = row.supply_bill.setup.as_ref().map_or_else(
+                        || profile.loadout_for_skill(skill).potion,
+                        |lo| lo.potion.clone(),
+                    );
+                    if let Some(potion) = effective_potion.as_ref().filter(|p| {
+                        p.enabled && p.depletion_mode == mi2_data::profile::DepletionMode::Deplete
+                    }) {
+                        let spent = combined_res
+                            .consumables_consumed
+                            .get(&potion.item_id)
+                            .copied()
+                            .unwrap_or(0);
+                        bank_only.insert(potion.item_id.clone(), spent);
+                    }
+                }
                 // Attach the unified component-wide settlement to the longest-finishing job so
                 // inputs, outputs, XP, animal minutes, and successor state apply once at the
                 // component's final boundary while every job retains its own slot reservation.
@@ -742,16 +782,15 @@ impl Context<'_> {
                     });
                 }
             }
-            // A preserved activation still requires one available bottle.
+            // A preserved activation still requires one available bottle for SelfSustain potions.
             for batch in &batches {
-                if let Some(potion) = batch
-                    .row
-                    .supply_bill
-                    .setup
-                    .as_ref()
-                    .and_then(|lo| lo.potion.as_ref())
-                    .filter(|p| p.enabled)
-                {
+                let active_potion = batch.row.supply_bill.setup.as_ref().map_or_else(
+                    || profile.loadout_for_skill(skill).potion,
+                    |lo| lo.potion.clone(),
+                );
+                if let Some(potion) = active_potion.as_ref().filter(|p| {
+                    p.enabled && p.depletion_mode == mi2_data::profile::DepletionMode::SelfSustain
+                }) {
                     let n = needs.entry(potion.item_id.clone()).or_default();
                     *n = (*n).max(1);
                 }
@@ -765,7 +804,7 @@ impl Context<'_> {
             for (id, n) in needs {
                 // A byproduct from an earlier preparation pass may be
                 // used, but must never become a new procurement target.
-                let finite = bank_only.get(&id).copied().unwrap_or(0);
+                let finite = bank_only.get(&id).copied().unwrap_or(0).min(n);
                 let n = n - finite + finite.min(self.balance(&p.ledger.profile, &id));
                 let held = order.entry(id).or_default();
                 *held = (*held).max(n);

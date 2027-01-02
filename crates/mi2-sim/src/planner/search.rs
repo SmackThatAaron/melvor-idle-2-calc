@@ -2347,86 +2347,128 @@ fn plan_potion_stock(
                 })
                 .max()?
         }
-        Goal::Mastery { skill_id: goal, .. } if skill_id == goal => {
-            let batches: Vec<&supplies::Batch> = reference
-                .ops
-                .iter()
-                .filter_map(|op| match op {
-                    Op::Skill(b) if b.target.skill_id() == skill_id => Some(b.as_ref()),
-                    _ => None,
-                })
-                .collect();
-            if batches.is_empty() {
-                return Some(PotionPlan::Unused);
-            }
-            let base_profile = &p.ledger.profile;
-            (0..4u64)
-                .into_par_iter()
-                .filter_map(|i| {
-                    let mut sim_profile = base_profile.clone();
-                    let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED + 20_000 + i);
-                    let mut total = 0u64;
-                    for b in &batches {
-                        if ctx.token.is_cancelled() {
-                            return None;
-                        }
-                        if b.done(ctx.catalog(), &sim_profile) {
-                            continue;
-                        }
-                        let mut setup = b.setup.clone();
-                        if let Some(slot) = setup
-                            .potion
-                            .as_mut()
-                            .filter(|s| s.enabled && s.item_id == *item_id)
-                        {
-                            slot.depletion_mode = mi2_data::profile::DepletionMode::SelfSustain;
-                            slot.quantity_override = None;
-                        }
-                        let cfg = SkillSimConfig {
-                            cancel_token: Some(ctx.token.clone()),
-                            stop_condition: b.residual(ctx.catalog(), &sim_profile),
-                            skill_level_cap: MAX_LIVE_SKILL_LEVEL,
-                            max_duration_hours: b.guard_hours.unwrap_or(10_000.),
-                            enforce_ingredient_stock: false,
-                            time_weather: Some(sim_profile.time_weather.clone()),
-                            ..Default::default()
-                        };
-                        let out = simulate_skill_trial(
-                            ctx.catalog(),
-                            &sim_profile,
-                            &setup,
-                            &b.target,
-                            &cfg,
-                            &mut rng,
-                        );
-                        total = total.saturating_add(
-                            out.consumables_consumed.get(item_id).copied().unwrap_or(0),
-                        );
-                        for (sid, &gain) in &out.xp_gained {
-                            if gain > 0. {
-                                let cur_xp = sim_profile.skills.get(sid).map_or(0., |s| s.xp).max(
-                                    crate::skills::standard_xp_for_level(
-                                        sim_profile.skill_level(sid),
-                                    ),
-                                );
-                                let next_xp = cur_xp + gain;
-                                let next_lvl = crate::skills::standard_level_from_xp(
-                                    next_xp,
-                                    MAX_LIVE_SKILL_LEVEL,
-                                );
-                                sim_profile.set_skill_progress(sid.clone(), next_lvl, next_xp);
+        Goal::Mastery {
+            skill_id: goal,
+            rank_id,
+            min_thieving_success_chance,
+        } if skill_id == goal => {
+            let measure_mastery = |route: &Path| -> Option<u64> {
+                let batches: Vec<&supplies::Batch> = route
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        Op::Skill(b) if b.target.skill_id() == skill_id => Some(b.as_ref()),
+                        _ => None,
+                    })
+                    .collect();
+                if batches.is_empty() {
+                    return Some(0);
+                }
+                let base_profile = &p.ledger.profile;
+                (0..4u64)
+                    .into_par_iter()
+                    .filter_map(|i| {
+                        let mut sim_profile = base_profile.clone();
+                        let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED + 20_000 + i);
+                        let mut total = 0u64;
+                        for b in &batches {
+                            if ctx.token.is_cancelled() {
+                                return None;
                             }
+                            if b.done(ctx.catalog(), &sim_profile) {
+                                continue;
+                            }
+                            let mut setup = b.setup.clone();
+                            if let Some(slot) = setup
+                                .potion
+                                .as_mut()
+                                .filter(|s| s.enabled && s.item_id == *item_id)
+                            {
+                                slot.depletion_mode = mi2_data::profile::DepletionMode::SelfSustain;
+                                slot.quantity_override = None;
+                            }
+                            let cfg = SkillSimConfig {
+                                cancel_token: Some(ctx.token.clone()),
+                                stop_condition: b.residual(ctx.catalog(), &sim_profile),
+                                skill_level_cap: MAX_LIVE_SKILL_LEVEL,
+                                max_duration_hours: b.guard_hours.unwrap_or(10_000.),
+                                enforce_ingredient_stock: false,
+                                time_weather: Some(sim_profile.time_weather.clone()),
+                                ..Default::default()
+                            };
+                            let out = simulate_skill_trial(
+                                ctx.catalog(),
+                                &sim_profile,
+                                &setup,
+                                &b.target,
+                                &cfg,
+                                &mut rng,
+                            );
+                            total = total.saturating_add(
+                                out.consumables_consumed.get(item_id).copied().unwrap_or(0),
+                            );
+                            for (sid, &gain) in &out.xp_gained {
+                                if gain > 0. {
+                                    let cur_xp =
+                                        sim_profile.skills.get(sid).map_or(0., |s| s.xp).max(
+                                            crate::skills::standard_xp_for_level(
+                                                sim_profile.skill_level(sid),
+                                            ),
+                                        );
+                                    let next_xp = cur_xp + gain;
+                                    let next_lvl = crate::skills::standard_level_from_xp(
+                                        next_xp,
+                                        MAX_LIVE_SKILL_LEVEL,
+                                    );
+                                    sim_profile.set_skill_progress(sid.clone(), next_lvl, next_xp);
+                                }
+                            }
+                            supplies::carry_progress(&mut sim_profile, &out);
+                            ledger::credit_tasks(
+                                ctx.catalog(),
+                                &mut sim_profile,
+                                &out.mastery_increments,
+                            );
                         }
-                        supplies::carry_progress(&mut sim_profile, &out);
-                        ledger::credit_tasks(
-                            ctx.catalog(),
-                            &mut sim_profile,
-                            &out.mastery_increments,
-                        );
+                        Some(total)
+                    })
+                    .max()
+            };
+            let mut total = measure_mastery(reference)?;
+            // A 1-craft Deplete probe may not have enough charges to flip task
+            // selection from an unboosted task to a potion-boosted task. Re-check
+            // on a throwaway funded probe so full-stack potion routes are still
+            // discovered and honestly priced against the upgrade/setup budgets.
+            if total == 0
+                && p.upgrade_count_with([&upgrade.id]) <= ctx.req.max_upgrades
+                && p.current_setup_hours() <= ctx.req.setup_hours + 1e-9
+            {
+                let mut funded_probe = probe_path.clone();
+                let mut lo = funded_probe.ledger.profile.loadout_for_skill(skill_id);
+                if let Some(slot) = lo
+                    .potion
+                    .as_mut()
+                    .filter(|s| s.enabled && s.item_id == *item_id)
+                {
+                    slot.depletion_mode = mi2_data::profile::DepletionMode::SelfSustain;
+                    slot.quantity_override = None;
+                    funded_probe
+                        .ledger
+                        .profile
+                        .skill_loadouts
+                        .insert(skill_id.clone(), lo);
+                    if let Ok(funded_ref) = ctx.mastery_path(
+                        funded_probe,
+                        goal,
+                        rank_id.as_deref(),
+                        *min_thieving_success_chance,
+                        0.,
+                    ) {
+                        total = measure_mastery(&funded_ref)?;
                     }
-                    Some(total)
-                })
-                .max()?
+                }
+            }
+            total
         }
         _ => return None,
     };

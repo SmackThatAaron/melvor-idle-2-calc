@@ -362,9 +362,9 @@ impl CampaignUnlock {
                 rank_id,
                 bonus_ids,
                 ..
-            } => {
+            } => 'guild: {
                 let Some(target) = catalog.mastery_guild_ranks.get(rank_id) else {
-                    return false;
+                    break 'guild false;
                 };
                 for rank in catalog.mastery_guild_ranks.values().filter(|rank| {
                     rank.skill_id.as_ref() == Some(skill_id)
@@ -3584,6 +3584,40 @@ mod tests {
             profile.skill_level("MelvorBase:Attack"),
             1,
             "already-completed Quest preview must restore profile.skills instead of leaking prereq_levels"
+        );
+    }
+
+    #[test]
+    fn mastery_guild_preview_restores_skills_when_rank_missing() {
+        let catalog = GameCatalog::default();
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Mining", 10);
+        let unlock = CampaignUnlock {
+            id: "guild:missing".into(),
+            kind: UnlockKind::MasteryGuild,
+            label: "Missing Rank".into(),
+            affected_skills: BTreeSet::new(),
+            item_costs: BTreeMap::new(),
+            currency_costs: BTreeMap::new(),
+            prereq_levels: BTreeMap::from([("MelvorBase:Mining".into(), 75)]),
+            direct_setup_hours: 0.0,
+            extra_passive_slots: BTreeMap::new(),
+            extra_passive_bucket_slots: BTreeMap::new(),
+            enables_columns: BTreeSet::new(),
+            unblocks_deficit: false,
+            effect: UnlockEffect::MasteryGuild {
+                skill_id: "MelvorBase:Mining".into(),
+                rank_id: "test:NonexistentRank".into(),
+                bonus_ids: Vec::new(),
+                points_needed: 100,
+                opens_access: false,
+            },
+        };
+        assert!(!unlock.apply_preview_to_profile(&catalog, &mut profile));
+        assert_eq!(
+            profile.skill_level("MelvorBase:Mining"),
+            10,
+            "failed MasteryGuild preview must restore profile.skills"
         );
     }
 }

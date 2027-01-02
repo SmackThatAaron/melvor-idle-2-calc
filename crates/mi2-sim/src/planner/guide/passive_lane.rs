@@ -792,7 +792,11 @@ impl PassiveLaneEngine {
             if row
                 .and_then(|r| r.supply_bill.setup.as_ref())
                 .and_then(|lo| lo.potion.as_ref())
-                .is_some_and(|p| p.enabled && pool.consumable_quantity(&p.item_id) == 0)
+                .is_some_and(|p| {
+                    p.enabled
+                        && p.depletion_mode == mi2_data::profile::DepletionMode::SelfSustain
+                        && pool.consumable_quantity(&p.item_id) == 0
+                })
             {
                 return PassiveChunkOutcome::StarvedOrBlocked;
             }
@@ -989,13 +993,20 @@ impl PassiveLaneEngine {
                 use_bank_stock: true,
                 min_thieving_success_chance: None,
             };
-            let plan = match plan_mastery_with_handoff_cost(
+            let base_probes = lease.with_excluded_skills(excluded_skills.clone());
+            let mastery_probes = crate::planner::mastery::mastery_probes_for_profile(
+                catalog,
+                &before,
+                sid,
+                &base_probes,
+            );
+            let mut plan = match plan_mastery_with_handoff_cost(
                 catalog,
                 &req,
                 Some(runner.cache()),
                 token,
                 0.,
-                &lease.with_excluded_skills(excluded_skills.clone()),
+                mastery_probes.as_ref(),
                 &ledger.ranching,
                 from_hours,
             ) {
@@ -1003,7 +1014,12 @@ impl PassiveLaneEngine {
                 Err(SimError::Cancelled) => return Err(SimError::Cancelled),
                 Err(_) => continue,
             };
+            drop(mastery_probes);
+            drop(base_probes);
             drop(lease);
+            for row in &mut plan.recommended_steps {
+                crate::planner::mastery::reconcile_row_potion(catalog, &before, sid, row);
+            }
             let mut tried = std::collections::BTreeSet::new();
             // Concurrent plots of the same skill share one potion slot.
             let mut active_setup = None;
