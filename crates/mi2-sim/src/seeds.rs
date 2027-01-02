@@ -509,7 +509,15 @@ fn build_seed_encounter_summary_if_can_attack(
         &cfg,
     )?;
     let shared = &snap.shared;
-    if (shared.player_required_ammo_type.is_some() && shared.player_ammo_item_id.is_none())
+    let missing_ammo = shared.player_required_ammo_type.is_some()
+        && match shared.player_ammo_item_id.as_deref() {
+            None => true,
+            Some(ammo_id) => {
+                shared.player_ammo_depletion_mode == DepletionMode::Deplete
+                    && profile.owned_pool.consumable_quantity(ammo_id) == 0
+            }
+        };
+    if missing_ammo
         || (shared.player_uses_spells
             && (shared.player_spell_id.is_none()
                 || (loadout.rune_depletion_mode == DepletionMode::Deplete
@@ -932,13 +940,16 @@ pub fn plan_seed_finder(
     // 1. Optional instant GP Shop Purchases (if user enabled allow_shop_purchases)
     let mut shop_steps: Vec<SeedPlanStep> = Vec::new();
     let mut total_shop_gp_cost = 0.0_f64;
-    let mut remaining_needed = needed_qty.clone();
+    let mut remaining_needed: HashMap<String, f64> = needed_qty
+        .iter()
+        .map(|(k, &v)| (k.clone(), v as f64))
+        .collect();
 
     if req.allow_shop_purchases {
         let mut shop_bought: BTreeMap<String, u64> = BTreeMap::new();
         for sid in &requested_order {
-            let need = remaining_needed.get(sid).copied().unwrap_or(0);
-            if need == 0 {
+            let need = remaining_needed.get(sid).copied().unwrap_or(0.0);
+            if need <= 1e-9 {
                 continue;
             }
             // Find cheapest GP-only shop purchase directly yielding this seed (or pack containing it)
@@ -1000,7 +1011,7 @@ pub fn plan_seed_finder(
             }
 
             if let Some((_, sp, ev_per_buy, via)) = best_shop {
-                let mut buys_needed = (need as f64 / ev_per_buy).ceil().max(1.0) as u64;
+                let mut buys_needed = ((need / ev_per_buy) - 1e-9).ceil().max(1.0) as u64;
                 let bought = u64::from(profile.shop_purchases.get(&sp.id).copied().unwrap_or(0))
                     .saturating_add(shop_bought.get(&sp.id).copied().unwrap_or(0));
                 if sp.default_buy_limit > 0 {
@@ -1040,7 +1051,7 @@ pub fn plan_seed_finder(
                         if per_buy > 1e-9 {
                             let obtained = per_buy * (buys_needed as f64);
                             if let Some(rem) = remaining_needed.get_mut(rsid) {
-                                *rem = rem.saturating_sub((obtained + 1e-9).floor() as u64);
+                                *rem = (*rem - obtained).max(0.0);
                             }
                             let item = catalog.items.get(rsid);
                             yields.push(SeedYieldDetail {
@@ -1057,30 +1068,52 @@ pub fn plan_seed_finder(
                         }
                     }
 
-                    let sp_reqs = catalog.effective_shop_purchase_requirements(sp);
-                    let req_status = evaluate_requirements_with_lookup(&sp_reqs, profile, lookup);
-                    shop_steps.push(SeedPlanStep {
-                        activity_id: format!("shop:{}", sp.id),
-                        activity_name: format!("Buy {}× {}", buys_needed, sp.display_name),
-                        skill_id: "MelvorBase:Shop".to_string(),
-                        skill_name: "Shop".to_string(),
-                        icon: sp.icon.clone(),
-                        target: None,
-                        combat_target: None,
-                        hours: 0.0,
-                        is_shop_purchase: true,
-                        shop_gp_cost: step_gp,
-                        shop_purchases_count: buys_needed,
-                        is_unlocked: req_status.is_unlocked(),
-                        lock_reason: if req_status.is_unlocked() {
-                            None
-                        } else {
-                            Some("Shop requirements not met".to_string())
-                        },
-                        safety_warning: None,
-                        thieving_advisory: None,
-                        yields,
-                    });
+                    let step_activity_id = format!("shop:{}", sp.id);
+                    if let Some(existing) = shop_steps
+                        .iter_mut()
+                        .find(|st| st.activity_id == step_activity_id)
+                    {
+                        existing.shop_purchases_count =
+                            existing.shop_purchases_count.saturating_add(buys_needed);
+                        existing.activity_name =
+                            format!("Buy {}× {}", existing.shop_purchases_count, sp.display_name);
+                        existing.shop_gp_cost += step_gp;
+                        for ny in yields {
+                            if let Some(ey) =
+                                existing.yields.iter_mut().find(|y| y.item_id == ny.item_id)
+                            {
+                                ey.expected_quantity += ny.expected_quantity;
+                            } else {
+                                existing.yields.push(ny);
+                            }
+                        }
+                    } else {
+                        let sp_reqs = catalog.effective_shop_purchase_requirements(sp);
+                        let req_status =
+                            evaluate_requirements_with_lookup(&sp_reqs, profile, lookup);
+                        shop_steps.push(SeedPlanStep {
+                            activity_id: step_activity_id,
+                            activity_name: format!("Buy {}× {}", buys_needed, sp.display_name),
+                            skill_id: "MelvorBase:Shop".to_string(),
+                            skill_name: "Shop".to_string(),
+                            icon: sp.icon.clone(),
+                            target: None,
+                            combat_target: None,
+                            hours: 0.0,
+                            is_shop_purchase: true,
+                            shop_gp_cost: step_gp,
+                            shop_purchases_count: buys_needed,
+                            is_unlocked: req_status.is_unlocked(),
+                            lock_reason: if req_status.is_unlocked() {
+                                None
+                            } else {
+                                Some("Shop requirements not met".to_string())
+                            },
+                            safety_warning: None,
+                            thieving_advisory: None,
+                            yields,
+                        });
+                    }
                 }
             }
         }
@@ -1594,7 +1627,7 @@ pub fn plan_seed_finder(
     for c in &evaluated {
         if !c.is_lethal {
             for sid in c.seed_rates.keys() {
-                if remaining_needed.get(sid).copied().unwrap_or(0) > 0 {
+                if remaining_needed.get(sid).copied().unwrap_or(0.0) > 1e-9 {
                     safe_covered_seeds.insert(sid.clone());
                 }
             }
@@ -1606,7 +1639,7 @@ pub fn plan_seed_finder(
         .filter(|c| {
             !c.is_lethal
                 || c.seed_rates.keys().any(|sid| {
-                    remaining_needed.get(sid).copied().unwrap_or(0) > 0
+                    remaining_needed.get(sid).copied().unwrap_or(0.0) > 1e-9
                         && !safe_covered_seeds.contains(sid)
                 })
         })
@@ -1616,7 +1649,7 @@ pub fn plan_seed_finder(
     let coverable_seeds: Vec<String> = requested_order
         .iter()
         .filter(|sid| {
-            remaining_needed.get(*sid).copied().unwrap_or(0) > 0
+            remaining_needed.get(*sid).copied().unwrap_or(0.0) > 1e-9
                 && solver_candidates
                     .iter()
                     .any(|c| c.seed_rates.get(*sid).is_some_and(|(r, _)| *r > 1e-9))
@@ -1626,7 +1659,7 @@ pub fn plan_seed_finder(
 
     let needed_vec: Vec<f64> = coverable_seeds
         .iter()
-        .map(|sid| remaining_needed[sid] as f64)
+        .map(|sid| remaining_needed[sid])
         .collect();
 
     let rate_matrix: Vec<Vec<f64>> = solver_candidates
@@ -1716,7 +1749,7 @@ pub fn plan_seed_finder(
         let req_q = requested_qty[sid];
         let bank_q = profile.owned_pool.bank_quantity(sid);
         let need_q = needed_qty[sid];
-        let rem_after_shop = remaining_needed.get(sid).copied().unwrap_or(0);
+        let rem_after_shop = remaining_needed.get(sid).copied().unwrap_or(0.0);
         let item = catalog.items.get(sid);
 
         let mut best_single: Option<(&SeedSourceCandidate, f64)> = None;
@@ -1733,8 +1766,8 @@ pub fn plan_seed_finder(
         }
 
         let (best_name, best_rate, best_hrs) = if let Some((cand, rate)) = best_single {
-            let h = if rem_after_shop > 0 {
-                rem_after_shop as f64 / rate
+            let h = if rem_after_shop > 1e-9 {
+                rem_after_shop / rate
             } else {
                 0.0
             };

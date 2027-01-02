@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chain::ChainTarget;
 use crate::combat::tick::find_enemy_area;
-use crate::combat::{CombatSimConfig, CombatTarget, build_encounter_summary};
+use crate::combat::{CombatSimConfig, CombatTarget};
 use crate::passive::PassiveTarget;
 use crate::runner::{SimError, SimJobToken};
 use crate::skills::{
@@ -1307,34 +1307,70 @@ fn evaluate_quest_combat_advisory_cached(
         .unwrap_or_else(|| counter_style_for(enemy_style));
     let enemy_cl = estimate_enemy_combat_level(catalog, enemy);
 
-    let sum = build_encounter_summary(
+    let cfg = CombatSimConfig {
+        time_weather: Some(profile.time_weather.clone()),
+        collect_stat_provenance: false,
+        ..CombatSimConfig::default()
+    };
+    let snap_sum = crate::combat::build_worst_snapshot_and_summary_with_cfg(
         catalog,
         profile,
         &combat_loadout,
         enemy_id,
         area_id.as_deref(),
-        false,
+        &cfg,
     );
 
-    let (safe, lethal, max_hit, ae_thresh, kill_time_s) = if let Some(s) = &sum {
-        let est = crate::combat::analytical_encounter_estimate(s);
-        let kill_s = if est.raw_dps > 1e-6 && est.kill_seconds.is_finite() {
-            est.kill_seconds
+    let (safe, lethal, max_hit, ae_thresh, kill_time_s, cannot_attack_reason) =
+        if let Some((snap, s)) = &snap_sum {
+            let shared = &snap.shared;
+            let missing_ammo = shared.player_required_ammo_type.is_some()
+                && match shared.player_ammo_item_id.as_deref() {
+                    None => true,
+                    Some(ammo_id) => {
+                        shared.player_ammo_depletion_mode
+                            == mi2_data::profile::DepletionMode::Deplete
+                            && profile.owned_pool.consumable_quantity(ammo_id) == 0
+                    }
+                };
+            let missing_spell = shared.player_uses_spells && shared.player_spell_id.is_none();
+            let missing_runes = shared.player_uses_spells
+                && shared.player_spell_id.is_some()
+                && combat_loadout.rune_depletion_mode == mi2_data::profile::DepletionMode::Deplete
+                && shared.player_spell_rune_costs.iter().any(|rc| {
+                    profile.owned_pool.consumable_quantity(&rc.item_id) < rc.quantity.max(1) as u64
+                });
+            let can_attack = !missing_ammo && !missing_spell && !missing_runes;
+            let est = crate::combat::analytical_encounter_estimate(s);
+            let has_dps = can_attack && est.raw_dps > 1e-6 && est.kill_seconds.is_finite();
+            let kill_s = if has_dps { est.kill_seconds } else { 0.0 };
+            let reason = if missing_ammo {
+                Some("Cannot attack: equip matching ammo with stock in your Combat loadout.")
+            } else if missing_spell {
+                Some("Cannot attack: select a Magic spell in your Combat loadout.")
+            } else if missing_runes {
+                Some("Cannot attack: insufficient runes in bank for the selected Magic spell.")
+            } else if !has_dps {
+                Some("Current gear deals 0 DPS to this enemy (check combat style/immunity).")
+            } else {
+                None
+            };
+            (
+                !s.lethal_oneshot_warning && has_dps,
+                s.lethal_oneshot_warning,
+                s.enemy_worst_case_hit.max(s.enemy_effective_max_hit),
+                s.auto_eat_threshold_hp,
+                kill_s,
+                reason,
+            )
         } else {
-            120.0 + est.spawn_seconds
+            (false, true, 0, 0.0, 0.0, None)
         };
-        (
-            !s.lethal_oneshot_warning && est.raw_dps > 1e-6,
-            s.lethal_oneshot_warning,
-            s.enemy_worst_case_hit.max(s.enemy_effective_max_hit),
-            s.auto_eat_threshold_hp,
-            kill_s,
-        )
-    } else {
-        (false, true, 0, 0.0, 60.0)
-    };
 
     let mut gear_tips: Vec<String> = Vec::new();
+    if let Some(reason) = cannot_attack_reason {
+        gear_tips.push(reason.to_string());
+    }
     if let Some(req_st) = required_player_style {
         gear_tips.push(format!(
             "Quest requires {} combat style — equip a {} weapon.",
@@ -1418,7 +1454,11 @@ fn evaluate_quest_combat_advisory_cached(
         auto_eat_threshold_hp: ae_thresh,
         estimated_kill_time_s: kill_time_s,
         kills_required,
-        estimated_total_hours: (kill_time_s * (kills_required.max(1) as f64)) / 3600.0,
+        estimated_total_hours: if kill_time_s > 0.0 {
+            (kill_time_s * (kills_required.max(1) as f64)) / 3600.0
+        } else {
+            0.0
+        },
         gear_tips,
         combat_target,
     })
@@ -1611,7 +1651,16 @@ fn quick_target_eta_hours_opt(
                 &cfg,
             );
             let shared = &snap.shared;
-            if (shared.player_required_ammo_type.is_some() && shared.player_ammo_item_id.is_none())
+            let missing_ammo = shared.player_required_ammo_type.is_some()
+                && match shared.player_ammo_item_id.as_deref() {
+                    None => true,
+                    Some(ammo_id) => {
+                        shared.player_ammo_depletion_mode
+                            == mi2_data::profile::DepletionMode::Deplete
+                            && profile.owned_pool.consumable_quantity(ammo_id) == 0
+                    }
+                };
+            if missing_ammo
                 || (shared.player_uses_spells
                     && (shared.player_spell_id.is_none()
                         || (combat_loadout.rune_depletion_mode
@@ -1776,39 +1825,29 @@ pub fn plan_quest_progression(
 
             let mut prereqs: Vec<String> = Vec::new();
             let mut unmet_prereqs: Vec<String> = Vec::new();
-            for r in &q.requirements {
+            for r in q
+                .requirements
+                .iter()
+                .chain(q.display_requirements.iter())
+            {
                 if let RequirementKind::QuestComplete { quest_id } = &r.kind {
                     let qname = catalog
                         .quests
                         .get(quest_id)
                         .map_or_else(|| short_id(quest_id).to_string(), |pq| pq.display_name.clone());
-                    prereqs.push(qname.clone());
-                    if !profile.completed_quests.contains(quest_id) {
+                    if !prereqs.contains(&qname) {
+                        prereqs.push(qname.clone());
+                    }
+                    if !profile.completed_quests.contains(quest_id)
+                        && !unmet_prereqs.contains(&qname)
+                    {
                         unmet_prereqs.push(qname);
                     }
                 }
             }
 
-            let status = if claimed {
-                QuestStatus::Completed
-            } else if is_completed {
-                QuestStatus::Claimable
-            } else if active_step.is_some() {
-                QuestStatus::InProgress
-            } else if unmet_prereqs.is_empty()
-                && evaluate_requirements(&q.requirements, profile, catalog).is_unlocked()
-            {
-                QuestStatus::Available
-            } else {
-                QuestStatus::Locked
-            };
-            let current_step_index = if is_completed {
-                q.steps.len()
-            } else {
-                active_step.unwrap_or(0) as usize
-            };
-
             // Handle non-Level entries in `visual_required.conditions` (e.g. MQ14 / MQ17)
+            // before computing `status` so unmet visual/display gates cannot be marked Available.
             let mut non_level_visual_reqs: Vec<mi2_data::requirements::Requirement> = Vec::new();
             for r in &q.visual_required.conditions {
                 if matches!(r.kind, RequirementKind::Level { .. }) {
@@ -1830,15 +1869,49 @@ pub fn plan_quest_progression(
                 }
                 non_level_visual_reqs.push(r.clone());
             }
-            let unmet_visual_non_level: Vec<(String, String)> =
-                match evaluate_requirements(&non_level_visual_reqs, profile, catalog) {
-                    mi2_data::requirements::RequirementStatus::Unlocked => Vec::new(),
-                    mi2_data::requirements::RequirementStatus::Locked(reasons) => reasons
-                        .into_iter()
-                        .filter(|u| !u.description.is_empty())
-                        .map(|u| (u.kind, u.description))
-                        .collect(),
-                };
+
+            let reqs_unlocked = evaluate_requirements(&q.requirements, profile, catalog).is_unlocked();
+            let display_status = evaluate_requirements(&q.display_requirements, profile, catalog);
+            let display_reqs_unlocked = display_status.is_unlocked();
+            let unmet_display_reasons: Vec<(String, String)> = match display_status {
+                mi2_data::requirements::RequirementStatus::Unlocked => Vec::new(),
+                mi2_data::requirements::RequirementStatus::Locked(reasons) => reasons
+                    .into_iter()
+                    .filter(|u| !u.description.is_empty())
+                    .map(|u| (u.kind, u.description))
+                    .collect(),
+            };
+            let visual_status = evaluate_requirements(&non_level_visual_reqs, profile, catalog);
+            let visual_non_level_unlocked = visual_status.is_unlocked();
+            let unmet_visual_non_level: Vec<(String, String)> = match visual_status {
+                mi2_data::requirements::RequirementStatus::Unlocked => Vec::new(),
+                mi2_data::requirements::RequirementStatus::Locked(reasons) => reasons
+                    .into_iter()
+                    .filter(|u| !u.description.is_empty())
+                    .map(|u| (u.kind, u.description))
+                    .collect(),
+            };
+
+            let status = if claimed {
+                QuestStatus::Completed
+            } else if is_completed {
+                QuestStatus::Claimable
+            } else if active_step.is_some() {
+                QuestStatus::InProgress
+            } else if unmet_prereqs.is_empty()
+                && reqs_unlocked
+                && display_reqs_unlocked
+                && visual_non_level_unlocked
+            {
+                QuestStatus::Available
+            } else {
+                QuestStatus::Locked
+            };
+            let current_step_index = if is_completed {
+                q.steps.len()
+            } else {
+                active_step.unwrap_or(0) as usize
+            };
 
             // Skill requirements (keep required and recommended levels distinct)
             let mut skill_req_map: BTreeMap<String, (Option<u32>, Option<u32>)> = BTreeMap::new();
@@ -1848,6 +1921,7 @@ pub fn plan_quest_progression(
                 .iter()
                 .map(|r| (r, true))
                 .chain(q.requirements.iter().map(|r| (r, true)))
+                .chain(q.display_requirements.iter().map(|r| (r, true)))
                 .chain(q.visual_recommended.conditions.iter().map(|r| (r, false)))
             {
                 if let RequirementKind::Level { skill_id, level } = &r.kind {
@@ -1936,8 +2010,12 @@ pub fn plan_quest_progression(
                 .map(|s| strip_bbcode(s))
                 .filter(|s| !s.is_empty())
                 .collect();
-            for (kind, desc) in &unmet_visual_non_level {
-                if kind != "QuestComplete" && !custom_requirements.contains(desc) {
+            for (kind, desc) in unmet_visual_non_level
+                .iter()
+                .chain(unmet_display_reasons.iter())
+            {
+                if kind != "QuestComplete" && kind != "Level" && !custom_requirements.contains(desc)
+                {
                     custom_requirements.push(desc.clone());
                 }
             }
@@ -2141,7 +2219,7 @@ pub fn plan_quest_progression(
                                     let eta = if step_done {
                                         0.0
                                     } else {
-                                        adv.as_ref().map_or(0.15, |a| a.estimated_total_hours)
+                                        adv.as_ref().map_or(0.0, |a| a.estimated_total_hours)
                                     };
                                     step_h += eta;
                                     let detail = if let Some(a) = &adv {
@@ -2167,6 +2245,11 @@ pub fn plan_quest_progression(
                                     {
                                         combat_advisories.push(a.clone());
                                     }
+                                    let combat_unpriced = !step_done
+                                        && adv.as_ref().is_none_or(|a| {
+                                            !a.estimated_kill_time_s.is_finite()
+                                                || a.estimated_kill_time_s <= 0.0
+                                        });
                                     objectives.push(QuestObjectivePlan {
                                         kind: "Combat".to_string(),
                                         title: format!("Defeat {max_p}× {ename}"),
@@ -2184,7 +2267,7 @@ pub fn plan_quest_progression(
                                         combat_advisory: adv,
                                         thieving_advisory: None,
                                     });
-                                    objective_unpriced.push(false);
+                                    objective_unpriced.push(combat_unpriced);
                                 }
                             }
                             "MelvorBase:CompleteDungeon" => {
@@ -3022,7 +3105,8 @@ pub fn plan_quest_progression(
                 .all(|r| r.is_met);
             let ready_to_start = matches!(status, QuestStatus::InProgress | QuestStatus::Available)
                 && all_req_skills_met
-                && unmet_visual_non_level.is_empty()
+                && display_reqs_unlocked
+                && visual_non_level_unlocked
                 && !incomplete_timing;
 
             // Fast-path tips

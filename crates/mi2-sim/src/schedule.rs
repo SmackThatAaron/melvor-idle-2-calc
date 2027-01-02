@@ -1587,7 +1587,7 @@ fn simulate_single_block(
                         food_depleted_after_use = true;
                     }
                 }
-                lethal_hit |= res.lethal_oneshot_warning;
+                lethal_hit |= res.lethal_oneshot_warning || trial_inherent_lethal;
                 completed += match ct {
                     CombatTarget::Dungeon(_) => res.dungeon_clears,
                     _ => res.kills,

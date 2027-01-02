@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use mi2_data::acquisition::AcquisitionIndex;
 use mi2_data::profile::{
-    ConsumableSlotConfig, DepletionMode, PlayerProfile, SavedGrainMill, SkillLoadout,
+    AfkSchedule, ConsumableSlotConfig, DepletionMode, PlayerProfile, SavedGrainMill, SkillLoadout,
 };
 use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
@@ -13,16 +13,18 @@ use mi2_data::{
     EnemyStanceWeight, EquipmentCapability, EquipmentSlot, FarmingCategory, FarmingPlot,
     FarmingRecipe, FoodCapability, GameCatalog, GrainMill, GrainMillRecipe, HuntingAnimal,
     HuntingTrapCapability, Item, ItemCapabilities, ItemQty, ItemRange, MiningRecipe,
-    ModifierBundle, Quest, QuestStep, QuestStepTask, ShopProvides, ShopPurchase, Skill, StatKey,
-    ThievingLocation, ThievingRecipe, WeaponCapability, WeaponType, WeightedItemDrop,
+    ModifierBundle, OpenableCapability, Quest, QuestStep, QuestStepTask, QuestVisualRequirements,
+    ShopProvides, ShopPurchase, Skill, StatKey, ThievingLocation, ThievingRecipe,
+    ToolbeltCapability, ToolbeltSlot, WeaponCapability, WeaponType, WeightedItemDrop,
 };
-use mi2_sim::chain::ObjectiveMetric;
+use mi2_sim::chain::{ChainTarget, ObjectiveMetric};
 use mi2_sim::combat::{CombatTarget, MicroBracketCache};
 use mi2_sim::optimizer::{
     AutoEquipGoal, AutoEquipTarget, auto_equip_best_owned, precompute_owned_combat_presets,
 };
-use mi2_sim::quests::{QuestProgressionRequest, plan_quest_progression};
+use mi2_sim::quests::{QuestProgressionRequest, QuestStatus, plan_quest_progression};
 use mi2_sim::runner::{CombatLabRequest, RankingSimOptions, SimError, SimJobToken, SimRunner};
+use mi2_sim::schedule::{ScheduleStepCandidate, evaluate_afk_schedule_plan};
 use mi2_sim::seeds::{SeedFinderRequest, SeedTargetQty, plan_seed_finder};
 
 fn mk_item(id: &str, gp: i64) -> Item {
@@ -1319,5 +1321,1033 @@ fn combat_lab_returns_cancelled_on_pre_and_mid_chunk_cancellation() {
     assert!(
         matches!(res, Err(SimError::Cancelled)),
         "mid-chunk cancelled Combat Lab must return Err(Cancelled), never partial Ok: {res:?}"
+    );
+}
+
+#[test]
+fn r12_f6_sanitize_strips_illegal_potion_and_reconciles_illegal_weapon_stance() {
+    let mut c = GameCatalog::default();
+    add_standard_combat_basics(&mut c);
+    c.skills.insert(
+        "MelvorBase:Herblore".into(),
+        mk_skill("MelvorBase:Herblore", false),
+    );
+    c.equipment_slots.insert(
+        "MelvorBase:Weapon".into(),
+        EquipmentSlot {
+            id: "MelvorBase:Weapon".into(),
+            display_name: "Weapon".into(),
+            fits_type: "MelvorBase:Weapon".into(),
+            unlock_requirements: vec![],
+        },
+    );
+    c.toolbelt_slots.insert(
+        "MelvorBase:CombatPotion".into(),
+        ToolbeltSlot {
+            id: "MelvorBase:CombatPotion".into(),
+            display_name: "Combat Potion".into(),
+            skill_id: Some("MelvorBase:Combat".into()),
+            fits_type: "MelvorBase:CombatPotion".into(),
+            unlock_requirements: vec![],
+        },
+    );
+    c.toolbelt_slots.insert(
+        "MelvorBase:LockedPotionSlot".into(),
+        ToolbeltSlot {
+            id: "MelvorBase:LockedPotionSlot".into(),
+            display_name: "Locked Potion".into(),
+            skill_id: Some("MelvorBase:Combat".into()),
+            fits_type: "MelvorBase:LockedPotionType".into(),
+            unlock_requirements: vec![Requirement {
+                is_or: false,
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Herblore".into(),
+                    level: 90,
+                },
+            }],
+        },
+    );
+
+    let mut illegal_bow = mk_item("i:IllegalBow", 100);
+    illegal_bow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Weapon".into(),
+        occupies_slots: vec!["MelvorBase:Weapon".into()],
+        requirements: vec![Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Ranged".into(),
+                level: 50,
+            },
+        }],
+        stats: CombatStatsBlock::default(),
+        bonuses: None,
+        consumes_on: vec![],
+        can_equip_quantity: false,
+        attacks: vec![],
+        ammo_type: None,
+    });
+    illegal_bow.capabilities.weapon = Some(WeaponCapability {
+        weapon_type: "MelvorBase:Bow".into(),
+        damage_type: "MelvorBase:Normal".into(),
+        elements: vec![],
+        required_ammo_type: None,
+    });
+    c.items.insert(illegal_bow.id.clone(), illegal_bow);
+
+    let mut illegal_pot = mk_item("i:IllegalPot", 50);
+    illegal_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:CombatPotion".into(),
+        requirements: vec![Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Herblore".into(),
+                level: 50,
+            },
+        }],
+        bonuses: Some(ModifierBundle {
+            component: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:Combat".into(),
+                    name: "PercentDamageDealt".into(),
+                },
+                value: 0.25,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            ..Default::default()
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![],
+    });
+    c.items.insert(illegal_pot.id.clone(), illegal_pot);
+
+    let mut locked_slot_pot = mk_item("i:LockedSlotPot", 50);
+    locked_slot_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:LockedPotionType".into(),
+        requirements: vec![],
+        bonuses: Some(ModifierBundle {
+            component: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:Combat".into(),
+                    name: "PercentDamageDealt".into(),
+                },
+                value: 0.25,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            ..Default::default()
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![],
+    });
+    c.items.insert(locked_slot_pot.id.clone(), locked_slot_pot);
+
+    c.attacks
+        .insert("a:Tap".into(), mk_fixed_attack("a:Tap", 1));
+    c.enemies.insert(
+        "e:Dummy".into(),
+        Enemy {
+            id: "e:Dummy".into(),
+            display_name: "Dummy".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 20)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 2000.0)]),
+                ..Default::default()
+            },
+            damage_type: Some("MelvorBase:Normal".into()),
+            element: None,
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".into(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "a:Tap".into(),
+                chance: 1.0,
+            }],
+            passives: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+            ignore_completion: false,
+        },
+    );
+    c.combat_areas.insert(
+        "area:Arena".into(),
+        CombatArea {
+            id: "area:Arena".into(),
+            display_name: "Arena".into(),
+            icon: String::new(),
+            category: String::new(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec!["e:Dummy".into()],
+            passives: vec![],
+            effect: None,
+            rewards: None,
+            unlock_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    // Case 1: illegal weapon (Ranged 50) + illegal potion (Herblore 50), include_consumables=false
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Hitpoints", 20);
+    profile.set_skill_level("MelvorBase:Attack", 20);
+    profile.set_skill_level("MelvorBase:Strength", 20);
+    profile.set_skill_level("MelvorBase:Ranged", 1);
+    profile.set_skill_level("MelvorBase:Herblore", 1);
+    profile.owned_pool.set_bank_quantity("i:IllegalBow", 1);
+    profile
+        .owned_pool
+        .set_consumable_quantity("i:IllegalPot", 50);
+    profile
+        .owned_pool
+        .set_consumable_quantity("i:LockedSlotPot", 50);
+
+    let mut bad_lo = SkillLoadout::default();
+    bad_lo
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "i:IllegalBow".into());
+    bad_lo.attack_stance = Some("MelvorBase:Accurate".into());
+    bad_lo.potion = Some(ConsumableSlotConfig::new(
+        "i:IllegalPot",
+        DepletionMode::Deplete,
+    ));
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), bad_lo);
+
+    let target = AutoEquipTarget::Combat(CombatTarget::EnemyInArea {
+        enemy_id: "e:Dummy".into(),
+        area_id: "area:Arena".into(),
+    });
+    let res = auto_equip_best_owned(
+        &c,
+        &profile,
+        &target,
+        AutoEquipGoal::MaxXpPerHr,
+        false,
+        None,
+    );
+    assert!(
+        !res.recommended_loadout
+            .equipment
+            .contains_key("MelvorBase:Weapon"),
+        "illegal bow must be stripped"
+    );
+    assert_eq!(
+        res.recommended_loadout.attack_stance.as_deref(),
+        Some("MelvorBase:Stab"),
+        "stripping illegal bow must reconcile stale Ranged stance to Melee"
+    );
+    assert!(
+        res.recommended_loadout.potion.is_none(),
+        "illegal baseline potion with unmet tb.requirements must be stripped even with include_consumables=false"
+    );
+
+    // Case 2: potion meets tb.requirements, but its matching toolbelt slot is locked
+    profile
+        .skill_loadouts
+        .get_mut("MelvorBase:Combat")
+        .unwrap()
+        .potion = Some(ConsumableSlotConfig::new(
+        "i:LockedSlotPot",
+        DepletionMode::Deplete,
+    ));
+    let res2 = auto_equip_best_owned(
+        &c,
+        &profile,
+        &target,
+        AutoEquipGoal::MaxXpPerHr,
+        false,
+        None,
+    );
+    assert!(
+        res2.recommended_loadout.potion.is_none(),
+        "baseline potion whose matching toolbelt slot is locked must be stripped"
+    );
+}
+
+#[test]
+fn r13_f4_seed_finder_shop_pack_preserves_fractional_ev_and_merges_duplicate_steps() {
+    let mut c = GameCatalog::default();
+    add_standard_combat_basics(&mut c);
+    for id in ["i:SeedA", "i:SeedB", "i:Junk"] {
+        c.items.insert(id.into(), mk_item(id, 1));
+    }
+    let mut pack = mk_item("i:SeedPack", 10);
+    pack.capabilities.openable = Some(OpenableCapability {
+        always_drops: vec![],
+        drop_table: vec![
+            WeightedItemDrop {
+                item_id: "i:SeedA".into(),
+                min_quantity: 1,
+                max_quantity: 1,
+                weight: 5.0,
+            },
+            WeightedItemDrop {
+                item_id: "i:SeedB".into(),
+                min_quantity: 1,
+                max_quantity: 1,
+                weight: 3.0,
+            },
+            WeightedItemDrop {
+                item_id: "i:Junk".into(),
+                min_quantity: 1,
+                max_quantity: 1,
+                weight: 2.0,
+            },
+        ],
+        requirements: vec![],
+    });
+    c.items.insert(pack.id.clone(), pack);
+
+    // Thieving source yielding SeedB at 1/hr (3600s interval, 100% drop) to test buy-limit LP handoff
+    c.thieving_locations.insert(
+        "tl:Garden".into(),
+        ThievingLocation {
+            id: "tl:Garden".into(),
+            display_name: "Garden".into(),
+            icon: String::new(),
+            available_distractions: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.thieving_recipes.insert(
+        "th:Gardener".into(),
+        ThievingRecipe {
+            id: "th:Gardener".into(),
+            display_name: "Gardener".into(),
+            icon: String::new(),
+            category: "tl:Garden".into(),
+            recipe_type: None,
+            base_experience: 10.0,
+            base_interval: 3_600_000.0,
+            stages: 1,
+            perception: 0.0,
+            damage: 0,
+            base_currency_loot_chance: 0.0,
+            currency_reward: None,
+            base_common_loot_chance: 1.0,
+            common_drop_table: vec![WeightedItemDrop {
+                item_id: "i:SeedB".into(),
+                min_quantity: 1,
+                max_quantity: 1,
+                weight: 1.0,
+            }],
+            base_rare_loot_chance: 0.0,
+            rare_drop_table: vec![],
+            completion_drop_table: vec![],
+            heist_bonuses: vec![],
+            requirements: vec![],
+            access_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+
+    c.shop_purchases.insert(
+        "sp:SeedPack".into(),
+        ShopPurchase {
+            id: "sp:SeedPack".into(),
+            display_name: "Seed Pack".into(),
+            description: None,
+            icon: String::new(),
+            subcategory: String::new(),
+            costs: CostBundle {
+                items: vec![],
+                currencies: vec![CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 100,
+                }],
+            },
+            provides: ShopProvides {
+                items: vec![ItemQty {
+                    item_id: "i:SeedPack".into(),
+                    quantity: 1,
+                }],
+                ..Default::default()
+            },
+            default_buy_limit: 0,
+            allow_bulk_purchase: true,
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Thieving", 99);
+
+    // Unlimited shop pack:
+    // SeedA needs 1 (EV 0.5 -> 2 packs -> gives 1.0 A + 0.6 B; rem B = 0.4)
+    // SeedB needs 0.4 (EV 0.3 -> 2 more packs -> total 4 packs, 400 GP, 1 merged shop step)
+    let req = SeedFinderRequest {
+        profile: profile.clone(),
+        targets: vec![
+            SeedTargetQty {
+                item_id: "i:SeedA".into(),
+                quantity: 1,
+            },
+            SeedTargetQty {
+                item_id: "i:SeedB".into(),
+                quantity: 1,
+            },
+        ],
+        use_bank_stock: false,
+        allow_shop_purchases: true,
+        include_locked: false,
+        min_thieving_success_chance: None,
+    };
+    let rep = plan_seed_finder(&c, &req, None, &SimJobToken::new()).expect("seed plan ok");
+    let shop_steps: Vec<_> = rep
+        .steps
+        .iter()
+        .filter(|s| s.activity_id == "shop:sp:SeedPack")
+        .collect();
+    assert_eq!(
+        shop_steps.len(),
+        1,
+        "repeated purchases of same shop pack must merge into one step, got: {:?}",
+        rep.steps
+    );
+    assert_eq!(
+        shop_steps[0].shop_purchases_count, 4,
+        "expected 4 packs (2 + 2), not 6 from floor() truncation"
+    );
+    assert!((shop_steps[0].shop_gp_cost - 400.0).abs() < 1e-6);
+    assert!((rep.total_shop_gp_cost - 400.0).abs() < 1e-6);
+    let yield_a = shop_steps[0]
+        .yields
+        .iter()
+        .find(|y| y.item_id == "i:SeedA")
+        .expect("SeedA yield");
+    let yield_b = shop_steps[0]
+        .yields
+        .iter()
+        .find(|y| y.item_id == "i:SeedB")
+        .expect("SeedB yield");
+    assert!((yield_a.expected_quantity - 2.0).abs() < 1e-6);
+    assert!((yield_b.expected_quantity - 1.2).abs() < 1e-6);
+
+    // Buy-limited pack (limit = 2): LP must only farm the remaining 0.4 SeedB (~0.4h, not 1.0h!)
+    c.shop_purchases
+        .get_mut("sp:SeedPack")
+        .unwrap()
+        .default_buy_limit = 2;
+    let rep_lim = plan_seed_finder(&c, &req, None, &SimJobToken::new()).expect("limited plan ok");
+    let farm_step = rep_lim
+        .steps
+        .iter()
+        .find(|s| !s.is_shop_purchase)
+        .expect("LP mining step for remaining 0.4 SeedB");
+    assert!(
+        (farm_step.hours - 0.4).abs() < 0.05,
+        "LP should farm only remaining 0.4 SeedB (~0.4h), got {}h",
+        farm_step.hours
+    );
+}
+
+#[test]
+fn r13_f5_quest_status_enforces_display_requirements_and_visual_required_conditions() {
+    let mut c = GameCatalog::default();
+    add_standard_combat_basics(&mut c);
+
+    c.quests.insert(
+        "q:Prereq".into(),
+        Quest {
+            id: "q:Prereq".into(),
+            display_name: "Prereq Quest".into(),
+            category: Some("MelvorBase:Act1".into()),
+            description: None,
+            step_count: 1,
+            requirements: vec![],
+            display_requirements: vec![],
+            visual_required: Default::default(),
+            visual_recommended: Default::default(),
+            steps: vec![QuestStep {
+                id: "s1".into(),
+                description: None,
+                completed_description: None,
+                tasks: vec![],
+            }],
+            rewards: Default::default(),
+            ignore_completion: false,
+        },
+    );
+    c.quests.insert(
+        "q:DisplayLocked".into(),
+        Quest {
+            id: "q:DisplayLocked".into(),
+            display_name: "Display Locked Quest".into(),
+            category: Some("MelvorBase:Act1".into()),
+            description: None,
+            step_count: 1,
+            requirements: vec![],
+            display_requirements: vec![Requirement {
+                is_or: false,
+                kind: RequirementKind::ShopPurchase {
+                    purchase_id: "sp:DemoGate".into(),
+                    amount: 1,
+                },
+            }],
+            visual_required: Default::default(),
+            visual_recommended: Default::default(),
+            steps: vec![QuestStep {
+                id: "s1".into(),
+                description: None,
+                completed_description: None,
+                tasks: vec![],
+            }],
+            rewards: Default::default(),
+            ignore_completion: false,
+        },
+    );
+    c.quests.insert(
+        "q:VisualQuestLocked".into(),
+        Quest {
+            id: "q:VisualQuestLocked".into(),
+            display_name: "Visual Prereq Quest".into(),
+            category: Some("MelvorBase:Act1".into()),
+            description: None,
+            step_count: 1,
+            requirements: vec![],
+            display_requirements: vec![],
+            visual_required: QuestVisualRequirements {
+                conditions: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::QuestComplete {
+                        quest_id: "q:Prereq".into(),
+                    },
+                }],
+                custom_conditions: vec![],
+            },
+            visual_recommended: Default::default(),
+            steps: vec![QuestStep {
+                id: "s1".into(),
+                description: None,
+                completed_description: None,
+                tasks: vec![],
+            }],
+            rewards: Default::default(),
+            ignore_completion: false,
+        },
+    );
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    let mut profile = PlayerProfile::default();
+    let rep = plan_quest_progression(
+        &c,
+        &QuestProgressionRequest {
+            profile: profile.clone(),
+            use_bank_stock: false,
+            min_thieving_success_chance: None,
+        },
+        &SimJobToken::new(),
+    )
+    .expect("quest plan ok");
+
+    let q_disp = rep
+        .quests
+        .iter()
+        .find(|q| q.quest_id == "q:DisplayLocked")
+        .unwrap();
+    let q_vis = rep
+        .quests
+        .iter()
+        .find(|q| q.quest_id == "q:VisualQuestLocked")
+        .unwrap();
+    assert_eq!(
+        q_disp.status,
+        QuestStatus::Locked,
+        "unmet display_requirements must lock quest status"
+    );
+    assert!(!q_disp.ready_to_start);
+    assert_eq!(
+        q_vis.status,
+        QuestStatus::Locked,
+        "unmet visual_required QuestComplete must lock quest status"
+    );
+    assert!(!q_vis.ready_to_start);
+    assert!(
+        q_vis
+            .unmet_prerequisites
+            .iter()
+            .any(|p| p == "Prereq Quest")
+    );
+    assert_eq!(
+        rep.available_quests, 1,
+        "only q:Prereq should be counted as available"
+    );
+
+    // Unlock both gates and confirm both become Available and ready_to_start
+    profile.shop_purchases.insert("sp:DemoGate".into(), 1);
+    profile.completed_quests.insert("q:Prereq".into());
+    let rep2 = plan_quest_progression(
+        &c,
+        &QuestProgressionRequest {
+            profile,
+            use_bank_stock: false,
+            min_thieving_success_chance: None,
+        },
+        &SimJobToken::new(),
+    )
+    .expect("quest plan 2 ok");
+    let q_disp2 = rep2
+        .quests
+        .iter()
+        .find(|q| q.quest_id == "q:DisplayLocked")
+        .unwrap();
+    let q_vis2 = rep2
+        .quests
+        .iter()
+        .find(|q| q.quest_id == "q:VisualQuestLocked")
+        .unwrap();
+    assert_eq!(q_disp2.status, QuestStatus::Available);
+    assert!(q_disp2.ready_to_start);
+    assert_eq!(q_vis2.status, QuestStatus::Available);
+    assert!(q_vis2.ready_to_start);
+}
+
+#[test]
+fn r13_f6_zero_dps_and_unattackable_quest_combat_flags_timing_incomplete() {
+    let mut c = GameCatalog::default();
+    add_standard_combat_basics(&mut c);
+
+    let mut bow = mk_item("i:Bow", 100);
+    bow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Weapon".into(),
+        occupies_slots: vec!["MelvorBase:Weapon".into()],
+        requirements: vec![],
+        stats: CombatStatsBlock::default(),
+        bonuses: None,
+        consumes_on: vec![],
+        can_equip_quantity: false,
+        attacks: vec![],
+        ammo_type: None,
+    });
+    bow.capabilities.weapon = Some(WeaponCapability {
+        weapon_type: "MelvorBase:Bow".into(),
+        damage_type: "MelvorBase:Normal".into(),
+        elements: vec![],
+        required_ammo_type: Some("MelvorBase:Arrow".into()),
+    });
+    c.items.insert(bow.id.clone(), bow);
+
+    let mut arrow = mk_item("i:Arrow", 1);
+    arrow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Ammo".into(),
+        occupies_slots: vec!["MelvorBase:Ammo".into()],
+        requirements: vec![],
+        stats: CombatStatsBlock::default(),
+        bonuses: None,
+        consumes_on: vec![],
+        can_equip_quantity: true,
+        attacks: vec![],
+        ammo_type: Some("MelvorBase:Arrow".into()),
+    });
+    c.items.insert(arrow.id.clone(), arrow);
+
+    c.attacks
+        .insert("a:Hit2".into(), mk_fixed_attack("a:Hit2", 2));
+    c.enemies.insert(
+        "e:Goblin".into(),
+        Enemy {
+            id: "e:Goblin".into(),
+            display_name: "Goblin".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 10)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 2000.0)]),
+                ..Default::default()
+            },
+            damage_type: Some("MelvorBase:Normal".into()),
+            element: None,
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".into(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "a:Hit2".into(),
+                chance: 1.0,
+            }],
+            passives: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+            ignore_completion: false,
+        },
+    );
+    c.combat_areas.insert(
+        "area:Field".into(),
+        CombatArea {
+            id: "area:Field".into(),
+            display_name: "Field".into(),
+            icon: String::new(),
+            category: String::new(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec!["e:Goblin".into()],
+            passives: vec![],
+            effect: None,
+            rewards: None,
+            unlock_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.dungeons.insert(
+        "d:Cave".into(),
+        Dungeon {
+            id: "d:Cave".into(),
+            display_name: "Goblin Cave".into(),
+            icon: String::new(),
+            category: String::new(),
+            difficulty: None,
+            darkness: 0,
+            waves: vec![DungeonWave {
+                enemies: vec![DungeonWaveEnemy {
+                    enemy_id: "e:Goblin".into(),
+                    weight: 1.0,
+                }],
+                count: 1,
+            }],
+            rewards: DropPool::default(),
+            passives: vec![],
+            effect: None,
+            unlock_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+
+    c.quests.insert(
+        "q:KillGoblin".into(),
+        Quest {
+            id: "q:KillGoblin".into(),
+            display_name: "Kill Goblin".into(),
+            category: Some("MelvorBase:Act1".into()),
+            description: None,
+            step_count: 1,
+            requirements: vec![],
+            display_requirements: vec![],
+            visual_required: Default::default(),
+            visual_recommended: Default::default(),
+            steps: vec![QuestStep {
+                id: "s1".into(),
+                description: None,
+                completed_description: None,
+                tasks: vec![QuestStepTask {
+                    id: "t1".into(),
+                    cost_items: vec![],
+                    cost_currencies: vec![],
+                    goals: vec![serde_json::json!({
+                        "Type": "MelvorBase:CombatKillEnemy",
+                        "Data": { "Enemy": "e:Goblin", "MaxProgress": 5 }
+                    })],
+                    condition_goals: vec![],
+                }],
+            }],
+            rewards: Default::default(),
+            ignore_completion: false,
+        },
+    );
+    c.quests.insert(
+        "q:ClearCave".into(),
+        Quest {
+            id: "q:ClearCave".into(),
+            display_name: "Clear Cave".into(),
+            category: Some("MelvorBase:Act1".into()),
+            description: None,
+            step_count: 1,
+            requirements: vec![],
+            display_requirements: vec![],
+            visual_required: Default::default(),
+            visual_recommended: Default::default(),
+            steps: vec![QuestStep {
+                id: "s1".into(),
+                description: None,
+                completed_description: None,
+                tasks: vec![QuestStepTask {
+                    id: "t1".into(),
+                    cost_items: vec![],
+                    cost_currencies: vec![],
+                    goals: vec![serde_json::json!({
+                        "Type": "MelvorBase:CompleteDungeon",
+                        "Data": { "Dungeon": "d:Cave", "MaxProgress": 1 }
+                    })],
+                    condition_goals: vec![],
+                }],
+            }],
+            rewards: Default::default(),
+            ignore_completion: false,
+        },
+    );
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    // Bow equipped with NO arrows: cannot attack -> 0.0 kill_time_s, timing_incomplete=true, ready_to_start=false
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Hitpoints", 30);
+    profile.set_skill_level("MelvorBase:Ranged", 30);
+    let mut lo = SkillLoadout::default();
+    lo.equipment
+        .insert("MelvorBase:Weapon".into(), "i:Bow".into());
+    lo.attack_stance = Some("MelvorBase:Accurate".into());
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), lo);
+
+    let rep = plan_quest_progression(
+        &c,
+        &QuestProgressionRequest {
+            profile: profile.clone(),
+            use_bank_stock: false,
+            min_thieving_success_chance: None,
+        },
+        &SimJobToken::new(),
+    )
+    .expect("quest plan ok");
+    for qid in ["q:KillGoblin", "q:ClearCave"] {
+        let q = rep.quests.iter().find(|q| q.quest_id == qid).unwrap();
+        assert!(
+            q.timing_incomplete,
+            "{qid} with Bow + 0 arrows must set timing_incomplete=true"
+        );
+        assert!(
+            !q.ready_to_start,
+            "{qid} with Bow + 0 arrows must NOT be ready_to_start"
+        );
+        assert_eq!(q.execution_hours, 0.0, "{qid} must not fabricate ETA hours");
+        let adv = &q.combat_advisories[0];
+        assert_eq!(adv.estimated_kill_time_s, 0.0);
+        assert_eq!(adv.estimated_total_hours, 0.0);
+        assert!(!adv.safe_in_current_gear);
+    }
+
+    // Equip arrows with stock -> both become attackable, priced, and ready_to_start
+    profile.owned_pool.set_consumable_quantity("i:Arrow", 500);
+    let lo_mut = profile.skill_loadouts.get_mut("MelvorBase:Combat").unwrap();
+    lo_mut
+        .equipment
+        .insert("MelvorBase:Ammo".into(), "i:Arrow".into());
+    lo_mut.ammo = Some(ConsumableSlotConfig::new("i:Arrow", DepletionMode::Deplete));
+
+    let rep_ok = plan_quest_progression(
+        &c,
+        &QuestProgressionRequest {
+            profile,
+            use_bank_stock: false,
+            min_thieving_success_chance: None,
+        },
+        &SimJobToken::new(),
+    )
+    .expect("quest plan with ammo ok");
+    for qid in ["q:KillGoblin", "q:ClearCave"] {
+        let q = rep_ok.quests.iter().find(|q| q.quest_id == qid).unwrap();
+        assert!(
+            !q.timing_incomplete,
+            "{qid} with Bow + arrows should have complete timing"
+        );
+        assert!(q.ready_to_start);
+        assert!(q.execution_hours > 0.0);
+    }
+}
+
+#[test]
+fn r13_f7_schedule_combat_block_propagates_pass_b_inherent_lethal_hit() {
+    let mut c = GameCatalog::default();
+    add_standard_combat_basics(&mut c);
+
+    let mut bow = mk_item("i:Bow", 100);
+    bow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Weapon".into(),
+        occupies_slots: vec!["MelvorBase:Weapon".into()],
+        requirements: vec![],
+        stats: CombatStatsBlock::default(),
+        bonuses: None,
+        consumes_on: vec![],
+        can_equip_quantity: false,
+        attacks: vec![],
+        ammo_type: None,
+    });
+    bow.capabilities.weapon = Some(WeaponCapability {
+        weapon_type: "MelvorBase:Bow".into(),
+        damage_type: "MelvorBase:Normal".into(),
+        elements: vec![],
+        required_ammo_type: Some("MelvorBase:Arrow".into()),
+    });
+    c.items.insert(bow.id.clone(), bow);
+
+    let mut arrow = mk_item("i:Arrow", 1);
+    arrow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Ammo".into(),
+        occupies_slots: vec!["MelvorBase:Ammo".into()],
+        requirements: vec![],
+        stats: CombatStatsBlock::default(),
+        bonuses: None,
+        consumes_on: vec![],
+        can_equip_quantity: true,
+        attacks: vec![],
+        ammo_type: Some("MelvorBase:Arrow".into()),
+    });
+    c.items.insert(arrow.id.clone(), arrow);
+
+    c.attacks
+        .insert("a:Tickle".into(), mk_fixed_attack("a:Tickle", 1));
+    c.attacks
+        .insert("a:Nuke".into(), mk_fixed_attack("a:Nuke", 500));
+
+    // Wave 1: tanky harmless guard so 1 arrow runs out on Wave 1 before reaching Wave 2.
+    c.enemies.insert(
+        "e:WeakGuard".into(),
+        Enemy {
+            id: "e:WeakGuard".into(),
+            display_name: "Weak Guard".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 50)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 3000.0)]),
+                ..Default::default()
+            },
+            damage_type: Some("MelvorBase:Normal".into()),
+            element: None,
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".into(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "a:Tickle".into(),
+                chance: 1.0,
+            }],
+            passives: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+            ignore_completion: false,
+        },
+    );
+    // Wave 2: one-shot lethal boss (500 dmg vs 200 player max HP).
+    c.enemies.insert(
+        "e:LethalBoss".into(),
+        Enemy {
+            id: "e:LethalBoss".into(),
+            display_name: "Lethal Boss".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 10)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 2000.0)]),
+                ..Default::default()
+            },
+            damage_type: Some("MelvorBase:Normal".into()),
+            element: None,
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".into(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "a:Nuke".into(),
+                chance: 1.0,
+            }],
+            passives: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+            ignore_completion: false,
+        },
+    );
+    c.dungeons.insert(
+        "d:TwoWave".into(),
+        Dungeon {
+            id: "d:TwoWave".into(),
+            display_name: "Two Wave Dungeon".into(),
+            icon: String::new(),
+            category: String::new(),
+            difficulty: None,
+            darkness: 0,
+            waves: vec![
+                DungeonWave {
+                    enemies: vec![DungeonWaveEnemy {
+                        enemy_id: "e:WeakGuard".into(),
+                        weight: 1.0,
+                    }],
+                    count: 1,
+                },
+                DungeonWave {
+                    enemies: vec![DungeonWaveEnemy {
+                        enemy_id: "e:LethalBoss".into(),
+                        weight: 1.0,
+                    }],
+                    count: 1,
+                },
+            ],
+            rewards: DropPool::default(),
+            passives: vec![],
+            effect: None,
+            unlock_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Hitpoints", 20);
+    profile.set_skill_level("MelvorBase:Ranged", 30);
+    // Only 1 arrow in bank: Pass A stalls on Wave 1 (CannotAttackDepleted, 0 deaths, no Pass-A lethal hit),
+    // while Pass B (infinite ammo) reaches Wave 2 LethalBoss and triggers inherent_lethal_oneshot_warning!
+    profile.owned_pool.set_consumable_quantity("i:Arrow", 1);
+
+    let mut lo = SkillLoadout::default();
+    lo.equipment
+        .insert("MelvorBase:Weapon".into(), "i:Bow".into());
+    lo.equipment
+        .insert("MelvorBase:Ammo".into(), "i:Arrow".into());
+    lo.attack_stance = Some("MelvorBase:Accurate".into());
+    lo.ammo = Some(ConsumableSlotConfig::new("i:Arrow", DepletionMode::Deplete));
+
+    let schedule = AfkSchedule::SingleWindow {
+        hours: 1.0,
+        offline_cap_hours: None,
+    };
+    let step = ScheduleStepCandidate {
+        node_path_key: "dungeon:d:TwoWave".into(),
+        item_id: String::new(),
+        activity_label: "Two Wave Dungeon".into(),
+        target: ChainTarget::Combat(CombatTarget::Dungeon("d:TwoWave".into())),
+        loadout: lo,
+        is_input_bounded: true,
+    };
+
+    let eval = evaluate_afk_schedule_plan(
+        &c,
+        &profile,
+        &schedule,
+        &[step],
+        Some("MelvorBase:Ranged"),
+        4,
+        42,
+        None,
+        &SimJobToken::new(),
+    )
+    .expect("schedule eval ok");
+    let block = &eval.blocks[0];
+    assert_eq!(
+        block.death_probability, 0.0,
+        "Pass A should deplete 1 arrow on Wave 1 without dying"
+    );
+    assert!(
+        block
+            .warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("lethal")),
+        "Pass B should emit lethal warning: {:?}",
+        block.warnings
+    );
+    assert!(
+        block.lethal_hit,
+        "Pass B inherent_lethal_oneshot_warning must propagate to block.lethal_hit"
     );
 }

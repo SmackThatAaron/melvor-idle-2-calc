@@ -281,7 +281,6 @@ fn sanitize_illegal_loadout_items(
         })
         .collect();
     let mut removed_weapon: Option<String> = None;
-    let orig_loadout = loadout.clone();
     for slot_id in illegal_eq {
         if let Some(item_id) = loadout.equipment.remove(&slot_id) {
             removed = true;
@@ -299,7 +298,7 @@ fn sanitize_illegal_loadout_items(
         }
     }
     if let Some(rem_w) = removed_weapon.as_deref() {
-        reconcile_attack_stance(catalog, loadout, &orig_loadout, Some(rem_w));
+        reconcile_attack_stance(catalog, loadout, &SkillLoadout::default(), Some(rem_w));
     }
     if let Some(ammo) = &loadout.ammo {
         let ammo_ok = catalog
@@ -313,6 +312,43 @@ fn sanitize_illegal_loadout_items(
             loadout.ammo = None;
             loadout.equipment.remove("MelvorBase:Ammo");
             loadout.extra_consumables.remove("MelvorBase:Ammo");
+            removed = true;
+        }
+    }
+    if let Some(potion) = &loadout.potion {
+        let potion_ok = catalog.items.get(&potion.item_id).is_none_or(|it| {
+            it.capabilities.toolbelt.as_ref().is_some_and(|tb| {
+                if !evaluate_requirements_with_lookup(&tb.requirements, profile, lookup)
+                    .is_unlocked()
+                {
+                    return false;
+                }
+                let mut has_matching_slot = false;
+                let mut has_unlocked_slot = false;
+                for (slot_id, slot_def) in &catalog.toolbelt_slots {
+                    if *slot_id == tb.fits_in_slot || slot_def.fits_type == tb.fits_in_slot {
+                        has_matching_slot = true;
+                        if evaluate_requirements_with_lookup(
+                            &slot_def.unlock_requirements,
+                            profile,
+                            lookup,
+                        )
+                        .is_unlocked()
+                        {
+                            has_unlocked_slot = true;
+                            break;
+                        }
+                    }
+                }
+                !has_matching_slot || has_unlocked_slot
+            })
+        });
+        if !potion_ok {
+            let pot_id = potion.item_id.clone();
+            loadout.potion = None;
+            loadout
+                .extra_consumables
+                .retain(|_, cfg| cfg.item_id != pot_id);
             removed = true;
         }
     }
