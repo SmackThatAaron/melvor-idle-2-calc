@@ -527,6 +527,10 @@ fn availability_filters_non_positive_chance_weight_quantity_consistently() {
         "MelvorBase:FmGood",
         "MelvorBase:FishJunk",
         "MelvorBase:HuntGood",
+        // Positive-weight Thieving common/rare table drops stay reachable even when base loot
+        // chance is 0.0 because player gear/potions/modifiers can raise loot chance above 0.
+        "MelvorBase:ThieveCommonZero",
+        "MelvorBase:ThieveRareZero",
         "MelvorBase:ThieveCompGood",
         "MelvorBase:LiveChest",
         "MelvorBase:OpenGood",
@@ -547,8 +551,6 @@ fn availability_filters_non_positive_chance_weight_quantity_consistently() {
         "MelvorBase:FishSpecialZero",
         "MelvorBase:HuntZeroChance",
         "MelvorBase:HuntRareZeroChance",
-        "MelvorBase:ThieveCommonZero",
-        "MelvorBase:ThieveRareZero",
         "MelvorBase:ThieveCompZeroWeight",
         "MelvorBase:OpenZeroQty",
         "MelvorBase:OpenZeroWeight",

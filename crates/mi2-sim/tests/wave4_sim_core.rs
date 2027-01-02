@@ -744,7 +744,7 @@ fn dungeon_roll_wave_enemy_skips_nonpositive_nonfinite_and_uses_strict_bound() {
         ],
     };
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0);
-    assert_eq!(roll_wave_enemy(&overflow_wave, &mut rng), Some("huge_b"));
+    assert_eq!(roll_wave_enemy(&overflow_wave, &mut rng), Some("huge_a"));
 }
 
 // ---------------------------------------------------------------------------

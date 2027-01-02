@@ -1362,22 +1362,20 @@ pub fn apply_tier1_availability_gate(
     }
     for r in catalog.thieving_recipes.values() {
         let mut prods = Vec::new();
-        if positive_f64(r.base_common_loot_chance) {
-            prods.extend(
-                r.common_drop_table
-                    .iter()
-                    .filter(|d| weighted_drop_reachable(d))
-                    .map(|d| d.item_id.clone()),
-            );
-        }
-        if positive_f64(r.base_rare_loot_chance) {
-            prods.extend(
-                r.rare_drop_table
-                    .iter()
-                    .filter(|d| weighted_drop_reachable(d))
-                    .map(|d| d.item_id.clone()),
-            );
-        }
+        // Keep common/rare drop tables reachable even when base_common/rare_loot_chance == 0,
+        // since player modifiers (gear/potions/astrology) can raise loot chance above 0.
+        prods.extend(
+            r.common_drop_table
+                .iter()
+                .filter(|d| weighted_drop_reachable(d))
+                .map(|d| d.item_id.clone()),
+        );
+        prods.extend(
+            r.rare_drop_table
+                .iter()
+                .filter(|d| weighted_drop_reachable(d))
+                .map(|d| d.item_id.clone()),
+        );
         prods.extend(
             r.completion_drop_table
                 .iter()

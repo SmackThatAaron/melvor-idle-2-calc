@@ -44,6 +44,7 @@ pub const DEFAULT_ELEMENT: &str = "MelvorBase:Neutral";
 pub const DEFAULT_ATTACK_ID: &str = "MelvorBase:Normal";
 const DISABLED_SLOT_IDS: &[&str] = &["MelvorBase:RingSlot2", "MelvorBase:UniqueCombatSlot"];
 const MAX_STALLED_TURNS: u32 = 4;
+const MAX_IMMUNE_STALLED_TURNS: u32 = 30;
 
 // ==================== Calibrated Melvor Idle 2 Combat Math (§7.1–§7.6) ====================
 
@@ -6966,6 +6967,8 @@ fn run_enemy_encounter_inner(
 
     let mut stalled_turns: u32 = 0;
     let mut stall_ref_enemy_hp: Option<i64> = None;
+    let mut immune_stalled_turns: u32 = 0;
+    let mut immune_stall_ref_enemy_hp: Option<i64> = None;
 
     // 3. Exact 60 Hz CombatEntity.Tick() Loop
     loop {
@@ -7200,9 +7203,7 @@ fn run_enemy_encounter_inner(
                     && !player_is_dying
                     && e_stats.immunity_from > 0.0
                     && sample.total_damage_dealt_to_enemy == dmg_before;
-                if turn_result == TurnStepStatus::CannotAttack
-                    || (p_turn_fired && immune_zero_dmg)
-                {
+                if turn_result == TurnStepStatus::CannotAttack {
                     stalled_turns += 1;
                     let has_player_dot =
                         has_player_damaging_effects_on_enemy(&session.player_effects);
@@ -7225,9 +7226,37 @@ fn run_enemy_encounter_inner(
                         stall_ref_enemy_hp = Some(enemy_hp);
                         stalled_turns = MAX_STALLED_TURNS;
                     }
+                } else if p_turn_fired && immune_zero_dmg {
+                    stalled_turns = 0;
+                    stall_ref_enemy_hp = None;
+                    immune_stalled_turns += 1;
+                    let has_player_dot =
+                        has_player_damaging_effects_on_enemy(&session.player_effects);
+                    if immune_stalled_turns == MAX_IMMUNE_STALLED_TURNS {
+                        immune_stall_ref_enemy_hp = Some(enemy_hp);
+                    }
+                    let no_net_hp_progress = immune_stalled_turns >= 2 * MAX_IMMUNE_STALLED_TURNS
+                        && immune_stall_ref_enemy_hp.is_some_and(|ref_hp| enemy_hp >= ref_hp);
+                    if (immune_stalled_turns >= MAX_IMMUNE_STALLED_TURNS && !has_player_dot)
+                        || no_net_hp_progress
+                    {
+                        unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
+                        session.player_effects.on_fight_ended(CombatSide::Player);
+                        session.player_effects.clear_side(CombatSide::Enemy);
+                        sample.elapsed_ticks = ticks_spent;
+                        sample.survived = true;
+                        sample.stalled_cannot_attack = true;
+                        return (sample, snap);
+                    }
+                    if immune_stalled_turns >= 2 * MAX_IMMUNE_STALLED_TURNS {
+                        immune_stall_ref_enemy_hp = Some(enemy_hp);
+                        immune_stalled_turns = MAX_IMMUNE_STALLED_TURNS;
+                    }
                 } else if turn_result == TurnStepStatus::Attacked && !immune_zero_dmg {
                     stalled_turns = 0;
                     stall_ref_enemy_hp = None;
+                    immune_stalled_turns = 0;
+                    immune_stall_ref_enemy_hp = None;
                 }
             }
         }

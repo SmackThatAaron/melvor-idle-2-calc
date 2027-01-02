@@ -19,19 +19,23 @@ pub fn roll_wave_enemy<'a>(wave: &'a DungeonWave, rng: &mut Xoshiro256PlusPlus) 
         return Some(wave.enemies[0].enemy_id.as_str());
     }
     let mut total = 0.0;
+    let mut first_positive: Option<&'a str> = None;
     let mut last_positive: Option<&'a str> = None;
     for we in &wave.enemies {
         let w = we.weight;
         if w.is_finite() && w > 0.0 {
             total += w;
+            if first_positive.is_none() {
+                first_positive = Some(we.enemy_id.as_str());
+            }
             last_positive = Some(we.enemy_id.as_str());
         }
     }
-    let Some(fallback) = last_positive else {
+    let (Some(first_pos), Some(fallback)) = (first_positive, last_positive) else {
         return Some(wave.enemies[0].enemy_id.as_str());
     };
     if !total.is_finite() || total <= 0.0 {
-        return Some(fallback);
+        return Some(first_pos);
     }
     let mut r = next_double(rng) * total;
     for we in &wave.enemies {
