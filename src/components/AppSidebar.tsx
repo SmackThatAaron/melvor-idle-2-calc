@@ -127,6 +127,7 @@ export function AppSidebar({
 }: AppSidebarProps) {
   const tabButtonRefs = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement | null>>>({});
   const [resizingSidebar, setResizingSidebar] = useState(false);
+  const [previewSidebarWidth, setPreviewSidebarWidth] = useState<number | null>(null);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => () => {
@@ -137,28 +138,78 @@ export function AppSidebar({
     if (!onChangeSidebarWidth || e.button !== 0) return;
     e.preventDefault();
     activeDragCleanupRef.current?.();
+    const handleEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      handleEl.setPointerCapture?.(pointerId);
+    } catch {
+      // ignore unsupported synthetic pointer capture
+    }
     const startX = e.clientX;
-    const startWidth = sidebarWidth;
+    const startWidth = clampSidebarWidth(sidebarWidth);
+    let lastWidth = startWidth;
+    let rafId: number | null = null;
+    let finished = false;
+
     setResizingSidebar(true);
+    setPreviewSidebarWidth(startWidth);
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
 
-    const onMove = (ev: PointerEvent) => {
-      onChangeSidebarWidth(clampSidebarWidth(startWidth + (ev.clientX - startX)));
+    const flushPreview = () => {
+      rafId = null;
+      if (finished) return;
+      setPreviewSidebarWidth(lastWidth);
     };
-    const cleanup = () => {
+
+    const onMove = (ev: PointerEvent) => {
+      const nextWidth = clampSidebarWidth(startWidth + (ev.clientX - startX));
+      if (nextWidth !== lastWidth) {
+        lastWidth = nextWidth;
+        if (rafId === null) {
+          if (typeof window.requestAnimationFrame === "function") {
+            rafId = window.requestAnimationFrame(flushPreview);
+          } else {
+            flushPreview();
+          }
+        }
+      }
+    };
+
+    const finish = (commit: boolean) => {
+      if (finished) return;
+      finished = true;
       activeDragCleanupRef.current = null;
+      if (rafId !== null) {
+        window.cancelAnimationFrame?.(rafId);
+        rafId = null;
+      }
+      try {
+        if (handleEl.hasPointerCapture?.(pointerId)) {
+          handleEl.releasePointerCapture?.(pointerId);
+        }
+      } catch {
+        // ignore
+      }
       setResizingSidebar(false);
+      setPreviewSidebarWidth(null);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", cleanup);
-      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onUp);
+      if (commit && lastWidth !== startWidth) {
+        onChangeSidebarWidth(lastWidth);
+      }
     };
-    activeDragCleanupRef.current = cleanup;
+
+    const onUp = () => finish(true);
+    activeDragCleanupRef.current = () => finish(false);
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", cleanup);
-    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", onUp);
   };
 
   const groups = skillGroups(catalog?.skills ?? []);
@@ -192,10 +243,12 @@ export function AppSidebar({
     return null;
   }
 
+  const displayedWidth = previewSidebarWidth ?? clampSidebarWidth(sidebarWidth);
+
   return (
     <aside
       aria-label="Skill directory and character sidebar"
-      style={{ width: `${clampSidebarWidth(sidebarWidth)}px` }}
+      style={{ width: `${displayedWidth}px` }}
       className="relative sticky top-0 flex h-screen shrink-0 flex-col border-r border-[var(--mi2-border)] bg-[var(--mi2-rail)]"
     >
       {/* Brand Crest */}
@@ -495,7 +548,7 @@ export function AppSidebar({
           aria-label="Resize sidebar width"
           aria-valuemin={SIDEBAR_WIDTH_MIN}
           aria-valuemax={SIDEBAR_WIDTH_MAX}
-          aria-valuenow={clampSidebarWidth(sidebarWidth)}
+          aria-valuenow={displayedWidth}
           title="Drag to resize sidebar (double-click to reset)"
           onPointerDown={handleResizePointerDown}
           onDoubleClick={() => onChangeSidebarWidth(SIDEBAR_WIDTH_DEFAULT)}

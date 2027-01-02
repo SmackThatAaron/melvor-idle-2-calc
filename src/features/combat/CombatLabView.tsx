@@ -856,7 +856,9 @@ export function CombatLabView({
     // sequential and bind the comparison to the exact displayed report.
     const seq = ++runSeqRef.current;
     const release = acquireForegroundSim();
+    const prevRelease = combatReleaseRef.current;
     combatReleaseRef.current = release;
+    prevRelease?.();
     isRunningRef.current = true;
     setIsRunning(true);
     setErrorBundle(null);

@@ -926,7 +926,7 @@ export function GlobalHeader({
           />
         </>
       ) : layout === "topbar" ? (
-        <div className="flex h-12 items-center justify-between gap-3 px-4">
+        <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-4 py-1">
           {/* Left: Sidebar expand + Active Context */}
           <div className="flex min-w-0 items-center gap-2.5">
             {sidebarCollapsed && onExpandSidebar && (
@@ -958,7 +958,7 @@ export function GlobalHeader({
           </div>
 
           {/* Right: Live Progress, Active Override Chips, Layout Presets + Customize (Calculator), Settings Popover */}
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
             <GlobalSimProgressIndicator
               variant="topbar"
               simProgressOverride={simProgress}

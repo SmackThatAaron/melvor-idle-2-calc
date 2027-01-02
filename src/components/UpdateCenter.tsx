@@ -62,23 +62,71 @@ export function UpdateCenter({
   onInstall,
 }: UpdateCenterProps) {
   const ref = useRef<HTMLDialogElement>(null);
+  const pressedOutsideRef = useRef(false);
+  const openRef = useRef(open);
+  openRef.current = open;
+
   useEffect(() => {
     const dialog = ref.current;
     if (open && !dialog?.open) dialog?.showModal();
     if (!open && dialog?.open) dialog.close();
   }, [open]);
+
+  // Light-dismiss fallback for engines without HTMLDialogElement `closedBy` support (e.g. WebKitGTK).
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    if (typeof HTMLDialogElement !== "undefined" && "closedBy" in HTMLDialogElement.prototype) {
+      return;
+    }
+
+    const isOutside = (e: PointerEvent) => {
+      const rect = dialog.getBoundingClientRect();
+      return (
+        e.clientX < rect.left ||
+        e.clientX > rect.right ||
+        e.clientY < rect.top ||
+        e.clientY > rect.bottom
+      );
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutsideRef.current = isOutside(e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (pressedOutsideRef.current && isOutside(e)) {
+        dialog.close();
+      }
+      pressedOutsideRef.current = false;
+    };
+
+    dialog.addEventListener("pointerdown", onPointerDown);
+    dialog.addEventListener("pointerup", onPointerUp);
+    return () => {
+      dialog.removeEventListener("pointerdown", onPointerDown);
+      dialog.removeEventListener("pointerup", onPointerUp);
+    };
+  }, []);
+
   const label = updateLabel(state);
   const version = "version" in state ? state.version : undefined;
   const download = state.status === "downloading" ? state : null;
   const progress =
     download && (download.totalBytes ? `${download.percent}%` : bytes(download.downloadedBytes));
   const error = state.status === "error" ? state : null;
-  const retryInstall = error && ["save", "download", "install"].includes(error.phase);
+  const retryInstall = Boolean(
+    error && version && ["save", "download", "install"].includes(error.phase),
+  );
   const canInstall = state.status === "available" || retryInstall;
-  const ongoing = download || state.status === "installing" || state.status === "restarting";
+  const ongoing = Boolean(
+    download || state.status === "installing" || state.status === "restarting",
+  );
+  const closedByProp = { closedby: "any" } as Record<string, string>;
+
   return (
     <>
       <button
+        type="button"
         className="update-trigger"
         data-phase={state.status}
         onClick={onOpen}
@@ -86,11 +134,20 @@ export function UpdateCenter({
       >
         <ArrowUpCircle size={16} /> {label} · {progress || "v" + (version || state.currentVersion)}
       </button>
-      <dialog ref={ref} aria-labelledby="update-heading" className="update-review" onClose={onClose}>
+      <dialog
+        ref={ref}
+        aria-labelledby="update-heading"
+        className="update-review"
+        onClose={() => {
+          if (ref.current) ref.current.returnValue = "";
+          if (openRef.current) onClose();
+        }}
+        {...closedByProp}
+      >
         <header>
           <GameIcon iconUrl={getGameUiIcon(catalog, "guide")} label="Updates" size={34} decorative />
           <h2 id="update-heading">{label}</h2>
-          <button aria-label="Close update details" onClick={onClose}>
+          <button type="button" aria-label="Close update details" onClick={onClose}>
             <X size={18} />
           </button>
         </header>
@@ -162,11 +219,16 @@ export function UpdateCenter({
           </div>
         )}
         <div className="release-actions">
-          <button onClick={onClose}>
+          <button type="button" onClick={onClose}>
             {canInstall ? (dirty ? "Cancel" : "Later") : ongoing ? "Hide details" : "Close"}
           </button>
+          {retryInstall && (
+            <button type="button" className="forge-btn" disabled={busy} onClick={onCheck}>
+              Check for updates
+            </button>
+          )}
           {canInstall ? (
-            <button className="forge-primary" disabled={busy} onClick={onInstall}>
+            <button type="button" className="forge-primary" disabled={busy} onClick={onInstall}>
               <Download size={16} />
               {dirty ? "Save & restart" : retryInstall ? "Retry & restart" : "Install & restart"}
             </button>
@@ -174,6 +236,7 @@ export function UpdateCenter({
             !ongoing &&
             error?.phase !== "restart" && (
               <button
+                type="button"
                 className="forge-primary"
                 disabled={busy || state.status === "checking"}
                 onClick={onCheck}

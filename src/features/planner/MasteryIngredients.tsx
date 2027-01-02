@@ -41,9 +41,14 @@ export function MasteryIngredients(props: Props) {
   }, [rush, plan, profile, strategy, sync, catalog, useBank]);
   if (!rows.length) return null;
 
-  const missing = rows.filter(row => row.missing > 0);
+  const missingQty = (n: number) => (Number.isFinite(n) && n > 0 ? Math.ceil(n) : 0);
+  const labelFor = (row: (typeof rows)[number]) => row.name || shortEntityId(row.id);
+
+  const missing = rows.filter(row => missingQty(row.missing) > 0);
   const shown = showAll ? rows : missing;
-  const text = missing.map(row => `${row.missing} × ${row.name} — ${[...row.sources].join(" / ") || "Supply"}`).join("\n");
+  const text = missing
+    .map(row => `${formatNumber(missingQty(row.missing))} × ${labelFor(row)} — ${[...row.sources].join(" / ") || "Supply"}`)
+    .join("\n");
   async function copyMissing() {
     try {
       await navigator.clipboard.writeText(text);
@@ -75,7 +80,8 @@ export function MasteryIngredients(props: Props) {
         </div>
       </div>
       {copy?.text === text && !copy.success && (
-        <textarea readOnly aria-label="Copy missing ingredients manually" className="w-full p-3 text-xs" value={text}
+        <textarea readOnly aria-label="Copy missing ingredients manually"
+          className="w-full border-t border-[var(--mi2-border)] bg-[#1b1917] p-3 text-xs text-[var(--mi2-text)]" value={text}
           onFocus={event => event.target.select()} autoFocus />
       )}
       {!shown.length ? (
@@ -93,16 +99,19 @@ export function MasteryIngredients(props: Props) {
             </thead>
             <tbody>
               {shown.map(row => {
-                const label = row.name || shortEntityId(row.id);
+                const label = labelFor(row);
                 const src = [...row.sources].join(" / ");
                 const target = row.target;
+                const stillNeeded = missingQty(row.missing);
+                const covered = Number.isFinite(row.covered) && row.covered > 0 ? Math.round(row.covered) : 0;
+                const total = stillNeeded + covered;
                 return (
                   <tr key={row.id} className="border-t border-[var(--mi2-border)] hover:bg-white/[.03]">
                     <th scope="row" className="px-4 py-2 text-left font-medium">
                       <div className="flex items-center gap-2.5">
                         <GameIcon iconUrl={row.icon} label={label} size={26} decorative />
                         <div>
-                          {target && onOpen && row.missing > 0 ?
+                          {target && onOpen && stillNeeded > 0 ?
                             <button type="button" className="flex items-center gap-1 text-left hover:text-amber-200"
                               aria-label={`Open ${label} in calculator`} onClick={() => onOpen(target)}>
                               {label} <ArrowUpRight size={13} className="text-sky-300" />
@@ -111,10 +120,10 @@ export function MasteryIngredients(props: Props) {
                         </div>
                       </div>
                     </th>
-                    <td className="px-3 py-2 text-right">{formatNumber(row.missing + row.covered)}</td>
-                    <td className="px-3 py-2 text-right text-[var(--mi2-text-muted)]">{formatNumber(row.covered)}</td>
+                    <td className="px-3 py-2 text-right">{formatNumber(total)}</td>
+                    <td className="px-3 py-2 text-right text-[var(--mi2-text-muted)]">{formatNumber(covered)}</td>
                     <td className="px-4 py-2 text-right text-sm font-bold text-[#f5d388]">
-                      {row.missing ? formatNumber(row.missing) : <span className="text-xs text-emerald-300">Ready</span>}
+                      {stillNeeded > 0 ? formatNumber(stillNeeded) : <span className="text-xs text-emerald-300">Ready</span>}
                     </td>
                   </tr>
                 );

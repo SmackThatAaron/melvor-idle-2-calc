@@ -265,6 +265,8 @@ export function QuestsView({
     if (!cacheKey) return;
     return subscribeSimCache((bucket, key) => {
       if (bucket !== "quests" || key !== cacheKey) return;
+      // An active foreground refresh must not be cancelled/overwritten by background prewarm.
+      if (loadingRef.current && attachedBgKeyRef.current !== cacheKey) return;
       const cached = getCachedQuestProgression(cacheKey);
       if (cached && cached.profileId === profile.id && isMountedRef.current) {
         const wasLoading = loadingRef.current;

@@ -274,6 +274,8 @@ export function UpgradeRoiWidget({
     if (!currentCacheKey) return;
     return subscribeSimCache((bucket, key) => {
       if (bucket !== "roi" || key !== currentCacheKey) return;
+      // An active foreground refresh must not be cancelled/overwritten by background prewarm.
+      if (loadingRef.current && attachedBgKeyRef.current !== currentCacheKey) return;
       const hit = getCachedUpgradeRoi(currentCacheKey);
       if (hit && hit.profileId === profile.id && isMountedRef.current) {
         const wasLoading = loadingRef.current;

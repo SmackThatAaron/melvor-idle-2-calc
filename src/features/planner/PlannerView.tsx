@@ -427,8 +427,10 @@ export function PlannerView({
       setSubmission(null);
       setResult(null);
       setError("");
-    } else if (stopped && resultMismatched) {
-      setResult(null);
+    } else if (stopped) {
+      setResult((prev) =>
+        prev && (prev.profile !== profile || prev.catalog !== catalog) ? null : prev,
+      );
     }
     if (!submitted || stopped || expired) {
       setState("");
@@ -619,7 +621,7 @@ export function PlannerView({
       }
       release?.();
     };
-  }, [catalog, profile, submitted, stopped, retry, isGuide, expired, resultMismatched, resumeOnLeave]);
+  }, [catalog, profile, submitted, stopped, retry, isGuide, expired, resumeOnLeave]);
 
   const hasEdits =
     submitted && JSON.stringify(submitted) !== JSON.stringify(showGuide ? guideSettings : draft);
@@ -633,7 +635,7 @@ export function PlannerView({
       Object.keys(guideGoal.mastery_targets ?? {}).length === 0);
   const hasResults = Boolean(submitted || (showGuide && pinnedGuide?.report.guide));
   const disabled = (showGuide ? !validUpgrades || customEmpty ||
-    Object.values(guideGoal.targets).some(n => n < 1 || n > MAX_LIVE_SKILL_LEVEL)
+    Object.values(guideGoal.targets).some(n => !Number.isInteger(n) || n < 1 || n > MAX_LIVE_SKILL_LEVEL)
     : !canSubmit) || (!!state && !hasEdits);
   const pin = "Level" in goal ? goal.Level.pin : null;
   const pinnedRecipe = pin

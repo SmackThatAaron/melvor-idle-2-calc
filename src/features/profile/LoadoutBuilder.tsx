@@ -166,7 +166,7 @@ export function LoadoutBuilder({
         void cancelSim("auto_equip").catch(() => {});
       }
     };
-  }, []);
+  }, [releaseAutoEquipSlot]);
 
   const itemMap = useMemo(
     () => new Map(catalog.items.map((it) => [it.id, it])),

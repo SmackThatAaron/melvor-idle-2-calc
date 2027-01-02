@@ -132,10 +132,17 @@ export function AutoEatGauge({
   const thresholdMarkerPct = Math.min(100, Math.max(0, (safeThresholdHp / scaleMax) * 100));
   const enemyHitPct = Math.min(100, Math.max(0, (safeEnemyMaxHit / scaleMax) * 100));
   const marginHp = safeMaxHit - safeEnemyMaxHit;
+  const formatMarginHp = (absMargin: number): string => {
+    if (absMargin > 0 && absMargin < 0.1) return "<0.1";
+    if (absMargin < 10 && Math.abs(absMargin - Math.round(absMargin)) > 1e-6) {
+      return formatNumber(absMargin, 1);
+    }
+    return formatNumber(absMargin);
+  };
 
   const marginLabel = marginHp >= 0
-    ? `+${formatNumber(marginHp)} HP margin`
-    : `${formatNumber(-marginHp)} HP over Auto-Eat limit`;
+    ? `+${formatMarginHp(marginHp)} HP margin`
+    : `${formatMarginHp(-marginHp)} HP over Auto-Eat limit`;
   const counterStyles: Record<string, string> = {
     "MelvorBase:Melee": "Magic",
     "MelvorBase:Ranged": "Melee",

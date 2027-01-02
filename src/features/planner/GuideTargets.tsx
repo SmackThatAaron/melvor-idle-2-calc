@@ -209,14 +209,16 @@ export function GuideTargets({
                 placeholder="Mixed"
                 value={count ? common || "" : level || ""}
                 onFocus={(e) => e.target.select()}
-                onChange={(e) =>
-                  applyLevel(
-                    Math.min(
-                      MAX,
-                      Math.max(0, Math.trunc(Number(e.target.value))),
-                    ),
-                  )
-                }
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  if (raw === "") {
+                    applyLevel(0);
+                    return;
+                  }
+                  const parsed = Number(raw);
+                  if (!Number.isFinite(parsed)) return;
+                  applyLevel(Math.min(MAX, Math.max(0, Math.trunc(parsed))));
+                }}
                 onBlur={() => {
                   if (!(count ? (common ?? 1) : level)) applyLevel(MAX);
                 }}
@@ -349,15 +351,19 @@ export function GuideTargets({
                         aria-label={s.display_name + " target level"}
                         value={targets[s.id] || ""}
                         onFocus={(e) => e.target.select()}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          if (raw === "") {
+                            changeSkills({ ...targets, [s.id]: 0 });
+                            return;
+                          }
+                          const parsed = Number(raw);
+                          if (!Number.isFinite(parsed)) return;
                           changeSkills({
                             ...targets,
-                            [s.id]: Math.min(
-                              MAX,
-                              Math.max(0, Math.trunc(Number(e.target.value))),
-                            ),
-                          })
-                        }
+                            [s.id]: Math.min(MAX, Math.max(0, Math.trunc(parsed))),
+                          });
+                        }}
                         onBlur={() => {
                           if (!targets[s.id])
                             changeSkills({ ...targets, [s.id]: level });

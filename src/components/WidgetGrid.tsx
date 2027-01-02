@@ -115,10 +115,17 @@ export function WidgetGrid({
     });
   };
 
-    const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => () => {
     activeDragCleanupRef.current?.();
   }, []);
+
+  useEffect(() => {
+    if (!editMode) {
+      setDraggingId(null);
+      setDropTargetId(null);
+    }
+  }, [editMode]);
 
   const startWidgetResize = (
     e: React.PointerEvent<HTMLElement>,
@@ -130,7 +137,15 @@ export function WidgetGrid({
     e.stopPropagation();
     activeDragCleanupRef.current?.();
 
-    const sectionEl = e.currentTarget.closest("section");
+    const handleEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      handleEl.setPointerCapture?.(pointerId);
+    } catch {
+      // ignore unsupported synthetic pointer capture
+    }
+
+    const sectionEl = handleEl.closest("section");
     const gridWidth = gridRef.current?.getBoundingClientRect().width || 1200;
     const colWidth = Math.max(gridWidth / 12, 40);
     const startX = e.clientX;
@@ -141,11 +156,19 @@ export function WidgetGrid({
 
     let lastSpan: WidgetSpan = startSpan;
     let lastHeight: number | undefined = slot.heightPx;
+    let rafId: number | null = null;
+    let finished = false;
 
     setResizingState({ id: slot.id, mode, span: startSpan, heightPx: lastHeight });
     document.body.style.cursor =
       mode === "width" ? "ew-resize" : mode === "height" ? "ns-resize" : "nwse-resize";
     document.body.style.userSelect = "none";
+
+    const flushPreview = () => {
+      rafId = null;
+      if (finished) return;
+      setResizingState({ id: slot.id, mode, span: lastSpan, heightPx: lastHeight });
+    };
 
     const onMove = (ev: PointerEvent) => {
       let nextSpan = lastSpan;
@@ -160,28 +183,53 @@ export function WidgetGrid({
       if (nextSpan !== lastSpan || nextHeight !== lastHeight) {
         lastSpan = nextSpan;
         lastHeight = nextHeight;
-        setResizingState({ id: slot.id, mode, span: nextSpan, heightPx: nextHeight });
-        updateWidgetSize(slot.id, {
-          ...(mode === "width" || mode === "both" ? { span: nextSpan } : {}),
-          ...(mode === "height" || mode === "both" ? { heightPx: nextHeight } : {}),
-        });
+        if (rafId === null) {
+          if (typeof window.requestAnimationFrame === "function") {
+            rafId = window.requestAnimationFrame(flushPreview);
+          } else {
+            flushPreview();
+          }
+        }
       }
     };
 
-    const onUp = () => {
+    const finish = (commit: boolean) => {
+      if (finished) return;
+      finished = true;
       activeDragCleanupRef.current = null;
+      if (rafId !== null) {
+        window.cancelAnimationFrame?.(rafId);
+        rafId = null;
+      }
+      try {
+        if (handleEl.hasPointerCapture?.(pointerId)) {
+          handleEl.releasePointerCapture?.(pointerId);
+        }
+      } catch {
+        // ignore
+      }
       setResizingState(null);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onUp);
+      if (commit && (lastSpan !== startSpan || lastHeight !== slot.heightPx)) {
+        updateWidgetSize(slot.id, {
+          ...(mode === "width" || mode === "both" ? { span: lastSpan } : {}),
+          ...(mode === "height" || mode === "both" ? { heightPx: lastHeight } : {}),
+        });
+      }
     };
-    activeDragCleanupRef.current = onUp;
+
+    const onUp = () => finish(true);
+    activeDragCleanupRef.current = () => finish(false);
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", onUp);
   };
 
   const hideWidget = (id: CalcWidgetId) => {
@@ -239,6 +287,8 @@ export function WidgetGrid({
           const meta = ALL_CALC_WIDGETS.find((w) => w.id === slot.id);
           const isDropTarget = editMode && dropTargetId === slot.id && draggingId !== slot.id;
           const isResizing = resizingState?.id === slot.id;
+          const displaySpan = isResizing && resizingState ? resizingState.span : slot.span;
+          const displayHeightPx = isResizing && resizingState ? resizingState.heightPx : slot.heightPx;
           return (
             <section
               key={slot.id}
@@ -277,7 +327,7 @@ export function WidgetGrid({
                 setDraggingId(null);
                 setDropTargetId(null);
               }}
-              className={`${colSpanClass(slot.span)} group/widget relative ${
+              className={`${colSpanClass(displaySpan)} group/widget relative ${
                 editMode ? "mi2-widget-editing" : ""
               } ${isDropTarget ? "mi2-widget-drop-target" : ""} ${
                 isResizing ? "mi2-widget-resizing" : ""
@@ -285,7 +335,7 @@ export function WidgetGrid({
             >
               <div
                 className="mi2-widget-frame mi2-widget-container mi2-card flex flex-col overflow-hidden"
-                style={slot.heightPx ? { height: `${slot.heightPx}px` } : undefined}
+                style={displayHeightPx ? { height: `${displayHeightPx}px` } : undefined}
               >
                 {editMode && (
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-gold-border)]/45 bg-[var(--mi2-bg)]/85 px-3 py-1.5 text-[11px]">
@@ -367,7 +417,7 @@ export function WidgetGrid({
                   </div>
                 )}
 
-                <div className={slot.heightPx ? "min-h-0 flex-1 overflow-auto" : ""}>
+                <div className={displayHeightPx ? "min-h-0 flex-1 overflow-auto" : ""}>
                   {renderWidget(slot.id)}
                 </div>
               </div>

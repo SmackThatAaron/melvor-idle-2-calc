@@ -582,7 +582,17 @@ export function MasteryRushPanel({
     return masterySkills[0]?.id ?? "MelvorBase:Woodcutting";
   });
   const effectiveSkillId = resolvedLockedSkillId ?? selectedSkillId;
-  const [targetRankId, setTargetRankId] = useState<string>("");
+  const [targetRankSelection, setTargetRankSelection] = useState<{
+    skillId: string;
+    profileId: string;
+    rankId: string;
+  } | null>(null);
+  const effectiveTargetRankId =
+    targetRankSelection &&
+    targetRankSelection.skillId === effectiveSkillId &&
+    targetRankSelection.profileId === profile.id
+      ? targetRankSelection.rankId
+      : "";
   const [includeLocked, setIncludeLocked] = useState(false);
   const [localThievingSuccess, setLocalThievingSuccess] = useState(0);
   const minThievingSuccess = controlledThievingSuccess ?? localThievingSuccess;
@@ -632,7 +642,6 @@ export function MasteryRushPanel({
   useEffect(() => {
     if (resolvedLockedSkillId) {
       setSelectedSkillId(resolvedLockedSkillId);
-      setTargetRankId("");
     }
   }, [resolvedLockedSkillId]);
 
@@ -642,14 +651,13 @@ export function MasteryRushPanel({
       if (lastSyncedInitialSkillRef.current !== resolvedInitialSkillId) {
         lastSyncedInitialSkillRef.current = resolvedInitialSkillId;
         setSelectedSkillId(resolvedInitialSkillId);
-        setTargetRankId("");
       }
     }
   }, [resolvedInitialSkillId, resolvedLockedSkillId]);
 
   useEffect(() => {
     setTaskLimit(TASK_BATCH_SIZE);
-  }, [effectiveSkillId, targetRankId, searchQuery, includeLocked, sortBy]);
+  }, [effectiveSkillId, effectiveTargetRankId, searchQuery, includeLocked, sortBy]);
 
   const currentRequest = useMemo<MasteryRushRequest | null>(() => {
     if (!effectiveSkillId) return null;
@@ -658,7 +666,7 @@ export function MasteryRushPanel({
     return {
       profile,
       skill_id: effectiveSkillId,
-      target_rank_id: targetRankId || null,
+      target_rank_id: effectiveTargetRankId || null,
       use_bank_stock: useBankStock,
       include_locked: true,
       min_thieving_success_chance:
@@ -666,7 +674,7 @@ export function MasteryRushPanel({
           ? minThievingSuccess
           : null,
     };
-  }, [profile, effectiveSkillId, targetRankId, useBankStock, minThievingSuccess]);
+  }, [profile, effectiveSkillId, effectiveTargetRankId, useBankStock, minThievingSuccess]);
 
   const currentCacheKey = useMemo(() => {
     if (!catalog || !currentRequest) return null;
@@ -780,6 +788,14 @@ export function MasteryRushPanel({
     if (!currentCacheKey) return;
     return subscribeSimCache((bucket, key) => {
       if (bucket !== "mastery" || key !== currentCacheKey) return;
+      // An explicit foreground solve (including Recalculate / forceRefresh) must not be
+      // cancelled or overwritten by a late background prewarm publication for the same key.
+      if (
+        runningKeyRef.current === currentCacheKey &&
+        attachedBgKeyRef.current !== currentCacheKey
+      ) {
+        return;
+      }
       const hit = getCachedMasteryRush(currentCacheKey);
       if (hit && hit.profileId === profile.id && isMountedRef.current) {
         const wasLoading = runningKeyRef.current !== null;
@@ -1012,7 +1028,7 @@ export function MasteryRushPanel({
                 value={effectiveSkillId}
                 onChange={(e) => {
                   setSelectedSkillId(e.target.value);
-                  setTargetRankId("");
+                  setTargetRankSelection(null);
                 }}
                 className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text)]"
               >
@@ -1030,8 +1046,18 @@ export function MasteryRushPanel({
               <span className="font-medium">Target Mastery Rank</span>
               <select
                 aria-label="Target Mastery rank"
-                value={targetRankId || report.target_rank?.id || ""}
-                onChange={(e) => setTargetRankId(e.target.value)}
+                value={effectiveTargetRankId || report.target_rank?.id || ""}
+                onChange={(e) =>
+                  setTargetRankSelection(
+                    e.target.value
+                      ? {
+                          skillId: effectiveSkillId,
+                          profileId: profile.id,
+                          rankId: e.target.value,
+                        }
+                      : null,
+                  )
+                }
                 className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text)]"
               >
                 {report.all_ranks
@@ -1323,7 +1349,7 @@ export function MasteryRushPanel({
                     <tr
                       key={row.task_id}
                       onClick={(e) => {
-                        if ((e.target as HTMLElement).closest("button")) return;
+                        if ((e.target as HTMLElement).closest("button, a, input, [data-no-row-nav]")) return;
                         if (row.best_activity_target && onOpenTargetInCalculator) {
                           onOpenTargetInCalculator(row.best_activity_target);
                         }

@@ -98,6 +98,7 @@ export function ThievingAdvisoryBadge({
       <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
+          aria-expanded={hasDetails ? expanded : undefined}
           onClick={(e) => {
             e.stopPropagation();
             if (hasDetails) setExpanded((prev) => !prev);
@@ -137,7 +138,11 @@ export function ThievingAdvisoryBadge({
       </div>
 
       {expanded && hasDetails && (
-        <div className="rounded-lg border border-slate-700/70 bg-slate-950/75 p-2.5 text-[11px] text-slate-300">
+        <div
+          data-no-row-nav="true"
+          onClick={(e) => e.stopPropagation()}
+          className="rounded-lg border border-slate-700/70 bg-slate-950/75 p-2.5 text-[11px] text-slate-300"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-1.5">
             <div className="flex flex-wrap items-center gap-2">
               {advisory.stealth_needed_for_threshold > 0 && (

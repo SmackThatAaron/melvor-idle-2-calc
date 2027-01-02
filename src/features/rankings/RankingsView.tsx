@@ -1199,6 +1199,16 @@ export function RankingsView({
       .sort((a, b) => TEXT_COLLATOR.compare(a.label, b.label));
   }, [rows, areaNameMap]);
 
+  const effectiveCombatAreaFilter = useMemo(() => {
+    if (!combatAreaFilter) return "";
+    if (combatSubtypeFilter === "Dungeons" || combatSubtypeFilter === "Slayer") {
+      return "";
+    }
+    return combatAreaOptions.some((a) => a.id === combatAreaFilter)
+      ? combatAreaFilter
+      : "";
+  }, [combatAreaFilter, combatSubtypeFilter, combatAreaOptions]);
+
   const showCombatFilterBar =
     categoryFilter === "Combat" ||
     normalizedSkillId === "MelvorBase:Combat" ||
@@ -1206,7 +1216,7 @@ export function RankingsView({
     excludedMobIds.length > 0 ||
     safeCombatOnly ||
     combatSubtypeFilter !== "All" ||
-    combatAreaFilter !== "";
+    effectiveCombatAreaFilter !== "";
 
   const excludedMobLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -1265,12 +1275,12 @@ export function RankingsView({
           if (combatSubtypeFilter === "Slayer" && !isSlayer) return false;
           if (combatSubtypeFilter === "Enemies" && (isDungeon || isSlayer)) return false;
         }
-        if (combatAreaFilter) {
+        if (effectiveCombatAreaFilter) {
           const aid =
             "Combat" in row.target && "EnemyInArea" in row.target.Combat
               ? row.target.Combat.EnemyInArea.area_id
               : "";
-          if (aid !== combatAreaFilter) return false;
+          if (aid !== effectiveCombatAreaFilter) return false;
         }
       }
 
@@ -1325,7 +1335,7 @@ export function RankingsView({
     excludedMobSet,
     safeCombatOnly,
     combatSubtypeFilter,
-    combatAreaFilter,
+    effectiveCombatAreaFilter,
     combatSkillIds,
     minThievingSuccess,
     previewLocked,
@@ -1630,7 +1640,12 @@ export function RankingsView({
                 key={cat}
                 type="button"
                 aria-pressed={categoryFilter === cat}
-                onClick={() => setCategoryFilter(cat)}
+                onClick={() => {
+                  setCategoryFilter(cat);
+                  if (cat !== "All" && cat !== "Combat") {
+                    setCombatAreaFilter("");
+                  }
+                }}
                 className={`rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition ${
                   categoryFilter === cat
                     ? "border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[#f5d388]"
@@ -1806,7 +1821,13 @@ export function RankingsView({
               id={skillSelectId}
               aria-label="Filter by skill"
               value={normalizedSkillId ?? ""}
-              onChange={(e) => setSelectedSkillFilter(e.target.value)}
+              onChange={(e) => {
+                const nextSkill = e.target.value;
+                setSelectedSkillFilter(nextSkill);
+                if (nextSkill !== "" && nextSkill !== "MelvorBase:Combat") {
+                  setCombatAreaFilter("");
+                }
+              }}
               className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-100"
             >
               {skillFilterOptions.map((opt) => (
@@ -1973,7 +1994,12 @@ export function RankingsView({
                   key={st}
                   type="button"
                   aria-pressed={combatSubtypeFilter === st}
-                  onClick={() => setCombatSubtypeFilter(st)}
+                  onClick={() => {
+                    setCombatSubtypeFilter(st);
+                    if (st === "Dungeons" || st === "Slayer") {
+                      setCombatAreaFilter("");
+                    }
+                  }}
                   className={`rounded px-2 py-0.5 font-medium transition ${
                     combatSubtypeFilter === st
                       ? "bg-amber-500/20 text-amber-200"
@@ -1985,10 +2011,12 @@ export function RankingsView({
               ))}
             </div>
 
-            {combatAreaOptions.length > 0 && (
+            {combatAreaOptions.length > 0 &&
+              combatSubtypeFilter !== "Dungeons" &&
+              combatSubtypeFilter !== "Slayer" && (
               <select
                 aria-label="Filter by combat area"
-                value={combatAreaFilter}
+                value={effectiveCombatAreaFilter}
                 onChange={(e) => setCombatAreaFilter(e.target.value)}
                 className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200"
               >
@@ -2275,7 +2303,10 @@ export function RankingsView({
           <tbody className="tabular-nums">
             {visibleRows.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-10 text-center text-xs text-slate-400">
+                <td
+                  colSpan={expandedMetrics ? 7 : 4}
+                  className="px-4 py-10 text-center text-xs text-slate-400"
+                >
                   {isScanning
                     ? "Streaming skill rankings from simulation engine…"
                     : wasCancelled && rows.length === 0
@@ -2781,7 +2812,7 @@ export function RankingsView({
                       data-testid={`ranking-drops-drawer-${row.target_id}`}
                       className="border-b border-slate-800/80 bg-slate-950/75"
                     >
-                      <td colSpan={7} className="px-5 py-3">
+                      <td colSpan={expandedMetrics ? 7 : 4} className="px-5 py-3">
                         <div className="space-y-3">
                           {rowCraftUps.length > 0 && (
                             <div data-testid={`craft-up-ladder-${row.target_id}`}>

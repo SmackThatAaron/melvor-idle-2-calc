@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { formatInitials, normalizeGameIconUrl } from "../lib/format";
 
@@ -37,6 +37,12 @@ export function GameIcon({
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const resolvedUrl = normalizeGameIconUrl(iconUrl);
 
+  useEffect(() => {
+    if (!resolvedUrl || (failedSrc !== null && failedSrc !== resolvedUrl)) {
+      setFailedSrc(null);
+    }
+  }, [resolvedUrl, failedSrc]);
+
   if (resolvedUrl && failedSrc !== resolvedUrl) {
     return (
       <img
@@ -47,7 +53,11 @@ export function GameIcon({
         loading="lazy"
         decoding="async"
         onLoad={() => setFailedSrc(null)}
-        onError={() => setFailedSrc(resolvedUrl)}
+        onError={(e) => {
+          if (e.currentTarget.getAttribute("src") === resolvedUrl) {
+            setFailedSrc(resolvedUrl);
+          }
+        }}
         className={`shrink-0 rounded object-contain select-none ${className}`}
         style={{ width: size, height: size }}
       />
