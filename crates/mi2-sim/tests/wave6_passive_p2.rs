@@ -3,22 +3,27 @@
 //! Wave 6 P2 regression tests for `crates/mi2-sim/src/passive.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use mi2_data::profile::{
     AfkSchedule, ConsumableSlotConfig, DepletionMode, FarmingPlotAssignment, PlayerProfile,
     RanchingAnimalSlot, RanchingAnimalSnapshot, RanchingEnclosureAssignment, RanchingLandSnapshot,
-    RanchingSnapshot, SkillLoadout,
+    RanchingSnapshot, SavedGrainMill, SkillLoadout,
 };
+use mi2_data::acquisition::AcquisitionIndex;
 use mi2_data::{
-    ComponentModifier, CompostCapability, CostBundle, CurrencyQty, FarmingCategory, FarmingPlot,
-    FarmingRecipe, GameCatalog, Item, ItemCapabilities, ItemQty, ModifierBundle,
-    PackSatisfactionBonus, RanchingAnimal, RanchingEnclosure, StatKey, ToolbeltCapability,
-    TypedData,
+    ArtisanRecipe, ChanceItemQty, ComponentModifier, CompostCapability, CostBundle, CurrencyQty,
+    FarmingCategory, FarmingPlot, FarmingRecipe, GameCatalog, GrainMillRecipe, Item,
+    ItemCapabilities, ItemQty, ModifierBundle, PackSatisfactionBonus, RanchingAnimal,
+    RanchingEnclosure, RanchingLand, StatKey, ToolbeltCapability, TypedData,
 };
+use mi2_sim::chain::{CalcMode, ChainRequest, ChainTarget, ObjectiveMetric};
 use mi2_sim::passive::{
     PassiveDemand, PassiveTarget, RANCHING_PET_COOLDOWN_HOURS, partition_passive_slots,
     simulate_passive_trial,
 };
+use mi2_sim::runner::{SimJobToken, SimRunner};
+use mi2_sim::skills::ProgressionMode;
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -918,5 +923,314 @@ fn p2_5_farming_manual_harvest_auto_compost_missing_wine_allows_manual_compost()
             .copied()
             .unwrap_or(0),
         2
+    );
+}
+
+#[test]
+fn p1_grain_mill_event_cap_does_not_jump_end_to_horizon_or_clear_ticks_left() {
+    // P1 (Wave 6 follow-up): When a duration-capped Grain Mill exits early at `MAX_PASSIVE_EVENTS`
+    // (500,000 crafts = 41,666.67h at 5 min/craft) before its 100,000h cap, `end` must remain at
+    // `t` rather than jumping to `horizon_end`, keeping `demand_wall_hours`/`passive_wall_hours`
+    // accurate and preserving `successor_mill.ticks_left`.
+    let mut catalog = GameCatalog::default();
+    for id in ["Wheat", "Flour"] {
+        catalog.items.insert(id.into(), basic_item(id));
+    }
+    catalog.grain_mill_recipes.insert(
+        "mill_flour".into(),
+        GrainMillRecipe {
+            id: "mill_flour".into(),
+            display_name: "Flour".into(),
+            icon: String::new(),
+            category: None,
+            base_experience: 5.0,
+            product: ItemQty {
+                item_id: "Flour".into(),
+                quantity: 1,
+            },
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "Wheat".into(),
+                    quantity: 1,
+                }],
+                currencies: vec![],
+            },
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+
+    let mut profile = PlayerProfile {
+        afk_schedule: AfkSchedule::Continuous,
+        ..Default::default()
+    };
+    profile.farming.grain_mill = Some(SavedGrainMill {
+        recipe_id: Some("mill_flour".into()),
+        ticks_left: Some(18_000), // 5 minutes
+        hopper: BTreeMap::from([("Wheat".into(), 500_005)]),
+        ready: None,
+    });
+
+    let mut demand = PassiveDemand::grain_mill("mill_flour", 0).with_duration_hours(100_000.0);
+    demand.assume_infinite_inputs = true;
+    let plan = partition_passive_slots(
+        &catalog,
+        &profile,
+        std::slice::from_ref(&demand),
+        &AfkSchedule::Continuous,
+        true,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(17);
+    let out = simulate_passive_trial(&catalog, &profile, &plan, &mut rng);
+
+    let expected_hours = 500_000.0 / 12.0;
+    let wall = out
+        .demand_wall_hours
+        .get(&demand.demand_id)
+        .copied()
+        .unwrap_or(0.0);
+    assert_eq!(
+        out.harvests_completed
+            .get(&demand.demand_id)
+            .copied()
+            .unwrap_or(0),
+        500_000
+    );
+    assert!(
+        (wall - expected_hours).abs() < 1e-3,
+        "event-capped Grain Mill must stay at {expected_hours:.3}h instead of jumping to 100,000h, got {wall}"
+    );
+    assert!(
+        (out.passive_wall_hours - expected_hours).abs() < 1e-3,
+        "passive_wall_hours must match {expected_hours:.3}h, got {}",
+        out.passive_wall_hours
+    );
+    assert_eq!(
+        out.successor_mill.as_ref().and_then(|m| m.ticks_left),
+        Some(18_000),
+        "event-capped Grain Mill must preserve successor_mill.ticks_left"
+    );
+}
+
+#[test]
+fn p2_chain_resumed_land_pet_cooldown_defers_new_land_startup() {
+    // P2 (Wave 6 follow-up, end-to-end chain integration):
+    // A chain crafts `WolfStew` requiring `Bone` (from resumed `L1` Dog, ready at t=0.0h) and
+    // `Fang` (from `L2` Wolf, whose purchase needs 1 `Bait` crafted in 1.0h so `chain.rs`
+    // schedules `L2` at `demand_starts["wolf"] = 1.0h`).
+    // `L1` (`Dog`) has ONLY a pet cooldown expiring at `t = 1.0h`, while a 1-charge
+    // `DiscountCharm` (-50% Ranching purchase cost, `consumes_on: [GainExperience]`) is equipped.
+    // `any_resumed_due_at_new_start` must defer `L2`'s Phase 2b startup so `L1`'s Step 5c pet
+    // depletes `DiscountCharm` BEFORE `L2` buys `Wolf` (total GP = 100, not 50).
+    let mut catalog = GameCatalog::default();
+    for lid in ["L1", "L2"] {
+        catalog.ranching_lands.insert(
+            lid.into(),
+            RanchingLand {
+                id: lid.into(),
+                display_name: lid.into(),
+                icon: String::new(),
+                costs: CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+    }
+    catalog.ranching_land_order = vec!["L1".into(), "L2".into()];
+    for id in ["Bone", "Fang", "Bait", "WolfStew"] {
+        catalog.items.insert(id.into(), basic_item(id));
+    }
+    let mut discount_charm = basic_item("DiscountCharm");
+    discount_charm.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:RanchingUtility".into(),
+        requirements: vec![],
+        bonuses: Some(ModifierBundle {
+            global: vec![],
+            component: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:RanchingAction".into(),
+                    name: "PercentIngredientCost".into(),
+                },
+                value: -0.50,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            combat_effect: vec![],
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:GainExperience".into(),
+            data: serde_json::json!({}),
+        }],
+    });
+    catalog.items.insert("DiscountCharm".into(), discount_charm);
+
+    let mut dog = simple_animal("Dog", "Bone", 10, vec![], 50.0, 2.0, 0);
+    dog.requires_pets = true;
+    let mut wolf = simple_animal("Wolf", "Fang", 10, vec![], 50.0, 1.0, 100);
+    wolf.purchase_costs.items.push(ItemQty {
+        item_id: "Bait".into(),
+        quantity: 1,
+    });
+    catalog.ranching_animals.insert("Dog".into(), dog);
+    catalog.ranching_animals.insert("Wolf".into(), wolf);
+
+    catalog
+        .ranching_enclosures
+        .insert("PetPen".into(), simple_enclosure("PetPen", &["Dog"], 1));
+    catalog
+        .ranching_enclosures
+        .insert("WolfPen".into(), simple_enclosure("WolfPen", &["Wolf"], 1));
+
+    // 1-hour active recipe producing 1 `Bait` (gates `L2` Wolf start to t = 1.0h).
+    catalog.artisan_recipes.insert(
+        "make_bait".into(),
+        ArtisanRecipe {
+            id: "make_bait".into(),
+            skill_id: "MelvorBase:Smithing".into(),
+            display_name: "Bait".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 1.0,
+            base_interval: 3_600_000.0,
+            steps: 1,
+            ingredients: CostBundle::default(),
+            products: vec![ChanceItemQty {
+                item_id: "Bait".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: vec![],
+            display_requirements: vec![],
+            goal_categories: vec![],
+        },
+    );
+    // Root recipe requiring both `Bone` (L1 Dog) and `Fang` (L2 Wolf).
+    catalog.artisan_recipes.insert(
+        "make_stew".into(),
+        ArtisanRecipe {
+            id: "make_stew".into(),
+            skill_id: "MelvorBase:Smithing".into(),
+            display_name: "WolfStew".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 1.0,
+            base_interval: 3_000.0,
+            steps: 1,
+            ingredients: CostBundle {
+                items: vec![
+                    ItemQty {
+                        item_id: "Bone".into(),
+                        quantity: 9,
+                    },
+                    ItemQty {
+                        item_id: "Fang".into(),
+                        quantity: 9,
+                    },
+                ],
+                currencies: vec![],
+            },
+            products: vec![ChanceItemQty {
+                item_id: "WolfStew".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: vec![],
+            display_requirements: vec![],
+            goal_categories: vec![],
+        },
+    );
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+    let mut profile = PlayerProfile {
+        afk_schedule: AfkSchedule::Continuous,
+        ..Default::default()
+    };
+    profile
+        .owned_pool
+        .bank_quantities
+        .insert("DiscountCharm".into(), 1);
+    profile
+        .owned_pool
+        .consumable_quantities
+        .insert("DiscountCharm".into(), 1);
+    profile.owned_pool.currencies.insert(GP.into(), 1_000);
+    profile.skill_loadouts.insert(
+        "MelvorBase:Ranching".into(),
+        SkillLoadout {
+            extra_consumables: BTreeMap::from([(
+                "MelvorBase:RanchingUtility".into(),
+                ConsumableSlotConfig::new("DiscountCharm", DepletionMode::Deplete),
+            )]),
+            ..Default::default()
+        },
+    );
+    for (lid, eid) in [("L1", "PetPen"), ("L2", "WolfPen")] {
+        profile.ranching.unlocked_lands.insert(lid.into());
+        profile.ranching.enclosures.insert(
+            lid.into(),
+            RanchingEnclosureAssignment {
+                enclosure_id: eid.into(),
+                ..Default::default()
+            },
+        );
+    }
+    profile.ranching.enclosures.get_mut("L1").unwrap().animals = vec![RanchingAnimalSlot {
+        animal_id: "Dog".into(),
+        variant_id: None,
+        count: 1,
+    }];
+    profile.ranching.snapshot = Some(RanchingSnapshot {
+        product_ticks: Some(2 * TICKS_PER_HOUR),
+        food_ticks: Some(10 * TICKS_PER_HOUR),
+        maintenance_ticks: Some(10 * TICKS_PER_HOUR),
+        treat_ticks: Some(24 * TICKS_PER_HOUR),
+        lands: BTreeMap::from([(
+            "L1".into(),
+            RanchingLandSnapshot {
+                enclosure_id: "PetPen".into(),
+                maintenance: 1.0,
+                custom_ticks: Some(TICKS_PER_MIN),
+                breed_ticks: Some(10 * TICKS_PER_HOUR),
+                animals: vec![RanchingAnimalSnapshot {
+                    animal_id: "Dog".into(),
+                    hunger: 1.0,
+                    safety: 1.0,
+                    wants_pets: false,
+                    pet_count: 0,
+                    pet_ticks: 60.0,
+                    lifespan_ticks: 3000.0,
+                    ..Default::default()
+                }],
+            },
+        )]),
+    });
+
+    let runner = SimRunner::new(Arc::new(catalog), profile.clone());
+    let mut req = ChainRequest::new(
+        profile,
+        ChainTarget::Item {
+            item_id: "WolfStew".into(),
+        },
+    );
+    req.mode = CalcMode::TargetQuantity(1);
+    req.objective = ObjectiveMetric::FastestTime;
+    req.progression_mode = Some(ProgressionMode::FrozenSnapshot);
+    req.stage1_trials = 1;
+    req.stage2_trials = 1;
+
+    let report = runner
+        .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+        .expect("chain sim should succeed");
+    let total_gp = report.direct_gp + report.banked_gp;
+    assert!(
+        (total_gp - 100.0).abs() < 1e-6,
+        "L1 Step 5c pet at t=1.0h must deplete DiscountCharm before L2 Wolf buy (expected 100 GP, got {total_gp})"
     );
 }

@@ -8688,6 +8688,8 @@ fn simulate_grain_mill_allocation(
     let reached_goal = stop.reached(catalog, outcome, crafts, 0);
     let end = if !reached_goal
         && !outcome.aborted_by_budget
+        && !stop.cancelled()
+        && crafts < MAX_PASSIVE_EVENTS as u64
         && demand.duration_hours_cap.is_some()
         && (target_qty == 0 || produced < target_qty)
     {
@@ -12462,14 +12464,17 @@ fn simulate_ranching_group(
                     || enc.next_maint_time <= min_new_start + TIME_EPS
                     || enc.next_treat_time <= min_new_start + TIME_EPS
                     || (breed_active && enc.next_breed_time <= min_new_start + TIME_EPS)
-                    || enc
-                        .animals
-                        .iter()
-                        .any(|a| a.death_time <= min_new_start + TIME_EPS)
+                    || enc.animals.iter().any(|a| {
+                        a.death_time <= min_new_start + TIME_EPS
+                            || (!a.grew_up && a.grow_up_time <= min_new_start + TIME_EPS)
+                            || a.next_pet_time <= min_new_start + TIME_EPS
+                    })
                     || enc.other_species.iter().any(|o| {
-                        o.instances
-                            .iter()
-                            .any(|oa| oa.death_time <= min_new_start + TIME_EPS)
+                        o.instances.iter().any(|oa| {
+                            oa.death_time <= min_new_start + TIME_EPS
+                                || (oa.is_child && oa.grow_up_time <= min_new_start + TIME_EPS)
+                                || (o.requires_pets && oa.next_pet_time <= min_new_start + TIME_EPS)
+                        })
                     })
             });
     let defer_startup_to_main_loop = startup_metas.iter().flatten().any(|m| {
@@ -31917,6 +31922,607 @@ mod phase_and_terminal_tests {
             out_r_cancel.demand_wall_hours
         );
         assert!(out_r_cancel.passive_wall_hours < 1.0);
+    }
+
+    #[test]
+    fn wave6_p1_grain_mill_cancel_does_not_jump_end_to_horizon() {
+        let (mut catalog, mut profile) = farm_fixture(AfkSchedule::Continuous);
+        catalog.grain_mill_recipes.insert(
+            "mill_flour".into(),
+            GrainMillRecipe {
+                id: "mill_flour".into(),
+                display_name: "Flour".into(),
+                icon: String::new(),
+                category: None,
+                base_experience: 5.0,
+                product: ItemQty {
+                    item_id: "flour".into(),
+                    quantity: 1,
+                },
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "wheat".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        profile.farming.grain_mill = Some(mi2_data::profile::SavedGrainMill {
+            recipe_id: Some("mill_flour".into()),
+            ticks_left: Some(12_000),
+            hopper: BTreeMap::from([("wheat".into(), 100)]),
+            ready: None,
+        });
+        let mill_d = PassiveDemand::grain_mill("mill_flour", 0).with_duration_hours(100.0);
+        let mill_plan = partition_passive_slots(
+            &catalog,
+            &profile,
+            std::slice::from_ref(&mill_d),
+            &AfkSchedule::Continuous,
+            true,
+        );
+
+        let token = SimJobToken::new();
+        token.cancel();
+        let mut stock = PassiveStock::overlay(&profile.owned_pool);
+        let mut funds = BTreeMap::new();
+        let mut outcome = PassiveTrialOutcome::default();
+        let mut pending = None;
+        let stop = PassiveStop {
+            token: Some(&token),
+            ..Default::default()
+        };
+        let end = simulate_grain_mill_allocation(
+            &catalog,
+            &profile,
+            &mill_plan,
+            &mill_plan.allocations[0],
+            "mill_flour",
+            0.0,
+            f64::INFINITY,
+            0.0,
+            &mut pending,
+            &mut stock,
+            &mut funds,
+            &mut outcome,
+            None,
+            stop,
+        );
+        assert!(
+            end < 1.0,
+            "cancelled Grain Mill jumped `end` to {end} instead of staying at t=0.0"
+        );
+        assert_eq!(
+            outcome.successor_mill.as_ref().and_then(|m| m.ticks_left),
+            Some(12_000),
+            "cancelled Grain Mill must preserve successor_mill.ticks_left instead of clearing it via horizon_end jump"
+        );
+    }
+
+    #[test]
+    fn wave6_p2_resumed_land_pet_cooldown_defers_new_land_startup() {
+        // Resumed enclosure (`L1`, `startup_metas[L1].is_none()`) yields at `batch_run_until =
+        // 1.0h - 2*TIME_EPS` before its `next_pet_time = 1.0h` fires, then resumes at `t = 1.0h`
+        // alongside newly-starting `L2` (`Wolf`, `demand_starts["wolf"] = 1.0`).
+        // `any_resumed_due_at_new_start` must defer `L2`'s Phase 2b purchase so `L1`'s Step 5c
+        // (`first_pet_xp` -> `GainExperience`) depletes the 1-charge `DiscountCharm` BEFORE `L2`
+        // buys `Wolf` (costing 100 GP instead of 50 GP).
+        const GP: &str = "MelvorBase:GoldPieces";
+        const TICKS_PER_HOUR: u32 = 216_000;
+        const TICKS_PER_MIN: u32 = 3_600;
+        for test_other_species in [false, true] {
+            let mut catalog = GameCatalog {
+                ranching_land_order: vec!["L1".into(), "L2".into()],
+                ..Default::default()
+            };
+            let mk_item = |id: &str| mi2_data::Item {
+                id: id.into(),
+                display_name: id.into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: GP.into(),
+                    quantity: 1,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+                capabilities: mi2_data::ItemCapabilities::default(),
+            };
+            for id in ["Bone", "Milk", "Fang"] {
+                catalog.items.insert(id.into(), mk_item(id));
+            }
+            let mut discount_charm = mk_item("DiscountCharm");
+            discount_charm.capabilities.toolbelt = Some(mi2_data::ToolbeltCapability {
+                fits_in_slot: "MelvorBase:RanchingUtility".into(),
+                requirements: vec![],
+                bonuses: Some(mi2_data::ModifierBundle {
+                    global: vec![],
+                    component: vec![mi2_data::ComponentModifier {
+                        stat: mi2_data::StatKey {
+                            stats_type: "MelvorBase:RanchingAction".into(),
+                            name: "PercentIngredientCost".into(),
+                        },
+                        value: -0.50,
+                        local_context: None,
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    combat_effect: vec![],
+                }),
+                can_equip_quantity: true,
+                consumes_on: vec![mi2_data::TypedData {
+                    kind: "MelvorBase:GainExperience".into(),
+                    data: serde_json::json!({}),
+                }],
+            });
+            catalog.items.insert("DiscountCharm".into(), discount_charm);
+
+            let mk_animal = |id: &str, prod: &str, requires_pets: bool, gp: i64| {
+                mi2_data::RanchingAnimal {
+                    id: id.into(),
+                    display_name: id.into(),
+                    display_name_plural: None,
+                    icon: String::new(),
+                    category: None,
+                    base_experience: 10.0,
+                    purchase_costs: CostBundle {
+                        items: vec![],
+                        currencies: if gp > 0 {
+                            vec![mi2_data::CurrencyQty {
+                                currency_id: GP.into(),
+                                quantity: gp,
+                            }]
+                        } else {
+                            vec![]
+                        },
+                    },
+                    base_variant_interval: 0.0,
+                    lifespan_interval: 50.0 * 3_600_000.0,
+                    product_interval: 10.0 * 3_600_000.0,
+                    base_variant: None,
+                    variants: vec![],
+                    products: vec![ItemQty {
+                        item_id: prod.into(),
+                        quantity: 10,
+                    }],
+                    eats: vec![],
+                    treats: vec![],
+                    requires_pets,
+                    pack_satisfaction_bonuses: vec![],
+                    requirements: vec![],
+                    display_requirements: vec![],
+                }
+            };
+            catalog
+                .ranching_animals
+                .insert("Dog".into(), mk_animal("Dog", "Bone", !test_other_species, 0));
+            catalog
+                .ranching_animals
+                .insert("Cat".into(), mk_animal("Cat", "Milk", test_other_species, 0));
+            catalog
+                .ranching_animals
+                .insert("Wolf".into(), mk_animal("Wolf", "Fang", false, 100));
+            let mk_enc = |id: &str, animals: &[&str], limit: u32| RanchingEnclosure {
+                id: id.into(),
+                display_name: id.into(),
+                icon: String::new(),
+                category: None,
+                animals: animals.iter().map(|s| (*s).into()).collect(),
+                animal_limit: limit,
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            };
+            catalog.ranching_enclosures.insert(
+                "PetPen".into(),
+                mk_enc("PetPen", &["Dog", "Cat"], if test_other_species { 2 } else { 1 }),
+            );
+            catalog
+                .ranching_enclosures
+                .insert("WolfPen".into(), mk_enc("WolfPen", &["Wolf"], 1));
+
+            let mut profile = PlayerProfile {
+                afk_schedule: AfkSchedule::Continuous,
+                ..Default::default()
+            };
+            profile
+                .owned_pool
+                .bank_quantities
+                .insert("DiscountCharm".into(), 1);
+            profile
+                .owned_pool
+                .consumable_quantities
+                .insert("DiscountCharm".into(), 1);
+            profile.owned_pool.currencies.insert(GP.into(), 1_000);
+            profile.skill_loadouts.insert(
+                "MelvorBase:Ranching".into(),
+                SkillLoadout {
+                    extra_consumables: BTreeMap::from([(
+                        "MelvorBase:RanchingUtility".into(),
+                        mi2_data::profile::ConsumableSlotConfig::new(
+                            "DiscountCharm",
+                            mi2_data::profile::DepletionMode::Deplete,
+                        ),
+                    )]),
+                    ..Default::default()
+                },
+            );
+            for (lid, eid) in [("L1", "PetPen"), ("L2", "WolfPen")] {
+                profile.ranching.unlocked_lands.insert(lid.into());
+                profile.ranching.enclosures.insert(
+                    lid.into(),
+                    RanchingEnclosureAssignment {
+                        enclosure_id: eid.into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut l1_animals = vec![mi2_data::profile::RanchingAnimalSnapshot {
+                animal_id: "Dog".into(),
+                hunger: 1.0,
+                safety: 1.0,
+                wants_pets: false,
+                pet_count: 0,
+                pet_ticks: if test_other_species { 0.0 } else { 60.0 },
+                lifespan_ticks: 3000.0,
+                ..Default::default()
+            }];
+            let mut l1_slots = vec![mi2_data::profile::RanchingAnimalSlot {
+                animal_id: "Dog".into(),
+                variant_id: None,
+                count: 1,
+            }];
+            if test_other_species {
+                l1_animals.push(mi2_data::profile::RanchingAnimalSnapshot {
+                    animal_id: "Cat".into(),
+                    hunger: 1.0,
+                    safety: 1.0,
+                    wants_pets: false,
+                    pet_count: 0,
+                    pet_ticks: 60.0,
+                    lifespan_ticks: 3000.0,
+                    ..Default::default()
+                });
+                l1_slots.push(mi2_data::profile::RanchingAnimalSlot {
+                    animal_id: "Cat".into(),
+                    variant_id: None,
+                    count: 1,
+                });
+            }
+            profile.ranching.enclosures.get_mut("L1").unwrap().animals = l1_slots;
+            profile.ranching.snapshot = Some(mi2_data::profile::RanchingSnapshot {
+                product_ticks: Some(10 * TICKS_PER_HOUR),
+                food_ticks: Some(10 * TICKS_PER_HOUR),
+                maintenance_ticks: Some(10 * TICKS_PER_HOUR),
+                treat_ticks: Some(24 * TICKS_PER_HOUR),
+                lands: BTreeMap::from([(
+                    "L1".into(),
+                    mi2_data::profile::RanchingLandSnapshot {
+                        enclosure_id: "PetPen".into(),
+                        maintenance: 1.0,
+                        custom_ticks: Some(TICKS_PER_MIN),
+                        breed_ticks: Some(10 * TICKS_PER_HOUR),
+                        animals: l1_animals,
+                    },
+                )]),
+            });
+
+            let mut d_dog = PassiveDemand::ranching("Dog", None, 0).with_duration_hours(2.0);
+            d_dog.demand_id = "dog".into();
+            d_dog.assume_infinite_inputs = false;
+            let mut d_wolf = PassiveDemand::ranching("Wolf", None, 0).with_duration_hours(1.0);
+            d_wolf.demand_id = "wolf".into();
+            d_wolf.assume_infinite_inputs = false;
+
+            let plan = partition_passive_slots(
+                &catalog,
+                &profile,
+                &[d_dog, d_wolf],
+                &AfkSchedule::Continuous,
+                true,
+            );
+            let demand_starts = BTreeMap::from([("wolf".into(), 1.0)]);
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+            let out = simulate_passive_order_at(
+                &catalog,
+                &profile,
+                &plan,
+                &mut rng,
+                false,
+                None,
+                0.0,
+                Some(&demand_starts),
+            );
+            assert_eq!(out.ranching_pets, 1);
+            assert_eq!(
+                out.currencies_consumed.get(GP).copied().unwrap_or(0),
+                100,
+                "test_other_species={test_other_species}: resumed L1 Step 5c pet at t=1.0h must deplete DiscountCharm before L2 buys Wolf (100 GP vs 50 GP)"
+            );
+        }
+    }
+
+    #[test]
+    fn wave6_p2_resumed_land_variant_maturation_defers_new_land_startup() {
+        // Same staggered join at `min_new_start = 1.0h`, with ONLY a child variant maturation
+        // (`grow_up_time == 1.0h`) due on resumed `L1` (`enc.animals` or `enc.other_species`).
+        // `L2`'s Wolf purchase triggers a probabilistic `GainExperience` consumable (`Chance: 0.5`)
+        // that burns 1 RNG draw; `any_resumed_due_at_new_start` must defer `L2` so `L1`'s Step 5b
+        // variant roll draws RNG first and matches the single-land reference run on every seed.
+        const GP: &str = "MelvorBase:GoldPieces";
+        const TICKS_PER_HOUR: u32 = 216_000;
+        const TICKS_PER_MIN: u32 = 3_600;
+        for test_other_species in [false, true] {
+            let mut catalog = GameCatalog {
+                ranching_land_order: vec!["L1".into(), "L2".into()],
+                ..Default::default()
+            };
+            let mk_item = |id: &str| mi2_data::Item {
+                id: id.into(),
+                display_name: id.into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: GP.into(),
+                    quantity: 1,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+                capabilities: mi2_data::ItemCapabilities::default(),
+            };
+            for id in ["Bone", "Milk", "Fang"] {
+                catalog.items.insert(id.into(), mk_item(id));
+            }
+            let mut chance_charm = mk_item("ChanceCharm");
+            chance_charm.capabilities.toolbelt = Some(mi2_data::ToolbeltCapability {
+                fits_in_slot: "MelvorBase:RanchingUtility".into(),
+                requirements: vec![],
+                bonuses: None,
+                can_equip_quantity: true,
+                consumes_on: vec![mi2_data::TypedData {
+                    kind: "MelvorBase:GainExperience".into(),
+                    data: serde_json::json!({ "Chance": 0.5 }),
+                }],
+            });
+            catalog.items.insert("ChanceCharm".into(), chance_charm);
+            for vid in ["Pup", "VarA", "VarB"] {
+                catalog.ranching_animal_variants.insert(
+                    vid.into(),
+                    mi2_data::RanchingAnimalVariant {
+                        id: vid.into(),
+                        display_name: vid.into(),
+                        icon: String::new(),
+                        requirements: vec![],
+                        self_bonuses: vec![],
+                        global_bonuses: None,
+                    },
+                );
+            }
+            let mk_animal = |id: &str, prod: &str, has_variants: bool| mi2_data::RanchingAnimal {
+                id: id.into(),
+                display_name: id.into(),
+                display_name_plural: None,
+                icon: String::new(),
+                category: None,
+                base_experience: 10.0,
+                purchase_costs: CostBundle::default(),
+                base_variant_interval: if has_variants { 3_600_000.0 } else { 0.0 },
+                lifespan_interval: 50.0 * 3_600_000.0,
+                product_interval: 10.0 * 3_600_000.0,
+                base_variant: has_variants.then(|| "Pup".into()),
+                variants: if has_variants {
+                    vec![
+                        mi2_data::RanchingVariantRef {
+                            variant_id: "VarA".into(),
+                            weight: 1.0,
+                        },
+                        mi2_data::RanchingVariantRef {
+                            variant_id: "VarB".into(),
+                            weight: 1.0,
+                        },
+                    ]
+                } else {
+                    vec![]
+                },
+                products: vec![ItemQty {
+                    item_id: prod.into(),
+                    quantity: 10,
+                }],
+                eats: vec![],
+                treats: vec![],
+                requires_pets: false,
+                pack_satisfaction_bonuses: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            };
+            catalog
+                .ranching_animals
+                .insert("Dog".into(), mk_animal("Dog", "Bone", !test_other_species));
+            catalog
+                .ranching_animals
+                .insert("Cat".into(), mk_animal("Cat", "Milk", test_other_species));
+            catalog
+                .ranching_animals
+                .insert("Wolf".into(), mk_animal("Wolf", "Fang", false));
+            let mk_enc = |id: &str, animals: &[&str], limit: u32| RanchingEnclosure {
+                id: id.into(),
+                display_name: id.into(),
+                icon: String::new(),
+                category: None,
+                animals: animals.iter().map(|s| (*s).into()).collect(),
+                animal_limit: limit,
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            };
+            catalog.ranching_enclosures.insert(
+                "GrowPen".into(),
+                mk_enc(
+                    "GrowPen",
+                    &["Dog", "Cat"],
+                    if test_other_species { 2 } else { 1 },
+                ),
+            );
+            catalog
+                .ranching_enclosures
+                .insert("WolfPen".into(), mk_enc("WolfPen", &["Wolf"], 1));
+
+            let mut profile = PlayerProfile {
+                afk_schedule: AfkSchedule::Continuous,
+                ..Default::default()
+            };
+            profile
+                .owned_pool
+                .bank_quantities
+                .insert("ChanceCharm".into(), 100);
+            profile
+                .owned_pool
+                .consumable_quantities
+                .insert("ChanceCharm".into(), 100);
+            profile.skill_loadouts.insert(
+                "MelvorBase:Ranching".into(),
+                SkillLoadout {
+                    extra_consumables: BTreeMap::from([(
+                        "MelvorBase:RanchingUtility".into(),
+                        mi2_data::profile::ConsumableSlotConfig::new(
+                            "ChanceCharm",
+                            mi2_data::profile::DepletionMode::Deplete,
+                        ),
+                    )]),
+                    ..Default::default()
+                },
+            );
+            for (lid, eid) in [("L1", "GrowPen"), ("L2", "WolfPen")] {
+                profile.ranching.unlocked_lands.insert(lid.into());
+                profile.ranching.enclosures.insert(
+                    lid.into(),
+                    RanchingEnclosureAssignment {
+                        enclosure_id: eid.into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut l1_animals = vec![mi2_data::profile::RanchingAnimalSnapshot {
+                animal_id: "Dog".into(),
+                variant_id: (!test_other_species).then(|| "Pup".into()),
+                hunger: 1.0,
+                safety: 1.0,
+                variant_ticks: if test_other_species { 0.0 } else { 60.0 },
+                lifespan_ticks: 3000.0,
+                ..Default::default()
+            }];
+            let mut l1_slots = vec![mi2_data::profile::RanchingAnimalSlot {
+                animal_id: "Dog".into(),
+                variant_id: None,
+                count: 1,
+            }];
+            if test_other_species {
+                l1_animals.push(mi2_data::profile::RanchingAnimalSnapshot {
+                    animal_id: "Cat".into(),
+                    variant_id: Some("Pup".into()),
+                    hunger: 1.0,
+                    safety: 1.0,
+                    variant_ticks: 60.0,
+                    lifespan_ticks: 3000.0,
+                    ..Default::default()
+                });
+                l1_slots.push(mi2_data::profile::RanchingAnimalSlot {
+                    animal_id: "Cat".into(),
+                    variant_id: None,
+                    count: 1,
+                });
+            }
+            profile.ranching.enclosures.get_mut("L1").unwrap().animals = l1_slots;
+            profile.ranching.snapshot = Some(mi2_data::profile::RanchingSnapshot {
+                product_ticks: Some(10 * TICKS_PER_HOUR),
+                food_ticks: Some(10 * TICKS_PER_HOUR),
+                maintenance_ticks: Some(10 * TICKS_PER_HOUR),
+                treat_ticks: Some(24 * TICKS_PER_HOUR),
+                lands: BTreeMap::from([(
+                    "L1".into(),
+                    mi2_data::profile::RanchingLandSnapshot {
+                        enclosure_id: "GrowPen".into(),
+                        maintenance: 1.0,
+                        custom_ticks: Some(TICKS_PER_MIN),
+                        breed_ticks: Some(10 * TICKS_PER_HOUR),
+                        animals: l1_animals,
+                    },
+                )]),
+            });
+
+            let mut d_dog = PassiveDemand::ranching("Dog", None, 0).with_duration_hours(2.0);
+            d_dog.demand_id = "dog".into();
+            d_dog.assume_infinite_inputs = false;
+            let mut d_wolf = PassiveDemand::ranching("Wolf", None, 0).with_duration_hours(1.0);
+            d_wolf.demand_id = "wolf".into();
+            d_wolf.assume_infinite_inputs = false;
+
+            let plan_ref = partition_passive_slots(
+                &catalog,
+                &profile,
+                std::slice::from_ref(&d_dog),
+                &AfkSchedule::Continuous,
+                true,
+            );
+            let plan_join = partition_passive_slots(
+                &catalog,
+                &profile,
+                &[d_dog, d_wolf],
+                &AfkSchedule::Continuous,
+                true,
+            );
+            let demand_starts = BTreeMap::from([("wolf".into(), 1.0)]);
+
+            let mut saw_a = false;
+            let mut saw_b = false;
+            for seed in 1u64..=16 {
+                let mut rng_ref = Xoshiro256PlusPlus::seed_from_u64(seed);
+                let out_ref = simulate_passive_order_at(
+                    &catalog,
+                    &profile,
+                    &plan_ref,
+                    &mut rng_ref,
+                    false,
+                    None,
+                    0.0,
+                    None,
+                );
+                let mut rng_join = Xoshiro256PlusPlus::seed_from_u64(seed);
+                let out_join = simulate_passive_order_at(
+                    &catalog,
+                    &profile,
+                    &plan_join,
+                    &mut rng_join,
+                    false,
+                    None,
+                    0.0,
+                    Some(&demand_starts),
+                );
+                assert_eq!(
+                    out_join
+                        .ranching_animal_minutes_alive
+                        .get("Wolf")
+                        .copied()
+                        .unwrap_or(0),
+                    60
+                );
+                assert_eq!(
+                    out_join.variant_rolls, out_ref.variant_rolls,
+                    "test_other_species={test_other_species} seed={seed}: L2 Wolf startup preempted L1 Step 5b variant RNG draw"
+                );
+                saw_a |= out_join.variant_rolls.get("VarA").copied().unwrap_or(0) > 0;
+                saw_b |= out_join.variant_rolls.get("VarB").copied().unwrap_or(0) > 0;
+            }
+            assert!(saw_a && saw_b);
+        }
     }
 
     #[test]
