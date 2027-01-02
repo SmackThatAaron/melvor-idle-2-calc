@@ -998,11 +998,15 @@ fn analytical_rates(
                         .filter(|(_, n)| **n > 0)
                         .map(|(id, _)| id.clone())
                         .collect();
-                    for (id, charged) in yields(active, None) {
+                    let mut charged_payouts = payout::Payouts::default();
+                    for (id, charged) in yields(active, Some(&mut charged_payouts)) {
                         let extra = charged - items_per_hr.get(&id).copied().unwrap_or_default();
                         if extra > 0. {
                             projection.extra.insert(id, extra);
                         }
+                    }
+                    if !projection.extra.is_empty() {
+                        projection.charged_payouts = Some(Box::new(charged_payouts));
                     }
                 }
 
@@ -4938,10 +4942,22 @@ fn match_task_to_best_activity_with_ceiling<'a>(
                 None => Some((cand, rate)),
                 Some((cur, cur_rate)) => {
                     let rel_diff = (rate - cur_rate).abs() / cur_rate.max(rate).max(1e-9);
-                    let candidate_potion =
-                        cand.action_setup.as_ref().and_then(|lo| lo.potion.as_ref());
-                    let current_potion =
-                        cur.action_setup.as_ref().and_then(|lo| lo.potion.as_ref());
+                    let effective_potion = |act: &ActivityRate| {
+                        if let Some(lo) = act.action_setup.as_ref() {
+                            lo.potion.as_ref().filter(|p| p.enabled).cloned()
+                        } else if let ChainTarget::Combat(ct) = &act.target {
+                            projections::combat_setup(profile, ct, None)
+                                .potion
+                                .filter(|p| p.enabled)
+                        } else {
+                            profile
+                                .loadout_for_skill(skill_id)
+                                .potion
+                                .filter(|p| p.enabled)
+                        }
+                    };
+                    let candidate_potion = effective_potion(cand);
+                    let current_potion = effective_potion(cur);
                     // Spend no extra doses on a tie, even if the boosted method
                     // yields more GP or happens to be evaluated first.
                     let better = if candidate_potion != current_potion {
@@ -5758,6 +5774,7 @@ fn credit_incidental_task_progress(
             continue;
         };
         let previous = *progress;
+        let base_rate = rate;
         let rate = task.goal.as_ref().or(cond).map_or(rate, |goal| {
             let r = overgrowth::rate(catalog, activity, goal, rate, 0., active_hours);
             finite_consumables::rate_with_spent(
@@ -5791,10 +5808,29 @@ fn credit_incidental_task_progress(
         if *max_progress == 1.
             && let Some(cond) = cond.filter(|c| goal_type(c) == "MelvorBase:ItemStatistic")
             && let Some(id) = goal_str(cond, "Item")
-            && let Some(miss) =
+            && let Some(miss) = if activity.payouts.finite_consumables.is_some() {
+                finite_consumables::miss_probability_with_spent(
+                    catalog,
+                    activity,
+                    id,
+                    base_rate,
+                    active_hours,
+                    prior_spent,
+                )
+            } else if activity.payouts.overgrowth.is_some() {
+                overgrowth::miss_probability_for_payouts(
+                    &activity.payouts,
+                    activity.actions_per_hr,
+                    id,
+                    base_rate,
+                    active_hours,
+                    actions,
+                )
+            } else {
                 activity
                     .payouts
                     .miss_probability(id, rate, activity.actions_per_hr, actions)
+            }
         {
             *progress = 1. - (1. - *progress) * miss;
         } else {
@@ -6824,9 +6860,16 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                         bill.supplied_treats = ranching_treats(act).cloned();
                         bill.active_hours = active_hours;
                         bill.setup = act.action_setup.clone();
-                        bill.actions = batch
-                            .as_ref()
-                            .map_or(act.actions_per_hr * active_hours, |b| b.catches);
+                        bill.actions = match &batch {
+                            Some(b) => b.catches,
+                            None => match finite_consumables::actions_in_hours(act, active_hours) {
+                                finite_consumables::Query::Value(n) => n,
+                                finite_consumables::Query::Unreachable
+                                | finite_consumables::Query::NoProjection => {
+                                    act.actions_per_hr * active_hours
+                                }
+                            },
+                        };
                         supply_bill = bill;
                     } else {
                         if !include_locked_rows {
@@ -7792,18 +7835,42 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                     let from_level = working_level;
                     if bridge_h.is_finite() && bridge_h > 0.0 && bridge_h <= 200.0 {
                         supply_bill.active_hours = (bridge_h - supply_bill.hours).max(0.);
-                        supply_bill.actions = xp_act.actions_per_hr * supply_bill.active_hours;
+                        let bridge_blended =
+                            match finite_consumables::blended(xp_act, supply_bill.active_hours) {
+                                finite_consumables::Query::Value(bl) => Some(bl),
+                                finite_consumables::Query::Unreachable
+                                | finite_consumables::Query::NoProjection => None,
+                            };
+                        supply_bill.actions = match finite_consumables::actions_in_hours(
+                            xp_act,
+                            supply_bill.active_hours,
+                        ) {
+                            finite_consumables::Query::Value(n) => n,
+                            finite_consumables::Query::Unreachable
+                            | finite_consumables::Query::NoProjection => {
+                                xp_act.actions_per_hr * supply_bill.active_hours
+                            }
+                        };
+                        let bridge_xp_per_hr = bridge_blended
+                            .as_ref()
+                            .map_or(xp_act.xp_per_hr, |bl| bl.xp_per_hr);
+                        let bridge_journal_xp_per_hr = bridge_blended
+                            .as_ref()
+                            .map_or(xp_act.journal_xp_per_hr, |bl| bl.journal_xp_per_hr);
+                        let bridge_inputs = bridge_blended
+                            .as_ref()
+                            .map_or(&xp_act.inputs, |bl| &bl.inputs);
                         if let Some(step) = supply_bill.direct_ingredient(skill_id)
-                            && let Some(&rate) = xp_act.inputs.per_hour.get(&step.item_id)
+                            && let Some(&rate) = bridge_inputs.per_hour.get(&step.item_id)
                             && rate > 0.
                         {
-                            supply_bill.bridge_xp_per_input = xp_act.xp_per_hr / rate;
+                            supply_bill.bridge_xp_per_input = bridge_xp_per_hr / rate;
                         }
                         supply_bill.setup = xp_act.action_setup.clone();
-                        if xp_act.journal_xp_per_hr > 0. {
+                        if bridge_journal_xp_per_hr > 0. {
                             supply_bill.journal = Some((
                                 xp_act.target_id.clone(),
-                                xp_act.journal_xp_per_hr * supply_bill.active_hours,
+                                bridge_journal_xp_per_hr * supply_bill.active_hours,
                             ));
                         }
                         supply_bill.commit(catalog, &mut working_profile, &Default::default());
@@ -7864,12 +7931,12 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                             );
                         }
                         let mut detail =
-                            format!("{} ({:.0} XP/hr)", xp_act.display_name, xp_act.xp_per_hr);
+                            format!("{} ({:.0} XP/hr)", xp_act.display_name, bridge_xp_per_hr);
                         supply_bill.annotate(&mut detail);
                         cum_h += bridge_h;
                         let xp_gain = xp_act
                             .batch_hours
-                            .map_or(xp_needed, |h| h * xp_act.xp_per_hr);
+                            .map_or(xp_needed, |h| h * bridge_xp_per_hr);
                         working_xp = target_xp + (xp_gain - xp_needed).max(0.);
                         working_level = standard_level_from_xp(working_xp, MAX_LIVE_SKILL_LEVEL)
                             .max(target_lvl);
@@ -7894,7 +7961,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                             best_activity_icon: Some(xp_act.icon.clone()),
                             best_activity_target: Some(xp_act.target.clone()),
                             priority_fish_name: xp_act.priority_fish_name.clone(),
-                            progress_per_hour: xp_act.xp_per_hr,
+                            progress_per_hour: bridge_xp_per_hr,
                             estimated_hours: bridge_h,
                             incremental_hours: bridge_h,
                             points_per_hour: 0.0,

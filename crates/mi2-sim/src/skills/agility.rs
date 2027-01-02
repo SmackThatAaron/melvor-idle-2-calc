@@ -792,7 +792,7 @@ pub(crate) fn simulate_agility(
         BTreeMap::new()
     };
 
-    let mut armed_step_ticks: Option<u64> = None;
+    let mut armed_step_ticks: Option<(usize, u64)> = None;
 
     'course: while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
@@ -934,14 +934,16 @@ pub(crate) fn simulate_agility(
                 rng,
             );
             access.record_after(&mut rt);
+            armed_step_ticks = None;
             need_start_course = true;
             continue;
         }
 
         last_obs_idx = obs_idx;
-        let step_ticks = armed_step_ticks
-            .take()
-            .unwrap_or(cache.obstacles[obs_idx].interval_ticks);
+        let step_ticks = match armed_step_ticks.take() {
+            Some((armed_idx, ticks)) if armed_idx == obs_idx => ticks,
+            _ => cache.obstacles[obs_idx].interval_ticks,
+        };
         if !rt.advance_ticks_for_action(step_ticks) {
             break;
         }
@@ -1109,7 +1111,7 @@ pub(crate) fn simulate_agility(
                 .find(|(_, o)| !o.shortcut_created)
                 .map(|(i, _)| i)
         };
-        let pre_rare_interval = next_armed_obs.map(|i| cache.obstacles[i].interval_ticks);
+        let pre_rare_interval = next_armed_obs.map(|i| (i, cache.obstacles[i].interval_ticks));
         rt.flush_deferred_rare_tick();
         if rt.is_stats_dirty() {
             armed_step_ticks = pre_rare_interval;
@@ -1182,6 +1184,241 @@ fn complete_agility_path(
                 ..Default::default()
             },
             rng,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mi2_data::profile::ActiveRareBonusEvent;
+    use mi2_data::{ComponentModifier, ModifierBundle, StatKey};
+    use rand_core::SeedableRng;
+
+    fn obs(id: &str, base_ms: f64) -> mi2_data::AgilityObstacle {
+        mi2_data::AgilityObstacle {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            base_interval: base_ms,
+            difficulty: 1.0,
+            damage: 0.0,
+            is_trap: false,
+            technique: Some("test:Tech".into()),
+            shortcut_costs: None,
+            shortcut_requirements: vec![],
+        }
+    }
+
+    fn setup_shortcut_skip_catalog(
+        obstacles: Vec<mi2_data::AgilityObstacle>,
+        skip_target_obs: &str,
+    ) -> (GameCatalog, PlayerProfile) {
+        let mut cat = GameCatalog::default();
+        cat.agility_techniques.insert(
+            "test:Tech".into(),
+            mi2_data::AgilityTechnique {
+                id: "test:Tech".into(),
+                display_name: "Tech".into(),
+                icon: String::new(),
+                level_cap: 50,
+                difficulty_met_bonuses: vec![],
+                unlock_requirements: vec![],
+                training_location: None,
+            },
+        );
+        let obs_ids: Vec<String> = obstacles.iter().map(|o| o.id.clone()).collect();
+        for o in obstacles {
+            cat.agility_obstacles.insert(o.id.clone(), o);
+        }
+        cat.agility_course_paths.insert(
+            "test:Path".into(),
+            mi2_data::AgilityCoursePath {
+                id: "test:Path".into(),
+                display_name: "Path".into(),
+                obstacles: obs_ids,
+                base_experience: 10.0,
+                base_technique_experience: 10.0,
+                random_obstacle_products: vec![],
+            },
+        );
+        cat.agility_courses.insert(
+            "test:Course".into(),
+            mi2_data::AgilityCourse {
+                id: "test:Course".into(),
+                display_name: "Course".into(),
+                icon: String::new(),
+                location: "test:Loc".into(),
+                gives_technique_xp: false,
+                paths: vec!["test:Path".into()],
+                entry_cost: None,
+                completion_rewards: None,
+                timed_completion_rewards: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        // Rare bonus cuts interval by 50% (PercentInterval = -0.5).
+        cat.rare_bonuses_events.insert(
+            "test:RareSpeed".into(),
+            mi2_data::RareBonusesEvent {
+                id: "test:RareSpeed".into(),
+                display_name: "RareSpeed".into(),
+                icon: String::new(),
+                event_type: "MelvorBase:RareBonus".into(),
+                chance: 0.0,
+                skill_id: Some("MelvorBase:Agility".into()),
+                bonuses: Some(ModifierBundle {
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:Agility".into(),
+                            name: "PercentInterval".into(),
+                        },
+                        value: -0.5,
+                        local_context: None,
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                }),
+                charges: 1,
+                consumes_on: vec![],
+                requirements: vec![],
+            },
+        );
+        // Mastery guild bonus granting 100% SkipObstacleChance on `skip_target_obs` only.
+        cat.mastery_guild_bonuses.insert(
+            "test:SkipObs2".into(),
+            mi2_data::MasteryGuildBonus {
+                id: "test:SkipObs2".into(),
+                skill_id: Some("MelvorBase:Agility".into()),
+                display_name: "SkipObs2".into(),
+                requirements: vec![],
+                custom_description: None,
+                rewards: mi2_data::MasteryGuildBonusRewards {
+                    bonuses: Some(ModifierBundle {
+                        component: vec![ComponentModifier {
+                            stat: StatKey {
+                                stats_type: "MelvorBase:Agility".into(),
+                                name: "SkipObstacleChance".into(),
+                            },
+                            value: 1.0,
+                            local_context: Some(serde_json::json!({
+                                "Obstacle": skip_target_obs
+                            })),
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        );
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Agility", 10);
+        profile.agility_techniques.insert(
+            "test:Tech".into(),
+            AgilityTechniqueProgress { level: 10, xp: 0.0 },
+        );
+        profile.agility_shortcuts.insert("test:Obs1".into());
+        profile.mastery_guild_bonuses.insert("test:SkipObs2".into());
+        profile.active_rare_bonus_events.insert(
+            "MelvorBase:Agility".into(),
+            ActiveRareBonusEvent {
+                event_id: "test:RareSpeed".into(),
+                charges_left: 1,
+                is_activated: true,
+            },
+        );
+        // Obs0 base = 3333.33ms (200t unbuffed, 100t with -50% rare bonus).
+        // Expire the rare bonus on the exact completion tick of Obs0 (100t).
+        profile.rare_bonus_timer_ticks.insert(
+            "MelvorBase:Agility".into(),
+            (crate::stats::RARE_EVENT_TIMER_TICKS - 100) as u32,
+        );
+        (cat, profile)
+    }
+
+    #[test]
+    fn r04_f2_armed_step_ticks_not_misapplied_or_leaked_after_shortcut_skip() {
+        let base_200t_ms = 200.0 * TICK_INTERVAL_MS;
+        let base_1000t_ms = 1000.0 * TICK_INTERVAL_MS;
+        let lo = SkillLoadout::default();
+        let target = SkillActionTarget::Agility {
+            course_id: "test:Course".into(),
+            path_id: "test:Path".into(),
+        };
+
+        // Case A: [Obs0 (100t->200t), Obs1 (shortcut), Obs2 (100t->200t, skipped 100%), Obs3 (500t->1000t)].
+        // Rare expires on Obs0 completion (tick 100); pre_rare arms Obs2 (100t), then Obs1 shortcut
+        // skips Obs2 and advances to Obs3. Obs3 must run post-expiry (1000t), NOT Obs2's 100t!
+        let (cat_a, prof_a) = setup_shortcut_skip_catalog(
+            vec![
+                obs("test:Obs0", base_200t_ms),
+                obs("test:Obs1", base_200t_ms),
+                obs("test:Obs2", base_200t_ms),
+                obs("test:Obs3", base_1000t_ms),
+            ],
+            "test:Obs2",
+        );
+        let cfg_a = SkillSimConfig {
+            stop_condition: crate::skills::StopCondition::Actions(1),
+            progression_mode: ProgressionMode::FrozenSnapshot,
+            ..Default::default()
+        };
+        let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(1);
+        let out_a = simulate_agility(
+            &cat_a,
+            &prof_a,
+            &lo,
+            &target,
+            "test:Course",
+            "test:Path",
+            &cfg_a,
+            &mut rng_a,
+            None,
+        );
+        assert_eq!(
+            out_a.elapsed_ticks, 1100,
+            "Case A: Obs0 (100t) + Obs3 post-expiry (1000t) must total 1100t (not 200t from misapplied Obs2 armed ticks)"
+        );
+
+        // Case B: [Obs0 (100t->200t), Obs1 (shortcut), Obs2 (500t->1000t, skipped 100%)].
+        // Rare expires on Obs0 completion (tick 100); pre_rare arms Obs2 (500t), then Obs1 shortcut
+        // skips Obs2 and completes Lap 1 via `completed_via_shortcut`. Lap 2's Obs0 must run at its
+        // post-expiry 200t, NOT leak Obs2's armed 500t onto Lap 2's Obs0!
+        let (cat_b, prof_b) = setup_shortcut_skip_catalog(
+            vec![
+                obs("test:Obs0", base_200t_ms),
+                obs("test:Obs1", base_200t_ms),
+                obs("test:Obs2", base_1000t_ms),
+            ],
+            "test:Obs2",
+        );
+        let cfg_b = SkillSimConfig {
+            stop_condition: crate::skills::StopCondition::Actions(2),
+            progression_mode: ProgressionMode::FrozenSnapshot,
+            ..Default::default()
+        };
+        let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(1);
+        let out_b = simulate_agility(
+            &cat_b,
+            &prof_b,
+            &lo,
+            &target,
+            "test:Course",
+            "test:Path",
+            &cfg_b,
+            &mut rng_b,
+            None,
+        );
+        assert_eq!(
+            out_b.elapsed_ticks, 300,
+            "Case B: Lap 1 Obs0 (100t) + Lap 2 Obs0 post-expiry (200t) must total 300t (not 600t from leaked Obs2 armed ticks)"
         );
     }
 }

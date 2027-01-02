@@ -7,6 +7,7 @@ pub(super) struct Projection {
     gained_per_hour: Vec<(String, String, f64)>,
     charged_hours: f64,
     pub(super) extra: BTreeMap<String, f64>,
+    pub(super) charged_payouts: Option<Box<payout::Payouts>>,
 }
 
 impl Projection {
@@ -138,4 +139,52 @@ pub(super) fn rate(
     } else {
         0.
     }
+}
+
+/// Integrates the 1-drop miss probability across the overgrowth-charged prefix and
+/// uncharged tail of a single activity window.
+pub(super) fn miss_probability_for_payouts(
+    base_payouts: &payout::Payouts,
+    per_hour: f64,
+    id: &str,
+    base_rate: f64,
+    active_hours: f64,
+    actions: f64,
+) -> Option<f64> {
+    let Some(p) = base_payouts.overgrowth.as_deref() else {
+        return base_payouts.miss_probability(id, base_rate, per_hour, actions);
+    };
+    let extra = p.extra.get(id).copied().unwrap_or(0.0);
+    if p.charged_hours <= 0.0 || extra <= 0.0 || active_hours <= 0.0 || actions <= 0.0 {
+        return base_payouts.miss_probability(id, base_rate, per_hour, actions);
+    }
+    let charged_h = p.charged_hours.min(active_hours);
+    let charged_actions = actions * (charged_h / active_hours);
+    let rest_actions = actions - charged_actions;
+    let charged_rate = base_rate + extra;
+    let miss_charged = if charged_actions > 0.0 {
+        if let Some(cp) = p.charged_payouts.as_deref()
+            && let Some(m) = cp.miss_probability(id, charged_rate, per_hour, charged_actions)
+        {
+            m
+        } else if base_rate > 0.0 {
+            base_payouts.miss_probability_scaled(
+                id,
+                base_rate,
+                charged_rate,
+                per_hour,
+                charged_actions,
+            )?
+        } else {
+            (-extra * charged_h).exp().clamp(0.0, 1.0)
+        }
+    } else {
+        1.0
+    };
+    let miss_rest = if rest_actions > 0.0 && base_rate > 0.0 {
+        base_payouts.miss_probability(id, base_rate, per_hour, rest_actions)?
+    } else {
+        1.0
+    };
+    Some((miss_charged * miss_rest).clamp(0.0, 1.0))
 }

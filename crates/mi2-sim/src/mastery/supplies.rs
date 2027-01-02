@@ -798,6 +798,35 @@ impl Bill {
             if left > 0 || pool.bank_quantities.contains_key(id) {
                 pool.set_bank_quantity(id, left);
             }
+            let net_debit = delta.saturating_add(prior_return).saturating_sub(returned);
+            if net_debit > 0 {
+                for lo in profile.skill_loadouts.values_mut() {
+                    let dec = |slot: &mut Option<ConsumableSlotConfig>| {
+                        if let Some(s) = slot
+                            && s.enabled
+                            && s.item_id == *id
+                            && s.depletion_mode == DepletionMode::Deplete
+                            && let Some(q) = s.quantity_override.as_mut()
+                        {
+                            *q = q.saturating_sub(net_debit).min(left);
+                        }
+                    };
+                    dec(&mut lo.food);
+                    dec(&mut lo.potion);
+                    dec(&mut lo.ammo);
+                    dec(&mut lo.trap);
+                    dec(&mut lo.bait);
+                    for s in lo.extra_consumables.values_mut() {
+                        if s.enabled
+                            && s.item_id == *id
+                            && s.depletion_mode == DepletionMode::Deplete
+                            && let Some(q) = s.quantity_override.as_mut()
+                        {
+                            *q = q.saturating_sub(net_debit).min(left);
+                        }
+                    }
+                }
+            }
         }
     }
     pub fn annotate(&self, detail: &mut String) {
@@ -1697,8 +1726,47 @@ impl<'a> Estimator<'a> {
                     *n = scale_stock(key, (*n).max(0) as u64) as i64;
                 }
                 crate::chain::unify_owned_pool_stocks(pool);
+                let saved_loadouts: Vec<SkillLoadout> =
+                    plan.nodes.iter().map(|n| n.loadout.clone()).collect();
+                let clamp_override = |item_id: &str, q: u64| -> u64 {
+                    if !self.use_bank || item_id == target_balance {
+                        0
+                    } else {
+                        let avail = self.available(item_id);
+                        let free = avail
+                            .saturating_sub(reserved.get(item_id).copied().unwrap_or_default());
+                        (q.min(free) as u128 * sampled / total) as u64
+                    }
+                };
+                for node in &mut plan.nodes {
+                    let clamp_slot = |slot: &mut Option<ConsumableSlotConfig>| {
+                        if let Some(s) = slot
+                            && s.enabled
+                            && s.depletion_mode == DepletionMode::Deplete
+                            && let Some(q) = s.quantity_override
+                        {
+                            s.quantity_override = Some(clamp_override(&s.item_id, q));
+                        }
+                    };
+                    clamp_slot(&mut node.loadout.food);
+                    clamp_slot(&mut node.loadout.potion);
+                    clamp_slot(&mut node.loadout.ammo);
+                    clamp_slot(&mut node.loadout.trap);
+                    clamp_slot(&mut node.loadout.bait);
+                    for s in node.loadout.extra_consumables.values_mut() {
+                        if s.enabled
+                            && s.depletion_mode == DepletionMode::Deplete
+                            && let Some(q) = s.quantity_override
+                        {
+                            s.quantity_override = Some(clamp_override(&s.item_id, q));
+                        }
+                    }
+                }
                 let sample =
                     simulate_chain_trial(self.catalog, req, plan, self.cache, req.seed, false);
+                for (node, orig) in plan.nodes.iter_mut().zip(saved_loadouts) {
+                    node.loadout = orig;
+                }
                 if self.token.is_cancelled() {
                     return Err(EvalErr::Impossible);
                 }

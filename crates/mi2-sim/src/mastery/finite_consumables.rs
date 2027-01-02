@@ -62,6 +62,7 @@ pub(super) struct Segment {
     pub(super) astrology_knowledge_per_hr: f64,
     pub(super) astrology_events_per_hr: BTreeMap<String, f64>,
     pub(super) agility_technique_xp_per_hr: HashMap<String, f64>,
+    pub(super) payouts: payout::Payouts,
 }
 
 impl Segment {
@@ -118,6 +119,7 @@ impl Segment {
         for v in s.agility_technique_xp_per_hr.values_mut() {
             *v *= scale;
         }
+        s.payouts.scale_rates(scale);
         Some(s)
     }
 
@@ -1671,6 +1673,23 @@ pub(super) fn set_quantity_override_for_id(
     patch(&mut out.bait);
     patch(&mut out.trap);
     patch(&mut out.food);
+    for (slot_id, item_id) in &out.toolbelt {
+        if item_id == target_id {
+            let entry = out
+                .extra_consumables
+                .entry(slot_id.clone())
+                .or_insert_with(|| {
+                    mi2_data::profile::ConsumableSlotConfig::new(
+                        item_id.clone(),
+                        DepletionMode::Deplete,
+                    )
+                });
+            entry.enabled = true;
+            entry.item_id = item_id.clone();
+            entry.depletion_mode = DepletionMode::Deplete;
+            entry.quantity_override = Some(qty);
+        }
+    }
     for slot in out.extra_consumables.values_mut() {
         if slot.enabled && slot.item_id == target_id {
             slot.depletion_mode = DepletionMode::Deplete;
@@ -1903,6 +1922,9 @@ fn build_segment(
         .map(|(k, &v)| (k.clone(), v / h))
         .collect();
 
+    let catches_per_hr = payouts.catches_per_hour;
+    let sacrificed_per_hr = payouts.sacrificed_per_hour.clone();
+    payouts.finite_consumables = None;
     Segment {
         hours,
         is_safe,
@@ -1916,16 +1938,17 @@ fn build_segment(
         actions_per_hr,
         outputs_per_hr,
         cooked_per_hr,
-        catches_per_hr: payouts.catches_per_hour,
+        catches_per_hr,
         instant_or_skip_per_hr,
         woodcutting_damage_per_hr,
         preservation_per_hr,
         preserved_per_hr,
         items_per_hr: items_map.into_iter().collect(),
-        sacrificed_per_hr: payouts.sacrificed_per_hour,
+        sacrificed_per_hr,
         astrology_knowledge_per_hr,
         astrology_events_per_hr: astro_ev.into_iter().collect(),
         agility_technique_xp_per_hr,
+        payouts,
     }
 }
 
@@ -3402,6 +3425,86 @@ pub(super) fn rate(
     )
 }
 
+/// Integrates the 1-drop miss probability for `item_id` across all finite-consumable
+/// depletion segments covered by `active_hours` (starting from `prior_spent`).
+/// Returns `None` if no segment has a matching rare-drop payout model.
+pub(super) fn miss_probability_with_spent(
+    catalog: &GameCatalog,
+    activity: &ActivityRate,
+    item_id: &str,
+    base_rate: f64,
+    active_hours: f64,
+    prior_spent: Option<&BTreeMap<String, f64>>,
+) -> Option<f64> {
+    let p = activity.payouts.finite_consumables.as_deref()?;
+    if p.segments.is_empty() || active_hours <= 0.0 {
+        return None;
+    }
+    let empty_spent = BTreeMap::new();
+    let eff_spent = prior_spent.unwrap_or(&empty_spent);
+    let eff_segs = p.effective_segments(Some(catalog), eff_spent);
+    let mut rem_stock = p.remaining_stock(eff_spent);
+    let mut rem_h = active_hours;
+    let mut total_miss = 1.0_f64;
+    let mut used_model = false;
+
+    for seg in eff_segs.iter() {
+        if rem_h <= 1e-12 {
+            break;
+        }
+        let seg_h = remaining_segment_hours(seg, &rem_stock);
+        let take_h = if seg_h.is_finite() {
+            rem_h.min(seg_h)
+        } else {
+            rem_h
+        };
+        if take_h <= 1e-12 {
+            continue;
+        }
+        if !seg.is_safe {
+            return None;
+        }
+        deduct_segment_burn(seg, take_h, &mut rem_stock, None);
+        let seg_actions = seg.actions_per_hr * take_h;
+        let seg_steady = seg.items_per_hr.get(item_id).copied().unwrap_or(0.0);
+        if seg_steady > 0.0 && seg_actions > 0.0 {
+            let seg_miss = if let Some(m) = overgrowth::miss_probability_for_payouts(
+                &seg.payouts,
+                seg.actions_per_hr,
+                item_id,
+                seg_steady,
+                take_h,
+                seg_actions,
+            ) {
+                m
+            } else if seg.is_initial_charged
+                && let Some(m) = overgrowth::miss_probability_for_payouts(
+                    &activity.payouts,
+                    activity.actions_per_hr,
+                    item_id,
+                    base_rate,
+                    take_h,
+                    seg_actions,
+                )
+            {
+                m
+            } else {
+                activity.payouts.miss_probability_scaled(
+                    item_id,
+                    base_rate,
+                    seg_steady,
+                    seg.actions_per_hr,
+                    seg_actions,
+                )?
+            };
+            total_miss *= seg_miss;
+            used_model = true;
+        }
+        rem_h -= take_h;
+    }
+    used_model.then_some(total_miss.clamp(0.0, 1.0))
+}
+
 pub(super) fn rate_with_spent(
     catalog: &GameCatalog,
     activity: &ActivityRate,
@@ -4238,7 +4341,24 @@ mod tests {
             astrology_knowledge_per_hr: 0.0,
             astrology_events_per_hr: BTreeMap::new(),
             agility_technique_xp_per_hr: HashMap::new(),
+            payouts: payout::Payouts::default(),
         }
+    }
+
+    #[test]
+    fn r09_f2_set_quantity_override_patches_bare_toolbelt_consumable() {
+        let mut lo = SkillLoadout::default();
+        lo.toolbelt
+            .insert("MelvorBase:AstrologySlot".into(), "test:BareCharm".into());
+        let patched = set_quantity_override_for_id(&lo, "test:BareCharm", 4);
+        let slot = patched
+            .extra_consumables
+            .get("MelvorBase:AstrologySlot")
+            .expect("bare toolbelt entry must materialize into extra_consumables");
+        assert!(slot.enabled);
+        assert_eq!(slot.item_id, "test:BareCharm");
+        assert_eq!(slot.depletion_mode, DepletionMode::Deplete);
+        assert_eq!(slot.quantity_override, Some(4));
     }
 
     #[test]

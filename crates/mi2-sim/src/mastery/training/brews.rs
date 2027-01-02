@@ -211,36 +211,47 @@ impl Stage {
                 {
                     continue;
                 }
-                let priced = prices
-                    .quote(&first_inputs, first.hours)
-                    .and_then(|paid| prices.quote_order(&second_inputs, second.hours, paid));
-                match priced {
-                    Some(mut bill) => {
-                        bill.actions = first.laps.saturating_add(second.laps) as f64;
-                        bill.active_hours = first.hours + second.hours;
-                        let xp_rate = (first.hours * first_xp_per_hr
-                            + second.hours * second_xp_per_hr)
-                            / bill.active_hours;
-                        let label = format!("{} → {}", first.label, second.label);
-                        bill.training = Some(Arc::new(Work {
-                            legs: vec![first, second],
-                            ..Work::default()
-                        }));
-                        let q = Quote {
-                            label,
-                            bill,
-                            xp_rate,
-                        };
-                        if best.as_ref().is_none_or(|b| cost(&q) < cost(b)) {
-                            best = Some(q);
-                        }
-                    }
+                match prices.quote(&first_inputs, first.hours) {
                     None => {
-                        // Keep the missing ingredient visible to access planning.
-                        let first = prices.shortfall(&[(base, r)], gap);
-                        let second = prices.shortfall(&[(next, rate)], need);
-                        reason = Some(if second.is_empty() { first } else { second });
+                        // Leg 1 itself is unfunded; keep its concrete missing ingredient visible.
+                        reason = Some(prices.shortfall(&[(base, r)], gap));
                     }
+                    Some(paid) => match prices.quote_order(&second_inputs, second.hours, paid) {
+                        Some(mut bill) => {
+                            bill.actions = first.laps.saturating_add(second.laps) as f64;
+                            bill.active_hours = first.hours + second.hours;
+                            let xp_rate = (first.hours * first_xp_per_hr
+                                + second.hours * second_xp_per_hr)
+                                / bill.active_hours;
+                            let label = format!("{} → {}", first.label, second.label);
+                            bill.training = Some(Arc::new(Work {
+                                legs: vec![first, second],
+                                ..Work::default()
+                            }));
+                            let q = Quote {
+                                label,
+                                bill,
+                                xp_rate,
+                            };
+                            if best.as_ref().is_none_or(|b| cost(&q) < cost(b)) {
+                                best = Some(q);
+                            }
+                        }
+                        None => {
+                            // Keep the missing ingredient visible to access planning.
+                            let second_msg = prices.shortfall(&[(next, rate)], need);
+                            let first_msg = prices.shortfall(&[(base, r)], gap);
+                            reason = Some(
+                                if !second_msg.contains(". One setup needs ")
+                                    && first_msg.contains(". One setup needs ")
+                                {
+                                    first_msg
+                                } else {
+                                    second_msg
+                                },
+                            );
+                        }
+                    },
                 }
             }
         }

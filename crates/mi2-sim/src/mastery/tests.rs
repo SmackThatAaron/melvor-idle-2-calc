@@ -3175,6 +3175,7 @@ fn agility_techniques_do_not_double_spend_deplete_and_self_sustain_potions() {
             astrology_knowledge_per_hr: 0.0,
             astrology_events_per_hr: BTreeMap::new(),
             agility_technique_xp_per_hr: ag_xp,
+            payouts: payout::Payouts::default(),
         }
     };
 
@@ -3495,6 +3496,7 @@ fn herblore_brews_stage_blends_finite_potions_and_forbids_mixed_setup_double_spe
         astrology_knowledge_per_hr: 0.0,
         astrology_events_per_hr: BTreeMap::new(),
         agility_technique_xp_per_hr: HashMap::new(),
+        payouts: payout::Payouts::default(),
     };
     let mk_deplete = |recipe: &str, item: &str, group: &str| {
         let mut act = ActivityRate {
@@ -3588,5 +3590,816 @@ fn herblore_brews_stage_blends_finite_potions_and_forbids_mixed_setup_double_spe
         (q.bill.active_hours - 1.95).abs() < 1e-6,
         "brews::Stage must blend finite Deplete potions across both legs (got {:.6}h, expected 1.95h)",
         q.bill.active_hours
+    );
+}
+
+#[test]
+fn r09_f1_supplier_deplete_quantity_override_clamped_and_committed() {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    // Reuse the supplies finite_boost_catalog helper pattern: a gathering supplier (`mine_ore`)
+    // that produces `part` with a `Deplete` speed potion (`potion`) whose `quantity_override` is set.
+    let mut catalog = GameCatalog::default();
+    let mk_item = |id: &str, name: &str| mi2_data::Item {
+        id: id.into(),
+        display_name: name.into(),
+        icon: String::new(),
+        display_name_plural: None,
+        description: None,
+        bank_tags: vec![],
+        sells_for: mi2_data::CurrencyQty {
+            currency_id: "MelvorBase:GoldPieces".into(),
+            quantity: 1,
+        },
+        capabilities: mi2_data::ItemCapabilities::default(),
+        ignore_completion: false,
+    };
+    catalog
+        .items
+        .insert("test:Ore".into(), mk_item("test:Ore", "Test Ore"));
+    let mut pot = mk_item("test:MinePot", "Mine Potion");
+    pot.capabilities.toolbelt = Some(mi2_data::ToolbeltCapability {
+        fits_in_slot: "MelvorBase:MiningPotion".into(),
+        requirements: vec![],
+        bonuses: Some(mi2_data::ModifierBundle {
+            component: vec![mi2_data::ComponentModifier {
+                stat: mi2_data::StatKey {
+                    stats_type: "MelvorBase:MiningAction".into(),
+                    name: "FlatInterval".into(),
+                },
+                value: -500.0,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            ..Default::default()
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![mi2_data::TypedData {
+            kind: "MelvorBase:GlobalActionPerformed".into(),
+            data: json!({"IsSubAction": false}),
+        }],
+    });
+    catalog.items.insert("test:MinePot".into(), pot);
+    catalog.mining_recipes.insert(
+        "test:Rock".into(),
+        mi2_data::MiningRecipe {
+            id: "test:Rock".into(),
+            display_name: "Test Rock".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 2000.0,
+            base_product_chance: 1.0,
+            product: mi2_data::ItemQty {
+                item_id: "test:Ore".into(),
+                quantity: 1,
+            },
+            random_products_per_hit: vec![],
+            bar_item: None,
+            stone_item: None,
+            essence_item: None,
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Mining", 10);
+    profile.owned_pool.set_bank_quantity("test:MinePot", 2);
+    profile
+        .owned_pool
+        .set_consumable_quantity("test:MinePot", 2);
+    let mut mining_lo = SkillLoadout::default();
+    let mut pot_slot = ConsumableSlotConfig::new("test:MinePot", DepletionMode::Deplete);
+    pot_slot.quantity_override = Some(2);
+    mining_lo.potion = Some(pot_slot);
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Mining".into(), mining_lo);
+
+    let mut inputs = supplies::Inputs::default();
+    inputs.per_hour.insert("test:Ore".into(), 2.0);
+    let token = SimJobToken::new();
+
+    // Case A: use_bank == false must clamp Deplete quantity_override to 0 rather than failing quote.
+    let mut no_bank_est = supplies::Estimator::new(&catalog, &profile, false, None, &token);
+    let no_bank_bill = no_bank_est
+        .quote(&inputs, 1.0)
+        .expect("use_bank=false must succeed with clamped quantity_override");
+    assert_eq!(
+        no_bank_bill.stock.get("test:MinePot").copied().unwrap_or(0),
+        0,
+        "use_bank=false must not debit MinePot stock"
+    );
+
+    // Case B: use_bank == true commits stage 1 and decrements quantity_override so stage 2 still works.
+    let mut bank_est = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let bill1 = bank_est
+        .quote(&inputs, 1.0)
+        .expect("stage 1 quote with 2 MinePot must succeed");
+    assert!(
+        bill1.stock.get("test:MinePot").copied().unwrap_or(0) > 0,
+        "stage 1 must spend banked MinePot"
+    );
+    let mut stage2_profile = profile.clone();
+    bill1.commit(&catalog, &mut stage2_profile, &supplies::Bill::default());
+    let committed_qty = stage2_profile
+        .owned_pool
+        .consumable_quantity("test:MinePot");
+    let committed_override = stage2_profile
+        .skill_loadouts
+        .get("MelvorBase:Mining")
+        .and_then(|lo| lo.potion.as_ref())
+        .and_then(|p| p.quantity_override);
+    assert_eq!(
+        committed_override,
+        Some(committed_qty),
+        "Bill::commit must decrement supplier Deplete quantity_override to match owned_pool"
+    );
+    let mut est2 = supplies::Estimator::new(&catalog, &stage2_profile, true, None, &token);
+    assert!(
+        est2.quote(&inputs, 1.0).is_some(),
+        "stage 2 quote after exhausting supplier Deplete stock must not lock"
+    );
+}
+
+#[test]
+fn r09_f3_herblore_brews_stage_surfaces_leg1_shortfall_when_leg1_unfunded() {
+    let mut catalog = GameCatalog::default();
+    catalog.items.insert(
+        "test:MissingHerb".into(),
+        mi2_data::Item {
+            id: "test:MissingHerb".into(),
+            display_name: "Mystic Herb".into(),
+            icon: String::new(),
+            display_name_plural: None,
+            description: None,
+            bank_tags: vec![],
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: mi2_data::ItemCapabilities::default(),
+            ignore_completion: false,
+        },
+    );
+    catalog.herblore_recipes.insert(
+        "test:BaseBrew".into(),
+        mi2_data::HerbloreRecipe {
+            id: "test:BaseBrew".into(),
+            display_name: "Base Brew".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            potion_group: Some("test:GroupA".into()),
+            potency: None,
+            potion_class: None,
+            base_experience: 10.0,
+            base_preparing_interval: 1000.0,
+            base_heating_interval: 1000.0,
+            base_stirring_interval: 1000.0,
+            base_bottling_interval: 1000.0,
+            ingredients: mi2_data::CostBundle::default(),
+            products: vec![mi2_data::ChanceItemQty {
+                item_id: "test:PotA".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    catalog.herblore_recipes.insert(
+        "test:NextBrew".into(),
+        mi2_data::HerbloreRecipe {
+            id: "test:NextBrew".into(),
+            display_name: "Next Brew".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            potion_group: Some("test:GroupB".into()),
+            potency: None,
+            potion_class: None,
+            base_experience: 10.0,
+            base_preparing_interval: 1000.0,
+            base_heating_interval: 1000.0,
+            base_stirring_interval: 1000.0,
+            base_bottling_interval: 1000.0,
+            ingredients: mi2_data::CostBundle::default(),
+            products: vec![mi2_data::ChanceItemQty {
+                item_id: "test:PotB".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: vec![mi2_data::requirements::Requirement {
+                kind: mi2_data::requirements::RequirementKind::ItemStatistic {
+                    statistic_id: training::brews::STAT.into(),
+                    item_id: "test:PotA".into(),
+                    value: 5.0,
+                },
+                is_or: false,
+            }],
+            display_requirements: vec![],
+        },
+    );
+    let profile = PlayerProfile::default();
+    let mut base_inputs = supplies::Inputs::default();
+    base_inputs.per_hour.insert("test:MissingHerb".into(), 10.0);
+    let base_rates = vec![ActivityRate {
+        target: ChainTarget::SkillAction(SkillActionTarget::Herblore {
+            recipe_id: "test:BaseBrew".into(),
+        }),
+        target_id: "test:BaseBrew".into(),
+        display_name: "Base Brew".into(),
+        potion_group: Some("test:GroupA".into()),
+        actions_per_hr: 10.0,
+        outputs_per_hr: 10.0,
+        items_per_hr: BTreeMap::from([("test:PotA".into(), 10.0)]),
+        is_safe_combat: true,
+        inputs: base_inputs,
+        ..Default::default()
+    }];
+    let next_rates = std::sync::Arc::new(vec![ActivityRate {
+        target: ChainTarget::SkillAction(SkillActionTarget::Herblore {
+            recipe_id: "test:NextBrew".into(),
+        }),
+        target_id: "test:NextBrew".into(),
+        display_name: "Next Brew".into(),
+        potion_group: Some("test:GroupB".into()),
+        actions_per_hr: 10.0,
+        outputs_per_hr: 10.0,
+        items_per_hr: BTreeMap::from([("test:PotB".into(), 10.0)]),
+        is_safe_combat: true,
+        ..Default::default()
+    }]);
+    let stage = training::brews::Stage::new(&catalog, &profile, |_| {
+        Ok(std::sync::Arc::clone(&next_rates))
+    })
+    .expect("stage");
+    let task = MasteryGuildTask {
+        id: "test:BrewB".into(),
+        skill_id: Some("MelvorBase:Herblore".into()),
+        category: "test".into(),
+        custom_description: None,
+        goal: Some(json!({
+            "Type": "MelvorBase:HerbloreBrewPotionGroup",
+            "Data": { "PotionGroup": "test:GroupB", "MaxProgress": 5 }
+        })),
+        condition_goal: None,
+        has_trigger_goal: false,
+        linked_task: None,
+    };
+    let token = SimJobToken::new();
+    let mut prices = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let err = stage
+        .quote(&catalog, &profile, &task, 5.0, &base_rates, &mut prices)
+        .expect("quote option")
+        .err()
+        .expect("unfunded Leg 1 must fail");
+    assert!(
+        err.contains("Mystic Herb"),
+        "Unfunded Leg 1 must preserve its missing ingredient diagnostic (got: {err})"
+    );
+}
+
+#[test]
+fn r09_f4_baseline_with_equipped_potion_cannot_beat_no_potion_via_gp_tiebreak() {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    let catalog = GameCatalog::default();
+    let mut profile = PlayerProfile::default();
+    profile.skill_loadouts.insert(
+        "MelvorBase:Woodcutting".into(),
+        SkillLoadout {
+            potion: Some(ConsumableSlotConfig::new(
+                "test:LootPot",
+                DepletionMode::Deplete,
+            )),
+            ..Default::default()
+        },
+    );
+    let task = MasteryGuildTask {
+        id: "test:CutLogs".into(),
+        skill_id: Some("MelvorBase:Woodcutting".into()),
+        category: "test".into(),
+        custom_description: None,
+        goal: Some(json!({
+            "Type": "MelvorBase:WoodcuttingCutTree",
+            "Data": {}
+        })),
+        condition_goal: None,
+        has_trigger_goal: false,
+        linked_task: None,
+    };
+    let baseline = ActivityRate {
+        target: ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
+            recipe_id: "test:Tree".into(),
+        }),
+        target_id: "test:Tree".into(),
+        display_name: "Tree".into(),
+        actions_per_hr: 100.0,
+        value_per_hr: 9_999.0,
+        is_safe_combat: true,
+        action_setup: None, // inherits profile's equipped LootPot!
+        ..Default::default()
+    };
+    for no_pot_rate in [100.0, 100.2] {
+        let no_pot = ActivityRate {
+            display_name: "Tree · no potion".into(),
+            actions_per_hr: no_pot_rate,
+            value_per_hr: 10.0,
+            action_setup: Some(SkillLoadout::default()),
+            ..baseline.clone()
+        };
+        let rates = [baseline.clone(), no_pot];
+        let token = SimJobToken::new();
+        let mut prices = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+        let (_, best, _, _, _) = match_task_to_best_activity(
+            &catalog,
+            &profile,
+            "MelvorBase:Woodcutting",
+            &task,
+            100.0,
+            &rates,
+            &mut prices,
+        );
+        assert!(
+            best.expect("winner").action_setup.is_some(),
+            "no-potion variant (rate={no_pot_rate}) must beat equipped-potion baseline (rate=100.0, high GP)"
+        );
+    }
+}
+
+#[test]
+fn r09_f6_one_drop_rare_item_uses_bernoulli_miss_across_finite_and_overgrowth() {
+    let catalog = GameCatalog::default();
+    let task = MasteryGuildTask {
+        id: "test:FindRare".into(),
+        skill_id: Some("MelvorBase:Woodcutting".into()),
+        category: "test".into(),
+        custom_description: None,
+        goal: None,
+        condition_goal: Some(json!({
+            "Type": "MelvorBase:ItemStatistic",
+            "Data": {
+                "Statistic": "MelvorBase:WoodcuttingItemGained",
+                "Item": "test:RareGem",
+                "Value": 1
+            }
+        })),
+        has_trigger_goal: false,
+        linked_task: None,
+    };
+
+    // Case A: finite_consumables speed boost (1h at 10 cuts/hr = 10 cuts + 18h at 5 cuts/hr = 90 cuts,
+    // 1% drop chance/cut -> 1.0 expected drops total, exact miss = 0.99^100 ≈ 0.36603).
+    let mk_drop_payouts = |actions_hr: f64, chance: f64| {
+        let mut p = payout::Payouts::default();
+        p.add_at_rate(
+            "test:RareGem",
+            Some(actions_hr),
+            actions_hr * chance,
+            1.0,
+            0.0,
+        );
+        p
+    };
+    let seg0 = finite_consumables::Segment {
+        hours: 1.0,
+        is_safe: true,
+        burn_per_hour: vec![("test:Pot".into(), 1.0)],
+        reserved_for_later: Vec::new(),
+        is_initial_charged: true,
+        requires_prev_active: false,
+        inputs: supplies::Inputs::default(),
+        xp_per_hr: 100.0,
+        journal_xp_per_hr: 0.0,
+        actions_per_hr: 10.0,
+        outputs_per_hr: 10.0,
+        cooked_per_hr: None,
+        catches_per_hr: 0.0,
+        instant_or_skip_per_hr: 0.0,
+        woodcutting_damage_per_hr: 0.0,
+        preservation_per_hr: 0.0,
+        preserved_per_hr: BTreeMap::new(),
+        items_per_hr: BTreeMap::from([("test:RareGem".into(), 0.1)]),
+        sacrificed_per_hr: Vec::new(),
+        astrology_knowledge_per_hr: 0.0,
+        astrology_events_per_hr: BTreeMap::new(),
+        agility_technique_xp_per_hr: HashMap::new(),
+        payouts: mk_drop_payouts(10.0, 0.01),
+    };
+    let seg1 = finite_consumables::Segment {
+        hours: f64::INFINITY,
+        burn_per_hour: Vec::new(),
+        is_initial_charged: false,
+        actions_per_hr: 5.0,
+        outputs_per_hr: 5.0,
+        items_per_hr: BTreeMap::from([("test:RareGem".into(), 0.05)]),
+        payouts: mk_drop_payouts(5.0, 0.01),
+        ..seg0.clone()
+    };
+    let mut act_fc = ActivityRate {
+        target: ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
+            recipe_id: "test:Tree".into(),
+        }),
+        target_id: "test:Tree".into(),
+        actions_per_hr: 10.0,
+        items_per_hr: BTreeMap::from([("test:RareGem".into(), 0.1)]),
+        payouts: mk_drop_payouts(10.0, 0.01),
+        ..Default::default()
+    };
+    act_fc.payouts.finite_consumables = Some(Box::new(finite_consumables::Projection {
+        initial_stock: BTreeMap::from([("test:Pot".into(), 1.0)]),
+        segments: vec![seg0, seg1],
+        agility_course_table: None,
+        agility_bonus_replay: None,
+        astrology_replay: None,
+    }));
+    let mut prog_fc = HashMap::from([(task.id.as_str(), (0.0, 1.0, false))]);
+    let mut prof = PlayerProfile::default();
+    credit_incidental_task_progress(
+        &catalog,
+        &[&task],
+        &HashSet::new(),
+        &act_fc,
+        19.0,
+        100.0,
+        &mut prog_fc,
+        &mut prof,
+        None,
+        None,
+        false,
+        None,
+    );
+    let expected_fc = 1.0 - 0.99_f64.powf(100.0);
+    let got_fc = prog_fc[task.id.as_str()].0;
+    assert!(
+        (got_fc - expected_fc).abs() < 1e-6 && got_fc < 0.7,
+        "1-drop rare with finite_consumables must use exact Bernoulli survival ({expected_fc:.6}), NOT additive 1.0 (got {got_fc:.6})"
+    );
+
+    // Case B: Woodcutting overgrowth (1h at 2% chance/cut = 10 cuts + 8h at 1% chance/cut = 80 cuts ->
+    // 1.0 expected drops total, exact miss = 0.98^10 * 0.99^80 ≈ 0.36522).
+    let mut og_proj = overgrowth::Projection::from_probe(
+        &PlayerProfile {
+            woodcutting_overgrowth: BTreeMap::from([(
+                "test:Tree".into(),
+                BTreeMap::from([("eff".into(), 10)]),
+            )]),
+            ..Default::default()
+        },
+        &SkillActionTarget::Woodcutting {
+            recipe_id: "test:Tree".into(),
+        },
+        &SkillTrialOutcome {
+            actions_completed: 10,
+            final_overgrowth: Some(BTreeMap::new()),
+            ..Default::default()
+        },
+        1.0,
+    )
+    .expect("overgrowth proj");
+    og_proj.extra.insert("test:RareGem".into(), 0.1);
+    og_proj.charged_payouts = Some(Box::new(mk_drop_payouts(10.0, 0.02)));
+    let mut act_og = ActivityRate {
+        target: ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
+            recipe_id: "test:Tree".into(),
+        }),
+        target_id: "test:Tree".into(),
+        actions_per_hr: 10.0,
+        items_per_hr: BTreeMap::from([("test:RareGem".into(), 0.1)]),
+        payouts: mk_drop_payouts(10.0, 0.01),
+        ..Default::default()
+    };
+    act_og.payouts.overgrowth = Some(og_proj);
+    let mut prog_og = HashMap::from([(task.id.as_str(), (0.0, 1.0, false))]);
+    credit_incidental_task_progress(
+        &catalog,
+        &[&task],
+        &HashSet::new(),
+        &act_og,
+        9.0,
+        90.0,
+        &mut prog_og,
+        &mut prof,
+        None,
+        None,
+        false,
+        None,
+    );
+    let expected_og = 1.0 - 0.98_f64.powf(10.0) * 0.99_f64.powf(80.0);
+    let got_og = prog_og[task.id.as_str()].0;
+    assert!(
+        (got_og - expected_og).abs() < 1e-6 && got_og < 0.7,
+        "1-drop rare with overgrowth must use exact Bernoulli survival ({expected_og:.6}), NOT additive 1.0 (got {got_og:.6})"
+    );
+}
+
+#[test]
+fn r09_f5_level_bridge_and_task_bill_use_blended_finite_actions_and_xp_per_input() {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    // Synthetic Smithing skill: recipe `bar` needs 1 `ore`, yields 100 XP/action.
+    // Level 1 -> Level 2 requires 83 XP -> 1 action; Level 1 -> Level 5 requires 388 XP -> 4 actions.
+    // Equipped finite 1-charge speed + 50%-preservation potion (`pot`, qty=1):
+    // - Charged seg: 0.01h (1 action, 100 actions/hr, 10000 XP/hr, 50 ore/hr = 0.5 ore).
+    // - Tail seg: 10 actions/hr, 1000 XP/hr, 10 ore/hr = 1.0 ore/action.
+    // Task1 requires Level 5 (unlocked via LevelBridge, since Task2 requires Lv 5!):
+    // Actually we test `plan_mastery_rush` with a Lv 5-locked task so a LevelBridge runs Lv 1 -> Lv 5!
+    let mut catalog = GameCatalog::default();
+    let mk_item = |id: &str| mi2_data::Item {
+        id: id.into(),
+        display_name: id.into(),
+        icon: String::new(),
+        display_name_plural: None,
+        description: None,
+        bank_tags: vec![],
+        sells_for: mi2_data::CurrencyQty {
+            currency_id: "MelvorBase:GoldPieces".into(),
+            quantity: 1,
+        },
+        capabilities: mi2_data::ItemCapabilities::default(),
+        ignore_completion: false,
+    };
+    catalog.items.insert("test:Ore".into(), mk_item("test:Ore"));
+    catalog.items.insert("test:Bar".into(), mk_item("test:Bar"));
+    let mut pot = mk_item("test:FastPot");
+    pot.capabilities.toolbelt = Some(mi2_data::ToolbeltCapability {
+        fits_in_slot: "MelvorBase:SmithingPotion".into(),
+        requirements: vec![],
+        bonuses: Some(mi2_data::ModifierBundle {
+            component: vec![
+                mi2_data::ComponentModifier {
+                    stat: mi2_data::StatKey {
+                        stats_type: "MelvorBase:ArtisanAction".into(),
+                        name: "FlatInterval".into(),
+                    },
+                    value: -1500.0,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+                mi2_data::ComponentModifier {
+                    stat: mi2_data::StatKey {
+                        stats_type: "MelvorBase:ArtisanAction".into(),
+                        name: "PreservationChance".into(),
+                    },
+                    value: 0.5,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+            ],
+            ..Default::default()
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![mi2_data::TypedData {
+            kind: "MelvorBase:GlobalActionPerformed".into(),
+            data: json!({"IsSubAction": false}),
+        }],
+    });
+    catalog.items.insert("test:FastPot".into(), pot);
+    let mk_smith = |id: &str, req_lv: u32| mi2_data::ArtisanRecipe {
+        id: id.into(),
+        skill_id: "MelvorBase:Smithing".into(),
+        display_name: id.into(),
+        icon: String::new(),
+        category: None,
+        subcategory: None,
+        goal_categories: vec![],
+        base_experience: 100.0,
+        base_interval: 2000.0,
+        steps: 1,
+        ingredients: mi2_data::CostBundle {
+            items: vec![mi2_data::ItemQty {
+                item_id: "test:Ore".into(),
+                quantity: 1,
+            }],
+            ..Default::default()
+        },
+        products: vec![mi2_data::ChanceItemQty {
+            item_id: "test:Bar".into(),
+            quantity: 1,
+            chance: 1.0,
+            is_collectable: false,
+        }],
+        requirements: if req_lv > 1 {
+            vec![mi2_data::requirements::Requirement {
+                kind: mi2_data::requirements::RequirementKind::Level {
+                    skill_id: "MelvorBase:Smithing".into(),
+                    level: req_lv,
+                },
+                is_or: false,
+            }]
+        } else {
+            vec![]
+        },
+        display_requirements: vec![],
+    };
+    catalog
+        .artisan_recipes
+        .insert("test:Lv1Bar".into(), mk_smith("test:Lv1Bar", 1));
+    catalog
+        .artisan_recipes
+        .insert("test:Lv5Bar".into(), mk_smith("test:Lv5Bar", 5));
+    catalog.mastery_guild_categories.insert(
+        "test:Cat".into(),
+        mi2_data::MasteryGuildCategory {
+            id: "test:Cat".into(),
+            display_name: "Test".into(),
+            icon: String::new(),
+            base_points: 10,
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    catalog.mastery_guild_ranks.insert(
+        "test:Rank1".into(),
+        mi2_data::MasteryGuildRank {
+            id: "test:Rank1".into(),
+            skill_id: Some("MelvorBase:Smithing".into()),
+            display_name: "Rank 1".into(),
+            point_percent_required: 1.0,
+        },
+    );
+    catalog.mastery_guild_tasks.insert(
+        "test:MakeLv5".into(),
+        MasteryGuildTask {
+            id: "test:MakeLv5".into(),
+            skill_id: Some("MelvorBase:Smithing".into()),
+            category: "test:Cat".into(),
+            custom_description: None,
+            goal: Some(json!({
+                "Type": "MelvorBase:ArtisanCreateRecipe",
+                "Data": { "Recipe": "test:Lv5Bar", "MaxProgress": 10 }
+            })),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+    catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Smithing", 1);
+    profile.owned_pool.set_bank_quantity("test:Ore", 10_000);
+    profile
+        .owned_pool
+        .set_consumable_quantity("test:FastPot", 1);
+    profile.skill_loadouts.insert(
+        "MelvorBase:Smithing".into(),
+        SkillLoadout {
+            potion: Some(ConsumableSlotConfig::new(
+                "test:FastPot",
+                DepletionMode::Deplete,
+            )),
+            ..Default::default()
+        },
+    );
+
+    let report = plan_mastery_rush(
+        &catalog,
+        &MasteryRushRequest {
+            profile,
+            skill_id: "MelvorBase:Smithing".into(),
+            target_rank_id: Some("test:Rank1".into()),
+            use_bank_stock: true,
+            include_locked: true,
+            min_thieving_success_chance: None,
+        },
+        None,
+        &SimJobToken::new(),
+    )
+    .expect("plan mastery rush");
+
+    let bridge = report
+        .recommended_steps
+        .iter()
+        .find(|s| s.category_id == "LevelBridge")
+        .expect("LevelBridge step");
+    // Lv 1 -> Lv 5 needs 388 XP = 3.88 actions (at 100 XP/action), NOT ~14 actions from unblended charged rate!
+    assert!(
+        (bridge.supply_bill.actions - 3.88).abs() < 0.25,
+        "LevelBridge bill.actions must use blended finite_consumables actions (~3.88), NOT unblended charged (~14); got {:.3}",
+        bridge.supply_bill.actions
+    );
+    // Charged XP/hr is 720,000 (0.5s/action); tail XP/hr is 180,000 (2s/action).
+    // Blended XP/hr over 1 fast + 2.88 slow actions is ~223k, strictly far below charged 720k.
+    assert!(
+        bridge.progress_per_hour < 350_000.0,
+        "LevelBridge progress_per_hour must reflect blended XP/hr (~223k), NOT charged 720k (got {:.0})",
+        bridge.progress_per_hour
+    );
+}
+
+#[test]
+fn r09_f7_hunting_batch_requires_self_sustain_potion_even_with_zero_procs() {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    let mut catalog = GameCatalog::default();
+    catalog.items.insert(
+        "test:ZeroProcPot".into(),
+        mi2_data::Item {
+            id: "test:ZeroProcPot".into(),
+            display_name: "Zero Proc Hunt Potion".into(),
+            icon: String::new(),
+            display_name_plural: None,
+            description: None,
+            bank_tags: vec![],
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: mi2_data::ItemCapabilities {
+                toolbelt: Some(mi2_data::ToolbeltCapability {
+                    fits_in_slot: "MelvorBase:HuntingPotion".into(),
+                    requirements: vec![],
+                    bonuses: None,
+                    can_equip_quantity: true,
+                    consumes_on: vec![mi2_data::TypedData {
+                        kind: "MelvorBase:GlobalActionPerformed".into(),
+                        data: json!({"IsSubAction": false, "Chance": 0.0}),
+                    }],
+                }),
+                ..Default::default()
+            },
+            ignore_completion: false,
+        },
+    );
+    catalog.hunting_animals.insert(
+        "test:Rabbit".into(),
+        mi2_data::HuntingAnimal {
+            id: "test:Rabbit".into(),
+            display_name: "Rabbit".into(),
+            icon: String::new(),
+            location: "test:Woods".into(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: vec![],
+            trap_type: None,
+            base_experience: 10.0,
+            log_to_journal: true,
+            base_journal_tracking_experience: 1.0,
+            base_journal_trapping_experience: 1.0,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 1000.0,
+            base_max_track_interval: 1000.0,
+            base_min_trap_interval: 1000.0,
+            base_max_trap_interval: 1000.0,
+            base_track_success_chance: 1.0,
+            base_trap_success_chance: 1.0,
+            products: vec![],
+            surveying_products: vec![],
+            rare_species: vec![],
+            base_rare_species_chance: 0.0,
+            enable_trapless: true,
+            trapless_bonuses: vec![],
+            trapless_requirements: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    let profile = PlayerProfile::default();
+    let setup = SkillLoadout {
+        trapless_enabled: true,
+        potion: Some(ConsumableSlotConfig::new(
+            "test:ZeroProcPot",
+            DepletionMode::SelfSustain,
+        )),
+        ..Default::default()
+    };
+    let act = ActivityRate {
+        target: ChainTarget::SkillAction(SkillActionTarget::Hunting {
+            animal_id: "test:Rabbit".into(),
+        }),
+        target_id: "test:Rabbit".into(),
+        display_name: "Rabbit · Zero Proc Hunt Potion".into(),
+        action_setup: Some(setup),
+        is_safe_combat: true,
+        ..Default::default()
+    };
+    let goal = json!({
+        "Type": "MelvorBase:HuntingTrapAnimal",
+        "Data": { "Animal": "test:Rabbit" }
+    });
+    let shared = std::sync::Arc::new(hunts::StageBatches::default());
+    let mut batches = hunts::Batches::with_shared(&profile, &shared);
+    let batch = batches
+        .measure(&catalog, &act, &goal, 1.0, &SimJobToken::new())
+        .expect("hunting batch");
+    assert_eq!(
+        batch.inputs.minimum.get("test:ZeroProcPot").copied(),
+        Some(1),
+        "Hunting batch with SelfSustain potion must require minimum 1 bottle even with 0 consumption procs"
+    );
+    assert!(
+        batch.inputs.per_hour.contains_key("test:ZeroProcPot"),
+        "Hunting batch inputs must list SelfSustain potion in per_hour so Estimator checks minimum"
     );
 }

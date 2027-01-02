@@ -185,6 +185,7 @@ impl<'a> Batches<'a> {
         for v in batch.inputs.per_hour.values_mut() {
             *v /= batch.hours.max(1e-9);
         }
+        batch.inputs.require_potion(Some(setup));
         batch.xp /= trial_count as f64;
         batch.journal /= trial_count as f64;
         batch.hours /= trial_count as f64;

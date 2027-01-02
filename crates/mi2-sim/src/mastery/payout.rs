@@ -120,6 +120,37 @@ pub(super) struct Payouts {
 }
 
 impl Payouts {
+    pub(super) fn scale_rates(&mut self, scale: f64) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        for (_, drop) in &mut self.items {
+            drop.events_per_hour *= scale;
+            if let Some(t) = drop.trials_per_hour.as_mut() {
+                *t *= scale;
+            }
+        }
+        for roll in &mut self.rolls {
+            roll.trials_per_hour *= scale;
+            roll.events *= scale;
+        }
+        if let Some(c) = self.cooked_per_hour.as_mut() {
+            *c *= scale;
+        }
+        self.catches_per_hour *= scale;
+        for (_, v) in &mut self.sacrificed_per_hour {
+            *v *= scale;
+        }
+        if let Some(og) = self.overgrowth.as_deref_mut() {
+            for v in og.extra.values_mut() {
+                *v *= scale;
+            }
+            if let Some(cp) = og.charged_payouts.as_deref_mut() {
+                cp.scale_rates(scale);
+            }
+        }
+    }
+
     pub(super) fn add(&mut self, id: &str, events_per_hour: f64, quantity: f64, double: f64) {
         self.add_at_rate(id, None, events_per_hour, quantity, double);
     }
@@ -227,6 +258,54 @@ impl Payouts {
         }
         let opportunities = actions * trials / per_hour;
         Some((1. - hits / trials).clamp(0., 1.).powf(opportunities))
+    }
+
+    /// Computes miss probability when the item's effective hourly drop rate shifted from
+    /// `base_steady` to `effective_steady` (e.g. due to finite bonuses or overgrowth in a
+    /// synthetic projection without per-segment `Payouts`). Preserves the exact Bernoulli
+    /// trial structure instead of falling back to linear additive completion.
+    pub(super) fn miss_probability_scaled(
+        &self,
+        id: &str,
+        base_steady: f64,
+        effective_steady: f64,
+        per_hour: f64,
+        actions: f64,
+    ) -> Option<f64> {
+        let (trials, hits, rate) =
+            if let Some((_, drop)) = self.items.iter().find(|(item, _)| item == id) {
+                (
+                    drop.trials_per_hour.unwrap_or(per_hour),
+                    drop.events_per_hour,
+                    drop.rate(),
+                )
+            } else {
+                let roll = self.rolls.iter().find(|r| r.id == id)?;
+                (
+                    roll.trials_per_hour,
+                    roll.events * (1. - roll.probabilities[0]),
+                    roll.rate(),
+                )
+            };
+        if per_hour <= 0.
+            || actions <= 0.
+            || trials <= 0.
+            || base_steady <= 0.
+            || effective_steady < 0.
+            || (rate - base_steady).abs() > 1e-10 * base_steady
+        {
+            return None;
+        }
+        if effective_steady == 0. {
+            return Some(1.0);
+        }
+        let scale = effective_steady / base_steady;
+        let opportunities = actions * trials / per_hour;
+        Some(
+            (1. - (hits * scale) / trials)
+                .clamp(0., 1.)
+                .powf(opportunities),
+        )
     }
 
     pub(super) fn item_rate(&self, id: &str, goal: f64, steady: f64) -> f64 {
