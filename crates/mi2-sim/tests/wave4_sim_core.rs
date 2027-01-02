@@ -626,8 +626,8 @@ fn combat_post_death_hp_uses_post_clear_base_max_hp_and_zero_on_item_loss() {
         "protected death under MaxHP debuff must restore post-clear base max HP, not debuffed HP"
     );
 
-    // Case B: Unprotected death where equipment is lost -> current_hp resets to 0.0 so the
-    // next encounter rebuilds post-death max HP (without the lost +500 HP chest).
+    // Case B: Unprotected death where equipment is lost -> immediately rebuilds post-death max HP
+    // (without the lost +500 HP chest) rather than leaving a 0.0 HP sentinel that poisons chained blocks.
     cat.equipment_slots.remove("MelvorBase:Weapon"); // Only Chest slot exists -> 100% lost on death
     let mut session_b = CombatSessionState::new(&cat, &profile, &lo, 1000, &cfg);
     let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(2);
@@ -648,10 +648,17 @@ fn combat_post_death_hp_uses_post_clear_base_max_hp_and_zero_on_item_loss() {
         Some(1)
     );
     assert_eq!(
-        session_b.auto_eat.current_hp, 0.0,
-        "equipment loss on death must reset current_hp to 0.0 so next encounter rebuilds post-death max HP"
+        session_b.auto_eat.current_hp,
+        snap_b.base_player_live.max_hitpoints as f64,
+        "equipment loss on death must immediately rebuild post-loss snapshot and respawn at post-loss max HP"
     );
-    // Run a 1-tick follow-up encounter (spawn phase) and verify current_hp was rebuilt to lower post-loss max HP.
+    assert!(
+        snap_b.base_player_live.max_hitpoints < snap_a.base_player_live.max_hitpoints,
+        "post-loss snapshot must reflect lower base max HP without the lost HP chest (got {}, protected {})",
+        snap_b.base_player_live.max_hitpoints,
+        snap_a.base_player_live.max_hitpoints
+    );
+    // Run a 1-tick follow-up encounter (spawn phase) and verify current_hp matches post-loss max HP.
     let (_sample_next, snap_next) = run_enemy_encounter(
         &cat,
         &mut session_b,
@@ -667,9 +674,9 @@ fn combat_post_death_hp_uses_post_clear_base_max_hp_and_zero_on_item_loss() {
         session_b.auto_eat.current_hp,
         snap_next.base_player_live.max_hitpoints as f64
     );
-    assert!(
-        snap_next.base_player_live.max_hitpoints < snap_b.base_player_live.max_hitpoints,
-        "next encounter after losing HP chest must have lower base max HP"
+    assert_eq!(
+        snap_next.base_player_live.max_hitpoints, snap_b.base_player_live.max_hitpoints,
+        "next encounter after losing HP chest must keep the rebuilt post-loss base max HP"
     );
 }
 
