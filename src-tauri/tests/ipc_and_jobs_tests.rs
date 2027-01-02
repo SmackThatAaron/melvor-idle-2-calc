@@ -3132,3 +3132,69 @@ fn test_emit_latest_sync_status_reflects_authoritative_state() {
         Some((true, "Loaded in-memory catalog".to_string()))
     );
 }
+
+#[test]
+fn test_icon_protocol_rejects_windows_reserved_names_and_oversized_files() {
+    let tmp = TempDir::new().unwrap();
+    let icons_dir = tmp.path().join("icons");
+    fs::create_dir_all(&icons_dir).unwrap();
+
+    for reserved in [
+        "mi2icon://localhost/CON.png",
+        "mi2icon://localhost/con.webp",
+        "mi2icon://localhost/NUL.webp",
+        "mi2icon://localhost/COM1.png",
+        "mi2icon://localhost/CON.foo.png",
+        "mi2icon://localhost/LPT9.webp",
+    ] {
+        let resp = resolve_icon_response(&icons_dir, reserved);
+        assert_eq!(
+            resp.status, 403,
+            "Windows reserved device icon `{reserved}` must be rejected with 403"
+        );
+    }
+
+    let huge_name = "ffffffffffffffffffffffffffffffff.png";
+    let huge_file = fs::File::create(icons_dir.join(huge_name)).unwrap();
+    huge_file.set_len(8 * 1024 * 1024 + 1).unwrap();
+    let resp = resolve_icon_response(&icons_dir, &format_icon_url(huge_name));
+    assert_eq!(
+        resp.status, 403,
+        "Oversized icon file exceeding 8 MiB must be rejected with 403"
+    );
+}
+
+#[test]
+fn test_sim_cache_bucket_rejects_native_collision_and_oversized_files() {
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_app_paths(&tmp);
+    let state = AppState::new(paths.clone());
+
+    assert!(
+        state
+            .save_sim_cache_bucket_core("ranking_rows_v8_e1_default", "{}")
+            .is_err(),
+        "Bucket colliding with native MicroBracketCache ranking_rows_v* prefix must be rejected"
+    );
+    assert!(
+        state
+            .load_sim_cache_bucket_core("ranking_rows_v8_e1_default")
+            .is_err()
+    );
+    assert!(
+        state
+            .delete_sim_cache_bucket_core("ranking_rows_v8_e1_default")
+            .is_err()
+    );
+
+    fs::create_dir_all(paths.sim_cache_dir()).unwrap();
+    let huge_bucket_path = paths.sim_cache_dir().join("oversized_bucket.json");
+    let huge_file = fs::File::create(&huge_bucket_path).unwrap();
+    huge_file.set_len(32 * 1024 * 1024 + 1).unwrap();
+    assert!(
+        state
+            .load_sim_cache_bucket_core("oversized_bucket")
+            .is_err(),
+        "Oversized sim cache bucket (>32 MiB) must be rejected"
+    );
+}

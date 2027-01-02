@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -153,6 +153,9 @@ impl AppPaths {
 }
 
 type CatalogSnapshot = (Arc<GameCatalog>, Arc<MicroBracketCache>);
+
+const MAX_SIM_CACHE_BUCKET_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SETTINGS_FILE_BYTES: usize = 1024 * 1024;
 
 struct SyncedCatalogState {
     catalog: Option<CatalogSnapshot>,
@@ -1067,6 +1070,7 @@ impl AppState {
         let valid = !trimmed.is_empty()
             && trimmed.len() <= 64
             && !trimmed.starts_with('-')
+            && !trimmed.starts_with("ranking_rows_v")
             && trimmed
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
@@ -1090,18 +1094,39 @@ impl AppState {
                     "refusing to read non-regular sim cache file for `{bucket}`"
                 ));
             }
+            Ok(meta) if meta.len() > MAX_SIM_CACHE_BUCKET_BYTES as u64 => {
+                return Err(format!(
+                    "sim cache file for `{bucket}` exceeds maximum allowed size"
+                ));
+            }
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.to_string()),
         }
-        match fs::read_to_string(&path) {
-            Ok(raw) => Ok(Some(raw)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.to_string()),
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.to_string()),
+        };
+        let mut buf = Vec::new();
+        file.take((MAX_SIM_CACHE_BUCKET_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() > MAX_SIM_CACHE_BUCKET_BYTES {
+            return Err(format!(
+                "sim cache file for `{bucket}` exceeds maximum allowed size"
+            ));
         }
+        let raw = String::from_utf8(buf).map_err(|e| e.to_string())?;
+        Ok(Some(raw))
     }
 
     pub fn save_sim_cache_bucket_core(&self, bucket: &str, payload: &str) -> Result<(), String> {
+        if payload.len() > MAX_SIM_CACHE_BUCKET_BYTES {
+            return Err(format!(
+                "sim cache payload for `{bucket}` exceeds maximum allowed size"
+            ));
+        }
         let path = self.sim_cache_bucket_path(bucket)?;
         let _guard = self
             .sim_cache_lock
@@ -1186,16 +1211,56 @@ fn now_epoch_ms() -> u64 {
 }
 
 fn load_settings(path: &Path) -> AppSettings {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    if let Some(parent) = path.parent()
+        && let Ok(parent_meta) = fs::symlink_metadata(parent)
+        && (parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir())
+    {
+        return AppSettings::default();
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return AppSettings::default();
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_SETTINGS_FILE_BYTES as u64
+    {
+        return AppSettings::default();
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return AppSettings::default();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take((MAX_SETTINGS_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > MAX_SETTINGS_FILE_BYTES
+    {
+        return AppSettings::default();
+    }
+    serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
 fn save_settings_atomic(path: &Path, settings: &AppSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                return Err("refusing to use non-directory settings parent".to_string());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.to_string()),
+        }
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            return Err("refusing to overwrite non-regular settings file".to_string());
+        }
         let payload = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+        if payload.len() > MAX_SETTINGS_FILE_BYTES {
+            return Err("settings payload exceeds maximum allowed size".to_string());
+        }
         let mut tmp = TempFileBuilder::new()
             .prefix(".mi2-settings-")
             .suffix(".tmp")
@@ -1467,11 +1532,14 @@ pub async fn prewarm_upgrade_roi(
     state: tauri::State<'_, Arc<AppState>>,
     req: UpgradeRoiRequest,
 ) -> Result<UpgradeRoiReport, String> {
-    let token = state.jobs().bump_next_token(SimChannel::Prewarm);
+    let channel = SimChannel::Prewarm;
+    let token = state.jobs().bump_next_token(channel);
     let st = Arc::clone(state.inner());
     run_blocking(move || {
-        st.bg_pool
-            .install(|| st.evaluate_upgrade_roi_with_token(req, token))
+        st.bg_pool.install(|| {
+            st.jobs().wait_emit_barrier(channel);
+            st.evaluate_upgrade_roi_with_token(req, token)
+        })
     })
     .await
 }
@@ -1654,11 +1722,14 @@ pub async fn prewarm_quest_progression(
     state: tauri::State<'_, Arc<AppState>>,
     req: QuestProgressionRequest,
 ) -> Result<QuestProgressionReport, String> {
-    let token = state.jobs().bump_next_token(SimChannel::Prewarm);
+    let channel = SimChannel::Prewarm;
+    let token = state.jobs().bump_next_token(channel);
     let st = Arc::clone(state.inner());
     run_blocking(move || {
-        st.bg_pool
-            .install(|| st.plan_quest_progression_with_token(req, token))
+        st.bg_pool.install(|| {
+            st.jobs().wait_emit_barrier(channel);
+            st.plan_quest_progression_with_token(req, token)
+        })
     })
     .await
 }

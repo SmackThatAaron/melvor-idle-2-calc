@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
@@ -14,6 +14,7 @@ const CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const FORBIDDEN_ARTWORK_SUBSTR: &str = "missing_artwork";
 const DEFAULT_ICON_CACHE_MAX_ENTRIES: usize = 512;
 const DEFAULT_ICON_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const MAX_ICON_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const ICON_IO_WORKERS: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,9 +117,12 @@ pub fn resolve_icon_response(icons_dir: &Path, request_uri_or_path: &str) -> Ico
         Err(_) => return IconResponse::forbidden("icon access denied"),
     };
 
-    // Never follow symlinks inside the icon cache directory.
+    // Never follow symlinks inside the icon cache directory, and reject oversized files.
     if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
         return IconResponse::forbidden("invalid icon entry");
+    }
+    if sym_meta.len() > MAX_ICON_FILE_BYTES {
+        return IconResponse::forbidden("icon exceeds maximum allowed size");
     }
 
     let canonical_file = match fs::canonicalize(&candidate) {
@@ -132,13 +136,26 @@ pub fn resolve_icon_response(icons_dir: &Path, request_uri_or_path: &str) -> Ico
         return IconResponse::forbidden("path escapes icon cache directory");
     }
 
-    match fs::read(&canonical_file) {
-        Ok(body) => IconResponse {
-            status: 200,
-            content_type,
-            cache_control: Some(CACHE_CONTROL_IMMUTABLE),
-            body,
-        },
+    let file = match fs::File::open(&canonical_file) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return IconResponse::not_found("icon not found");
+        }
+        Err(_) => return IconResponse::forbidden("failed to open icon"),
+    };
+    let mut body = Vec::new();
+    match file.take(MAX_ICON_FILE_BYTES + 1).read_to_end(&mut body) {
+        Ok(_) => {
+            if (body.len() as u64) > MAX_ICON_FILE_BYTES {
+                return IconResponse::forbidden("icon exceeds maximum allowed size");
+            }
+            IconResponse {
+                status: 200,
+                content_type,
+                cache_control: Some(CACHE_CONTROL_IMMUTABLE),
+                body,
+            }
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => IconResponse::not_found("icon not found"),
         Err(_) => IconResponse::forbidden("failed to read icon"),
     }
@@ -521,12 +538,17 @@ fn validate_flat_icon_filename(filename: &str) -> Result<(), u16> {
         return Err(403);
     }
 
-    // Ensure non-empty stem before extension.
+    // Ensure non-empty stem before extension and reject Windows DOS device names
+    // (e.g. CON.png, NUL.webp, COM1.foo.png) before touching the filesystem.
     let stem = filename
         .rsplit_once('.')
         .map(|(s, _)| s)
         .unwrap_or_default();
-    if stem.is_empty() {
+    let first_stem = filename.split('.').next().unwrap_or_default();
+    if stem.is_empty()
+        || first_stem.is_empty()
+        || mi2_data::profile::is_windows_reserved_device_name(first_stem)
+    {
         return Err(403);
     }
 

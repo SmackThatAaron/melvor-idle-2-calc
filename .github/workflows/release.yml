@@ -17,6 +17,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Linux Tauri system dependencies
         run: |
@@ -47,34 +49,42 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Verify tag matches workspace versions
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Verify workspace versions (and tag match when tagged)
         shell: bash
         run: |
-          TAG_VER="${GITHUB_REF_NAME#v}"
+          TAG_VER=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+          fi
           python3 - "$TAG_VER" <<'PY'
           import json, re, sys
           tag = sys.argv[1]
           pkg = json.load(open("package.json"))["version"]
           tauri = json.load(open("src-tauri/tauri.conf.json"))["version"]
           cargo_text = open("Cargo.toml").read()
-          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_text)
+          m = re.search(r'(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"', cargo_text)
           cargo = m.group(1) if m else ""
-          if not (tag == pkg == tauri == cargo):
+          if not (pkg == tauri == cargo):
               print(
-                  f"Version mismatch: tag={tag!r} package.json={pkg!r} "
+                  f"Version mismatch: package.json={pkg!r} "
                   f"tauri.conf.json={tauri!r} Cargo.toml={cargo!r}",
                   file=sys.stderr,
               )
               sys.exit(1)
-          print(f"Verified matching version: {tag}")
+          if tag and tag != pkg:
+              print(
+                  f"Tag version mismatch: tag={tag!r} workspace={pkg!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Verified matching version: {pkg}")
           PY
 
       - name: Run Clippy with warnings denied
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Install frontend dependencies
         run: npm ci
@@ -100,6 +110,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Linux Tauri & AppImage dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -140,7 +152,7 @@ jobs:
           NO_STRIP: ${{ matrix.platform == 'ubuntu-22.04' && 'true' || '' }}
           APPIMAGE_EXTRACT_AND_RUN: ${{ matrix.platform == 'ubuntu-22.04' && '1' || '' }}
         with:
-          args: ${{ format('--bundles {0}', matrix.bundles) }}
+          args: ${{ format('--bundles {0} -- --locked', matrix.bundles) }}
 
       - name: Package standalone Linux portable binary tarball
         if: matrix.platform == 'ubuntu-22.04'
@@ -171,21 +183,31 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         shell: bash
         run: |
+          set -euo pipefail
           rm -rf dist-release && mkdir -p dist-release
           for src in target/release/bundle/appimage src-tauri/target/release/bundle/appimage; do
             if [ -d "$src" ]; then
-              find "$src" -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.sig' \) -exec cp -v {} dist-release/ \;
+              while IFS= read -r -d '' f; do
+                cp -v "$f" dist-release/
+              done < <(find "$src" -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.sig' \) -print0)
             fi
           done
           for src in target/release/bundle/deb src-tauri/target/release/bundle/deb; do
             if [ -d "$src" ]; then
-              find "$src" -maxdepth 1 -type f -name '*.deb' -exec cp -v {} dist-release/ \;
+              while IFS= read -r -d '' f; do
+                cp -v "$f" dist-release/
+              done < <(find "$src" -maxdepth 1 -type f -name '*.deb' -print0)
             fi
           done
           cp -v dist-portable/melvor-idle-2-calc-linux-x86_64-portable.tar.gz dist-release/
           ls -lh dist-release/
-          test -n "$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
-          test -n "$(find dist-release -maxdepth 1 -type f -name '*.AppImage.sig' -print -quit)"
+          appimage="$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
+          test -n "$appimage"
+          test -f "${appimage}.sig"
+          python3 scripts/verify-minisign.py \
+            --pubkey-from-tauri-conf src-tauri/tauri.conf.json \
+            --sig "${appimage}.sig" \
+            --artifact "$appimage"
           test -n "$(find dist-release -maxdepth 1 -type f -name '*.deb' -print -quit)"
           test -f dist-release/melvor-idle-2-calc-linux-x86_64-portable.tar.gz
 
@@ -210,10 +232,12 @@ jobs:
           }
           Copy-Item "dist-portable\melvor-idle-2-calc-windows-x86_64-portable.zip" dist-release\
           Get-ChildItem -Path dist-release | Format-Table Name, Length
-          $exe = Get-ChildItem -Path dist-release -File -Filter "*-setup.exe"
-          $sig = Get-ChildItem -Path dist-release -File -Filter "*-setup.exe.sig"
+          $exe = Get-ChildItem -Path dist-release -File -Filter "*-setup.exe" | Select-Object -First 1
+          $sig = Get-ChildItem -Path dist-release -File -Filter "*-setup.exe.sig" | Select-Object -First 1
           if (-not $exe) { throw "Missing *-setup.exe in dist-release" }
           if (-not $sig) { throw "Missing *-setup.exe.sig in dist-release" }
+          python scripts/verify-minisign.py --pubkey-from-tauri-conf src-tauri/tauri.conf.json --sig "$($sig.FullName)" --artifact "$($exe.FullName)"
+          if ($LASTEXITCODE -ne 0) { throw "Minisign verification failed for $($exe.Name)" }
           if (-not (Test-Path "dist-release\melvor-idle-2-calc-windows-x86_64-portable.zip")) {
             throw "Missing portable Windows zip in dist-release"
           }
@@ -247,9 +271,18 @@ jobs:
           path: release-artifacts/windows
 
       - name: Collect release assets
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p release-assets
-          find release-artifacts -type f -exec cp -v {} release-assets/ \;
+          while IFS= read -r -d '' f; do
+            base="$(basename "$f")"
+            if [ -e "release-assets/$base" ]; then
+              echo "ERROR: Duplicate release asset filename: $base" >&2
+              exit 1
+            fi
+            cp -v "$f" "release-assets/$base"
+          done < <(find release-artifacts -type f -print0)
           ls -lh release-assets/
 
       - name: Attach release assets to GitHub Release

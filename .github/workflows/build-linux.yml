@@ -20,6 +20,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.ref || github.ref }}
+          persist-credentials: false
 
       - name: Install Linux Tauri & AppImage dependencies
         run: |
@@ -51,6 +52,25 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Verify workspace version parity
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+          pkg = json.load(open("package.json"))["version"]
+          tauri = json.load(open("src-tauri/tauri.conf.json"))["version"]
+          cargo_text = open("Cargo.toml").read()
+          m = re.search(r'(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"', cargo_text)
+          cargo = m.group(1) if m else ""
+          if not (pkg == tauri == cargo):
+              print(
+                  f"Version mismatch: package.json={pkg!r} tauri.conf.json={tauri!r} Cargo.toml={cargo!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Verified workspace version parity: {pkg}")
+          PY
+
       - name: Run TypeScript typecheck and Vitest suite
         run: npm run typecheck && npm run test
 
@@ -61,15 +81,21 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri build --bundles appimage
+        run: npx tauri build --bundles appimage -- --locked
 
-      - name: Stage signed AppImage artifacts
+      - name: Stage and verify signed AppImage artifacts
+        shell: bash
         run: |
           mkdir -p dist-linux
           cp target/release/bundle/appimage/*.AppImage* dist-linux/
           ls -lh dist-linux/
-          test -n "$(find dist-linux -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
-          test -n "$(find dist-linux -maxdepth 1 -type f -name '*.AppImage.sig' -print -quit)"
+          appimage="$(find dist-linux -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
+          test -n "$appimage"
+          test -f "${appimage}.sig"
+          python3 scripts/verify-minisign.py \
+            --pubkey-from-tauri-conf src-tauri/tauri.conf.json \
+            --sig "${appimage}.sig" \
+            --artifact "$appimage"
 
       - name: Upload Linux AppImage artifact
         uses: actions/upload-artifact@v4

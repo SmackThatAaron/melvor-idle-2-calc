@@ -207,7 +207,24 @@ cargo_path.write_text(cargo_txt_new)
 PY
 fi
 
-VERSION="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
+VERSION="$(python3 - "$REPO_ROOT" <<'PY'
+import json, pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))["version"]
+tauri = json.loads((root / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))["version"]
+cargo_text = (root / "Cargo.toml").read_text(encoding="utf-8")
+m = re.search(r'(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"', cargo_text)
+cargo = m.group(1) if m else ""
+if not (pkg == tauri == cargo):
+    print(
+        f"ERROR: Version mismatch across workspace files: "
+        f"package.json={pkg!r} tauri.conf.json={tauri!r} Cargo.toml={cargo!r}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(tauri)
+PY
+)"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   echo "ERROR: Invalid semver version '$VERSION' in src-tauri/tauri.conf.json" >&2
   exit 1
@@ -247,6 +264,10 @@ fi
 LINUX_ARTIFACT="MelvorIdle2Calculator_${VERSION}_amd64.AppImage"
 cp "$APPIMAGE_PATH" "$TMP_DIR/$LINUX_ARTIFACT"
 cp "$APPIMAGE_SIG_PATH" "$TMP_DIR/${LINUX_ARTIFACT}.sig"
+python3 "$REPO_ROOT/scripts/verify-minisign.py" \
+  --pubkey-from-tauri-conf "$REPO_ROOT/src-tauri/tauri.conf.json" \
+  --sig "$TMP_DIR/${LINUX_ARTIFACT}.sig" \
+  --artifact "$TMP_DIR/$LINUX_ARTIFACT"
 LINUX_SHA256="$(calc_sha256 "$TMP_DIR/$LINUX_ARTIFACT")"
 echo "${LINUX_SHA256}  ${LINUX_ARTIFACT}" > "$TMP_DIR/${LINUX_ARTIFACT}.sha256"
 LINUX_SIZE_MIB="$(python3 -c 'import os, sys; print(f"{os.path.getsize(sys.argv[1]) / (1024*1024):.1f} MiB")' "$TMP_DIR/$LINUX_ARTIFACT")"
@@ -266,21 +287,41 @@ if [[ "$WITH_WINDOWS" -eq 1 && -z "$WINDOWS_DIR" ]]; then
   verify_git_clean_and_pushed
   LOCAL_HEAD="$(git rev-parse HEAD)"
   BRANCH_NAME="$(git rev-parse --abbrev-ref HEAD)"
-  DISPATCH_UTC="$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
+  if [[ -z "$BRANCH_NAME" || "$BRANCH_NAME" == "HEAD" ]]; then
+    echo "ERROR: Cannot use --with-windows from a detached HEAD; checkout a tracked branch first." >&2
+    exit 1
+  fi
+  BEFORE_RUN_IDS="$(gh run list --workflow=build-windows.yml --branch "$BRANCH_NAME" --limit 20 \
+    --json databaseId)"
   echo "==> Triggering GitHub Actions build-windows.yml for v${VERSION} (${LOCAL_HEAD} on ${BRANCH_NAME})..."
   gh workflow run build-windows.yml --ref "$BRANCH_NAME"
   RUN_ID=""
   for _attempt in $(seq 1 30); do
-    RUN_ID="$(gh run list --workflow=build-windows.yml --branch "$BRANCH_NAME" --limit 10 \
-      --json databaseId,headSha,createdAt \
-      --jq "[.[] | select(.headSha == \"${LOCAL_HEAD}\" and .createdAt >= \"${DISPATCH_UTC}\")] | sort_by(.createdAt) | last | .databaseId // empty")"
+    RUNS_JSON="$(gh run list --workflow=build-windows.yml --branch "$BRANCH_NAME" --limit 20 \
+      --json databaseId,headSha,createdAt 2>/dev/null || true)"
+    if [[ -n "$RUNS_JSON" ]]; then
+      RUN_ID="$(python3 - "$BEFORE_RUN_IDS" "$RUNS_JSON" "$LOCAL_HEAD" <<'PY' 2>/dev/null || true
+import json, sys
+seen = {r["databaseId"] for r in json.loads(sys.argv[1]) if isinstance(r, dict) and "databaseId" in r}
+runs = json.loads(sys.argv[2])
+sha = sys.argv[3]
+matches = [
+    r for r in runs
+    if isinstance(r, dict) and r.get("headSha") == sha and r.get("databaseId") not in seen
+]
+matches.sort(key=lambda r: r.get("createdAt") or "")
+if matches:
+    print(matches[-1]["databaseId"])
+PY
+      )"
+    fi
     if [[ -n "$RUN_ID" ]]; then
       break
     fi
     sleep 2
   done
   if [[ -z "$RUN_ID" ]]; then
-    echo "ERROR: Could not locate dispatched build-windows.yml run for commit ${LOCAL_HEAD} (>= ${DISPATCH_UTC})." >&2
+    echo "ERROR: Could not locate newly dispatched build-windows.yml run for commit ${LOCAL_HEAD}." >&2
     exit 1
   fi
   echo "==> Watching GitHub Actions run #${RUN_ID}..."
@@ -302,6 +343,10 @@ if [[ -n "$WINDOWS_DIR" ]]; then
   cp "$WIN_EXE_SRC" "$TMP_DIR/$WIN_ARTIFACT"
   cp "$WIN_SIG_SRC" "$TMP_DIR/${WIN_ARTIFACT}.sig"
   WIN_SIG_PATH="$TMP_DIR/${WIN_ARTIFACT}.sig"
+  python3 "$REPO_ROOT/scripts/verify-minisign.py" \
+    --pubkey-from-tauri-conf "$REPO_ROOT/src-tauri/tauri.conf.json" \
+    --sig "$WIN_SIG_PATH" \
+    --artifact "$TMP_DIR/$WIN_ARTIFACT"
   WIN_SHA256="$(calc_sha256 "$TMP_DIR/$WIN_ARTIFACT")"
   echo "${WIN_SHA256}  ${WIN_ARTIFACT}" > "$TMP_DIR/${WIN_ARTIFACT}.sha256"
   WIN_SIZE_MIB="$(python3 -c 'import os, sys; print(f"{os.path.getsize(sys.argv[1]) / (1024*1024):.1f} MiB")' "$TMP_DIR/$WIN_ARTIFACT")"
@@ -322,13 +367,13 @@ fi
 PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
 # 3. Generate Tauri v2 Windows & Linux OTA manifest (latest.json)
-python3 - "$TMP_DIR/latest.json" "$VERSION" "$RELEASE_NOTES" "$PUB_DATE" "$LINUX_URL" "$TMP_DIR/${LINUX_ARTIFACT}.sig" "$WIN_URL" "$WIN_SIG_PATH" "$REMOTE_LATEST_PATH" <<'PY'
-import json, pathlib, sys
+python3 - "$TMP_DIR/latest.json" "$VERSION" "$RELEASE_NOTES" "$PUB_DATE" "$LINUX_URL" "$TMP_DIR/${LINUX_ARTIFACT}.sig" "$WIN_URL" "$WIN_SIG_PATH" "$REMOTE_LATEST_PATH" "$OTA_BASE_URL" "$REPO_ROOT/src-tauri/tauri.conf.json" "$REPO_ROOT/scripts/verify-minisign.py" <<'PY'
+import json, pathlib, re, subprocess, sys
 (
     out_path, version, notes, pub_date,
     linux_url, linux_sig_path,
     win_url, win_sig_path,
-    remote_latest_path,
+    remote_latest_path, ota_base_url, tauri_conf_path, verify_script,
 ) = sys.argv[1:]
 platforms = {
     "linux-x86_64": {
@@ -352,11 +397,40 @@ if win_url and win_sig_path:
     }
 else:
     prev_win = same_version_remote_platforms.get("windows-x86_64")
-    if isinstance(prev_win, dict) and prev_win.get("signature") and prev_win.get("url"):
-        platforms["windows-x86_64"] = prev_win
-        print(f"WARNING: Preserved same-version (v{version}) windows-x86_64 entry in latest.json.", file=sys.stderr)
+    expected_prefix = f"{ota_base_url}/releases/v{version}/"
+    prev_url = prev_win.get("url") if isinstance(prev_win, dict) else None
+    prev_sig = prev_win.get("signature") if isinstance(prev_win, dict) else None
+    preserved_ok = False
+    if (
+        isinstance(prev_url, str)
+        and isinstance(prev_sig, str)
+        and prev_url.startswith(expected_prefix)
+        and re.fullmatch(r"[A-Za-z0-9._-]+", prev_url[len(expected_prefix):])
+    ):
+        chk = subprocess.run(
+            [
+                sys.executable,
+                verify_script,
+                "--pubkey-from-tauri-conf",
+                tauri_conf_path,
+                "--sig-text",
+                prev_sig,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if chk.returncode == 0:
+            preserved_ok = True
+        else:
+            print(
+                f"WARNING: Rejecting preserved remote windows-x86_64 signature ({chk.stderr.strip()}).",
+                file=sys.stderr,
+            )
+    if preserved_ok:
+        platforms["windows-x86_64"] = {"signature": prev_sig.strip(), "url": prev_url}
+        print(f"WARNING: Preserved verified same-version (v{version}) windows-x86_64 entry in latest.json.", file=sys.stderr)
     else:
-        print(f"WARNING: Omitting windows-x86_64 from v{version} latest.json (avoiding stale-version update loop).", file=sys.stderr)
+        print(f"WARNING: Omitting windows-x86_64 from v{version} latest.json (avoiding stale-version or unverified update entry).", file=sys.stderr)
 
 manifest = {
     "version": version,
