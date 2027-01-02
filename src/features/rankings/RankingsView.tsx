@@ -484,6 +484,12 @@ export function RankingsView({
     lastNavNonceRef.current = navigationNonce;
     if (initialSkillFilter !== undefined) {
       setSelectedSkillFilter(initialSkillFilter);
+      if (initialSkillFilter !== "") {
+        setCategoryFilter("All");
+        if (initialSkillFilter !== "MelvorBase:Combat") {
+          setCombatAreaFilter("");
+        }
+      }
     }
     if (initialObjective) {
       const next = mapObjectiveToBackend(initialObjective);
@@ -1209,10 +1215,22 @@ export function RankingsView({
       : "";
   }, [combatAreaFilter, combatSubtypeFilter, combatAreaOptions]);
 
-  const showCombatFilterBar =
-    categoryFilter === "Combat" ||
+  const isCombatSkillFilter =
     normalizedSkillId === "MelvorBase:Combat" ||
     normalizedSkillId === "MelvorBase:Slayer" ||
+    (normalizedSkillId !== null && combatSkillIds.has(normalizedSkillId));
+
+  const effectiveCategoryFilter: MoneyGuideCategory =
+    isTraining ||
+    (normalizedSkillId !== null &&
+      categoryFilter !== "All" &&
+      !(categoryFilter === "Combat" && isCombatSkillFilter))
+      ? "All"
+      : categoryFilter;
+
+  const showCombatFilterBar =
+    effectiveCategoryFilter === "Combat" ||
+    isCombatSkillFilter ||
     excludedMobIds.length > 0 ||
     safeCombatOnly ||
     combatSubtypeFilter !== "All" ||
@@ -1252,7 +1270,7 @@ export function RankingsView({
           return false;
         }
       }
-      if (!matchesMoneyGuideCategory(row, categoryFilter, combatSkillIds)) return false;
+      if (!matchesMoneyGuideCategory(row, effectiveCategoryFilter, combatSkillIds)) return false;
       const isEndless = row.is_endless !== false;
       if (sustainabilityFilter === "Endless" && !isEndless) return false;
       if (sustainabilityFilter === "Finite" && isEndless) return false;
@@ -1330,7 +1348,7 @@ export function RankingsView({
     rows,
     isTraining,
     searchQuery,
-    categoryFilter,
+    effectiveCategoryFilter,
     sustainabilityFilter,
     excludedMobSet,
     safeCombatOnly,
@@ -1435,7 +1453,7 @@ export function RankingsView({
   }, [
     rowsKey,
     searchQuery,
-    categoryFilter,
+    effectiveCategoryFilter,
     sustainabilityFilter,
     safeCombatOnly,
     combatSubtypeFilter,
@@ -1639,15 +1657,18 @@ export function RankingsView({
               <button
                 key={cat}
                 type="button"
-                aria-pressed={categoryFilter === cat}
+                aria-pressed={effectiveCategoryFilter === cat}
                 onClick={() => {
                   setCategoryFilter(cat);
+                  if (cat !== "All" && selectedSkillFilter !== "" && !(cat === "Combat" && isCombatSkillFilter)) {
+                    setSelectedSkillFilter("");
+                  }
                   if (cat !== "All" && cat !== "Combat") {
                     setCombatAreaFilter("");
                   }
                 }}
                 className={`rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition ${
-                  categoryFilter === cat
+                  effectiveCategoryFilter === cat
                     ? "border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[#f5d388]"
                     : "border border-transparent bg-[var(--mi2-bg)]/70 text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
                 }`}
@@ -1824,6 +1845,9 @@ export function RankingsView({
               onChange={(e) => {
                 const nextSkill = e.target.value;
                 setSelectedSkillFilter(nextSkill);
+                if (nextSkill !== "") {
+                  setCategoryFilter("All");
+                }
                 if (nextSkill !== "" && nextSkill !== "MelvorBase:Combat") {
                   setCombatAreaFilter("");
                 }

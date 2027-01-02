@@ -56,11 +56,35 @@ export const GuideResults = memo(function GuideResults({
   isRefining?: boolean;
   onReanchor: () => void;
 }) {
-  const [preferFewerSwitches, setPreferFewerSwitches] = useState(false);
-  const [phaseOpenOverrides, setPhaseOpenOverrides] = useState<Record<string, boolean>>({});
+  const pinnedSavedAtMs = pinnedRecord?.savedAtMs ?? null;
+  const [strategyChoice, setStrategyChoice] = useState<{
+    guide: GuideReport;
+    pinnedSavedAtMs: number | null;
+    preferFewerSwitches: boolean;
+  }>({ guide, pinnedSavedAtMs, preferFewerSwitches: false });
+  const preferFewerSwitches =
+    strategyChoice.guide === guide &&
+    strategyChoice.pinnedSavedAtMs === pinnedSavedAtMs
+      ? strategyChoice.preferFewerSwitches
+      : false;
+  const setPreferFewerSwitches = (next: boolean) =>
+    setStrategyChoice({ guide, pinnedSavedAtMs, preferFewerSwitches: next });
 
   const strategy: GuideStrategy | null =
     (preferFewerSwitches && guide.fewer_switches) || guide.fastest || null;
+
+  const [phaseOverridesState, setPhaseOverridesState] = useState<{
+    guide: GuideReport;
+    pinnedSavedAtMs: number | null;
+    strategy: GuideStrategy | null;
+    overrides: Record<string, boolean>;
+  }>({ guide, pinnedSavedAtMs, strategy, overrides: {} });
+  const phaseOpenOverrides =
+    phaseOverridesState.guide === guide &&
+    phaseOverridesState.pinnedSavedAtMs === pinnedSavedAtMs &&
+    phaseOverridesState.strategy === strategy
+      ? phaseOverridesState.overrides
+      : {};
 
   const lookup = useMemo(() => getCatalogLookup(catalog), [catalog]);
   const items = lookup.itemsById;
@@ -388,9 +412,21 @@ export const GuideResults = memo(function GuideResults({
               onToggle={(e) => {
                 const next = e.currentTarget.open;
                 if (next === isOpen) return;
-                setPhaseOpenOverrides((prev) =>
-                  prev[phase.id] === next ? prev : { ...prev, [phase.id]: next },
-                );
+                setPhaseOverridesState((prev) => {
+                  const base =
+                    prev.guide === guide &&
+                    prev.pinnedSavedAtMs === pinnedSavedAtMs &&
+                    prev.strategy === strategy
+                      ? prev.overrides
+                      : {};
+                  if (base[phase.id] === next) return prev;
+                  return {
+                    guide,
+                    pinnedSavedAtMs,
+                    strategy,
+                    overrides: { ...base, [phase.id]: next },
+                  };
+                });
               }}
             >
               <summary className="guide-phase-summary">

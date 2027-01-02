@@ -51,6 +51,7 @@ import type {
   MasteryRushRequest,
   MasteryRushTaskRow,
   PlayerProfile,
+  ThievingSafetyAdvisory,
 } from "../../lib/types";
 
 export interface MasteryRushPanelProps {
@@ -1474,6 +1475,9 @@ const RecommendedPath = memo(function RecommendedPath({
       activityTarget: ChainTarget | null;
       sharedPriorityFish: string | null;
       hasMixedPriorityFish: boolean;
+      sharedThievingAdvisory: ThievingSafetyAdvisory | null;
+      sharedThievingAdvisoryKey: string | null;
+      hasMixedThievingAdvisory: boolean;
       totalSpotHours: number;
       totalActiveHours: number;
       totalPrepHours: number;
@@ -1515,7 +1519,20 @@ const RecommendedPath = memo(function RecommendedPath({
         } else if (fish && !last.sharedPriorityFish && !last.hasMixedPriorityFish) {
           last.sharedPriorityFish = fish;
         }
+        const advisory = s.thieving_advisory ?? null;
+        if (advisory) {
+          const advisoryKey = JSON.stringify(advisory);
+          if (last.sharedThievingAdvisoryKey && advisoryKey !== last.sharedThievingAdvisoryKey) {
+            last.hasMixedThievingAdvisory = true;
+            last.sharedThievingAdvisory = null;
+            last.sharedThievingAdvisoryKey = null;
+          } else if (!last.sharedThievingAdvisoryKey && !last.hasMixedThievingAdvisory) {
+            last.sharedThievingAdvisory = advisory;
+            last.sharedThievingAdvisoryKey = advisoryKey;
+          }
+        }
       } else {
+        const advisory = s.thieving_advisory ?? null;
         bundles.push({
           key: actKey,
           activityName: s.best_activity_name ?? s.title,
@@ -1523,6 +1540,9 @@ const RecommendedPath = memo(function RecommendedPath({
           activityTarget: s.best_activity_target ?? null,
           sharedPriorityFish: s.priority_fish_name ?? null,
           hasMixedPriorityFish: false,
+          sharedThievingAdvisory: advisory,
+          sharedThievingAdvisoryKey: advisory ? JSON.stringify(advisory) : null,
+          hasMixedThievingAdvisory: false,
           totalSpotHours: s.incremental_hours,
           totalActiveHours: active,
           totalPrepHours: prep,
@@ -1651,7 +1671,7 @@ const RecommendedPath = memo(function RecommendedPath({
                       </span>
                     </div>
                     {step.thieving_advisory && (
-                      <div className="mt-1.5">
+                      <div className="mt-1.5" onClick={(e) => e.stopPropagation()}>
                         <ThievingAdvisoryBadge advisory={step.thieving_advisory} />
                       </div>
                     )}
@@ -1750,6 +1770,11 @@ const RecommendedPath = memo(function RecommendedPath({
                         </span>
                       )}
                     </div>
+                    {bundle.sharedThievingAdvisory && (
+                      <div className="mt-1.5" onClick={(e) => e.stopPropagation()}>
+                        <ThievingAdvisoryBadge advisory={bundle.sharedThievingAdvisory} />
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1830,6 +1855,11 @@ const RecommendedPath = memo(function RecommendedPath({
                             {Number.isFinite(pct) ? `${pct.toFixed(0)}%` : "—"})
                           </span>
                         </div>
+                        {bundle.hasMixedThievingAdvisory && step.thieving_advisory && (
+                          <div className="mt-1.5" onClick={(e) => e.stopPropagation()}>
+                            <ThievingAdvisoryBadge advisory={step.thieving_advisory} />
+                          </div>
+                        )}
                       </div>
                       <div className="mi2-mono shrink-0 text-right text-[11px] tabular-nums">
                         <span className="font-semibold text-[var(--mi2-emerald)]">

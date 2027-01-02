@@ -23,11 +23,13 @@ function subActionLabel(step: PlanStep) {
 }
 
 function CombatComparison({
+  report,
   c,
   catalog,
   current,
   selected,
 }: {
+  report: PlannerReport;
   current: CombatSetup;
   selected: boolean;
   c: CombatSetup;
@@ -89,7 +91,18 @@ function CombatComparison({
     base.ammo?.enabled ? base.ammo.item_id : null,
     lo.ammo?.enabled ? lo.ammo.item_id : null,
   );
-  const [open, setOpen] = useState(selected);
+  const [openState, setOpenState] = useState<{
+    report: PlannerReport;
+    c: CombatSetup;
+    selected: boolean;
+    open: boolean;
+  }>({ report, c, selected, open: selected });
+  const open =
+    openState.report === report &&
+    openState.c === c &&
+    openState.selected === selected
+      ? openState.open
+      : selected;
   const perHour =
     v.average_elapsed_hours > 0 ? v.average_kills / v.average_elapsed_hours : 0;
   return (
@@ -98,7 +111,9 @@ function CombatComparison({
       open={open}
       onToggle={(e) => {
         const next = e.currentTarget.open;
-        if (next !== open) setOpen(next);
+        if (next !== open) {
+          setOpenState({ report, c, selected, open: next });
+        }
       }}
     >
       <summary>
@@ -303,9 +318,19 @@ export function RouteResults({
   report: PlannerReport;
   catalog: CatalogIndexDto;
 }) {
-  const [simple, setSimple] = useState(true);
+  const [simpleState, setSimpleState] = useState<{
+    report: PlannerReport;
+    simple: boolean;
+  }>({ report, simple: true });
+  const simple = simpleState.report === report ? simpleState.simple : true;
+  const setSimple = (next: boolean) => setSimpleState({ report, simple: next });
   const { fastest, fewer_switches: fewer, next } = report;
-  const [rejectedOpen, setRejectedOpen] = useState(!fastest);
+  const [rejectedState, setRejectedState] = useState<{
+    report: PlannerReport;
+    open: boolean;
+  }>({ report, open: !fastest });
+  const rejectedOpen =
+    rejectedState.report === report ? rejectedState.open : !fastest;
   const plan = !next && simple && fewer ? fewer : fastest;
   const upgrade = report.deep && next?.upgrade;
   const firstIndex = upgrade && plan
@@ -752,6 +777,7 @@ export function RouteResults({
           {report.combat.map((c, i) => (
             <CombatComparison
               key={i}
+              report={report}
               c={c}
               catalog={catalog}
               current={report.combat[0]}
@@ -811,7 +837,9 @@ export function RouteResults({
             open={rejectedOpen}
             onToggle={(e) => {
               const nextOpen = e.currentTarget.open;
-              if (nextOpen !== rejectedOpen) setRejectedOpen(nextOpen);
+              if (nextOpen !== rejectedOpen) {
+                setRejectedState({ report, open: nextOpen });
+              }
             }}
           >
             <summary>

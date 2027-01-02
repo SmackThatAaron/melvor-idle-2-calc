@@ -280,6 +280,7 @@ export function CombatLabView({
   const isMountedRef = useRef(true);
   const runSeqRef = useRef(0);
   const autoEquipSeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
   const isRunningRef = useRef(false);
   const isAutoEquippingRef = useRef(false);
   const catalogRef = useRef(catalog);
@@ -319,6 +320,7 @@ export function CombatLabView({
       isAutoEquippingRef.current = false;
       runSeqRef.current += 1;
       autoEquipSeqRef.current += 1;
+      saveSeqRef.current += 1;
       releaseCombatSlot();
       releaseAutoEquipSlot();
       if (wasRunning) {
@@ -581,17 +583,17 @@ export function CombatLabView({
             },
             profile,
           );
-    const seq = autoEquipSeqRef.current;
+    const seq = ++saveSeqRef.current;
     setSavingAutoEquip(true);
     try {
       await onSaveProfile(next);
-      if (!isMountedRef.current || seq !== autoEquipSeqRef.current) return;
+      if (!isMountedRef.current || seq !== saveSeqRef.current) return;
       setLoadoutOverrideBundle(null);
       onChangeProfile(next);
     } catch {
       // Keep profile unchanged and preview banner visible on failure; error surfaced via App status notice
     } finally {
-      if (isMountedRef.current && seq === autoEquipSeqRef.current) {
+      if (isMountedRef.current && seq === saveSeqRef.current) {
         setSavingAutoEquip(false);
       }
     }

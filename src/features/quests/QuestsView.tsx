@@ -645,7 +645,21 @@ export function QuestsView({
                           Quest Steps
                         </div>
                         <div className="font-mono text-sm font-semibold text-sky-300">
-                          {formatHours(selectedQuest.execution_hours)}
+                          {selectedQuest.timing_incomplete &&
+                          (selectedQuest.execution_hours <= 0 ||
+                            !Number.isFinite(selectedQuest.execution_hours) ||
+                            selectedQuest.steps.some(
+                              (st) =>
+                                !st.completed &&
+                                st.objectives.some(
+                                  (obj) => !obj.is_satisfied && obj.estimated_hours <= 0,
+                                ),
+                            ) ||
+                            !selectedQuest.skill_requirements.some(
+                              (r) => r.is_required && !r.is_met && r.estimated_hours <= 0,
+                            ))
+                            ? "ETA incomplete"
+                            : formatHours(selectedQuest.execution_hours)}
                         </div>
                       </div>
                     </div>

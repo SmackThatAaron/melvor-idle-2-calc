@@ -1261,6 +1261,7 @@ export function PlannerView({
           )}
           {view?.report.guide ? (
             <GuideResults
+              key={`submitted-${retry}-${view.report.guide.is_preview ? "preview" : "final"}-${view.pinnedRecord?.savedAtMs ?? ""}`}
               catalog={catalog}
               profile={profile}
               report={view.report}
@@ -1273,6 +1274,7 @@ export function PlannerView({
             />
           ) : !submitted && showGuide && pinnedGuide?.report.guide ? (
             <GuideResults
+              key={`pinned-${profile.id}-${pinnedGuide.savedAtMs}`}
               catalog={catalog}
               profile={profile}
               report={pinnedGuide.report}
@@ -1283,7 +1285,7 @@ export function PlannerView({
             />
           ) : view ? (
             <RouteResults
-              key={retry + String(view.report.deep)}
+              key={`${retry}-${String(view.report.deep)}-${String(view.stale)}-${snapshot.fingerprint}`}
               showIngredients={!!submitted && "Mastery" in submitted.goal && !view.stale}
               report={view.report}
               profile={profile}
