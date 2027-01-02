@@ -683,8 +683,15 @@ impl Context<'_> {
         )? {
             return Err(invalid("Cannot pay farming plot costs"));
         }
-        path.ledger.profile.unlocked_farming_plots.insert(id.into());
+        if path.ledger.profile.farming.unlocked_plots.is_empty()
+            && !path.ledger.profile.unlocked_farming_plots.is_empty()
+        {
+            path.ledger.profile.farming.unlocked_plots =
+                path.ledger.profile.unlocked_farming_plots.clone();
+        }
         path.ledger.profile.farming.unlocked_plots.insert(id.into());
+        path.ledger.profile.unlocked_farming_plots =
+            path.ledger.profile.farming.unlocked_plots.clone();
         path.phase(start, "Prepare", label);
         Ok(())
     }
@@ -1200,5 +1207,139 @@ impl Context<'_> {
                 excluded,
                 id,
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mi2_data::{
+        CostBundle, Currency, CurrencyQty, FarmingCategory, FarmingPlot, GameCatalog, Skill,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn w6_01_buy_plot_syncs_legacy_farming_plots_before_insert() {
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Farming".into(),
+            Skill {
+                id: "MelvorBase:Farming".into(),
+                display_name: "Farming".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        catalog.currencies.insert(
+            "MelvorBase:GoldPieces".into(),
+            Currency {
+                id: "MelvorBase:GoldPieces".into(),
+                display_name: "GP".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        catalog.farming_categories.insert(
+            "test:Cat".into(),
+            FarmingCategory {
+                id: "test:Cat".into(),
+                display_name: "Cat".into(),
+                icon: String::new(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                can_water: false,
+                can_compost: false,
+                attracts_disease: false,
+                attracts_pests: false,
+                watering_modifier_template: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        for id in ["plot:Legacy", "plot:New"] {
+            catalog.farming_plots.insert(
+                id.into(),
+                FarmingPlot {
+                    id: id.into(),
+                    display_name: id.into(),
+                    category: "test:Cat".into(),
+                    costs: CostBundle {
+                        items: vec![],
+                        currencies: vec![CurrencyQty {
+                            currency_id: "MelvorBase:GoldPieces".into(),
+                            quantity: 10,
+                        }],
+                    },
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+        }
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Farming", 1);
+        profile
+            .owned_pool
+            .set_currency("MelvorBase:GoldPieces", 100);
+        // Legacy-only plot unlock: canonical `farming.unlocked_plots` starts empty!
+        profile.unlocked_farming_plots.insert("plot:Legacy".into());
+        assert!(profile.farming.unlocked_plots.is_empty());
+
+        let runner = crate::runner::SimRunner::new(Arc::new(catalog), profile.clone());
+        let req = crate::planner::PlannerRequest {
+            profile: profile.clone(),
+            goal: crate::planner::Goal::Level {
+                skill_id: "MelvorBase:Farming".into(),
+                level: 2,
+                pin: None,
+            },
+            max_upgrades: 1,
+            setup_hours: 1.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
+        };
+        let token = crate::runner::SimJobToken::new();
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &token,
+            plans: Default::default(),
+        };
+        let mut path = Path::new(&req);
+        ctx.buy_plot(&mut path, "plot:New", 1)
+            .expect("buy_plot succeeds");
+        path.ledger.profile.sync_unlock_mirrors();
+
+        assert!(
+            path.ledger
+                .profile
+                .farming
+                .unlocked_plots
+                .contains("plot:Legacy"),
+            "legacy plot must survive sync_unlock_mirrors in canonical farming.unlocked_plots"
+        );
+        assert!(
+            path.ledger
+                .profile
+                .farming
+                .unlocked_plots
+                .contains("plot:New"),
+            "newly bought plot must be in canonical farming.unlocked_plots"
+        );
+        assert!(
+            path.ledger
+                .profile
+                .unlocked_farming_plots
+                .contains("plot:Legacy")
+                && path
+                    .ledger
+                    .profile
+                    .unlocked_farming_plots
+                    .contains("plot:New"),
+            "both plots must remain in legacy mirror unlocked_farming_plots"
+        );
     }
 }

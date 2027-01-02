@@ -230,7 +230,7 @@ pub struct PassiveLaneEngine {
 /// The closing bank includes work that had not happened at launch.
 pub(super) struct PassiveWindow {
     pub(super) before: PlayerProfile,
-    first_step: usize,
+    pub(super) first_step: usize,
     from_hours: f64,
 }
 
@@ -1266,8 +1266,7 @@ impl PassiveLaneEngine {
                         let actual_slot_h = dir.duration_hours * (dir.slots as f64);
                         self.assignments[idx].remaining_slot_hours =
                             (self.assignments[idx].remaining_slot_hours - actual_slot_h).max(0.0);
-                        let consumed_wall =
-                            ((chunk_start + dir.duration_hours) - launch).max(wall_h);
+                        let consumed_wall = ((chunk_start + dir.duration_hours) - launch).max(0.0);
                         bucket_budget_slot_h =
                             (bucket_budget_slot_h - consumed_wall * slots).max(0.0);
                         directives.push(dir);
@@ -3142,6 +3141,148 @@ mod tests {
             (dirs_cont[0].start_hours - 1.0).abs() < 1e-6,
             "continuing crop must start at 1.0 without check-in snap, got {}",
             dirs_cont[0].start_hours
+        );
+    }
+
+    #[test]
+    fn w6_07_advance_window_releases_remaining_bucket_time_after_xp_capped_early_finish() {
+        let (mut catalog, mut profile) = test_farming_catalog();
+        // Add a second supply crop in the SAME farming bucket.
+        for (id, name) in [("test:SeedB", "Seed B"), ("test:CropB", "Crop B")] {
+            catalog.items.insert(
+                id.into(),
+                Item {
+                    id: id.into(),
+                    display_name: name.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 1,
+                    },
+                    capabilities: ItemCapabilities::default(),
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                },
+            );
+        }
+        catalog.farming_recipes.insert(
+            "test:CropB".into(),
+            FarmingRecipe {
+                id: "test:CropB".into(),
+                display_name: "Crop B".into(),
+                icon: String::new(),
+                category: "test:Cat".into(),
+                base_experience: 100.0,
+                base_interval: 3_600_000.0, // 1.0h per harvest
+                product: ItemQty {
+                    item_id: "test:CropB".into(),
+                    quantity: 2,
+                },
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:SeedB".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: CostBundle::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: None,
+                can_water: Some(false),
+                can_compost: Some(false),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        // Set test:Crop to 1.0h per harvest and 100 XP so Lv 1 -> Lv 2 (83 XP) finishes in 1.0h!
+        if let Some(r) = catalog.farming_recipes.get_mut("test:Crop") {
+            r.base_interval = 3_600_000.0;
+            r.base_experience = 100.0;
+        }
+        profile.afk_schedule = mi2_data::profile::AfkSchedule::Continuous;
+        profile.set_skill_level("MelvorBase:Farming", 1);
+        profile.owned_pool.set_bank_quantity("test:Seed", 50);
+        profile.owned_pool.set_bank_quantity("test:SeedB", 50);
+
+        let bucket = PassiveSlotBucket::FarmingCategory("test:Cat".into());
+        let mut engine = PassiveLaneEngine::default();
+        // Target Lv 2 = 83 XP -> Assignment 0 hits its XP cap after just 1.0h out of the 10.0h window!
+        engine.target_levels.insert("MelvorBase:Farming".into(), 2);
+        engine.assignments.push(LaneAssignment {
+            bucket: bucket.clone(),
+            skill_id: "MelvorBase:Farming".into(),
+            min_level_required: 1,
+            activity_id: "farming:test:Crop".into(),
+            label: "Crop A (XP)".into(),
+            target: PassiveTarget::Farming {
+                recipe_id: "test:Crop".into(),
+            },
+            remaining_slot_hours: 10.0,
+            supplies_route: false,
+            sale_only: false,
+            pending_wall_hours: 0.0,
+            inputs_per_slot_hr: BTreeMap::from([("test:Seed".into(), 1.0)]),
+        });
+        engine.assignments.push(LaneAssignment {
+            bucket,
+            skill_id: "MelvorBase:Farming".into(),
+            min_level_required: 1,
+            activity_id: "farming:test:CropB".into(),
+            label: "Crop B (Supply)".into(),
+            target: PassiveTarget::Farming {
+                recipe_id: "test:CropB".into(),
+            },
+            remaining_slot_hours: 8.0,
+            supplies_route: true,
+            sale_only: false,
+            pending_wall_hours: 0.0,
+            inputs_per_slot_hr: BTreeMap::from([("test:SeedB".into(), 1.0)]),
+        });
+
+        let mut ledger = Ledger::new(profile, mi2_data::profile::AfkSchedule::Continuous);
+        let window = PassiveWindow::start(&ledger);
+        ledger.elapsed_hours = 10.0;
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(607);
+        let token = SimJobToken::new();
+
+        let dirs = engine.advance_window(&catalog, &mut ledger, &window, &mut rng, &token);
+        assert_eq!(
+            dirs.len(),
+            2,
+            "both XP-capped assignment and subsequent supply assignment must run in the 10h window: {dirs:?}"
+        );
+        assert_eq!(dirs[0].activity_id, "farming:test:Crop");
+        assert!(
+            dirs[0].duration_hours <= 2.0,
+            "XP-capped Crop A should finish early (~1h), got {}h",
+            dirs[0].duration_hours
+        );
+        assert_eq!(dirs[1].activity_id, "farming:test:CropB");
+        assert!(
+            dirs[1].start_hours >= dirs[0].start_hours + dirs[0].duration_hours - 1e-6,
+            "Crop B must start at or after Crop A finishes ({} vs {})",
+            dirs[1].start_hours,
+            dirs[0].start_hours + dirs[0].duration_hours
+        );
+        assert!(
+            dirs[1]
+                .expected_outputs
+                .get("test:CropB")
+                .copied()
+                .unwrap_or(0)
+                >= 10,
+            "Crop B should utilize the remaining ~8h wall-time, got {:?}",
+            dirs[1].expected_outputs
         );
     }
 }

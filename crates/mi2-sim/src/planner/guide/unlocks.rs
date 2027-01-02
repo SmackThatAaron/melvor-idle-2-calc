@@ -182,13 +182,19 @@ impl CampaignUnlock {
                     .max(0.);
         }
         for (id, &qty) in &self.currency_costs {
-            let stock = matrix.starting_currencies.get(id).copied().unwrap_or(0.);
-            let available =
-                (stock - overlay.extra_currency_costs.get(id).copied().unwrap_or(0.)).max(0.);
+            let cid = canonical_currency_id(id);
+            let stock = matrix.starting_currencies.get(&cid).copied().unwrap_or(0.);
+            let available = (stock
+                - overlay
+                    .extra_currency_costs
+                    .get(&cid)
+                    .copied()
+                    .unwrap_or(0.))
+            .max(0.);
             cost += (qty - available).max(0.)
                 * sol
                     .currency_shadow_hours
-                    .get(id)
+                    .get(&cid)
                     .copied()
                     .unwrap_or(1e-5)
                     .max(0.);
@@ -2100,7 +2106,7 @@ pub(crate) fn discover_campaign_unlocks(
                     .any(|it| deficit_text.contains(&it.item_id))
                     || q.reward_currencies
                         .iter()
-                        .any(|c| deficit_text.contains(&c.currency_id));
+                        .any(|c| deficit_text.contains(&canonical_currency_id(&c.currency_id)));
                 if !is_claimable {
                     if !q.unmet_prerequisites.is_empty()
                         || !q.custom_requirements.is_empty()
@@ -2172,8 +2178,9 @@ pub(crate) fn discover_campaign_unlocks(
                             }
                             for cur in &task.cost_currencies {
                                 if cur.quantity > 0 {
-                                    *currency_costs.entry(cur.currency_id.clone()).or_default() +=
-                                        cur.quantity as f64;
+                                    *currency_costs
+                                        .entry(canonical_currency_id(&cur.currency_id))
+                                        .or_default() += cur.quantity as f64;
                                 }
                             }
                         }
@@ -2498,7 +2505,9 @@ pub(crate) fn discover_campaign_unlocks(
         })
         .collect();
     if !needs_food_skills.is_empty() {
-        // Pick best owned food OR lowest-requirement cookable food.
+        // Prefer the highest-healing owned food; otherwise find the highest-healing
+        // currently obtainable food (with zero extra level prerequisites), falling back
+        // to the lowest-detour obtainable food if every food requires leveling.
         let mut foods: Vec<(&mi2_data::Item, i64, bool)> = catalog
             .items
             .values()
@@ -2510,60 +2519,89 @@ pub(crate) fn discover_campaign_unlocks(
                 })
             })
             .collect();
-        foods.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
-        if let Some((food_item, _, owned)) = foods.first() {
-            let acquired = if *owned {
-                Some((0.0, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()))
-            } else {
-                estimate_item_acquisition_hours(
-                    catalog,
-                    profile,
-                    &food_item.id,
-                    50.0,
-                    sol,
-                    excluded,
-                )
+        foods.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+        let mut chosen = None;
+        let mut fallback = None;
+        for (food_item, heal, owned) in foods {
+            if owned {
+                chosen = Some((
+                    food_item,
+                    0.0,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                ));
+                break;
+            }
+            let Some((dh, ic, cc, pl)) = estimate_item_acquisition_hours(
+                catalog,
+                profile,
+                &food_item.id,
+                50.0,
+                sol,
+                excluded,
+            ) else {
+                continue;
             };
-            if let Some((dh, ic, cc, pl)) = acquired {
-                for sid in needs_food_skills {
-                    let skill_name = catalog
-                        .skills
-                        .get(sid)
-                        .map_or(sid, |s| s.display_name.as_str());
-                    let affected: BTreeSet<String> = if sid == COMBAT {
-                        catalog
-                            .skills
-                            .values()
-                            .filter(|s| s.is_combat)
-                            .map(|s| s.id.clone())
-                            .collect()
-                    } else {
-                        BTreeSet::from([sid.to_string()])
-                    };
-                    let food_unblocks =
-                        sol.had_deficit && affected.iter().any(|s| deficit_text.contains(s));
-                    push_unique(CampaignUnlock {
-                        id: format!("food:{sid}:{}", food_item.id),
-                        kind: UnlockKind::Combat,
-                        label: format!("Equip {} for {}", food_item.display_name, skill_name),
-                        affected_skills: affected,
-                        item_costs: ic.clone(),
-                        currency_costs: cc.clone(),
-                        prereq_levels: pl.clone(),
-                        direct_setup_hours: dh,
-                        extra_passive_slots: BTreeMap::new(),
-                        extra_passive_bucket_slots: BTreeMap::new(),
-                        enables_columns: BTreeSet::new(),
-                        unblocks_deficit: food_unblocks,
-                        effect: UnlockEffect::GearEquip {
-                            skill_id: sid.to_string(),
-                            item_id: food_item.id.clone(),
-                            slot_id: "food".into(),
-                            is_toolbelt: false,
-                            is_food: true,
-                        },
+            if pl.is_empty() {
+                chosen = Some((food_item, dh, ic, cc, pl));
+                break;
+            }
+            let max_prereq = pl.values().copied().max().unwrap_or(0);
+            let replace =
+                fallback
+                    .as_ref()
+                    .is_none_or(|(best_req, best_heal, _): &(u32, i64, _)| {
+                        max_prereq < *best_req || (max_prereq == *best_req && heal > *best_heal)
                     });
-                }
+            if replace {
+                fallback = Some((max_prereq, heal, (food_item, dh, ic, cc, pl)));
+            }
+        }
+        let chosen = chosen.or_else(|| fallback.map(|(_, _, pick)| pick));
+        if let Some((food_item, dh, ic, cc, pl)) = chosen {
+            for sid in needs_food_skills {
+                let skill_name = catalog
+                    .skills
+                    .get(sid)
+                    .map_or(sid, |s| s.display_name.as_str());
+                let affected: BTreeSet<String> = if sid == COMBAT {
+                    catalog
+                        .skills
+                        .values()
+                        .filter(|s| s.is_combat)
+                        .map(|s| s.id.clone())
+                        .collect()
+                } else {
+                    BTreeSet::from([sid.to_string()])
+                };
+                let food_unblocks =
+                    sol.had_deficit && affected.iter().any(|s| deficit_text.contains(s));
+                push_unique(CampaignUnlock {
+                    id: format!("food:{sid}:{}", food_item.id),
+                    kind: UnlockKind::Combat,
+                    label: format!("Equip {} for {}", food_item.display_name, skill_name),
+                    affected_skills: affected,
+                    item_costs: ic.clone(),
+                    currency_costs: cc.clone(),
+                    prereq_levels: pl.clone(),
+                    direct_setup_hours: dh,
+                    extra_passive_slots: BTreeMap::new(),
+                    extra_passive_bucket_slots: BTreeMap::new(),
+                    enables_columns: BTreeSet::new(),
+                    unblocks_deficit: food_unblocks,
+                    effect: UnlockEffect::GearEquip {
+                        skill_id: sid.to_string(),
+                        item_id: food_item.id.clone(),
+                        slot_id: "food".into(),
+                        is_toolbelt: false,
+                        is_food: true,
+                    },
+                });
             }
         }
     }
@@ -3089,7 +3127,7 @@ pub(crate) fn screen_unlocks(
                 for cur in &q.rewards.currencies {
                     saved_h += sol
                         .currency_shadow_hours
-                        .get(&cur.currency_id)
+                        .get(&canonical_currency_id(&cur.currency_id))
                         .copied()
                         .unwrap_or(1e-5)
                         * cur.quantity.max(0) as f64;
@@ -4087,5 +4125,287 @@ mod tests {
         assert!(sc.apply_verified_to_profile(&catalog, &mut p));
         assert!(p.agility_shortcuts.contains("test:Obs"));
         assert!(!sc.apply_verified_to_profile(&catalog, &mut p));
+    }
+
+    #[test]
+    fn w6_05_quest_cost_and_reward_canonicalize_gp_alias_in_discovery_and_screening() {
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Woodcutting".into(),
+            mi2_data::Skill {
+                id: "MelvorBase:Woodcutting".into(),
+                display_name: "Woodcutting".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        catalog.currencies.insert(
+            "MelvorBase:GoldPieces".into(),
+            mi2_data::Currency {
+                id: "MelvorBase:GoldPieces".into(),
+                display_name: "Gold Pieces".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        // Quest with legacy `"MelvorBase:GP"` alias in BOTH task.cost_currencies and rewards.currencies.
+        catalog.quests.insert(
+            "quest:AliasGP".into(),
+            mi2_data::Quest {
+                id: "quest:AliasGP".into(),
+                display_name: "Alias GP Quest".into(),
+                description: None,
+                category: None,
+                step_count: 1,
+                ignore_completion: false,
+                steps: vec![mi2_data::QuestStep {
+                    id: "s0".into(),
+                    description: None,
+                    completed_description: None,
+                    tasks: vec![mi2_data::QuestStepTask {
+                        id: "t0".into(),
+                        goals: vec![],
+                        condition_goals: vec![],
+                        cost_items: vec![],
+                        cost_currencies: vec![mi2_data::CurrencyQty {
+                            currency_id: "MelvorBase:GP".into(),
+                            quantity: 100,
+                        }],
+                    }],
+                }],
+                visual_required: mi2_data::QuestVisualRequirements::default(),
+                visual_recommended: mi2_data::QuestVisualRequirements::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+                rewards: mi2_data::QuestRewards {
+                    items: vec![],
+                    currencies: vec![mi2_data::CurrencyQty {
+                        currency_id: "MelvorBase:GP".into(),
+                        quantity: 500,
+                    }],
+                    custom_rewards: None,
+                },
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Woodcutting", 1);
+        profile
+            .owned_pool
+            .set_currency("MelvorBase:GoldPieces", 100);
+        let runner = SimRunner::new(std::sync::Arc::new(catalog.clone()), profile.clone());
+        let matrix = ActivityMatrix {
+            target_levels: BTreeMap::from([("MelvorBase:Woodcutting".into(), 10)]),
+            starting_currencies: BTreeMap::from([("MelvorBase:GoldPieces".into(), 100.0)]),
+            ..Default::default()
+        };
+        let mut sol = LpSolution::default();
+        // High shadow price on canonical GoldPieces (0.01 h/GP -> 500 GP reward saves 5.0h).
+        sol.currency_shadow_hours
+            .insert("MelvorBase:GoldPieces".into(), 0.01);
+
+        let found = discover_campaign_unlocks(
+            &runner,
+            &profile,
+            &matrix,
+            &sol,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &SimJobToken::new(),
+            |_| {},
+        )
+        .expect("discovery succeeds");
+        let quest = found
+            .iter()
+            .find(|u| u.id == "quest:quest:AliasGP")
+            .expect("must discover quest:AliasGP");
+        assert_eq!(
+            quest.currency_costs.get("MelvorBase:GoldPieces").copied(),
+            Some(100.0),
+            "task.cost_currencies GP alias must be canonicalized to GoldPieces: {:?}",
+            quest.currency_costs
+        );
+        assert!(
+            !quest.currency_costs.contains_key("MelvorBase:GP"),
+            "raw GP alias must not remain in currency_costs"
+        );
+        // Because starting_currencies already has 100 GoldPieces, currency cost estimate is 0 (only direct_setup_hours).
+        let overlay = super::super::lp::LpOverlay::default();
+        let est = quest.setup_estimate(&matrix, &sol, &overlay);
+        assert!(
+            (est - quest.direct_setup_hours).abs() < 1e-6,
+            "100 GP cost covered by 100 GoldPieces bank should add 0 currency cost, got est={est}, direct={}",
+            quest.direct_setup_hours
+        );
+
+        // Screening must value the 500 "MelvorBase:GP" reward using canonical GoldPieces shadow (5.0h),
+        // not fallback 1e-5 (0.005h which would fail net > 0.01 threshold!).
+        let screened = screen_unlocks(
+            &catalog,
+            &profile,
+            &matrix,
+            &sol,
+            &overlay,
+            vec![quest.clone()],
+            8,
+            &SimJobToken::new(),
+        );
+        assert_eq!(
+            screened.len(),
+            1,
+            "quest rewarding 500 MelvorBase:GP must pass screening via GoldPieces shadow price"
+        );
+        assert!(
+            screened[0].priority_score > 4.0,
+            "expected ~5.0h saved from canonical GoldPieces shadow, got {}",
+            screened[0].priority_score
+        );
+    }
+
+    #[test]
+    fn w6_06_food_unlock_discovery_picks_highest_healing_and_skips_unobtainable() {
+        let mk_food = |id: &str, name: &str, heal: i64| mi2_data::Item {
+            id: id.into(),
+            display_name: name.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: mi2_data::ItemCapabilities {
+                food: Some(mi2_data::FoodCapability {
+                    base_healing: heal,
+                    bonuses: None,
+                    bonuses_component: None,
+                }),
+                ..Default::default()
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+
+        let mut catalog = GameCatalog::default();
+        for (id, name, combat) in [
+            ("MelvorBase:Attack", "Attack", true),
+            ("MelvorBase:Cooking", "Cooking", false),
+        ] {
+            catalog.skills.insert(
+                id.into(),
+                mi2_data::Skill {
+                    id: id.into(),
+                    display_name: name.into(),
+                    icon: String::new(),
+                    category: None,
+                    is_combat: combat,
+                    requirements: vec![],
+                },
+            );
+        }
+        // Unobtainable low-healing & high-healing foods, plus two obtainable foods.
+        catalog.items.insert(
+            "test:DeadBerry".into(),
+            mk_food("test:DeadBerry", "Dead Berry", 5),
+        );
+        catalog.items.insert(
+            "test:GodFruit".into(),
+            mk_food("test:GodFruit", "God Fruit", 999),
+        );
+        catalog
+            .items
+            .insert("test:Shrimp".into(), mk_food("test:Shrimp", "Shrimp", 30));
+        catalog.items.insert(
+            "test:Lobster".into(),
+            mk_food("test:Lobster", "Lobster", 200),
+        );
+        for (rid, prod) in [
+            ("cook:Shrimp", "test:Shrimp"),
+            ("cook:Lobster", "test:Lobster"),
+        ] {
+            catalog.cooking_recipes.insert(
+                rid.into(),
+                mi2_data::CookingRecipe {
+                    id: rid.into(),
+                    display_name: rid.into(),
+                    icon: String::new(),
+                    category: Some("MelvorBase:BasicRecipes".into()),
+                    subcategory: None,
+                    base_experience: 10.0,
+                    base_interval: 2000.0,
+                    difficulty: 0.0,
+                    ingredients: mi2_data::CostBundle::default(),
+                    products: vec![mi2_data::ChanceItemQty {
+                        item_id: prod.into(),
+                        quantity: 1,
+                        chance: 1.0,
+                        is_collectable: false,
+                    }],
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+        }
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let matrix = ActivityMatrix {
+            target_levels: BTreeMap::from([("MelvorBase:Attack".into(), 10)]),
+            ..Default::default()
+        };
+        let sol = LpSolution::default();
+
+        // Case A: Player owns BOTH Shrimp (30) and Lobster (200) -> must pick Lobster (highest healing).
+        let mut owned_prof = PlayerProfile::default();
+        owned_prof.set_skill_level("MelvorBase:Attack", 1);
+        owned_prof.set_skill_level("MelvorBase:Cooking", 1);
+        owned_prof.owned_pool.set_bank_quantity("test:Shrimp", 50);
+        owned_prof.owned_pool.set_bank_quantity("test:Lobster", 50);
+        let runner_a = SimRunner::new(std::sync::Arc::new(catalog.clone()), owned_prof.clone());
+        let found_a = discover_campaign_unlocks(
+            &runner_a,
+            &owned_prof,
+            &matrix,
+            &sol,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &SimJobToken::new(),
+            |_| {},
+        )
+        .expect("owned food discovery succeeds");
+        assert!(
+            found_a
+                .iter()
+                .any(|u| u.id == "food:MelvorBase:Combat:test:Lobster"),
+            "must pick highest-healing owned food (Lobster), got: {:?}",
+            found_a.iter().map(|u| &u.id).collect::<Vec<_>>()
+        );
+
+        // Case B: Player owns NO food -> must skip unobtainable DeadBerry(5) & GodFruit(999) and pick Lobster(200).
+        let mut empty_prof = PlayerProfile::default();
+        empty_prof.set_skill_level("MelvorBase:Attack", 1);
+        empty_prof.set_skill_level("MelvorBase:Cooking", 1);
+        let runner_b = SimRunner::new(std::sync::Arc::new(catalog), empty_prof.clone());
+        let found_b = discover_campaign_unlocks(
+            &runner_b,
+            &empty_prof,
+            &matrix,
+            &sol,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &SimJobToken::new(),
+            |_| {},
+        )
+        .expect("unowned food discovery succeeds");
+        assert!(
+            found_b
+                .iter()
+                .any(|u| u.id == "food:MelvorBase:Combat:test:Lobster"),
+            "must skip unobtainable foods and pick highest-healing obtainable food (Lobster), got: {:?}",
+            found_b.iter().map(|u| &u.id).collect::<Vec<_>>()
+        );
     }
 }

@@ -290,8 +290,15 @@ fn solve_internal(
                 if !sell_scale.is_finite() || sell_scale <= 0.0 {
                     continue;
                 }
+                // Keep `item_coeff` well-conditioned above solver pivot tolerances
+                // and derive `gp_coeff` from it so `gp_coeff / item_coeff == raw_ratio`
+                // (preserving the exact `price` GP/item exchange rate even when
+                // `raw_ratio` lies outside `[1e-12, 1e12]`).
                 let item_coeff = (sell_scale / item_scale).clamp(1e-6, 1e6);
-                let gp_coeff = ((price * sell_scale) / gold_scale).clamp(1e-6, 1e6);
+                let gp_coeff = item_coeff * raw_ratio;
+                if !gp_coeff.is_finite() || gp_coeff <= 0.0 {
+                    continue;
+                }
                 let effective_scale = item_coeff * item_scale;
                 let obj = (1e-6 * item_coeff).clamp(1e-9, 1e-5);
                 let upper = (1e6 / item_coeff).clamp(1e6, 1e12);

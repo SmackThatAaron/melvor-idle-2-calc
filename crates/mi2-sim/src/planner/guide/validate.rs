@@ -2138,6 +2138,57 @@ fn advance_elapsed_after_passives(
     }
 }
 
+fn max_surplus_gp(
+    catalog: &GameCatalog,
+    campaign: &CampaignState,
+    applied: &BTreeSet<usize>,
+    purchase_inputs: &BTreeMap<String, u64>,
+    profile: &PlayerProfile,
+    newly_produced: &BTreeMap<String, u64>,
+    surplus_allowance: &BTreeMap<String, u64>,
+) -> u64 {
+    if !campaign.matrix.allow_sell_surplus {
+        return 0;
+    }
+    let mut total = 0u64;
+    for (iid, &qty) in newly_produced {
+        if qty == 0 || profile.locked_bank_items.contains(iid) || profile.keep_items.contains(iid) {
+            continue;
+        }
+        let price = item_sell_price_gp(catalog, iid);
+        if !price.is_finite() || price <= 0.0 {
+            continue;
+        }
+        let rem_surplus = surplus_allowance.get(iid).copied().unwrap_or(0);
+        let lp_consumed = campaign.lp.consumed_items.get(iid).copied().unwrap_or(0.0);
+        let avail = if lp_consumed > 0.5 {
+            qty.min(rem_surplus)
+        } else {
+            qty
+        };
+        if avail == 0 {
+            continue;
+        }
+        let max_bank = profile.owned_pool.bank_quantity(iid);
+        let protected = campaign
+            .unlocks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !applied.contains(i))
+            .filter_map(|(_, u)| u.unlock.item_costs.get(iid))
+            .fold(purchase_inputs.get(iid).copied().unwrap_or(0), |n, cost| {
+                n.saturating_add(cost.ceil() as u64)
+            });
+        let sellable = avail.min(max_bank.saturating_sub(protected));
+        if sellable == 0 {
+            continue;
+        }
+        let gp_gain = (sellable as f64 * price).floor() as u64;
+        total = total.saturating_add(gp_gain);
+    }
+    total
+}
+
 // Only sell the tracked balance of new production. Spending a starting
 // stack must not permanently reserve the same quantity from a later harvest.
 #[allow(clippy::too_many_arguments)]
@@ -2424,44 +2475,110 @@ fn execute_ready_instants(
                         );
                     }
                 }
+                if affordable == 0 {
+                    continue;
+                }
                 // Stage the sale until we know the shop transaction succeeded.
                 let mut funded = None;
                 if gp > 0 {
-                    let cash = ledger.profile.owned_pool.currency(GOLD).max(0) as u64;
+                    let gold_key =
+                        crate::planner::ledger::currency_balance_key(&ledger.profile, GOLD)
+                            .to_owned();
+                    let cash = ledger.profile.owned_pool.currency(&gold_key).max(0) as u64;
+                    let copies_for = |gp_avail: u64| gp_avail.checked_div(gp).unwrap_or(0);
+                    let cash_qty = affordable.min(copies_for(cash));
                     let need = gp.saturating_mul(affordable);
                     if need > cash
                         && campaign.matrix.allow_sell_surplus
                         && !newly_produced.is_empty()
                     {
-                        let reserved = shop
-                            .costs
-                            .items
-                            .iter()
-                            .filter(|it| it.quantity > 0)
-                            .map(|it| {
-                                (
-                                    it.item_id.clone(),
-                                    affordable.saturating_mul(it.quantity as u64),
-                                )
-                            })
-                            .collect();
-                        let mut trial = (ledger.clone(), newly_produced.clone(), allowance.clone());
-                        sell_surplus_for_gp(
-                            catalog,
-                            campaign,
-                            applied,
-                            &reserved,
-                            &mut trial.0,
-                            &mut trial.1,
-                            &mut trial.2,
-                            need,
-                        );
-                        if trial.0.profile.owned_pool.currency(GOLD).max(0) as u64 >= need {
-                            funded = Some(trial);
+                        let reserve_for = |qty: u64| -> BTreeMap<String, u64> {
+                            shop.costs
+                                .items
+                                .iter()
+                                .filter(|it| it.quantity > 0)
+                                .map(|it| {
+                                    (it.item_id.clone(), qty.saturating_mul(it.quantity as u64))
+                                })
+                                .collect()
+                        };
+                        let mut target_qty = {
+                            let avail_gp = max_surplus_gp(
+                                catalog,
+                                campaign,
+                                applied,
+                                &reserve_for(affordable),
+                                &ledger.profile,
+                                newly_produced,
+                                allowance,
+                            );
+                            affordable.min(copies_for(cash.saturating_add(avail_gp)))
+                        };
+                        if target_qty <= cash_qty && !shop.costs.items.is_empty() {
+                            let probe_qty = cash_qty.saturating_add(1).min(affordable);
+                            let avail_gp = max_surplus_gp(
+                                catalog,
+                                campaign,
+                                applied,
+                                &reserve_for(probe_qty),
+                                &ledger.profile,
+                                newly_produced,
+                                allowance,
+                            );
+                            target_qty = probe_qty.min(copies_for(cash.saturating_add(avail_gp)));
+                        }
+                        if target_qty > cash_qty {
+                            let target_need = gp.saturating_mul(target_qty);
+                            let reserved = reserve_for(target_qty);
+                            let mut trial =
+                                (ledger.clone(), newly_produced.clone(), allowance.clone());
+                            sell_surplus_for_gp(
+                                catalog,
+                                campaign,
+                                applied,
+                                &reserved,
+                                &mut trial.0,
+                                &mut trial.1,
+                                &mut trial.2,
+                                target_need,
+                            );
+                            let trial_cash =
+                                trial.0.profile.owned_pool.currency(&gold_key).max(0) as u64;
+                            if trial_cash >= target_need {
+                                affordable = target_qty;
+                                funded = Some(trial);
+                            } else if target_qty.saturating_sub(1) > cash_qty {
+                                let fallback_qty = target_qty - 1;
+                                let fallback_need = gp.saturating_mul(fallback_qty);
+                                let fallback_reserved = reserve_for(fallback_qty);
+                                let mut fallback_trial =
+                                    (ledger.clone(), newly_produced.clone(), allowance.clone());
+                                sell_surplus_for_gp(
+                                    catalog,
+                                    campaign,
+                                    applied,
+                                    &fallback_reserved,
+                                    &mut fallback_trial.0,
+                                    &mut fallback_trial.1,
+                                    &mut fallback_trial.2,
+                                    fallback_need,
+                                );
+                                if fallback_trial
+                                    .0
+                                    .profile
+                                    .owned_pool
+                                    .currency(&gold_key)
+                                    .max(0) as u64
+                                    >= fallback_need
+                                {
+                                    affordable = fallback_qty;
+                                    funded = Some(fallback_trial);
+                                }
+                            }
                         }
                     }
                     if funded.is_none() {
-                        affordable = affordable.min(cash / gp);
+                        affordable = cash_qty;
                     }
                 }
                 if affordable == 0 {
@@ -5028,7 +5145,7 @@ fn run_campaign_trial(
         training_cost.record(
             &opening.before,
             &ledger.profile,
-            crate::planner::setup_span(&ledger.steps[phase_start_step..]),
+            crate::planner::setup_span(&ledger.steps[opening.first_step..]),
         );
         let phase_passives =
             passive_lane.advance_window(catalog, &mut ledger, &opening, &mut rng, token);
@@ -9884,6 +10001,501 @@ mod tests {
             newly_produced.get("test:RawMeat").copied().unwrap_or(0),
             300,
             "RawMeat must be debited once (500 - 200 = 300), not double-debited to 100!"
+        );
+    }
+
+    #[test]
+    fn w6_08_execute_ready_instants_shop_buy_funds_partial_batch_without_overselling() {
+        use mi2_data::{
+            CostBundle, Currency, CurrencyQty, Item, ItemCapabilities, ItemQty, ShopProvides,
+            ShopPurchase,
+        };
+        let mut catalog = GameCatalog::default();
+        catalog.currencies.insert(
+            GOLD.into(),
+            Currency {
+                id: GOLD.into(),
+                display_name: "GP".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        for (id, price) in [("test:Loot", 1i64), ("test:Pack", 1)] {
+            catalog.items.insert(
+                id.into(),
+                Item {
+                    id: id.into(),
+                    display_name: id.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: CurrencyQty {
+                        currency_id: GOLD.into(),
+                        quantity: price,
+                    },
+                    capabilities: ItemCapabilities::default(),
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                },
+            );
+        }
+        catalog.shop_purchases.insert(
+            "shop:Pack".into(),
+            ShopPurchase {
+                id: "shop:Pack".into(),
+                display_name: "Pack".into(),
+                icon: String::new(),
+                description: None,
+                subcategory: String::new(),
+                provides: ShopProvides {
+                    items: vec![ItemQty {
+                        item_id: "test:Pack".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                    bonuses: None,
+                },
+                costs: CostBundle {
+                    items: vec![],
+                    currencies: vec![CurrencyQty {
+                        currency_id: GOLD.into(),
+                        quantity: 100,
+                    }],
+                },
+                allow_bulk_purchase: true,
+                default_buy_limit: 0,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+
+        let mut matrix = super::super::matrix::ActivityMatrix {
+            allow_sell_surplus: true,
+            ..Default::default()
+        };
+        matrix.columns.push(super::super::matrix::ActivityColumn {
+            id: "shop_buy:shop:Pack".into(),
+            label: "Buy Pack".into(),
+            kind: ActivityKind::Instant,
+            action: ColumnAction::ShopBuy {
+                purchase_id: "shop:Pack".into(),
+            },
+            ..Default::default()
+        });
+        let campaign = CampaignState {
+            setup_budget: Default::default(),
+            access: vec![],
+            training: vec![],
+            profile: PlayerProfile::default(),
+            matrix,
+            overlay: super::super::lp::LpOverlay::default(),
+            lp: super::super::lp::LpSolution::default(),
+            unlocks: vec![],
+            applied_ids: BTreeSet::new(),
+        };
+
+        // Case A: 0 GP cash, 350 newly-produced 1-GP items, rem = 10 copies @ 100 GP each (1000 GP total).
+        // Must fund a partial batch of 3 copies (selling exactly 300 items, keeping 50 unsold).
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_currency(GOLD, 0);
+        profile.owned_pool.set_bank_quantity("test:Loot", 350);
+        let mut ledger = Ledger::new(profile, mi2_data::profile::AfkSchedule::Continuous);
+        let mut remaining = BTreeMap::from([(0usize, 10u64)]);
+        let mut newly_produced = BTreeMap::from([("test:Loot".into(), 350u64)]);
+        let mut allowance = BTreeMap::from([("test:Loot".into(), 350u64)]);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(608);
+
+        execute_ready_instants(
+            &catalog,
+            &campaign,
+            &BTreeSet::new(),
+            &mut ledger,
+            &mut remaining,
+            &BTreeSet::new(),
+            &mut allowance,
+            &mut newly_produced,
+            &mut rng,
+        );
+
+        assert_eq!(
+            ledger.profile.owned_pool.bank_quantity("test:Pack"),
+            3,
+            "must buy 3 partial copies funded by surplus GP"
+        );
+        assert_eq!(
+            remaining.get(&0).copied(),
+            Some(7),
+            "remaining_instants must decrement from 10 to 7"
+        );
+        assert_eq!(
+            ledger.profile.owned_pool.bank_quantity("test:Loot"),
+            50,
+            "must sell only 300 GP worth of surplus for 3 copies, keeping 50 unsold"
+        );
+
+        // Case B: 250 GP cash (already buys 2 copies), plus only 30 GP surplus (280 GP total -> still 2 copies).
+        // Must buy 2 copies with cash and sell 0 surplus items!
+        let mut profile_b = PlayerProfile::default();
+        profile_b.owned_pool.set_currency(GOLD, 250);
+        profile_b.owned_pool.set_bank_quantity("test:Loot", 30);
+        let mut ledger_b = Ledger::new(profile_b, mi2_data::profile::AfkSchedule::Continuous);
+        let mut remaining_b = BTreeMap::from([(0usize, 10u64)]);
+        let mut newly_produced_b = BTreeMap::from([("test:Loot".into(), 30u64)]);
+        let mut allowance_b = BTreeMap::from([("test:Loot".into(), 30u64)]);
+
+        execute_ready_instants(
+            &catalog,
+            &campaign,
+            &BTreeSet::new(),
+            &mut ledger_b,
+            &mut remaining_b,
+            &BTreeSet::new(),
+            &mut allowance_b,
+            &mut newly_produced_b,
+            &mut rng,
+        );
+
+        assert_eq!(ledger_b.profile.owned_pool.bank_quantity("test:Pack"), 2);
+        assert_eq!(remaining_b.get(&0).copied(), Some(8));
+        assert_eq!(
+            ledger_b.profile.owned_pool.bank_quantity("test:Loot"),
+            30,
+            "must not sell surplus when it cannot buy an additional copy beyond cash"
+        );
+    }
+
+    #[test]
+    fn w6_03_training_cost_excludes_proactive_passive_replenishment_before_opening() {
+        use super::super::matrix::PassiveLane;
+        use mi2_data::{
+            CostBundle, Currency, CurrencyQty, FarmingCategory, FarmingPlot, FarmingRecipe, Item,
+            ItemCapabilities, ItemQty, MiningRecipe, ShopProvides, ShopPurchase, Skill,
+            WoodcuttingRecipe,
+        };
+        const MINING: &str = "MelvorBase:Mining";
+        const WOODCUTTING: &str = "MelvorBase:Woodcutting";
+        const FARMING: &str = "MelvorBase:Farming";
+
+        let mut catalog = GameCatalog::default();
+        for (id, name) in [
+            (MINING, "Mining"),
+            (WOODCUTTING, "Woodcutting"),
+            (FARMING, "Farming"),
+        ] {
+            catalog.skills.insert(
+                id.into(),
+                Skill {
+                    id: id.into(),
+                    display_name: name.into(),
+                    icon: String::new(),
+                    category: None,
+                    is_combat: false,
+                    requirements: vec![],
+                },
+            );
+        }
+        catalog.currencies.insert(
+            GOLD.into(),
+            Currency {
+                id: GOLD.into(),
+                display_name: "GP".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        for id in ["test:Ore", "test:Seed", "test:Crop"] {
+            catalog.items.insert(
+                id.into(),
+                Item {
+                    id: id.into(),
+                    display_name: id.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: CurrencyQty {
+                        currency_id: GOLD.into(),
+                        quantity: 1,
+                    },
+                    capabilities: ItemCapabilities::default(),
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                },
+            );
+        }
+        // Slow Woodcutting source of `test:Seed` (1 seed per 3600s = 1.0h/seed) ->
+        // proactive replenishment of 5 seeds before `opening.before` takes 5.0h!
+        catalog.woodcutting_recipes.insert(
+            "wc:SeedTree".into(),
+            WoodcuttingRecipe {
+                id: "wc:SeedTree".into(),
+                display_name: "Seed Tree".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 3_600_000.0,
+                product: ItemQty {
+                    item_id: "test:Seed".into(),
+                    quantity: 1,
+                },
+                base_max_health: 1,
+                random_products_per_hit: vec![],
+                random_products_per_cut: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        // Fast Mining rock (10 XP per 18s -> 2000 XP/hr -> 0.5h gives 1000 XP, easily reaching Lv 5 = 388 XP).
+        catalog.mining_recipes.insert(
+            "mine:FastRock".into(),
+            MiningRecipe {
+                id: "mine:FastRock".into(),
+                display_name: "Fast Rock".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 18_000.0,
+                base_product_chance: 1.0,
+                product: ItemQty {
+                    item_id: "test:Ore".into(),
+                    quantity: 1,
+                },
+                random_products_per_hit: vec![],
+                bar_item: None,
+                stone_item: None,
+                essence_item: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_categories.insert(
+            "cat:Allot".into(),
+            FarmingCategory {
+                id: "cat:Allot".into(),
+                display_name: "Allot".into(),
+                icon: String::new(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                can_water: false,
+                can_compost: false,
+                attracts_disease: false,
+                attracts_pests: false,
+                watering_modifier_template: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_plots.insert(
+            "plot:1".into(),
+            FarmingPlot {
+                id: "plot:1".into(),
+                display_name: "Plot 1".into(),
+                category: "cat:Allot".into(),
+                costs: CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_recipes.insert(
+            "farm:SeedHungry".into(),
+            FarmingRecipe {
+                id: "farm:SeedHungry".into(),
+                display_name: "Seed Hungry".into(),
+                icon: String::new(),
+                category: "cat:Allot".into(),
+                base_experience: 10.0,
+                base_interval: 1_800_000.0,
+                product: ItemQty {
+                    item_id: "test:Crop".into(),
+                    quantity: 1,
+                },
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:Seed".into(),
+                        quantity: 5,
+                    }],
+                    currencies: vec![],
+                },
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: CostBundle::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: None,
+                can_water: Some(false),
+                can_compost: Some(false),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.shop_purchases.insert(
+            "shop:MiningGate".into(),
+            ShopPurchase {
+                id: "shop:MiningGate".into(),
+                display_name: "Mining Gate".into(),
+                icon: String::new(),
+                description: None,
+                subcategory: String::new(),
+                provides: ShopProvides::default(),
+                costs: CostBundle::default(),
+                allow_bulk_purchase: false,
+                default_buy_limit: 1,
+                requirements: vec![mi2_data::requirements::Requirement {
+                    is_or: false,
+                    kind: mi2_data::requirements::RequirementKind::Level {
+                        skill_id: MINING.into(),
+                        level: 5,
+                    },
+                }],
+                display_requirements: vec![],
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level(MINING, 1);
+        profile.set_skill_level(WOODCUTTING, 1);
+        profile.set_skill_level(FARMING, 1);
+        profile.farming.unlocked_plots.insert("plot:1".into());
+        profile.unlocked_farming_plots.insert("plot:1".into());
+
+        let mut matrix = super::super::matrix::ActivityMatrix {
+            target_levels: BTreeMap::from([(FARMING.into(), 2)]),
+            starting_levels: BTreeMap::from([
+                (MINING.into(), 1),
+                (WOODCUTTING.into(), 1),
+                (FARMING.into(), 1),
+            ]),
+            use_bank_stock: true,
+            allow_sell_surplus: false,
+            ..Default::default()
+        };
+        matrix.passive_lane_slots.insert(PassiveLane::Farming, 1.0);
+        // Col 0: Active Mining column (0.5h -> reaches Mining Lv 5 = 388 XP in ~0.2h).
+        matrix.columns.push(super::super::matrix::ActivityColumn {
+            id: "mine:FastRock".into(),
+            label: "Mine Fast Rock".into(),
+            primary_skill_id: Some(MINING.into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Active,
+            xp_per_unit: BTreeMap::from([(MINING.into(), 2_000.0)]),
+            outputs_per_unit: BTreeMap::from([("test:Ore".into(), 200.0)]),
+            action: ColumnAction::Skill {
+                target: crate::skills::SkillActionTarget::Mining {
+                    recipe_id: "mine:FastRock".into(),
+                },
+                loadout: SkillLoadout::default(),
+                variant_label: "Base".into(),
+            },
+            ..Default::default()
+        });
+        // Col 1: Passive Farming column needing 10 seeds/slot-hr (so 0.5h window needs 5 seeds -> 5.0h Woodcutting replenishment!).
+        matrix.columns.push(super::super::matrix::ActivityColumn {
+            id: "farming:farm:SeedHungry".into(),
+            label: "Grow Seed Hungry".into(),
+            primary_skill_id: Some(FARMING.into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Passive(PassiveLane::Farming),
+            xp_per_unit: BTreeMap::from([(FARMING.into(), 20.0)]),
+            inputs_per_unit: BTreeMap::from([("test:Seed".into(), 10.0)]),
+            action: ColumnAction::Passive {
+                target: crate::passive::PassiveTarget::Farming {
+                    recipe_id: "farm:SeedHungry".into(),
+                },
+                loadout: SkillLoadout::default(),
+            },
+            ..Default::default()
+        });
+
+        let mut overlay = super::super::lp::LpOverlay::default();
+        overlay.extra_skill_targets.insert(MINING.into(), 5);
+        let lp = super::super::lp::LpSolution {
+            column_allocations: vec![(0, 0.5), (1, 0.5)],
+            total_hours: 0.5,
+            ..Default::default()
+        };
+        let mining_unlock = super::super::beam::AcceptedUnlock {
+            unlock: super::super::unlocks::CampaignUnlock {
+                id: "shop:shop:MiningGate:1".into(),
+                label: "Mining Gate".into(),
+                kind: super::super::unlocks::UnlockKind::Shop,
+                effect: UnlockEffect::ShopPurchase {
+                    purchase_id: "shop:MiningGate".into(),
+                    target_count: 1,
+                    chain_steps: vec![],
+                    shortcut_id: None,
+                },
+                affected_skills: BTreeSet::from([FARMING.into()]),
+                prereq_levels: BTreeMap::from([(MINING.into(), 5)]),
+                item_costs: BTreeMap::new(),
+                currency_costs: BTreeMap::new(),
+                extra_passive_slots: BTreeMap::new(),
+                extra_passive_bucket_slots: BTreeMap::new(),
+                enables_columns: BTreeSet::new(),
+                direct_setup_hours: 0.0,
+                unblocks_deficit: false,
+            },
+            required: false,
+            setup_hours: 0.2,
+            saved_hours: 2.0,
+            net_hours: 1.8,
+        };
+        // Setup budget is 1.0h: proactive seed replenishment before `opening.before` takes 5.0h,
+        // while the Mining step itself takes 0.5h. If proactive replenishment is wrongly charged
+        // onto `training_cost`, MiningGate exceeds 1.0h and is rejected!
+        let campaign = CampaignState {
+            setup_budget: super::super::access::SetupBudget {
+                count: 1,
+                hours: 1.0,
+            },
+            access: vec![],
+            training: vec![],
+            profile: profile.clone(),
+            matrix,
+            overlay,
+            lp,
+            unlocks: vec![mining_unlock],
+            applied_ids: BTreeSet::from(["shop:shop:MiningGate:1".into()]),
+        };
+        let runner = SimRunner::new(std::sync::Arc::new(catalog), profile.clone());
+        let out = run_campaign_trial(
+            &runner,
+            &profile,
+            &campaign,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &mastery::Policy::default(),
+            603,
+            false,
+            &SimJobToken::new(),
+        )
+        .expect("campaign trial succeeds");
+
+        assert!(
+            out.steps.iter().any(|s| s.step.skill_id == WOODCUTTING),
+            "test precondition: proactive passive replenishment must have run Woodcutting for seeds"
+        );
+        let gate_milestone = out
+            .applied_unlocks
+            .iter()
+            .find(|m| m.id == "shop:shop:MiningGate:1")
+            .expect(
+                "MiningGate must be accepted within 1.0h setup budget (proactive replenishment before opening.before must not be charged onto side-training)",
+            );
+        assert!(
+            gate_milestone.setup_hours <= 0.6,
+            "MiningGate setup_hours must reflect only Mining (~0.2-0.5h), not 5h proactive replenishment, got {:.2}h",
+            gate_milestone.setup_hours
         );
     }
 }
