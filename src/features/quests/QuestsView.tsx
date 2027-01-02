@@ -580,7 +580,7 @@ export function QuestsView({
         </aside>
 
         {/* Right Pane: Selected Quest Detailed Fast-Progression Guide */}
-        <main className="space-y-4">
+        <div className="space-y-4">
           {!selectedQuest ? (
             <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-8 text-center text-sm text-slate-400">
               Select a quest on the left to inspect its fastest skill training path, combat gear
@@ -1024,7 +1024,7 @@ export function QuestsView({
               </section>
             </>
           )}
-        </main>
+        </div>
       </div>
     </div>
   );

@@ -87,6 +87,16 @@ function clampSeedQty(qty: number): number {
   return Math.max(1, Math.min(MAX_SEED_QTY, Math.round(qty)));
 }
 
+function parseSeedQtyDraft(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const parsed = Math.trunc(num);
+  if (parsed <= 0) return null;
+  return clampSeedQty(parsed);
+}
+
 export function SeedFinderView({
   catalog,
   profile,
@@ -100,7 +110,9 @@ export function SeedFinderView({
   const [searchQuery, setSearchQuery] = useState("");
   const [activeCategory, setActiveCategory] = useState<string>("All");
   const [defaultQty, setDefaultQty] = useState<number>(50);
+  const [defaultQtyDraft, setDefaultQtyDraft] = useState<string | null>(null);
   const [selectedQtyById, setSelectedQtyById] = useState<Record<string, number>>({});
+  const [seedQtyDrafts, setSeedQtyDrafts] = useState<Record<string, string>>({});
 
   const [useBankStock, setUseBankStock] = useState(true);
   const [allowShopPurchases, setAllowShopPurchases] = useState(false);
@@ -412,6 +424,12 @@ export function SeedFinderView({
   }, [catalog, seedFinderRequest, cacheKey, profile.id, runSolver, releaseForegroundSlot]);
 
   const toggleSeed = (itemId: string) => {
+    setSeedQtyDrafts((prev) => {
+      if (!(itemId in prev)) return prev;
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
     setSelectedQtyById((prev) => {
       const next = { ...prev };
       if ((next[itemId] ?? 0) > 0) {
@@ -438,6 +456,8 @@ export function SeedFinderView({
   const applyDefaultQtyToAllSelected = (qty: number) => {
     const safeQty = clampSeedQty(qty || 1);
     setDefaultQty(safeQty);
+    setDefaultQtyDraft(null);
+    setSeedQtyDrafts({});
     setSelectedQtyById((prev) => {
       const next: Record<string, number> = {};
       for (const id of Object.keys(prev)) {
@@ -463,6 +483,7 @@ export function SeedFinderView({
   };
 
   const clearSelection = () => {
+    setSeedQtyDrafts({});
     setSelectedQtyById({});
   };
 
@@ -481,6 +502,7 @@ export function SeedFinderView({
         next[s.item_id] = qty;
       }
     }
+    setSeedQtyDrafts({});
     setSelectedQtyById(next);
   };
 
@@ -766,16 +788,22 @@ export function SeedFinderView({
                   min={1}
                   max={MAX_SEED_QTY}
                   step={1}
-                  value={defaultQty}
+                  value={defaultQtyDraft ?? String(defaultQty)}
                   onChange={(e) => {
-                    const raw = e.target.value.trim();
-                    if (raw === "") return;
-                    const num = Number(raw);
-                    if (Number.isFinite(num) && num > 0) {
-                      const parsed = Math.trunc(num);
-                      if (parsed > 0) {
-                        setDefaultQty(clampSeedQty(parsed));
+                    const raw = e.target.value;
+                    setDefaultQtyDraft(raw);
+                    const parsed = parseSeedQtyDraft(raw);
+                    if (parsed !== null) {
+                      setDefaultQty(parsed);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (defaultQtyDraft !== null) {
+                      const parsed = parseSeedQtyDraft(defaultQtyDraft);
+                      if (parsed !== null) {
+                        setDefaultQty(parsed);
                       }
+                      setDefaultQtyDraft(null);
                     }
                   }}
                   aria-label="Target quantity X for selected seeds"
@@ -936,16 +964,29 @@ export function SeedFinderView({
                           type="number"
                           min={1}
                           max={MAX_SEED_QTY}
-                          value={qty}
+                          step={1}
+                          value={seedQtyDrafts[seed.item_id] ?? String(qty)}
                           onChange={(e) => {
-                            const raw = e.target.value.trim();
-                            if (raw === "") return;
-                            const num = Number(raw);
-                            if (Number.isFinite(num) && num > 0) {
-                              const val = Math.trunc(num);
-                              if (val > 0) {
-                                setSeedQty(seed.item_id, clampSeedQty(val));
+                            const raw = e.target.value;
+                            setSeedQtyDrafts((prev) => ({ ...prev, [seed.item_id]: raw }));
+                            const parsed = parseSeedQtyDraft(raw);
+                            if (parsed !== null) {
+                              setSeedQty(seed.item_id, parsed);
+                            }
+                          }}
+                          onBlur={() => {
+                            const draft = seedQtyDrafts[seed.item_id];
+                            if (draft !== undefined) {
+                              const parsed = parseSeedQtyDraft(draft);
+                              if (parsed !== null) {
+                                setSeedQty(seed.item_id, parsed);
                               }
+                              setSeedQtyDrafts((prev) => {
+                                if (!(seed.item_id in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[seed.item_id];
+                                return next;
+                              });
                             }
                           }}
                           aria-label={`Quantity for ${seed.display_name}`}
@@ -1032,7 +1073,11 @@ export function SeedFinderView({
                       Fastest Combined Time
                     </div>
                     <div className="mt-1 font-mono text-xl font-bold text-emerald-100">
-                      {report.total_hours > 0 ? formatHours(report.total_hours) : "Instant"}
+                      {report.total_hours > 0
+                        ? formatHours(report.total_hours)
+                        : report.steps.length === 0 && coveredSeedCount < report.seed_summaries.length
+                          ? "Unavailable"
+                          : "Instant"}
                     </div>
                     <div className="mt-0.5 text-[10px] text-emerald-300/70">
                       {report.steps.length} {report.steps.length === 1 ? "step" : "steps"} scheduled

@@ -694,8 +694,11 @@ export function RankingsView({
 
     return () => {
       active = false;
-      const wasScanning =
-        isScanningRef.current || pendingLaunchRef.current || inFlightLaunchRef.current;
+      const hadForegroundJob =
+        activeJobIdRef.current !== null ||
+        pendingLaunchRef.current ||
+        inFlightLaunchRef.current;
+      const wasScanning = isScanningRef.current || hadForegroundJob;
       isMountedRef.current = false;
       isScanningRef.current = false;
       pendingLaunchRef.current = false;
@@ -717,6 +720,8 @@ export function RankingsView({
       }
       if (wasScanning) {
         onSimProgressChangeRef.current?.(null);
+      }
+      if (hadForegroundJob) {
         onSimCancelledRef.current?.();
         void cancelSim("rankings").catch(() => {});
       }
@@ -774,8 +779,10 @@ export function RankingsView({
           ? requestKeyRef.current
           : buildRankingsCacheKey(req, catalogRef.current);
       const lookup = getCachedOrPriorRankings(cacheKey, req.profile.id);
-      const wasScanningBefore =
-        isScanningRef.current || pendingLaunchRef.current || inFlightLaunchRef.current;
+      const hadForegroundJobBefore =
+        activeJobIdRef.current !== null ||
+        pendingLaunchRef.current ||
+        inFlightLaunchRef.current;
       if (!opts?.forceRefresh && lookup && !lookup.isPrior) {
         const hit = lookup.entry;
         launchSeqRef.current += 1;
@@ -795,7 +802,7 @@ export function RankingsView({
         showingPriorRowsRef.current = false;
         attachedToBackgroundKeyRef.current = null;
         isScanningRef.current = false;
-        if (wasScanningBefore) {
+        if (hadForegroundJobBefore) {
           void cancelSim("rankings").catch(() => {});
         }
         releaseForegroundSlot();
@@ -868,7 +875,7 @@ export function RankingsView({
         queuedReqRef.current = null;
         pendingLaunchRef.current = false;
         attachedToBackgroundKeyRef.current = cacheKey;
-        if (wasScanningBefore) {
+        if (hadForegroundJobBefore) {
           void cancelSim("rankings").catch(() => {});
         }
         releaseForegroundSlot();
@@ -1014,8 +1021,10 @@ export function RankingsView({
       if (!isScanningRef.current || attachedToBackgroundKeyRef.current !== expectedKey) return;
       const hit = getCachedRankings(expectedKey);
       if (!hit) return;
-      const wasScanning =
-        isScanningRef.current || pendingLaunchRef.current || inFlightLaunchRef.current;
+      const hadForegroundJob =
+        activeJobIdRef.current !== null ||
+        pendingLaunchRef.current ||
+        inFlightLaunchRef.current;
       launchSeqRef.current += 1;
       cancelOrUnmountSeqRef.current += 1;
       queuedReqRef.current = null;
@@ -1031,7 +1040,7 @@ export function RankingsView({
       showingPriorRowsRef.current = false;
       attachedToBackgroundKeyRef.current = null;
       isScanningRef.current = false;
-      if (wasScanning) {
+      if (hadForegroundJob) {
         void cancelSim("rankings").catch(() => {});
       }
       releaseForegroundSlot();

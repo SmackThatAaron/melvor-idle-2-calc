@@ -926,6 +926,14 @@ export function MasteryRushPanel({
       ? Math.min(100, (report.earned_points / report.target_rank.required_points) * 100)
       : 100;
 
+  const selectableRanks = useMemo(
+    () =>
+      report
+        ? report.all_ranks.filter((r) => !r.unlocked || r.id === report.target_rank?.id)
+        : [],
+    [report],
+  );
+
 
   return (
     <div
@@ -1049,7 +1057,12 @@ export function MasteryRushPanel({
               <span className="font-medium">Target Mastery Rank</span>
               <select
                 aria-label="Target Mastery rank"
-                value={effectiveTargetRankId || report.target_rank?.id || ""}
+                disabled={selectableRanks.length === 0}
+                value={
+                  selectableRanks.length === 0
+                    ? ""
+                    : effectiveTargetRankId || report.target_rank?.id || ""
+                }
                 onChange={(e) =>
                   setTargetRankSelection(
                     e.target.value
@@ -1061,16 +1074,20 @@ export function MasteryRushPanel({
                       : null,
                   )
                 }
-                className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text)]"
+                className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text)] disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {report.all_ranks
-                  .filter((r) => !r.unlocked || r.id === report.target_rank?.id)
-                  .map((r) => (
+                {selectableRanks.length === 0 ? (
+                  <option value="" disabled>
+                    All ranks unlocked
+                  </option>
+                ) : (
+                  selectableRanks.map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.display_name} ({Math.round(r.point_percent_required * 100)}% ·{" "}
                       {r.required_points} pts)
                     </option>
-                  ))}
+                  ))
+                )}
               </select>
             </label>
           )}
