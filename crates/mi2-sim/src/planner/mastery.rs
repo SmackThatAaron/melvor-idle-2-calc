@@ -31,9 +31,9 @@ pub(super) fn backfill_owned_mastery_guild_bonuses(
 
 #[derive(Clone)]
 pub(super) struct Task {
-    skill: String,
+    pub(super) skill: String,
     label: String,
-    rows: Vec<MasteryRushTaskRow>,
+    pub(super) rows: Vec<MasteryRushTaskRow>,
     milestone: Option<Milestone>,
     combat: Option<Box<fight::Order>>,
 }
@@ -1641,11 +1641,11 @@ impl Context<'_> {
                 self.advance(&mut path, &op, seed)?;
                 let points = milestone.points(self.catalog(), &path.ledger.profile, skill);
                 earned_in_replay |= points > confirmed_before;
-                for rank in report
-                    .all_ranks
-                    .iter()
-                    .filter(|r| !r.unlocked && r.required_points <= points)
-                {
+                for rank in report.all_ranks.iter().filter(|r| {
+                    !crate::mastery::owns_rank(self.catalog(), &path.ledger.profile, skill, &r.id)
+                        && r.point_percent_required <= goal.point_percent_required + 1e-9
+                        && r.required_points <= points
+                }) {
                     milestone.required = milestone.required.max(rank.required_points);
                     milestone.ranks.push(rank.id.clone());
                 }

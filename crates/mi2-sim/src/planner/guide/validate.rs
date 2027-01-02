@@ -2053,6 +2053,7 @@ fn grow_farming_item_honestly(
             return false;
         }
     }
+    let profile_before = trial.profile.clone();
     let Some(dir) = lane.grow_item(catalog, &mut trial, order, rng, token) else {
         return false;
     };
@@ -2064,10 +2065,77 @@ fn grow_farming_item_honestly(
     for (id, n) in &dir.expected_outputs {
         *newly_produced.entry(id.clone()).or_default() += n;
     }
-    trial.advance_elapsed(catalog, trial.elapsed_hours + dir.duration_hours);
+    let end_h = (dir.start_hours + dir.duration_hours).max(trial.elapsed_hours);
+    advance_elapsed_after_passives(
+        catalog,
+        &mut trial,
+        &profile_before,
+        std::slice::from_ref(&dir),
+        end_h,
+    );
     *ledger = trial;
     passive_summary.push(dir);
     true
+}
+
+/// Advance `ledger.elapsed_hours` to `end_h` after `grow_item`/`finish_passive_chunk`
+/// without double-aging Farming plots that were already simulated and written by `dirs`.
+/// Untouched plots age across `[ledger.elapsed_hours, end_h]`, while any newly written
+/// plot finishing at `t_f < end_h` ages only across `[t_f, end_h]`.
+fn advance_elapsed_after_passives(
+    catalog: &GameCatalog,
+    ledger: &mut Ledger,
+    profile_before: &PlayerProfile,
+    dirs: &[PassiveDirective],
+    end_h: f64,
+) {
+    let mut written_finish: BTreeMap<String, f64> = BTreeMap::new();
+    for d in dirs {
+        if d.lane == "Farming"
+            && let Some(recipe_id) = d.activity_id.strip_prefix("farming:")
+        {
+            let plan = crate::passive::training_slots(
+                catalog,
+                profile_before,
+                crate::passive::PassiveDemand::farming(recipe_id, 0),
+            );
+            let finish = d.start_hours + d.duration_hours;
+            for alloc in &plan.allocations {
+                for slot in &alloc.assigned_slots {
+                    if let crate::passive::PassiveSlotRef::FarmingPlot { plot_id, .. } = &slot.slot
+                    {
+                        let entry = written_finish.entry(plot_id.clone()).or_insert(finish);
+                        *entry = entry.max(finish);
+                    }
+                }
+            }
+        }
+    }
+    let mut saved_written = BTreeMap::new();
+    for plot_id in written_finish.keys() {
+        if let Some(a) = ledger.profile.farming.plot_assignments.remove(plot_id) {
+            saved_written.insert(plot_id.clone(), a);
+        }
+    }
+    ledger.advance_elapsed(catalog, end_h);
+    if !saved_written.is_empty() {
+        let mut untouched = std::mem::take(&mut ledger.profile.farming.plot_assignments);
+        for (plot_id, assignment) in saved_written {
+            let t_f = written_finish[&plot_id];
+            ledger
+                .profile
+                .farming
+                .plot_assignments
+                .insert(plot_id.clone(), assignment);
+            if end_h > t_f {
+                crate::passive::age_farming_bonuses(catalog, &mut ledger.profile, t_f, end_h);
+            }
+            if let Some(aged) = ledger.profile.farming.plot_assignments.remove(&plot_id) {
+                untouched.insert(plot_id, aged);
+            }
+        }
+        ledger.profile.farming.plot_assignments = untouched;
+    }
 }
 
 // Only sell the tracked balance of new production. Spending a starting
@@ -2848,7 +2916,6 @@ fn replay_unlock_prep(
                     excluded_skills,
                     None,
                 );
-                let food_before_steps = ledger.steps.len();
                 ensure_stocked_food(
                     runner,
                     plans,
@@ -2862,11 +2929,6 @@ fn replay_unlock_prep(
                     seed.wrapping_add(i as u64 * 17 + 7),
                     token,
                 );
-                if ledger.steps.len() > food_before_steps {
-                    for ps in &ledger.steps[food_before_steps..] {
-                        debit_newly_produced(newly_produced, &ps.step.inputs);
-                    }
-                }
                 loadout = sanitize_loadout_for_ledger(
                     catalog,
                     &ledger.profile,
@@ -2906,7 +2968,8 @@ fn replay_unlock_prep(
                     Some(runner.cache()),
                     &cfg,
                     rng,
-                );
+                )
+                .into_inventory();
                 if out.deaths > 0
                     || out.lethal_oneshot_warning
                     || out.kills < *kills
@@ -2918,15 +2981,7 @@ fn replay_unlock_prep(
                 {
                     return false;
                 }
-                let mut inputs = out.food_consumed_by_item.clone();
-                for (k, &v) in out
-                    .ammo_consumed_by_item
-                    .iter()
-                    .chain(&out.runes_consumed)
-                    .chain(&out.consumables_consumed)
-                {
-                    *inputs.entry(k.clone()).or_default() += v;
-                }
+                let inputs = out.charges(catalog, &loadout);
                 let mut currencies_spent = BTreeMap::new();
                 if out.prayer_points_consumed > 0 {
                     currencies_spent.insert(PRAYER_POINTS.into(), out.prayer_points_consumed);
@@ -3307,6 +3362,33 @@ fn run_campaign_trial(
             rb.total_cmp(&ra)
         })
     });
+    // Keep ascending `target_count` order for identical `purchase_id`s so
+    // earlier multi-buy tiers are always attempted before later copies.
+    let mut shop_positions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (pos, &u_idx) in pending_unlocks.iter().enumerate() {
+        if let UnlockEffect::ShopPurchase {
+            ref purchase_id, ..
+        } = campaign.unlocks[u_idx].unlock.effect
+            && !purchase_id.is_empty()
+        {
+            shop_positions
+                .entry(purchase_id.as_str())
+                .or_default()
+                .push(pos);
+        }
+    }
+    for positions in shop_positions.values() {
+        if positions.len() > 1 {
+            let mut indices: Vec<usize> = positions.iter().map(|&p| pending_unlocks[p]).collect();
+            indices.sort_by_key(|&u_idx| match &campaign.unlocks[u_idx].unlock.effect {
+                UnlockEffect::ShopPurchase { target_count, .. } => *target_count,
+                _ => 0,
+            });
+            for (&pos, u_idx) in positions.iter().zip(indices) {
+                pending_unlocks[pos] = u_idx;
+            }
+        }
+    }
 
     // Legally apply any unlocks whose prerequisites, costs, and prep succeed on `Ledger` (F2: zero force_all!).
     let mut applied_unlock_indices = BTreeSet::new();
@@ -3345,6 +3427,26 @@ fn run_campaign_trial(
             {
                 applied.insert(u_idx);
                 continue;
+            }
+            if let UnlockEffect::ShopPurchase {
+                ref purchase_id,
+                target_count,
+                ref chain_steps,
+                ref shortcut_id,
+            } = au.unlock.effect
+            {
+                let chain_done = chain_steps
+                    .iter()
+                    .all(|(pid, cnt)| ledger.profile.shop_purchase_count(pid) >= *cnt);
+                let purchase_done = purchase_id.is_empty()
+                    || ledger.profile.shop_purchase_count(purchase_id) >= target_count;
+                let shortcut_done = shortcut_id
+                    .as_ref()
+                    .is_none_or(|sc| ledger.profile.agility_shortcuts.contains(sc));
+                if chain_done && purchase_done && shortcut_done {
+                    applied.insert(u_idx);
+                    continue;
+                }
             }
             let prereqs_met = au
                 .unlock
@@ -4254,12 +4356,22 @@ fn run_campaign_trial(
                 }
                 // Ensure real food, Ranged ammo / Magic spell runes, and Prayer Points are stocked!
                 let prayer_excluded = upgrades::excludes_training(catalog, excluded_skills, PRAYER);
-                let want_prayer = !prayer_excluded
-                    && campaign
-                        .matrix
-                        .target_levels
-                        .get(PRAYER)
-                        .is_some_and(|&goal| ledger.profile.skill_level(PRAYER) < goal);
+                let prayer_goal = campaign
+                    .matrix
+                    .target_levels
+                    .get(PRAYER)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(
+                        campaign
+                            .overlay
+                            .extra_skill_targets
+                            .get(PRAYER)
+                            .copied()
+                            .unwrap_or(0),
+                    );
+                let want_prayer =
+                    !prayer_excluded && ledger.profile.skill_level(PRAYER) < prayer_goal;
                 if !want_prayer {
                     effective_combat_lo.prayers.clear();
                 }
@@ -6559,6 +6671,7 @@ fn complete_unfinished_targets(
                 }
             }
 
+            let profile_before = ledger.profile.clone();
             let start_h = ledger.elapsed_hours;
             let levels_before: BTreeMap<String, u32> = passive_skills
                 .iter()
@@ -6612,8 +6725,12 @@ fn complete_unfinished_targets(
                 }
             }
             passive_summary.extend(dirs.clone());
-            let adv_h = max_wall;
-            ledger.advance_elapsed(catalog, ledger.elapsed_hours + adv_h);
+            let end_h = dirs
+                .iter()
+                .map(|d| d.start_hours + d.duration_hours)
+                .fold(ledger.elapsed_hours, f64::max);
+            let adv_h = (end_h - start_h).max(0.0);
+            advance_elapsed_after_passives(catalog, ledger, &profile_before, &dirs, end_h);
             let mut skills_advanced = BTreeMap::new();
             let mut target_checkpoints = BTreeMap::new();
             for (sid, &before_lvl) in &levels_before {
@@ -9044,6 +9161,729 @@ mod tests {
             out.active_hours < 0.01,
             "owned GearEquip unlock must charge 0.0 phantom hours (not direct_setup_hours=10.0), got {}h",
             out.active_hours
+        );
+    }
+
+    #[test]
+    fn w5_advance_elapsed_after_passives_ages_untouched_and_early_finishing_written_plots_once() {
+        let mut catalog = GameCatalog::default();
+        for cat in ["cat:Allot", "cat:Flower"] {
+            catalog.farming_categories.insert(
+                cat.into(),
+                mi2_data::FarmingCategory {
+                    id: cat.into(),
+                    display_name: cat.into(),
+                    icon: String::new(),
+                    disease_value_adjuster: 0.0,
+                    pest_value_adjuster: 0.0,
+                    can_water: false,
+                    can_compost: false,
+                    attracts_disease: false,
+                    attracts_pests: false,
+                    watering_modifier_template: vec![],
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+        }
+        catalog.farming_plots.insert(
+            "plot:written".into(),
+            mi2_data::FarmingPlot {
+                id: "plot:written".into(),
+                display_name: "Written".into(),
+                category: "cat:Allot".into(),
+                costs: mi2_data::CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_plots.insert(
+            "plot:untouched".into(),
+            mi2_data::FarmingPlot {
+                id: "plot:untouched".into(),
+                display_name: "Untouched".into(),
+                category: "cat:Flower".into(),
+                costs: mi2_data::CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_recipes.insert(
+            "test:WrittenFlower".into(),
+            mi2_data::FarmingRecipe {
+                id: "test:WrittenFlower".into(),
+                display_name: "WrittenFlower".into(),
+                icon: String::new(),
+                category: "cat:Allot".into(),
+                base_experience: 10.0,
+                base_interval: 3_600_000.0,
+                product: mi2_data::ItemQty {
+                    item_id: "test:P".into(),
+                    quantity: 1,
+                },
+                ingredients: mi2_data::CostBundle::default(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: mi2_data::CostBundle::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 18_000_000.0, // 5h = 5 * 216_000 ticks
+                bonuses_when_grown: Some(mi2_data::ModifierBundle::default()),
+                can_water: None,
+                can_compost: None,
+                attracts_disease: None,
+                attracts_pests: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile.afk_schedule = mi2_data::profile::AfkSchedule::Continuous;
+        profile.farming.unlocked_plots.insert("plot:written".into());
+        profile
+            .farming
+            .unlocked_plots
+            .insert("plot:untouched".into());
+        // Pre-existing untouched bonus plot with 5h ticks at t=0.
+        profile.farming.plot_assignments.insert(
+            "plot:untouched".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                recipe_id: Some("test:WrittenFlower".into()),
+                providing_bonuses: true,
+                is_growing: Some(false),
+                ..Default::default()
+            },
+        );
+        profile
+            .farming
+            .bonus_ticks_left
+            .insert("plot:untouched".into(), 5 * 216_000);
+        let profile_before = profile.clone();
+        // Simulate that `finish_passive_chunk` wrote `plot:written` finishing at t_f=2.0h
+        // with 4h remaining bonus ticks, while another lane ran until end_h=3.0h.
+        let mut ledger = Ledger::new(profile, mi2_data::profile::AfkSchedule::Continuous);
+        let mut res = crate::passive::PassiveTrialOutcome::default();
+        res.successor_plots.insert(
+            "plot:written".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                recipe_id: Some("test:WrittenFlower".into()),
+                providing_bonuses: true,
+                is_growing: Some(false),
+                ..Default::default()
+            },
+        );
+        res.successor_bonus_ticks_left
+            .insert("plot:written".into(), 4 * 216_000);
+        ledger.credit_passive(&catalog, res);
+        let dirs = vec![PassiveDirective {
+            lane: "Farming".into(),
+            activity_id: "farming:test:WrittenFlower".into(),
+            label: "WrittenFlower".into(),
+            slots: 1,
+            start_hours: 0.0,
+            duration_hours: 2.0,
+            supplies_needed: BTreeMap::new(),
+            expected_outputs: BTreeMap::new(),
+            expected_xp: 10.0,
+            note: String::new(),
+        }];
+        advance_elapsed_after_passives(&catalog, &mut ledger, &profile_before, &dirs, 3.0);
+
+        assert!((ledger.elapsed_hours - 3.0).abs() < 1e-9);
+        // Untouched plot aged across [0.0, 3.0] -> 5h - 3h = 2h ticks left.
+        assert_eq!(
+            ledger
+                .profile
+                .farming
+                .bonus_ticks_left
+                .get("plot:untouched"),
+            Some(&(2 * 216_000))
+        );
+        // Written plot finished at t_f=2.0 and aged ONLY across [2.0, 3.0] (1h), NOT [0.0, 3.0] (3h)!
+        assert_eq!(
+            ledger.profile.farming.bonus_ticks_left.get("plot:written"),
+            Some(&(3 * 216_000))
+        );
+    }
+
+    #[test]
+    fn w5_stage3_combat_keeps_prayers_when_prayer_is_only_extra_skill_target() {
+        use mi2_data::acquisition::AcquisitionIndex;
+        use mi2_data::{
+            AttackStance, CombatArea, Currency, CurrencyQty, DamageExperienceGain, Enemy, Prayer,
+            PrayerSlot, Skill, WeaponType,
+        };
+
+        let mut catalog = GameCatalog::default();
+        for (id, name) in [
+            ("MelvorBase:Attack", "Attack"),
+            ("MelvorBase:Hitpoints", "Hitpoints"),
+            (PRAYER, "Prayer"),
+        ] {
+            catalog.skills.insert(
+                id.into(),
+                Skill {
+                    id: id.into(),
+                    display_name: name.into(),
+                    icon: String::new(),
+                    category: None,
+                    is_combat: true,
+                    requirements: vec![],
+                },
+            );
+        }
+        for (id, name) in [(GOLD, "GP"), (PRAYER_POINTS, "Prayer Points")] {
+            catalog.currencies.insert(
+                id.into(),
+                Currency {
+                    id: id.into(),
+                    display_name: name.into(),
+                    display_name_short: name.into(),
+                    icon: String::new(),
+                    display_priority: 0,
+                },
+            );
+        }
+        catalog.attack_stances.insert(
+            "MelvorBase:Attack".into(),
+            AttackStance {
+                id: "MelvorBase:Attack".into(),
+                display_name: "Attack".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Melee".into(),
+                evasion_stat: "MelvorBase:CrushDefenceBonus".into(),
+                accuracy_stat: "MelvorBase:CrushAttackBonus".into(),
+                bonuses: None,
+                experience_gain: vec![DamageExperienceGain {
+                    skill_id: "MelvorBase:Attack".into(),
+                    experience_per_damage: 0.4,
+                }],
+            },
+        );
+        catalog.weapon_types.insert(
+            "MelvorBase:Melee".into(),
+            WeaponType {
+                id: "MelvorBase:Melee".into(),
+                display_name: "Unarmed".into(),
+                stances: vec!["MelvorBase:Attack".into()],
+            },
+        );
+        catalog.prayer_slots.insert(
+            "MelvorBase:PrayerSlot1".into(),
+            PrayerSlot {
+                id: "MelvorBase:PrayerSlot1".into(),
+                fits_type: "MelvorBase:Prayer".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        catalog.prayers.insert(
+            "test:Burst".into(),
+            Prayer {
+                id: "test:Burst".into(),
+                display_name: "Burst".into(),
+                icon: String::new(),
+                fits_in_slot: "MelvorBase:Prayer".into(),
+                bonuses: None,
+                cost: CurrencyQty {
+                    currency_id: PRAYER_POINTS.into(),
+                    quantity: 5,
+                },
+                consumes_on: None,
+                unlock_requirements: vec![],
+            },
+        );
+        catalog.enemies.insert(
+            "test:Slime".into(),
+            Enemy {
+                id: "test:Slime".into(),
+                display_name: "Slime".into(),
+                icon: String::new(),
+                levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 2)]),
+                stats: Default::default(),
+                damage_type: None,
+                element: None,
+                stances: vec![],
+                drops: Default::default(),
+                attacks: vec![],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.combat_areas.insert(
+            "area:Meadow".into(),
+            CombatArea {
+                id: "area:Meadow".into(),
+                display_name: "Meadow".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec!["test:Slime".into()],
+                passives: vec![],
+                effect: None,
+                rewards: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.items.insert(
+            "test:Food".into(),
+            mi2_data::Item {
+                id: "test:Food".into(),
+                display_name: "Food".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: GOLD.into(),
+                    quantity: 1,
+                },
+                capabilities: mi2_data::ItemCapabilities {
+                    food: Some(mi2_data::FoodCapability {
+                        base_healing: 50,
+                        bonuses: None,
+                        bonuses_component: None,
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.shop_purchases.insert(
+            "shop:PrayerGate".into(),
+            mi2_data::ShopPurchase {
+                id: "shop:PrayerGate".into(),
+                display_name: "Prayer Gate".into(),
+                icon: String::new(),
+                description: None,
+                subcategory: String::new(),
+                provides: mi2_data::ShopProvides {
+                    items: vec![],
+                    currencies: vec![],
+                    bonuses: None,
+                },
+                costs: mi2_data::CostBundle::default(),
+                allow_bulk_purchase: false,
+                default_buy_limit: 1,
+                requirements: vec![mi2_data::requirements::Requirement {
+                    is_or: false,
+                    kind: mi2_data::requirements::RequirementKind::Level {
+                        skill_id: PRAYER.into(),
+                        level: 2,
+                    },
+                }],
+                display_requirements: vec![],
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Attack", 30);
+        profile.set_skill_level("MelvorBase:Hitpoints", 30);
+        profile.set_skill_level(PRAYER, 1);
+        profile.owned_pool.set_currency(PRAYER_POINTS, 5_000);
+        profile.owned_pool.set_bank_quantity("test:Food", 500);
+        let mut combat_lo = SkillLoadout {
+            attack_stance: Some("MelvorBase:Attack".into()),
+            food: Some(mi2_data::profile::ConsumableSlotConfig::new(
+                "test:Food",
+                mi2_data::profile::DepletionMode::Deplete,
+            )),
+            ..Default::default()
+        };
+        combat_lo
+            .prayers
+            .insert("MelvorBase:PrayerSlot1".into(), "test:Burst".into());
+        profile
+            .skill_loadouts
+            .insert(COMBAT.into(), combat_lo.clone());
+
+        let mut matrix = super::super::matrix::ActivityMatrix {
+            target_levels: BTreeMap::from([("MelvorBase:Attack".into(), 31)]),
+            starting_levels: BTreeMap::from([
+                ("MelvorBase:Attack".into(), 30),
+                ("MelvorBase:Hitpoints".into(), 30),
+                (PRAYER.into(), 1),
+            ]),
+            use_bank_stock: true,
+            allow_sell_surplus: false,
+            ..Default::default()
+        };
+        matrix.skill_epochs.insert(
+            "MelvorBase:Attack".into(),
+            vec![super::super::matrix::EpochSpec {
+                skill_id: "MelvorBase:Attack".into(),
+                idx: 0,
+                start_level: 30,
+                end_level: 31,
+                start_xp: 13_363.0,
+                end_xp: 14_833.0,
+                delta_xp: 1_470.0,
+            }],
+        );
+        matrix.columns.push(super::super::matrix::ActivityColumn {
+            id: "combat:slime".into(),
+            label: "Fight Slime".into(),
+            primary_skill_id: Some("MelvorBase:Attack".into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: super::super::matrix::ActivityKind::Active,
+            xp_per_unit: BTreeMap::from([
+                ("MelvorBase:Attack".into(), 1_000.0),
+                (PRAYER.into(), 500.0),
+            ]),
+            action: ColumnAction::Combat {
+                target: CombatTarget::Enemy("test:Slime".into()),
+                stance_skill: "MelvorBase:Attack".into(),
+                loadout: Some(combat_lo),
+            },
+            ..Default::default()
+        });
+        let mut overlay = super::super::lp::LpOverlay::default();
+        overlay.extra_skill_targets.insert(PRAYER.into(), 2);
+        let lp = super::super::lp::LpSolution {
+            column_allocations: vec![(0, 1.0)],
+            total_hours: 1.0,
+            ..Default::default()
+        };
+        let prayer_unlock = super::super::beam::AcceptedUnlock {
+            unlock: super::super::unlocks::CampaignUnlock {
+                id: "shop:shop:PrayerGate:1".into(),
+                label: "Prayer Gate".into(),
+                kind: super::super::unlocks::UnlockKind::Shop,
+                effect: UnlockEffect::ShopPurchase {
+                    purchase_id: "shop:PrayerGate".into(),
+                    target_count: 1,
+                    chain_steps: vec![],
+                    shortcut_id: None,
+                },
+                affected_skills: BTreeSet::from(["MelvorBase:Attack".into()]),
+                prereq_levels: BTreeMap::from([(PRAYER.into(), 2)]),
+                item_costs: BTreeMap::new(),
+                currency_costs: BTreeMap::new(),
+                extra_passive_slots: BTreeMap::new(),
+                extra_passive_bucket_slots: BTreeMap::new(),
+                enables_columns: BTreeSet::new(),
+                direct_setup_hours: 0.0,
+                unblocks_deficit: false,
+            },
+            required: false,
+            setup_hours: 0.0,
+            saved_hours: 1.0,
+            net_hours: 1.0,
+        };
+        let campaign = CampaignState {
+            setup_budget: super::super::access::SetupBudget {
+                count: 2,
+                hours: 10.0,
+            },
+            access: vec![],
+            training: vec![],
+            profile: profile.clone(),
+            matrix,
+            overlay,
+            lp,
+            unlocks: vec![prayer_unlock],
+            applied_ids: BTreeSet::from(["shop:shop:PrayerGate:1".into()]),
+        };
+        let runner = SimRunner::new(std::sync::Arc::new(catalog), profile.clone());
+        let out = run_campaign_trial(
+            &runner,
+            &profile,
+            &campaign,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &mastery::Policy::default(),
+            42,
+            false,
+            &SimJobToken::new(),
+        )
+        .expect("trial succeeds");
+
+        let prayer_spent: u64 = out
+            .steps
+            .iter()
+            .filter_map(|s| s.step.currencies_spent.get(PRAYER_POINTS).copied())
+            .sum();
+        let prayer_xp: f64 = out
+            .steps
+            .iter()
+            .filter_map(|s| s.step.xp_by_skill.get(PRAYER).copied())
+            .sum();
+        assert!(
+            prayer_spent > 0 && prayer_xp > 0.0,
+            "Stage 3 LP Combat replay must keep prayers enabled when Prayer is in overlay.extra_skill_targets: spent={prayer_spent}, xp={prayer_xp}"
+        );
+    }
+
+    #[test]
+    fn w5_quest_kill_replay_uses_into_inventory_and_does_not_double_debit_newly_produced() {
+        use mi2_data::acquisition::AcquisitionIndex;
+        use mi2_data::{
+            AttackStance, ChanceItemQty, CombatArea, CookingRecipe, CostBundle, Currency,
+            CurrencyQty, DamageExperienceGain, DropPool, Enemy, FoodCapability, Item,
+            ItemCapabilities, ItemQty, Quest, QuestRewards, QuestStep, QuestStepTask,
+            QuestVisualRequirements, Skill, WeaponType,
+        };
+        use rand_core::SeedableRng;
+        use serde_json::json;
+
+        let mut catalog = GameCatalog::default();
+        for (id, name, combat) in [
+            ("MelvorBase:Attack", "Attack", true),
+            ("MelvorBase:Hitpoints", "Hitpoints", true),
+            ("MelvorBase:Cooking", "Cooking", false),
+        ] {
+            catalog.skills.insert(
+                id.into(),
+                Skill {
+                    id: id.into(),
+                    display_name: name.into(),
+                    icon: String::new(),
+                    category: None,
+                    is_combat: combat,
+                    requirements: vec![],
+                },
+            );
+        }
+        catalog.currencies.insert(
+            GOLD.into(),
+            Currency {
+                id: GOLD.into(),
+                display_name: "GP".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        catalog.attack_stances.insert(
+            "MelvorBase:Attack".into(),
+            AttackStance {
+                id: "MelvorBase:Attack".into(),
+                display_name: "Attack".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Melee".into(),
+                evasion_stat: "MelvorBase:CrushDefenceBonus".into(),
+                accuracy_stat: "MelvorBase:CrushAttackBonus".into(),
+                bonuses: None,
+                experience_gain: vec![DamageExperienceGain {
+                    skill_id: "MelvorBase:Attack".into(),
+                    experience_per_damage: 0.4,
+                }],
+            },
+        );
+        catalog.weapon_types.insert(
+            "MelvorBase:Melee".into(),
+            WeaponType {
+                id: "MelvorBase:Melee".into(),
+                display_name: "Unarmed".into(),
+                stances: vec!["MelvorBase:Attack".into()],
+            },
+        );
+        catalog.items.insert(
+            "test:RawMeat".into(),
+            Item {
+                id: "test:RawMeat".into(),
+                display_name: "Raw Meat".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: GOLD.into(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities::default(),
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.items.insert(
+            "test:Steak".into(),
+            Item {
+                id: "test:Steak".into(),
+                display_name: "Steak".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: GOLD.into(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities {
+                    food: Some(FoodCapability {
+                        base_healing: 30,
+                        bonuses: None,
+                        bonuses_component: None,
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.cooking_recipes.insert(
+            "test:CookSteak".into(),
+            CookingRecipe {
+                id: "test:CookSteak".into(),
+                display_name: "Cook Steak".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 5.0,
+                base_interval: 1_000.0,
+                difficulty: 0.0,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:RawMeat".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "test:Steak".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.enemies.insert(
+            "test:Goblin".into(),
+            Enemy {
+                id: "test:Goblin".into(),
+                display_name: "Goblin".into(),
+                icon: String::new(),
+                levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 2)]),
+                stats: Default::default(),
+                damage_type: None,
+                element: None,
+                stances: vec![],
+                drops: DropPool {
+                    fixed_items: vec![mi2_data::ItemRange {
+                        item_id: "test:Steak".into(),
+                        min_quantity: 2,
+                        max_quantity: 2,
+                    }],
+                    ..Default::default()
+                },
+                attacks: vec![],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.combat_areas.insert(
+            "area:Camp".into(),
+            CombatArea {
+                id: "area:Camp".into(),
+                display_name: "Camp".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec!["test:Goblin".into()],
+                passives: vec![],
+                effect: None,
+                rewards: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.quests.insert(
+            "quest:Hunt".into(),
+            Quest {
+                id: "quest:Hunt".into(),
+                display_name: "Hunt".into(),
+                description: None,
+                category: None,
+                step_count: 1,
+                ignore_completion: false,
+                steps: vec![QuestStep {
+                    id: "s0".into(),
+                    description: None,
+                    completed_description: None,
+                    tasks: vec![QuestStepTask {
+                        id: "t0".into(),
+                        goals: vec![json!({
+                            "Type": "MelvorBase:CombatKillEnemy",
+                            "Data": {
+                                "Enemy": "test:Goblin",
+                                "MaxProgress": 3
+                            }
+                        })],
+                        condition_goals: vec![],
+                        cost_items: vec![],
+                        cost_currencies: vec![],
+                    }],
+                }],
+                visual_required: QuestVisualRequirements::default(),
+                visual_recommended: QuestVisualRequirements::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+                rewards: QuestRewards::default(),
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Attack", 15);
+        profile.set_skill_level("MelvorBase:Hitpoints", 15);
+        profile.set_skill_level("MelvorBase:Cooking", 1);
+        // 500 RawMeat in bank, and pretend all 500 were newly produced!
+        // ensure_stocked_food cooks 200 Steaks (consuming 200 RawMeat).
+        // Previously the duplicate debit loop debited 200 RawMeat TWICE (leaving 100 instead of 300)!
+        profile.owned_pool.set_bank_quantity("test:RawMeat", 500);
+        let mut newly_produced = BTreeMap::from([("test:RawMeat".into(), 500u64)]);
+        let mut ledger = Ledger::new(profile.clone(), mi2_data::profile::AfkSchedule::Continuous);
+        let unlock = super::super::unlocks::CampaignUnlock {
+            id: "quest:quest:Hunt".into(),
+            label: "Hunt".into(),
+            kind: super::super::unlocks::UnlockKind::Quest,
+            effect: UnlockEffect::Quest {
+                quest_id: "quest:Hunt".into(),
+                claimable_only: false,
+                required_kills: vec![("test:Goblin".into(), 3)],
+                non_kill_hours: 0.0,
+            },
+            affected_skills: BTreeSet::new(),
+            prereq_levels: BTreeMap::new(),
+            item_costs: BTreeMap::new(),
+            currency_costs: BTreeMap::new(),
+            extra_passive_slots: BTreeMap::new(),
+            extra_passive_bucket_slots: BTreeMap::new(),
+            enables_columns: BTreeSet::new(),
+            direct_setup_hours: 0.0,
+            unblocks_deficit: false,
+        };
+        let runner = SimRunner::new(std::sync::Arc::new(catalog), profile.clone());
+        let plans = Plans::default();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(510);
+        let ok = replay_unlock_prep(
+            &runner,
+            &profile,
+            &plans,
+            &BTreeSet::new(),
+            true,
+            &unlock,
+            &mut ledger,
+            &mut newly_produced,
+            510,
+            &mut rng,
+            &SimJobToken::new(),
+        );
+        assert!(ok, "quest kill prep must succeed");
+        assert_eq!(
+            newly_produced.get("test:RawMeat").copied().unwrap_or(0),
+            300,
+            "RawMeat must be debited once (500 - 200 = 300), not double-debited to 100!"
         );
     }
 }

@@ -711,14 +711,17 @@ where
                                 if catalog.currencies.contains_key(&id)
                                     || crate::chain::is_gp_currency(&id)
                                 {
-                                    let left = (pool.currency(&id).max(0) as u64).saturating_sub(qty);
+                                    let left =
+                                        (pool.currency(&id).max(0) as u64).saturating_sub(qty);
                                     pool.set_currency(&id, left.min(i64::MAX as u64) as i64);
                                     let mat_key = if crate::chain::is_gp_currency(&id) {
                                         "MelvorBase:GoldPieces".to_string()
                                     } else {
                                         id
                                     };
-                                    if let Some(cur) = next.matrix.starting_currencies.get_mut(&mat_key) {
+                                    if let Some(cur) =
+                                        next.matrix.starting_currencies.get_mut(&mat_key)
+                                    {
                                         *cur = (*cur - qty as f64).max(0.0);
                                     }
                                 } else {
@@ -736,15 +739,16 @@ where
                             }
                             next.lp = solve_macro_lp(&next.matrix, &next.overlay, true).ok()?;
                             accepted.net_hours = current.lp.total_hours - next.lp.total_hours;
-                            accepted.saved_hours = (accepted.net_hours + accepted.setup_hours).max(0.0);
+                            accepted.saved_hours =
+                                (accepted.net_hours + accepted.setup_hours).max(0.0);
                         } else {
                             next.lp.total_hours += extra;
                             accepted.net_hours -= extra;
                         }
-                        if next.lp.deficits.len() > current.lp.deficits.len()
+                        if !next.lp.total_hours.is_finite()
+                            || next.lp.deficits.len() > current.lp.deficits.len()
                             || (next.lp.deficits.len() == current.lp.deficits.len()
-                                && ((!current.lp.had_deficit && next.lp.had_deficit)
-                                    || accepted.net_hours <= 0.05))
+                                && (next.lp.had_deficit || accepted.net_hours <= 0.05))
                         {
                             return None;
                         }
@@ -879,7 +883,10 @@ fn build_fewer_switches_variant(fastest: &CampaignState) -> Option<CampaignState
 /// compatible outputs, and full preservation of all primary and incidental cross-skill XP sums.
 /// Prevents mutual cross-merging between two `<0.20h` columns via deterministic target ordering
 /// plus `merged_away` / `absorbed_targets` tracking.
-pub(crate) fn merge_short_active_columns(matrix: &ActivityMatrix, alt_lp: &mut LpSolution) -> usize {
+pub(crate) fn merge_short_active_columns(
+    matrix: &ActivityMatrix,
+    alt_lp: &mut LpSolution,
+) -> usize {
     let active_cols: Vec<(usize, f64)> = alt_lp
         .column_allocations
         .iter()
@@ -917,8 +924,7 @@ pub(crate) fn merge_short_active_columns(matrix: &ActivityMatrix, alt_lp: &mut L
                         && target.epoch_idx <= col.epoch_idx
                         && target.min_level_required <= col.min_level_required
                         && col.xp_per_unit.iter().all(|(xp_sid, &r)| {
-                            r <= 0.0
-                                || target.xp_per_unit.get(xp_sid).copied().unwrap_or(0.0) > 0.0
+                            r <= 0.0 || target.xp_per_unit.get(xp_sid).copied().unwrap_or(0.0) > 0.0
                         })
                         && col.outputs_per_unit.iter().all(|(iid, &r)| {
                             r <= 0.0
@@ -1826,6 +1832,216 @@ mod tests {
         assert_eq!(
             mapped,
             vec![("base_1", 0), ("base_10", 0), ("rebuilt_25", 1)]
+        );
+    }
+
+    #[test]
+    fn w5_beam_rejects_mastery_guild_bank_debit_when_reintroducing_deficit() {
+        use mi2_data::acquisition::AcquisitionIndex;
+        use mi2_data::{
+            ChanceItemQty, CookingRecipe, CostBundle, Currency, CurrencyQty, GameCatalog, Item,
+            ItemCapabilities, ItemQty, MasteryGuildCategory, MasteryGuildRank, MasteryGuildTask,
+            Skill, WoodcuttingRecipe,
+        };
+        use serde_json::json;
+
+        const GOLD: &str = "MelvorBase:GoldPieces";
+        const COOKING: &str = "MelvorBase:Cooking";
+        const WOODCUTTING: &str = "MelvorBase:Woodcutting";
+
+        let mut catalog = GameCatalog::default();
+        for (id, name) in [(COOKING, "Cooking"), (WOODCUTTING, "Woodcutting")] {
+            catalog.skills.insert(
+                id.into(),
+                Skill {
+                    id: id.into(),
+                    display_name: name.into(),
+                    icon: String::new(),
+                    category: None,
+                    is_combat: false,
+                    requirements: vec![],
+                },
+            );
+        }
+        catalog.currencies.insert(
+            GOLD.into(),
+            Currency {
+                id: GOLD.into(),
+                display_name: "GP".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        for id in ["test:Log", "test:RawFood", "test:CookedFood"] {
+            catalog.items.insert(
+                id.into(),
+                Item {
+                    id: id.into(),
+                    display_name: id.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: CurrencyQty {
+                        currency_id: GOLD.into(),
+                        quantity: 1,
+                    },
+                    capabilities: ItemCapabilities::default(),
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                },
+            );
+        }
+        catalog.woodcutting_recipes.insert(
+            "test:Tree".into(),
+            WoodcuttingRecipe {
+                id: "test:Tree".into(),
+                display_name: "Tree".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 3_000.0,
+                product: ItemQty {
+                    item_id: "test:Log".into(),
+                    quantity: 1,
+                },
+                base_max_health: 1,
+                random_products_per_hit: vec![],
+                random_products_per_cut: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.cooking_recipes.insert(
+            "test:Cook".into(),
+            CookingRecipe {
+                id: "test:Cook".into(),
+                display_name: "Cook".into(),
+                icon: String::new(),
+                category: Some("MelvorBase:BasicRecipes".into()),
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 2_000.0,
+                difficulty: 0.0,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:RawFood".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "test:CookedFood".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.mastery_guild_categories.insert(
+            "test:Cat".into(),
+            MasteryGuildCategory {
+                id: "test:Cat".into(),
+                display_name: "Cat".into(),
+                icon: String::new(),
+                base_points: 100,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.mastery_guild_tasks.insert(
+            "test:CookTask".into(),
+            MasteryGuildTask {
+                id: "test:CookTask".into(),
+                skill_id: Some(COOKING.into()),
+                category: "test:Cat".into(),
+                custom_description: Some("Cook 10".into()),
+                goal: Some(json!({
+                    "Type": "MelvorBase:CookRecipe",
+                    "Data": {
+                        "Component": {"Entity": COOKING, "Component": "Action"},
+                        "Recipe": "test:Cook",
+                        "MaxProgress": 10,
+                        "UseOutputQuantity": true
+                    }
+                })),
+                condition_goal: None,
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+        catalog.mastery_guild_ranks.insert(
+            "test:CookRank".into(),
+            MasteryGuildRank {
+                id: "test:CookRank".into(),
+                display_name: "Cook Rank".into(),
+                skill_id: Some(COOKING.into()),
+                point_percent_required: 1.0,
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level(WOODCUTTING, 1);
+        profile.set_skill_level(COOKING, 1);
+        profile.owned_pool.set_bank_quantity("test:RawFood", 10);
+
+        let runner = SimRunner::new(std::sync::Arc::new(catalog), profile.clone());
+        let token = SimJobToken::new();
+        let mut base_matrix = super::super::matrix::build_activity_matrix(
+            &runner,
+            &profile,
+            &BTreeMap::from([(WOODCUTTING.into(), 5)]),
+            &BTreeSet::new(),
+            true,
+            true,
+            false,
+            &token,
+        )
+        .expect("matrix builds");
+        base_matrix
+            .target_levels
+            .insert("test:Impossible".into(), 5);
+        base_matrix.skill_epochs.insert(
+            "test:Impossible".into(),
+            vec![super::super::matrix::EpochSpec {
+                skill_id: "test:Impossible".into(),
+                idx: 0,
+                start_level: 1,
+                end_level: 5,
+                start_xp: 0.0,
+                end_xp: 500.0,
+                delta_xp: 500.0,
+            }],
+        );
+        let base_lp = solve_macro_lp(&base_matrix, &LpOverlay::default(), true).expect("lp solves");
+        assert!(
+            base_lp.had_deficit,
+            "precondition: base LP must have deficit"
+        );
+
+        let beam = run_campaign_beam(
+            &runner,
+            &profile,
+            base_matrix,
+            base_lp,
+            &BTreeSet::new(),
+            true,
+            true,
+            2,
+            1.0,
+            true,
+            Instant::now(),
+            &token,
+            &mut |_| {},
+        )
+        .expect("beam succeeds");
+        assert!(
+            beam.fastest.unlocks.is_empty(),
+            "Beam must reject unlocks that keep had_deficit == true without reducing deficit count"
         );
     }
 }

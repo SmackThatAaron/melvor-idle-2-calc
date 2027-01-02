@@ -464,7 +464,18 @@ impl Context<'_> {
                             let animal = g?["Data"]["Animal"].as_str()?;
                             res.ranching_pen_peaks.get(animal).copied().unwrap_or(0) as f64
                         }
-                        Some("MelvorBase:RanchingPetAnimal") => res.ranching_pets as f64,
+                        Some("MelvorBase:RanchingPetAnimal") => {
+                            if g?["Data"]["Animal"].as_str().is_some() {
+                                let Some(ChainTarget::Passive(target)) = &row.best_activity_target
+                                else {
+                                    return None;
+                                };
+                                res.replay_progress(target, &row.task_id, &BTreeSet::new())
+                                    .ranching_pets as f64
+                            } else {
+                                res.ranching_pets as f64
+                            }
+                        }
                         Some("MelvorBase:ActionGainItemValue") => {
                             let data = &g?["Data"];
                             res.item_value(
@@ -878,6 +889,16 @@ impl Context<'_> {
         let unified_increments: BTreeMap<String, u64> = if unified_ranch {
             let mut merged = BTreeMap::new();
             if let Some(settled) = batches.iter().find(|h| h.settle_component) {
+                let mut pets_by_animal: BTreeMap<&str, u64> = BTreeMap::new();
+                for h in &batches {
+                    if let Some(ChainTarget::Passive(target)) = &h.row.best_activity_target {
+                        let demand_pets = settled
+                            .result
+                            .replay_progress(target, &h.row.task_id, &BTreeSet::new())
+                            .ranching_pets;
+                        *pets_by_animal.entry(target.target_id()).or_default() += demand_pets;
+                    }
+                }
                 for h in &batches {
                     if let Some(ChainTarget::Passive(target)) = &h.row.best_activity_target {
                         for (tid, n) in passive_goal_increments(
@@ -886,8 +907,21 @@ impl Context<'_> {
                             target.target_id(),
                             &settled.result,
                         ) {
-                            let cur = merged.entry(tid).or_insert(0);
-                            *cur = (*cur).max(n);
+                            let n = if let Some(g) = catalog
+                                .mastery_guild_tasks
+                                .get(&tid)
+                                .and_then(|task| task.goal.as_ref())
+                                && g["Type"] == "MelvorBase:RanchingPetAnimal"
+                                && let Some(animal) = g["Data"]["Animal"].as_str()
+                            {
+                                pets_by_animal.get(animal).copied().unwrap_or(0)
+                            } else {
+                                n
+                            };
+                            if n > 0 {
+                                let cur = merged.entry(tid).or_insert(0);
+                                *cur = (*cur).max(n);
+                            }
                         }
                     }
                 }

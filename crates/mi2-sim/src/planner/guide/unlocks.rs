@@ -536,24 +536,28 @@ impl CampaignUnlock {
                 }
                 if !purchase_id.is_empty() {
                     let cur = trial.shop_purchase_count(purchase_id);
-                    if cur < *target_count {
-                        let Some(shop) = catalog.shop_purchases.get(purchase_id) else {
-                            return false;
-                        };
-                        if !evaluate_requirements(
-                            &catalog.effective_shop_purchase_requirements(shop),
-                            &trial,
-                            catalog,
-                        )
-                        .is_unlocked()
-                        {
-                            return false;
-                        }
-                        trial.set_shop_purchase(purchase_id, *target_count);
-                        credit_shop_provides(&mut trial, shop, *target_count - cur);
+                    if cur + 1 != *target_count {
+                        return false;
                     }
+                    let Some(shop) = catalog.shop_purchases.get(purchase_id) else {
+                        return false;
+                    };
+                    if !evaluate_requirements(
+                        &catalog.effective_shop_purchase_requirements(shop),
+                        &trial,
+                        catalog,
+                    )
+                    .is_unlocked()
+                    {
+                        return false;
+                    }
+                    trial.set_shop_purchase(purchase_id, *target_count);
+                    credit_shop_provides(&mut trial, shop, 1);
                 }
                 if let Some(sc) = shortcut_id {
+                    if trial.agility_shortcuts.contains(sc) {
+                        return false;
+                    }
                     let Some(obs) = catalog.agility_obstacles.get(sc) else {
                         return false;
                     };
@@ -3980,5 +3984,108 @@ mod tests {
         assert_eq!(p.shop_purchase_count("test:B"), 1);
         assert_eq!(p.shop_purchase_count("test:C"), 1);
         assert_eq!(p.shop_purchase_count("test:D"), 1);
+    }
+
+    #[test]
+    fn w5_apply_verified_rejects_out_of_order_multibuy_and_duplicate_shortcut() {
+        let mut catalog = GameCatalog::default();
+        catalog.shop_purchases.insert(
+            "test:Multi".into(),
+            mi2_data::ShopPurchase {
+                id: "test:Multi".into(),
+                display_name: "Multi".into(),
+                icon: String::new(),
+                description: None,
+                subcategory: String::new(),
+                provides: mi2_data::ShopProvides {
+                    items: vec![mi2_data::ItemQty {
+                        item_id: "test:Token".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                    bonuses: None,
+                },
+                costs: mi2_data::CostBundle::default(),
+                allow_bulk_purchase: false,
+                default_buy_limit: 2,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.agility_obstacles.insert(
+            "test:Obs".into(),
+            mi2_data::AgilityObstacle {
+                id: "test:Obs".into(),
+                display_name: "Obs".into(),
+                icon: String::new(),
+                base_interval: 1000.0,
+                technique: None,
+                difficulty: 0.0,
+                damage: 0.0,
+                is_trap: false,
+                shortcut_costs: Some(mi2_data::CostBundle::default()),
+                shortcut_requirements: vec![],
+            },
+        );
+        let mk_shop = |target_count: u32| CampaignUnlock {
+            id: format!("shop:test:Multi:{target_count}"),
+            label: format!("Multi {target_count}"),
+            kind: UnlockKind::Shop,
+            effect: UnlockEffect::ShopPurchase {
+                purchase_id: "test:Multi".into(),
+                target_count,
+                chain_steps: vec![],
+                shortcut_id: None,
+            },
+            affected_skills: BTreeSet::new(),
+            prereq_levels: BTreeMap::new(),
+            item_costs: BTreeMap::new(),
+            currency_costs: BTreeMap::new(),
+            extra_passive_slots: BTreeMap::new(),
+            extra_passive_bucket_slots: BTreeMap::new(),
+            enables_columns: BTreeSet::new(),
+            direct_setup_hours: 0.0,
+            unblocks_deficit: false,
+        };
+        let u1 = mk_shop(1);
+        let u2 = mk_shop(2);
+        let mut p = PlayerProfile::default();
+        // Out-of-order copy 2 (cur=0 != target_count-1) must be rejected.
+        assert!(!u2.apply_verified_to_profile(&catalog, &mut p));
+        assert_eq!(p.shop_purchase_count("test:Multi"), 0);
+        assert_eq!(p.owned_pool.bank_quantity("test:Token"), 0);
+        // Sequential copy 1 then copy 2 succeeds and grants 1 token each.
+        assert!(u1.apply_verified_to_profile(&catalog, &mut p));
+        assert_eq!(p.shop_purchase_count("test:Multi"), 1);
+        assert_eq!(p.owned_pool.bank_quantity("test:Token"), 1);
+        // Re-applying already-owned copy 1 must be rejected.
+        assert!(!u1.apply_verified_to_profile(&catalog, &mut p));
+        assert!(u2.apply_verified_to_profile(&catalog, &mut p));
+        assert_eq!(p.shop_purchase_count("test:Multi"), 2);
+        assert_eq!(p.owned_pool.bank_quantity("test:Token"), 2);
+
+        let sc = CampaignUnlock {
+            id: "shortcut:test:Obs".into(),
+            label: "Obs Shortcut".into(),
+            kind: UnlockKind::Shop,
+            effect: UnlockEffect::ShopPurchase {
+                purchase_id: String::new(),
+                target_count: 0,
+                chain_steps: vec![],
+                shortcut_id: Some("test:Obs".into()),
+            },
+            affected_skills: BTreeSet::new(),
+            prereq_levels: BTreeMap::new(),
+            item_costs: BTreeMap::new(),
+            currency_costs: BTreeMap::new(),
+            extra_passive_slots: BTreeMap::new(),
+            extra_passive_bucket_slots: BTreeMap::new(),
+            enables_columns: BTreeSet::new(),
+            direct_setup_hours: 0.0,
+            unblocks_deficit: false,
+        };
+        assert!(sc.apply_verified_to_profile(&catalog, &mut p));
+        assert!(p.agility_shortcuts.contains("test:Obs"));
+        assert!(!sc.apply_verified_to_profile(&catalog, &mut p));
     }
 }

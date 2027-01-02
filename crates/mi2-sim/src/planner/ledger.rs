@@ -1310,6 +1310,13 @@ impl Ledger {
                 .or_default();
             *entry = crate::passive::add_ranching_animal_minutes_hours(*entry, minutes);
         }
+        for plot_id in res.successor_plots.keys() {
+            self.profile.farming.bonus_ticks_left.remove(plot_id);
+        }
+        self.profile
+            .farming
+            .bonus_ticks_left
+            .extend(res.successor_bonus_ticks_left);
         self.profile
             .farming
             .plot_assignments
@@ -4760,6 +4767,80 @@ mod tests {
             ledger.profile.farming.bonus_ticks_left.get("plot:existing"),
             Some(&216_000),
             "pre-existing plot bonus ticks must not be double-aged"
+        );
+    }
+
+    #[test]
+    fn w5_credit_passive_clears_stale_bonus_ticks_and_propagates_successor_bonus_ticks() {
+        let catalog = GameCatalog::default();
+        let mut profile = PlayerProfile::default();
+        profile.farming.plot_assignments.insert(
+            "plot:A".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                recipe_id: Some("test:OldFlower".into()),
+                providing_bonuses: true,
+                is_growing: Some(false),
+                ..Default::default()
+            },
+        );
+        profile
+            .farming
+            .bonus_ticks_left
+            .insert("plot:A".into(), 999);
+        profile
+            .farming
+            .bonus_ticks_left
+            .insert("plot:B".into(), 888);
+        profile
+            .farming
+            .bonus_ticks_left
+            .insert("plot:untouched".into(), 777);
+
+        let mut ledger = Ledger::new(profile, AfkSchedule::Continuous);
+        let mut res = crate::passive::PassiveTrialOutcome::default();
+        // plot:A is overwritten without bonus ticks -> stale 999 must be removed.
+        res.successor_plots.insert(
+            "plot:A".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                recipe_id: Some("test:Crop".into()),
+                providing_bonuses: false,
+                is_growing: Some(true),
+                ..Default::default()
+            },
+        );
+        // plot:B is overwritten with explicit successor bonus ticks -> 888 replaced by 12345.
+        res.successor_plots.insert(
+            "plot:B".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                recipe_id: Some("test:NewFlower".into()),
+                providing_bonuses: true,
+                is_growing: Some(false),
+                ..Default::default()
+            },
+        );
+        res.successor_bonus_ticks_left
+            .insert("plot:B".into(), 12_345);
+
+        ledger.credit_passive(&catalog, res);
+
+        assert!(
+            !ledger
+                .profile
+                .farming
+                .bonus_ticks_left
+                .contains_key("plot:A")
+        );
+        assert_eq!(
+            ledger.profile.farming.bonus_ticks_left.get("plot:B"),
+            Some(&12_345)
+        );
+        assert_eq!(
+            ledger
+                .profile
+                .farming
+                .bonus_ticks_left
+                .get("plot:untouched"),
+            Some(&777)
         );
     }
 }

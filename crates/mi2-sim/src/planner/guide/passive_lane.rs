@@ -92,6 +92,59 @@ pub(crate) fn passive_target_unlocked(
     }
 }
 
+fn has_continuing_target(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    ranching: &crate::passive::RanchContinuation,
+    target: &PassiveTarget,
+) -> bool {
+    let demand = PassiveDemand {
+        target: target.clone(),
+        ..PassiveDemand::farming("", 0)
+    };
+    let plan = training_slots(catalog, profile, demand);
+    let slots = plan
+        .allocations
+        .first()
+        .map(|a| a.assigned_slots.as_slice())
+        .unwrap_or(&[]);
+    match target {
+        PassiveTarget::Farming { recipe_id } => slots.iter().any(|s| {
+            matches!(
+                &s.slot,
+                crate::passive::PassiveSlotRef::FarmingPlot { plot_id, .. }
+                    if profile.farming.plot_assignments.get(plot_id).is_some_and(|a| {
+                        a.recipe_id.as_deref() == Some(recipe_id.as_str()) && a.crop.is_some()
+                    })
+            )
+        }),
+        PassiveTarget::Ranching { animal_id, .. } => slots.iter().any(|s| {
+            let crate::passive::PassiveSlotRef::RanchingEnclosure {
+                land_id,
+                enclosure_id,
+                ..
+            } = &s.slot
+            else {
+                return false;
+            };
+            ranching.continues(land_id, animal_id, enclosure_id)
+                || (!ranching.occupied().any(|l| l == land_id)
+                    && profile.ranching.enclosures.get(land_id).is_some_and(|e| {
+                        e.enclosure_id == *enclosure_id
+                            && e.animals
+                                .iter()
+                                .any(|a| a.animal_id == *animal_id && a.count > 0)
+                    }))
+        }),
+        PassiveTarget::GrainMill { recipe_id } => {
+            profile.farming.grain_mill.as_ref().is_some_and(|m| {
+                m.recipe_id.as_deref() == Some(recipe_id.as_str())
+                    && m.ticks_left.is_some_and(|t| t > 0)
+            })
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct LaneAssignment {
     bucket: PassiveSlotBucket,
@@ -929,6 +982,13 @@ impl PassiveLaneEngine {
             }
         }
 
+        for plot_id in t.successor_plots.keys() {
+            opening.farming.bonus_ticks_left.remove(plot_id);
+        }
+        opening
+            .farming
+            .bonus_ticks_left
+            .extend(t.successor_bonus_ticks_left.clone());
         opening
             .farming
             .plot_assignments
@@ -1118,6 +1178,7 @@ impl PassiveLaneEngine {
         let bucket_slots = count_passive_bucket_slots(catalog, &before);
         let mut directives = Vec::new();
         let leveling = self.leveling_lanes(&before);
+        let window_end = from_hours + elapsed;
 
         for (bucket, slots) in bucket_slots {
             if slots <= 0.0 || token.is_cancelled() || leveling.contains(&bucket.lane()) {
@@ -1168,6 +1229,22 @@ impl PassiveLaneEngine {
                     self.remaining_xp(&ledger.profile, &self.assignments[idx].skill_id)
                         .map(PassiveGoal::Experience)
                 };
+                let raw_start = (launch - pending).max(0.);
+                let (chunk_start, chunk_wall_h) =
+                    if has_continuing_target(catalog, &before, &ledger.ranching, &target) {
+                        (raw_start, total_wall_h)
+                    } else {
+                        let snapped = crate::passive::next_checkin_at_or_after(
+                            raw_start,
+                            &before.afk_schedule,
+                            0.,
+                        );
+                        let shrunk = (window_end - snapped).max(0.0).min(total_wall_h);
+                        if shrunk <= 1e-6 {
+                            continue;
+                        }
+                        (snapped, shrunk)
+                    };
 
                 match self.run_passive_chunk(
                     catalog,
@@ -1179,8 +1256,8 @@ impl PassiveLaneEngine {
                     &target,
                     &activity_id,
                     &label,
-                    (launch - pending).max(0.),
-                    total_wall_h,
+                    chunk_start,
+                    chunk_wall_h,
                     rng,
                     token,
                 ) {
@@ -1189,14 +1266,19 @@ impl PassiveLaneEngine {
                         let actual_slot_h = dir.duration_hours * (dir.slots as f64);
                         self.assignments[idx].remaining_slot_hours =
                             (self.assignments[idx].remaining_slot_hours - actual_slot_h).max(0.0);
-                        bucket_budget_slot_h = (bucket_budget_slot_h - slot_h).max(0.0);
+                        let consumed_wall =
+                            ((chunk_start + dir.duration_hours) - launch).max(wall_h);
+                        bucket_budget_slot_h =
+                            (bucket_budget_slot_h - consumed_wall * slots).max(0.0);
                         directives.push(dir);
                     }
                     PassiveChunkOutcome::SubCycleWait => {
                         // Window shorter than 1 growth/product cycle with stocked inputs:
                         // carry time forward cleanly and reserve bucket slot-hours.
-                        self.assignments[idx].pending_wall_hours = total_wall_h;
-                        bucket_budget_slot_h = (bucket_budget_slot_h - slot_h).max(0.0);
+                        self.assignments[idx].pending_wall_hours = chunk_wall_h;
+                        let consumed_wall = ((chunk_start + chunk_wall_h) - launch).max(wall_h);
+                        bucket_budget_slot_h =
+                            (bucket_budget_slot_h - consumed_wall * slots).max(0.0);
                     }
                     PassiveChunkOutcome::StarvedOrBlocked => {
                         // Missing supplies, locked, zero slots, or cancelled: never bank
@@ -1225,26 +1307,39 @@ impl PassiveLaneEngine {
             {
                 let wall_h = bucket_budget_slot_h / slots;
                 let launch = from_hours + elapsed - wall_h;
-                let stop = self
-                    .remaining_xp(&ledger.profile, Self::lane_skill_id(lane))
-                    .filter(|&xp| xp > 1e-9)
-                    .map(PassiveGoal::Experience);
-                if let PassiveChunkOutcome::Completed(dir) = self.run_passive_chunk(
-                    catalog,
-                    ledger,
-                    &mut before,
-                    None,
-                    stop,
-                    lane,
-                    &tpl.target,
-                    &tpl.activity_id,
-                    &tpl.label,
-                    launch,
-                    wall_h,
-                    rng,
-                    token,
-                ) {
-                    directives.push(dir);
+                let (chunk_start, chunk_wall_h) =
+                    if has_continuing_target(catalog, &before, &ledger.ranching, &tpl.target) {
+                        (launch, wall_h)
+                    } else {
+                        let snapped = crate::passive::next_checkin_at_or_after(
+                            launch,
+                            &before.afk_schedule,
+                            0.,
+                        );
+                        (snapped, (window_end - snapped).max(0.0))
+                    };
+                if chunk_wall_h > 1e-6 {
+                    let stop = self
+                        .remaining_xp(&ledger.profile, Self::lane_skill_id(lane))
+                        .filter(|&xp| xp > 1e-9)
+                        .map(PassiveGoal::Experience);
+                    if let PassiveChunkOutcome::Completed(dir) = self.run_passive_chunk(
+                        catalog,
+                        ledger,
+                        &mut before,
+                        None,
+                        stop,
+                        lane,
+                        &tpl.target,
+                        &tpl.activity_id,
+                        &tpl.label,
+                        chunk_start,
+                        chunk_wall_h,
+                        rng,
+                        token,
+                    ) {
+                        directives.push(dir);
+                    }
                 }
             }
         }
@@ -1299,9 +1394,21 @@ impl PassiveLaneEngine {
             .nth(1)
             .is_some();
         let quote = |tpl: &PassiveTemplate, gap: f64| {
+            let (q_start, q_hours) =
+                if has_continuing_target(catalog, profile, ranching, &tpl.target) {
+                    (start, window_hours)
+                } else {
+                    let snapped =
+                        crate::passive::next_checkin_at_or_after(start, &profile.afk_schedule, 0.);
+                    let shrunk = (start + window_hours - snapped).max(0.0);
+                    if shrunk <= 1e-6 {
+                        return None;
+                    }
+                    (snapped, shrunk)
+                };
             let demand = PassiveDemand {
                 target: tpl.target.clone(),
-                duration_hours_cap: Some(window_hours),
+                duration_hours_cap: Some(q_hours),
                 assume_infinite_inputs: failed.is_some(),
                 // Quote feed at full demand. A treat may run out without
                 // invalidating the animal or forcing a new supply chain.
@@ -1326,7 +1433,7 @@ impl PassiveLaneEngine {
                 } else {
                     PassiveGoal::Experience(gap)
                 }),
-                start,
+                q_start,
             )?;
             let xp = t.xp_by_skill.get(sid).copied().unwrap_or_default();
             let continuing = t.successor_plots.values().any(|a| a.crop.is_some())
@@ -1507,10 +1614,20 @@ impl PassiveLaneEngine {
             quantity,
             hours,
         } = order;
-        let mut opening = ledger.profile.clone();
         let target = PassiveTarget::Farming {
             recipe_id: recipe.id.clone(),
         };
+        let start_h = ledger.elapsed_hours;
+        let launch = if has_continuing_target(catalog, &ledger.profile, &ledger.ranching, &target) {
+            start_h
+        } else {
+            crate::passive::next_checkin_at_or_after(start_h, &ledger.profile.afk_schedule, 0.)
+        };
+        let saved_ledger = (launch > start_h).then(|| ledger.clone());
+        if launch > start_h {
+            ledger.advance_elapsed(catalog, launch);
+        }
+        let mut opening = ledger.profile.clone();
         let PassiveChunkOutcome::Completed(mut directive) = self.run_passive_chunk(
             catalog,
             ledger,
@@ -1521,11 +1638,14 @@ impl PassiveLaneEngine {
             &target,
             &format!("farming:{}", recipe.id),
             &recipe.display_name,
-            ledger.elapsed_hours,
+            launch,
             hours,
             rng,
             token,
         ) else {
+            if let Some(prev) = saved_ledger {
+                *ledger = prev;
+            }
             return None;
         };
         directive.note = format!("Dedicated Farming harvest for {}", recipe.display_name);
@@ -1579,16 +1699,61 @@ impl PassiveLaneEngine {
         if chunk_hours <= 1e-6 {
             return Vec::new();
         }
-        self.run_leveling(
+        let lanes = [PassiveLane::Farming, PassiveLane::Ranching];
+        let any_continuing = lanes.into_iter().any(|lane| {
+            let sid = Self::lane_skill_id(lane);
+            if self.remaining_xp(&ledger.profile, sid).unwrap_or_default() <= 1e-9 {
+                return false;
+            }
+            let level = ledger.profile.skill_level(sid);
+            self.templates.iter().any(|(bucket, list)| {
+                bucket.lane() == lane
+                    && list.iter().any(|tpl| {
+                        tpl.min_level_required <= level
+                            && passive_target_unlocked(catalog, &ledger.profile, &tpl.target)
+                            && has_continuing_target(
+                                catalog,
+                                &ledger.profile,
+                                &ledger.ranching,
+                                &tpl.target,
+                            )
+                    })
+            })
+        });
+        let (launch, saved_ledger) = if any_continuing {
+            (from_hours, None)
+        } else {
+            let snapped = crate::passive::next_checkin_at_or_after(
+                from_hours,
+                &ledger.profile.afk_schedule,
+                0.,
+            );
+            if snapped > from_hours {
+                let saved = ledger.clone();
+                if snapped > ledger.elapsed_hours {
+                    ledger.advance_elapsed(catalog, snapped);
+                }
+                (snapped, Some(saved))
+            } else {
+                (from_hours, None)
+            }
+        };
+        let dirs = self.run_leveling(
             catalog,
             ledger,
             ledger.profile.clone(),
-            [PassiveLane::Farming, PassiveLane::Ranching],
-            from_hours,
+            lanes,
+            launch,
             chunk_hours,
             rng,
             token,
-        )
+        );
+        if dirs.is_empty()
+            && let Some(prev) = saved_ledger
+        {
+            *ledger = prev;
+        }
+        dirs
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1605,6 +1770,7 @@ impl PassiveLaneEngine {
     ) -> Vec<PassiveDirective> {
         let starting_skills = before.skills.clone();
         let mut directives = Vec::new();
+        let window_end = from_hours + chunk_hours;
         let window = LevelingWindow {
             profile: &before,
             ranching: &ledger.ranching,
@@ -1645,6 +1811,21 @@ impl PassiveLaneEngine {
                 {
                     continue;
                 }
+                let (launch, wall_h) =
+                    if has_continuing_target(catalog, &before, &ledger.ranching, &tpl.target) {
+                        (from_hours, chunk_hours)
+                    } else {
+                        let snapped = crate::passive::next_checkin_at_or_after(
+                            from_hours,
+                            &before.afk_schedule,
+                            0.,
+                        );
+                        let shrunk = (window_end - snapped).max(0.0);
+                        if shrunk <= 1e-6 {
+                            continue;
+                        }
+                        (snapped, shrunk)
+                    };
                 if let PassiveChunkOutcome::Completed(dir) = self.run_passive_chunk(
                     catalog,
                     ledger,
@@ -1655,8 +1836,8 @@ impl PassiveLaneEngine {
                     &tpl.target,
                     &tpl.activity_id,
                     &tpl.label,
-                    from_hours,
-                    chunk_hours,
+                    launch,
+                    wall_h,
                     rng,
                     token,
                 ) {
@@ -2108,8 +2289,7 @@ mod tests {
         lane.assignments[0].remaining_slot_hours = 3.;
         lane.assignments[0].supplies_route = true;
         assert_eq!(
-            lane.required_replenishments(&catalog, &ledger, 12., &BTreeSet::new(), &token)
-                ["test:Seed"],
+            lane.required_replenishments(&catalog, &ledger, 12., &BTreeSet::new(), &token)["test:Seed"],
             4
         );
     }
@@ -2823,6 +3003,145 @@ mod tests {
                 &make_plan(&starving_profile)
             ),
             "R1-B-6: already-housed animal with hunger == 0.0 and 0 feed must report unstocked"
+        );
+    }
+
+    #[test]
+    fn w5_empty_slot_launches_snap_to_afk_checkin_in_advance_window_grow_item_and_finish_chunk() {
+        let (catalog, mut profile) = test_farming_catalog();
+        // Check-ins at 0.0, 4.0, 8.0, ... (0.5h active, 3.5h AFK).
+        let schedule = mi2_data::profile::AfkSchedule::Repeating(vec![0.5, 3.5]);
+        profile.afk_schedule = schedule.clone();
+        profile.owned_pool.set_bank_quantity("test:Seed", 50);
+
+        let token = SimJobToken::new();
+        let target = PassiveTarget::Farming {
+            recipe_id: "test:Crop".into(),
+        };
+        let bucket = PassiveSlotBucket::FarmingCategory("test:Cat".into());
+        let mut engine = PassiveLaneEngine::default();
+        engine.target_levels.insert("MelvorBase:Farming".into(), 5);
+        engine.templates.insert(
+            bucket,
+            vec![PassiveTemplate {
+                min_level_required: 1,
+                activity_id: "farming:test:Crop".into(),
+                label: "Crop".into(),
+                target: target.clone(),
+                xp_per_slot_hr: 100.0,
+                inputs_per_slot_hr: BTreeMap::from([("test:Seed".into(), 1.0)]),
+            }],
+        );
+
+        // 1. advance_window across [1.0, 3.0] contains NO check-in -> empty plot must not plant.
+        let mut ledger = Ledger::new(profile.clone(), schedule.clone());
+        ledger.elapsed_hours = 1.0;
+        let window_no_ci = PassiveWindow::start(&ledger);
+        ledger.elapsed_hours = 3.0;
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(501);
+        let dirs =
+            engine
+                .clone()
+                .advance_window(&catalog, &mut ledger, &window_no_ci, &mut rng, &token);
+        assert!(
+            dirs.is_empty(),
+            "empty plot must not plant off-check-in during AFK [1.0, 3.0]: {dirs:?}"
+        );
+
+        // 2. advance_window across [1.0, 6.0] crosses check-in at 4.0 -> snaps start_hours to 4.0.
+        let mut ledger = Ledger::new(profile.clone(), schedule.clone());
+        ledger.elapsed_hours = 1.0;
+        let window_with_ci = PassiveWindow::start(&ledger);
+        ledger.elapsed_hours = 6.0;
+        let dirs =
+            engine
+                .clone()
+                .advance_window(&catalog, &mut ledger, &window_with_ci, &mut rng, &token);
+        assert!(!dirs.is_empty(), "expected harvest after check-in at 4.0");
+        assert!(
+            (dirs[0].start_hours - 4.0).abs() < 1e-6,
+            "expected launch snapped to 4.0, got {}",
+            dirs[0].start_hours
+        );
+        assert!(
+            dirs[0].duration_hours <= 2.0 + 1e-6,
+            "shrunk window must not exceed 6.0 - 4.0 = 2.0h, got {}",
+            dirs[0].duration_hours
+        );
+
+        // 3. grow_item starting at t=1.0 on empty plot snaps to 4.0 and advances ledger.elapsed_hours.
+        let mut ledger = Ledger::new(profile.clone(), schedule.clone());
+        ledger.elapsed_hours = 1.0;
+        let recipe = &catalog.farming_recipes["test:Crop"];
+        let dir = engine
+            .clone()
+            .grow_item(
+                &catalog,
+                &mut ledger,
+                CropOrder {
+                    recipe,
+                    quantity: 1,
+                    hours: 10.0,
+                },
+                &mut rng,
+                &token,
+            )
+            .expect("grow_item should complete after check-in");
+        assert!(
+            (dir.start_hours - 4.0).abs() < 1e-6,
+            "grow_item empty-slot start must snap to 4.0, got {}",
+            dir.start_hours
+        );
+        assert!(
+            (ledger.elapsed_hours - 4.0).abs() < 1e-6,
+            "grow_item must advance ledger.elapsed_hours across check-in wait to 4.0, got {}",
+            ledger.elapsed_hours
+        );
+
+        // 4. finish_passive_chunk starting at t=1.0 on empty plot snaps to 4.0 and advances ledger.elapsed_hours.
+        let mut ledger = Ledger::new(profile.clone(), schedule);
+        ledger.elapsed_hours = 1.0;
+        let dirs =
+            engine
+                .clone()
+                .finish_passive_chunk(&catalog, &mut ledger, 1.0, 6.0, &mut rng, &token);
+        assert!(!dirs.is_empty());
+        assert!(
+            (dirs[0].start_hours - 4.0).abs() < 1e-6,
+            "finish_passive_chunk empty-slot start must snap to 4.0, got {}",
+            dirs[0].start_hours
+        );
+        assert!(
+            (ledger.elapsed_hours - 4.0).abs() < 1e-6,
+            "finish_passive_chunk must advance ledger.elapsed_hours across check-in wait to 4.0, got {}",
+            ledger.elapsed_hours
+        );
+
+        // 5. Continuing crop already planted in test:Plot1 at t=1.0 starts immediately without snapping to 4.0.
+        let mut prof_cont = profile;
+        prof_cont.farming.plot_assignments.insert(
+            "test:Plot1".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                crop: Some(mi2_data::profile::FarmingCrop::Growing {
+                    ticks_left: 216_000 / 2,
+                }),
+                recipe_id: Some("test:Crop".into()),
+                is_growing: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut ledger_cont = Ledger::new(
+            prof_cont,
+            mi2_data::profile::AfkSchedule::Repeating(vec![0.5, 3.5]),
+        );
+        ledger_cont.elapsed_hours = 1.0;
+        let dirs_cont =
+            engine.finish_passive_chunk(&catalog, &mut ledger_cont, 1.0, 6.0, &mut rng, &token);
+        assert!(!dirs_cont.is_empty());
+        assert!(
+            (dirs_cont[0].start_hours - 1.0).abs() < 1e-6,
+            "continuing crop must start at 1.0 without check-in snap, got {}",
+            dirs_cont[0].start_hours
         );
     }
 }

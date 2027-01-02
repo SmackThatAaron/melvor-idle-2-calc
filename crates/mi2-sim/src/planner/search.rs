@@ -2363,12 +2363,28 @@ fn plan_potion_stock(
                         slot.depletion_mode = mi2_data::profile::DepletionMode::SelfSustain;
                         slot.quantity_override = None;
                     }
+                    if matches!(
+                        b.target,
+                        SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
+                    ) && let Some(food) = &mut setup.food
+                    {
+                        food.depletion_mode = mi2_data::profile::DepletionMode::Infinite;
+                        food.quantity_override = None;
+                    }
+                    crate::chain::access::promote_skill_for_probe(
+                        ctx.catalog(),
+                        &sim_profile,
+                        &mut setup,
+                        &b.target,
+                        true,
+                    );
                     let cfg = SkillSimConfig {
                         cancel_token: Some(ctx.token.clone()),
                         stop_condition: b.residual(ctx.catalog(), &sim_profile),
                         skill_level_cap: MAX_LIVE_SKILL_LEVEL,
                         max_duration_hours: b.guard_hours.unwrap_or(10_000.),
                         enforce_ingredient_stock: false,
+                        ignore_bank_capacity: true,
                         time_weather: Some(sim_profile.time_weather.clone()),
                         ..Default::default()
                     };
@@ -2380,6 +2396,18 @@ fn plan_potion_stock(
                         &cfg,
                         &mut rng,
                     );
+                    if out.deaths > 0
+                        || !matches!(
+                            out.stop_reason,
+                            crate::skills::StopReason::DurationReached
+                                | crate::skills::StopReason::ActionsReached
+                                | crate::skills::StopReason::TargetItemReached
+                                | crate::skills::StopReason::TargetXpReached
+                                | crate::skills::StopReason::TargetLevelReached
+                        )
+                    {
+                        return None;
+                    }
                     total = total.saturating_add(
                         out.consumables_consumed.get(item_id).copied().unwrap_or(0),
                     );
@@ -2403,16 +2431,138 @@ fn plan_potion_stock(
             })
             .max()
     };
+    const PASSIVE_PROBE_STOCK: u64 = 1_000_000;
+    let measure_passive_ops = |route: &Path, trials: u64| -> Option<u64> {
+        let tail_ops = route.ops.get(probe_path.ops.len()..)?;
+        let has_passive = tail_ops.iter().any(|op| match op {
+            Op::Chain {
+                target: ChainTarget::Passive(t),
+                ..
+            } => t.skill_id() == skill_id,
+            Op::Task(t) => {
+                t.skill == *skill_id && matches!(t.execution(), Some(ChainTarget::Passive(_)))
+            }
+            _ => false,
+        });
+        if !has_passive {
+            return Some(0);
+        }
+        let mut funded = probe_path.clone();
+        let stock = funded
+            .ledger
+            .profile
+            .owned_pool
+            .bank_quantity(item_id)
+            .max(
+                funded
+                    .ledger
+                    .profile
+                    .owned_pool
+                    .consumable_quantity(item_id),
+            )
+            .max(PASSIVE_PROBE_STOCK);
+        funded
+            .ledger
+            .profile
+            .owned_pool
+            .set_bank_quantity(item_id, stock);
+        funded
+            .ledger
+            .profile
+            .owned_pool
+            .set_consumable_quantity(item_id, stock);
+        let mut lo = funded.ledger.profile.loadout_for_skill(skill_id);
+        if let Some(slot) = lo
+            .potion
+            .as_mut()
+            .filter(|s| s.enabled && s.item_id == *item_id)
+        {
+            slot.depletion_mode = mi2_data::profile::DepletionMode::Deplete;
+            slot.quantity_override = None;
+            funded
+                .ledger
+                .profile
+                .skill_loadouts
+                .insert(skill_id.clone(), lo);
+        }
+        let normalized_ops: Vec<Op> = tail_ops
+            .iter()
+            .cloned()
+            .map(|mut op| {
+                match &mut op {
+                    Op::Chain {
+                        loadout: Some(lo), ..
+                    } => {
+                        if let Some(slot) = lo
+                            .potion
+                            .as_mut()
+                            .filter(|s| s.enabled && s.item_id == *item_id)
+                        {
+                            slot.depletion_mode = mi2_data::profile::DepletionMode::Deplete;
+                            slot.quantity_override = None;
+                        }
+                    }
+                    Op::Task(t) if t.skill == *skill_id => {
+                        for row in &mut t.rows {
+                            if let Some(slot) = row
+                                .supply_bill
+                                .setup
+                                .as_mut()
+                                .and_then(|lo| lo.potion.as_mut())
+                                .filter(|s| s.enabled && s.item_id == *item_id)
+                            {
+                                slot.depletion_mode = mi2_data::profile::DepletionMode::Deplete;
+                                slot.quantity_override = None;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                op
+            })
+            .collect();
+        let step_start = funded.ledger.steps.len();
+        (0..trials.min(4))
+            .into_par_iter()
+            .filter_map(|i| {
+                if ctx.token.is_cancelled() {
+                    return None;
+                }
+                let replayed = run_ops(ctx, &funded, &normalized_ops, SEED + 20_000 + i).ok()?;
+                let used: u64 = replayed.ledger.steps[step_start..]
+                    .iter()
+                    .filter(|s| s.step.skill_id == *skill_id)
+                    .map(|s| s.step.inputs.get(item_id).copied().unwrap_or(0))
+                    .sum();
+                Some(used)
+            })
+            .max()
+    };
+    let measure_route = |route: &Path, trials: u64| -> Option<u64> {
+        let skill_used = measure_skill_batches(route, trials)?;
+        let passive_used = measure_passive_ops(route, trials)?;
+        Some(skill_used.saturating_add(passive_used))
+    };
     let wanted = match &ctx.req.goal {
         Goal::Level { skill_id: goal, .. } if skill_id == goal => {
-            measure_skill_batches(reference, 8)?
+            match measure_route(reference, 8) {
+                Some(n) => n,
+                None => {
+                    return (!ctx.token.is_cancelled()).then_some(PotionPlan::NeedsMore(None));
+                }
+            }
         }
         Goal::Mastery {
             skill_id: goal,
             rank_id,
             min_thieving_success_chance,
         } if skill_id == goal => {
-            let mut total = measure_skill_batches(reference, 4)?;
+            let mut total = match measure_route(reference, 4) {
+                Some(n) => n,
+                None => {
+                    return (!ctx.token.is_cancelled()).then_some(PotionPlan::NeedsMore(None));
+                }
+            };
             // A 1-craft Deplete probe may not have enough charges to flip task
             // selection from an unboosted task to a potion-boosted task. Re-check
             // on a throwaway funded probe so full-stack potion routes are still
@@ -2435,6 +2585,34 @@ fn plan_potion_stock(
                         .profile
                         .skill_loadouts
                         .insert(skill_id.clone(), lo);
+                    if matches!(
+                        skill_id.as_str(),
+                        "MelvorBase:Farming" | "MelvorBase:Ranching"
+                    ) {
+                        let stock = funded_probe
+                            .ledger
+                            .profile
+                            .owned_pool
+                            .bank_quantity(item_id)
+                            .max(
+                                funded_probe
+                                    .ledger
+                                    .profile
+                                    .owned_pool
+                                    .consumable_quantity(item_id),
+                            )
+                            .max(PASSIVE_PROBE_STOCK);
+                        funded_probe
+                            .ledger
+                            .profile
+                            .owned_pool
+                            .set_bank_quantity(item_id, stock);
+                        funded_probe
+                            .ledger
+                            .profile
+                            .owned_pool
+                            .set_consumable_quantity(item_id, stock);
+                    }
                     if let Ok(funded_ref) = ctx.mastery_path(
                         funded_probe,
                         goal,
@@ -2442,7 +2620,13 @@ fn plan_potion_stock(
                         *min_thieving_success_chance,
                         0.,
                     ) {
-                        total = measure_skill_batches(&funded_ref, 4)?;
+                        total = match measure_route(&funded_ref, 4) {
+                            Some(n) => n,
+                            None => {
+                                return (!ctx.token.is_cancelled())
+                                    .then_some(PotionPlan::NeedsMore(None));
+                            }
+                        };
                     }
                 }
             }
