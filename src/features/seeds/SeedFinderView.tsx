@@ -1075,8 +1075,10 @@ export function SeedFinderView({
                     <div className="mt-1 font-mono text-xl font-bold text-emerald-100">
                       {report.total_hours > 0
                         ? formatHours(report.total_hours)
-                        : report.steps.length === 0 && coveredSeedCount < report.seed_summaries.length
-                          ? "Unavailable"
+                        : coveredSeedCount < report.seed_summaries.length
+                          ? report.steps.length === 0
+                            ? "Unavailable"
+                            : "Incomplete"
                           : "Instant"}
                     </div>
                     <div className="mt-0.5 text-[10px] text-emerald-300/70">
