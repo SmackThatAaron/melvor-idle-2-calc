@@ -159,25 +159,48 @@ pub(crate) fn collect(catalog: &GameCatalog) -> Option<StatisticInputs> {
                 .insert(drop.item_id.clone());
         }
     }
+    for trigger in catalog.mastery_guild_triggers.values() {
+        retain_referenced_clocks(trigger, &mut inputs.unreferenced_activity_timers);
+    }
+    for quest in catalog.quests.values() {
+        for step in &quest.steps {
+            for task in &step.tasks {
+                for goal in task.goals.iter().chain(&task.condition_goals) {
+                    retain_referenced_clocks(goal, &mut inputs.unreferenced_activity_timers);
+                }
+            }
+        }
+    }
     for task in catalog.mastery_guild_tasks.values() {
         for goal in task.condition_goal.iter().chain(&task.goal) {
             retain_referenced_clocks(goal, &mut inputs.unreferenced_activity_timers);
         }
-        let Some(skill) = &task.skill_id else {
-            continue;
-        };
-        let scope = inputs.mastery.entry(skill.clone()).or_default();
+        if let Some(skill) = &task.skill_id {
+            inputs.mastery.entry(skill.clone()).or_default();
+        }
         let Some(cond) = &task.condition_goal else {
             continue;
         };
-        if cond.pointer("/Data/Statistic").is_none() {
-            continue;
-        }
         let raw: RawTypedData = serde_json::from_value(cond.clone()).ok()?;
         let mut warnings = vec![];
         let reqs = parse_requirements(&[raw], "Mastery.ConditionGoal", &mut warnings);
-        if !warnings.is_empty() || !track(scope, &reqs.first()?.kind) {
+        if !warnings.is_empty() {
             return None;
+        }
+        let req = reqs.first()?;
+        if let Some(skill) = &task.skill_id {
+            let scope = inputs.mastery.entry(skill.clone()).or_default();
+            if !track(scope, &req.kind) {
+                return None;
+            }
+        } else {
+            let mut orphan_scope = Targets::new();
+            if !track(&mut orphan_scope, &req.kind)
+                || !orphan_scope.is_empty()
+                || matches!(req.kind, RequirementKind::ValueStatistic { .. })
+            {
+                return None;
+            }
         }
     }
     Some(inputs)

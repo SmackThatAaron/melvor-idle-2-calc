@@ -1518,6 +1518,31 @@ pub fn apply_tier1_availability_gate(
         .equipment_set_bonuses
         .retain(|_, sb| !sb.items.is_empty());
 
+    // Prune and deduplicate ordered ID vectors against post-Tier-1 live registries.
+    // Preserve last-definition order on duplicate `hunting_trap_order` entries (matching
+    // `catalog.items` overwrite semantics) and first-seen priority order on `ranching_land_order`.
+    {
+        let mut seen_traps = HashSet::new();
+        let mut pruned_traps = Vec::with_capacity(catalog.hunting_trap_order.len());
+        for id in catalog.hunting_trap_order.iter().rev() {
+            if catalog
+                .items
+                .get(id)
+                .is_some_and(|item| item.capabilities.hunting_trap.is_some())
+                && seen_traps.insert(id.clone())
+            {
+                pruned_traps.push(id.clone());
+            }
+        }
+        pruned_traps.reverse();
+        catalog.hunting_trap_order = pruned_traps;
+
+        let mut seen_lands = HashSet::new();
+        catalog
+            .ranching_land_order
+            .retain(|id| catalog.ranching_lands.contains_key(id) && seen_lands.insert(id.clone()));
+    }
+
     stats.live_items = catalog.items.len();
     stats.stripped_items = stripped_items;
     stats.reachability_iterations = iterations;

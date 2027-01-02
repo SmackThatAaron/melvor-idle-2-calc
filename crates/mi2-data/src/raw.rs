@@ -2511,6 +2511,51 @@ pub struct RawQuest {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RawQuestVisualRequirements {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub conditions: Vec<RawTypedData>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub custom_conditions: Vec<String>,
+    #[serde(default)]
+    pub is_recommended_only: Option<bool>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RawQuestStep {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub completed_description: Option<String>,
+    #[serde(default)]
+    pub dialogue: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tasks_in_order: Vec<serde_json::Value>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RawQuestStepTask {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub goals: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub condition_goals: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub costs: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct RawPet {

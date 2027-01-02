@@ -2059,8 +2059,13 @@ fn test_wave_a_real_catalog_preservations_gates_and_acquisition_fixes() {
         "BonusesWhenGrown flowers with qty=0 must not emit Farming sources for NormalLog"
     );
 
-    // 6. AstralOfferings Lv 80 Beastcrafting gate for CharitableGiftOfCeedyr.
+    // 6. AstralOfferings Beastcrafting skill unlock + eligible recipe gate for CharitableGiftOfCeedyr.
     let mut bc_79 = PlayerProfile::default();
+    bc_79.set_skill_level("MelvorBase:Hunting", 15);
+    bc_79.hunting_animal_statistics.insert(
+        "MelvorBase:HuntingAnimalTrapped".to_string(),
+        [("MelvorBase:BushlandRabbit".to_string(), 1.0)].into(),
+    );
     bc_79.set_skill_level("MelvorBase:Beastcrafting", 79);
     bc_79.unlock_astrology_major_node("MelvorBase:Ceedyr", "MelvorBase:CeedyrMajor4");
     let gift_79_unlocked = catalog
@@ -2080,8 +2085,19 @@ fn test_wave_a_real_catalog_preservations_gates_and_acquisition_fixes() {
         .into_iter()
         .any(|s| matches!(s.kind, SourceKind::RewardMode { .. }));
     assert!(
-        gift_80_unlocked,
-        "CharitableGiftOfCeedyr must unlock at Beastcrafting Lv 80 + CeedyrMajor4"
+        !gift_80_unlocked,
+        "CharitableGiftOfCeedyr must remain locked at Beastcrafting Lv 80 (lowest eligible 80..=99 recipe is Lv 83)"
+    );
+    let mut bc_83 = bc_80.clone();
+    bc_83.set_skill_level("MelvorBase:Beastcrafting", 83);
+    let gift_83_unlocked = catalog
+        .acquisition_index
+        .sources_for_item("MelvorBase:CharitableGiftOfCeedyr", &bc_83, false)
+        .into_iter()
+        .any(|s| matches!(s.kind, SourceKind::RewardMode { .. }));
+    assert!(
+        gift_83_unlocked,
+        "CharitableGiftOfCeedyr must unlock at Beastcrafting Lv 83 + Beastcrafting skill unlocked + CeedyrMajor4"
     );
 
     // 7. Ranching base (Tier-I) enclosure gate: GreenDragon requires DragonEnclosureI

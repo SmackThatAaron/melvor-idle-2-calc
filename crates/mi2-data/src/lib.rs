@@ -28,10 +28,10 @@ use crate::raw::{
     RawComponentModifier, RawCompostCapability, RawCosts, RawCurrencyQty, RawCurrencyRange,
     RawDisplayName, RawDropPool, RawEquipmentCapability, RawFishingBaitCapability,
     RawFoodCapability, RawGlobalModifier, RawHuntingTrapCapability, RawItemQty, RawItemRange,
-    RawMelvorPackage, RawModifierBundle, RawOpenableCapability, RawPet, RawToolbeltCapability,
-    RawTypedData, RawWeaponCapability, RawWeightedItemDrop, extract_entity_config_ids,
-    is_known_component_stat, is_known_global_stat_group, is_known_object_collection,
-    parse_json_value,
+    RawMelvorPackage, RawModifierBundle, RawOpenableCapability, RawPet, RawQuestStep,
+    RawQuestStepTask, RawQuestVisualRequirements, RawToolbeltCapability, RawTypedData,
+    RawWeaponCapability, RawWeightedItemDrop, extract_entity_config_ids, is_known_component_stat,
+    is_known_global_stat_group, is_known_object_collection, parse_json_value,
 };
 use crate::requirements::{
     Requirement, RequirementStatus, UnmetRequirement, append_condition_group,
@@ -1930,7 +1930,7 @@ impl GameCatalog {
 
     // Keep the navigation gate in its own condition group. A recipe's
     // alternatives cannot satisfy the skill's prerequisites (or vice versa).
-    fn skill_requirements(&self, skill_id: &str) -> Vec<Requirement> {
+    pub(crate) fn skill_requirements(&self, skill_id: &str) -> Vec<Requirement> {
         let mut requirements = Vec::new();
         if let Some(skill) = self.skills.get(skill_id) {
             append_condition_group(&mut requirements, &skill.requirements);
@@ -2539,34 +2539,52 @@ pub fn load_catalog_from_str(
     }
 
     // Skills (from LegacySkillNavigationOption which covers all 25 skills + SkillNavigationOption)
-    for nav in raw
+    for (nav_kind, nav) in raw
         .objects
         .legacy_skill_navigation_option
         .iter()
-        .chain(raw.objects.skill_navigation_option.iter())
+        .map(|n| ("LegacySkillNavigationOption", n))
+        .chain(
+            raw.objects
+                .skill_navigation_option
+                .iter()
+                .map(|n| ("SkillNavigationOption", n)),
+        )
     {
-        let Some(entity) = &nav.entity else {
+        let nav_id = qualify(&ns, &nav.id);
+        let nav_path = format!("{nav_kind}.{nav_id}");
+        record_extra_fields(&nav.extra, &nav_path, &mut warnings);
+        let Some(raw_entity) = &nav.entity else {
             continue;
         };
-        if catalog.skills.contains_key(entity) {
+        let entity = qualify(&ns, raw_entity);
+        let mut reqs = parse_requirements(
+            &nav.requirements,
+            &format!("{nav_path}.Requirements"),
+            &mut warnings,
+        );
+        let display_reqs = parse_requirements(
+            &nav.display_requirements,
+            &format!("{nav_path}.DisplayRequirements"),
+            &mut warnings,
+        );
+        append_condition_group(&mut reqs, &display_reqs);
+        if let Some(existing) = catalog.skills.get_mut(&entity) {
+            if existing.requirements.is_empty() && !reqs.is_empty() {
+                existing.requirements = reqs;
+            }
             continue;
         }
-        let p = format!("Skill.{entity}");
-        record_extra_fields(&nav.extra, &p, &mut warnings);
         let is_combat = nav.category.as_deref() == Some("MelvorBase:Combat");
         catalog.skills.insert(
             entity.clone(),
             Skill {
-                id: entity.clone(),
+                id: entity,
                 display_name: resolve_dn(&catalog.localization, &nav.display_name),
                 icon: nav.icon.clone().unwrap_or_default(),
                 category: nav.category.clone(),
                 is_combat,
-                requirements: parse_requirements(
-                    &nav.requirements,
-                    &format!("{p}.Requirements"),
-                    &mut warnings,
-                ),
+                requirements: reqs,
             },
         );
     }
@@ -4896,27 +4914,36 @@ pub fn load_catalog_from_str(
         currencies.dedup();
         let parse_visual_reqs =
             |val: &Option<serde_json::Value>, label: &str, warnings: &mut Vec<SchemaWarning>| {
-                let Some(obj) = val.as_ref().and_then(serde_json::Value::as_object) else {
+                let Some(raw_val) = val.as_ref().filter(|v| !v.is_null()) else {
                     return QuestVisualRequirements::default();
                 };
-                let conditions: Vec<Requirement> = obj
-                    .get("Conditions")
-                    .and_then(|v| serde_json::from_value::<Vec<RawTypedData>>(v.clone()).ok())
-                    .map(|raws| parse_requirements(&raws, label, warnings))
-                    .unwrap_or_default();
-                let custom_conditions: Vec<String> = obj
-                    .get("CustomConditions")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(serde_json::Value::as_str)
+                match serde_json::from_value::<RawQuestVisualRequirements>(raw_val.clone()) {
+                    Ok(raw_vr) => {
+                        record_extra_fields(&raw_vr.extra, label, warnings);
+                        let conditions = parse_requirements(
+                            &raw_vr.conditions,
+                            &format!("{label}.Conditions"),
+                            warnings,
+                        );
+                        let custom_conditions = raw_vr
+                            .custom_conditions
+                            .iter()
                             .map(|s| resolve_po(&catalog.localization, s))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                QuestVisualRequirements {
-                    conditions,
-                    custom_conditions,
+                            .collect();
+                        QuestVisualRequirements {
+                            conditions,
+                            custom_conditions,
+                        }
+                    }
+                    Err(err) => {
+                        warnings.push(SchemaWarning {
+                            kind: SchemaWarningKind::UnknownField,
+                            path: label.to_string(),
+                            key: label.to_string(),
+                            detail: format!("Malformed visual requirements at `{label}`: {err}"),
+                        });
+                        QuestVisualRequirements::default()
+                    }
                 }
             };
         let visual_required = parse_visual_reqs(
@@ -4934,98 +4961,101 @@ pub fn load_catalog_from_str(
             .iter()
             .enumerate()
             .map(|(idx, step_val)| {
-                let step_id = step_val
-                    .get("Id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| idx.to_string());
-                let description = step_val
-                    .get("Description")
-                    .and_then(serde_json::Value::as_str)
+                let sp = format!("{p}.Steps[{idx}]");
+                let raw_step = match serde_json::from_value::<RawQuestStep>(step_val.clone()) {
+                    Ok(s) => {
+                        record_extra_fields(&s.extra, &sp, &mut warnings);
+                        s
+                    }
+                    Err(err) => {
+                        warnings.push(SchemaWarning {
+                            kind: SchemaWarningKind::UnknownField,
+                            path: sp.clone(),
+                            key: "Step".to_string(),
+                            detail: format!("Malformed quest step at `{sp}`: {err}"),
+                        });
+                        return QuestStep {
+                            id: idx.to_string(),
+                            description: None,
+                            completed_description: None,
+                            tasks: Vec::new(),
+                        };
+                    }
+                };
+                let step_id = raw_step.id.unwrap_or_else(|| idx.to_string());
+                let description = raw_step
+                    .description
+                    .as_deref()
                     .map(|d| resolve_po(&catalog.localization, d));
-                let completed_description = step_val
-                    .get("CompletedDescription")
-                    .and_then(serde_json::Value::as_str)
+                let completed_description = raw_step
+                    .completed_description
+                    .as_deref()
                     .map(|d| resolve_po(&catalog.localization, d));
-                let tasks: Vec<QuestStepTask> = step_val
-                    .get("TasksInOrder")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .enumerate()
-                            .map(|(tidx, tv)| {
-                                let tid = tv
-                                    .get("Id")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| tidx.to_string());
-                                let goals = tv
-                                    .get("Goals")
-                                    .and_then(serde_json::Value::as_array)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let condition_goals = tv
-                                    .get("ConditionGoals")
-                                    .and_then(serde_json::Value::as_array)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let cost_items = tv
-                                    .get("Costs")
-                                    .and_then(|c| c.get("Items"))
-                                    .and_then(serde_json::Value::as_array)
-                                    .map(|items| {
-                                        items
-                                            .iter()
-                                            .filter_map(|iv| {
-                                                let item_id = iv
-                                                    .get("Item")
-                                                    .and_then(serde_json::Value::as_str)?;
-                                                let qty = iv
-                                                    .get("Quantity")
-                                                    .and_then(serde_json::Value::as_i64)
-                                                    .unwrap_or(1);
-                                                Some(ItemQty {
-                                                    item_id: item_id.to_string(),
-                                                    quantity: qty,
-                                                })
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                let cost_currencies = tv
-                                    .get("Costs")
-                                    .and_then(|c| c.get("Currencies"))
-                                    .and_then(serde_json::Value::as_array)
-                                    .map(|currs| {
-                                        currs
-                                            .iter()
-                                            .filter_map(|cv| {
-                                                let currency_id = cv
-                                                    .get("Currency")
-                                                    .and_then(serde_json::Value::as_str)?;
-                                                let qty = cv
-                                                    .get("Quantity")
-                                                    .and_then(serde_json::Value::as_i64)
-                                                    .unwrap_or(1);
-                                                Some(CurrencyQty {
-                                                    currency_id: currency_id.to_string(),
-                                                    quantity: qty,
-                                                })
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                QuestStepTask {
-                                    id: tid,
-                                    goals,
-                                    condition_goals,
-                                    cost_items,
-                                    cost_currencies,
+                let tasks: Vec<QuestStepTask> = raw_step
+                    .tasks_in_order
+                    .iter()
+                    .enumerate()
+                    .map(|(tidx, tv)| {
+                        let tp = format!("{sp}.TasksInOrder[{tidx}]");
+                        let raw_task = match serde_json::from_value::<RawQuestStepTask>(tv.clone())
+                        {
+                            Ok(t) => {
+                                record_extra_fields(&t.extra, &tp, &mut warnings);
+                                t
+                            }
+                            Err(err) => {
+                                warnings.push(SchemaWarning {
+                                    kind: SchemaWarningKind::UnknownField,
+                                    path: tp.clone(),
+                                    key: "Task".to_string(),
+                                    detail: format!("Malformed quest task at `{tp}`: {err}"),
+                                });
+                                return QuestStepTask {
+                                    id: tidx.to_string(),
+                                    goals: Vec::new(),
+                                    condition_goals: Vec::new(),
+                                    cost_items: Vec::new(),
+                                    cost_currencies: Vec::new(),
+                                };
+                            }
+                        };
+                        let tid = raw_task.id.unwrap_or_else(|| tidx.to_string());
+                        let (cost_items, cost_currencies) =
+                            match raw_task.costs.as_ref().filter(|c| !c.is_null()) {
+                                Some(costs_val) => {
+                                    match serde_json::from_value::<RawCosts>(costs_val.clone()) {
+                                        Ok(raw_costs) => {
+                                            let normalized = normalize_costs(
+                                                &raw_costs,
+                                                &format!("{tp}.Costs"),
+                                                &mut warnings,
+                                            );
+                                            (normalized.items, normalized.currencies)
+                                        }
+                                        Err(err) => {
+                                            warnings.push(SchemaWarning {
+                                            kind: SchemaWarningKind::UnknownField,
+                                            path: format!("{tp}.Costs"),
+                                            key: "Costs".to_string(),
+                                            detail: format!(
+                                                "Malformed quest task costs at `{tp}.Costs`: {err}"
+                                            ),
+                                        });
+                                            (Vec::new(), Vec::new())
+                                        }
+                                    }
                                 }
-                            })
-                            .collect()
+                                None => (Vec::new(), Vec::new()),
+                            };
+                        QuestStepTask {
+                            id: tid,
+                            goals: raw_task.goals,
+                            condition_goals: raw_task.condition_goals,
+                            cost_items,
+                            cost_currencies,
+                        }
                     })
-                    .unwrap_or_default();
+                    .collect();
                 QuestStep {
                     id: step_id,
                     description,
@@ -5923,7 +5953,12 @@ fn sidebar_skill_order(raw: &RawMelvorPackage, skills: &BTreeMap<String, Skill>)
         .objects
         .legacy_skill_navigation_option
         .iter()
-        .filter_map(|option| Some((qualify(&raw.namespace, &option.id), option.entity.as_ref()?)))
+        .filter_map(|option| {
+            Some((
+                qualify(&raw.namespace, &option.id),
+                qualify(&raw.namespace, option.entity.as_ref()?),
+            ))
+        })
         .collect::<HashMap<_, _>>();
     let layout = raw
         .entity_config
@@ -5936,7 +5971,7 @@ fn sidebar_skill_order(raw: &RawMelvorPackage, skills: &BTreeMap<String, Skill>)
         .filter_map(|entry| {
             let id = nav.get(&qualify(&raw.namespace, entry.get("Id")?.as_str()?))?;
             let priority = entry.get("Priority").and_then(|p| p.as_i64()).unwrap_or(0);
-            Some((priority, *id))
+            Some((priority, id.as_str()))
         })
         .collect();
     // Equal priorities preserve the registered order, including all 25 base skills.
@@ -6123,12 +6158,84 @@ fn normalize_combat_area_effect(
     }
 }
 
+fn validate_combat_effect_modifiers(
+    raw_list: &[serde_json::Value],
+    path: &str,
+    warnings: &mut Vec<SchemaWarning>,
+) {
+    const KNOWN_COMBAT_EFFECT_KEYS: &[&str] =
+        &["Chance", "Character", "Condition", "Modifier", "Scaling"];
+
+    for (i, eff) in raw_list.iter().enumerate() {
+        let ep = format!("{path}[{i}]");
+        let Some(obj) = eff.as_object() else {
+            warnings.push(SchemaWarning {
+                kind: SchemaWarningKind::UnknownField,
+                path: ep.clone(),
+                key: "CombatEffect".to_string(),
+                detail: format!("Non-object CombatEffect modifier at `{ep}`"),
+            });
+            continue;
+        };
+        let mut keys: Vec<&String> = obj.keys().collect();
+        keys.sort();
+        for key in keys {
+            if !KNOWN_COMBAT_EFFECT_KEYS.contains(&key.as_str()) {
+                warnings.push(SchemaWarning {
+                    kind: SchemaWarningKind::UnknownField,
+                    path: ep.clone(),
+                    key: key.clone(),
+                    detail: format!("Unknown field `{key}` at `{ep}`"),
+                });
+            }
+        }
+        if let Some(cond_val) = obj.get("Condition").filter(|v| !v.is_null()) {
+            match serde_json::from_value::<RawTypedData>(cond_val.clone()) {
+                Ok(raw_cond) => {
+                    let _ =
+                        normalize_condition(&Some(raw_cond), &format!("{ep}.Condition"), warnings);
+                }
+                Err(err) => {
+                    warnings.push(SchemaWarning {
+                        kind: SchemaWarningKind::UnknownCondition,
+                        path: format!("{ep}.Condition"),
+                        key: "Condition".to_string(),
+                        detail: format!(
+                            "Malformed CombatEffect condition at `{ep}.Condition`: {err}"
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(scale_val) = obj.get("Scaling").filter(|v| !v.is_null()) {
+            match serde_json::from_value::<RawTypedData>(scale_val.clone()) {
+                Ok(raw_scale) => {
+                    let _ = normalize_scaling(&Some(raw_scale), &format!("{ep}.Scaling"), warnings);
+                }
+                Err(err) => {
+                    warnings.push(SchemaWarning {
+                        kind: SchemaWarningKind::UnknownScaling,
+                        path: format!("{ep}.Scaling"),
+                        key: "Scaling".to_string(),
+                        detail: format!("Malformed CombatEffect scaling at `{ep}.Scaling`: {err}"),
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn normalize_modifier_bundle(
     raw: &RawModifierBundle,
     path: &str,
     warnings: &mut Vec<SchemaWarning>,
 ) -> ModifierBundle {
     record_extra_fields(&raw.extra, path, warnings);
+    validate_combat_effect_modifiers(
+        &raw.combat_effect,
+        &format!("{path}.CombatEffect"),
+        warnings,
+    );
     ModifierBundle {
         global: normalize_global_modifiers(&raw.global, &format!("{path}.Global"), warnings),
         component: normalize_component_modifiers(

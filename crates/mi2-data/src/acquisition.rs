@@ -2,12 +2,127 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::GameCatalog;
 use crate::profile::PlayerProfile;
 use crate::requirements::{
     Requirement, RequirementKind, RequirementLookup, RequirementStatus, UnmetRequirement,
-    append_condition_group, evaluate_requirements_with_lookup, requirements_met_with_lookup,
+    append_condition_group, evaluate_requirements_with_lookup, partition_condition_group,
+    requirements_met_with_lookup,
 };
+use crate::{ArtisanRecipe, AstralOfferingsReward, GameCatalog};
+
+fn reward_mode_category_allowed(
+    category: Option<&str>,
+    allowed: &[String],
+    disallowed: &[String],
+) -> bool {
+    if !allowed.is_empty() && !category.is_some_and(|c| allowed.iter().any(|a| a == c)) {
+        return false;
+    }
+    if !disallowed.is_empty() && category.is_some_and(|c| disallowed.iter().any(|d| d == c)) {
+        return false;
+    }
+    true
+}
+
+fn artisan_recipe_skill_level(recipe: &ArtisanRecipe) -> u32 {
+    recipe
+        .requirements
+        .iter()
+        .find_map(|req| match &req.kind {
+            RequirementKind::Level { skill_id, level } if skill_id == &recipe.skill_id => {
+                Some(*level)
+            }
+            _ => None,
+        })
+        .unwrap_or(1)
+}
+
+fn artisan_recipe_extra_requirements(catalog: &GameCatalog, r: &ArtisanRecipe) -> Vec<Requirement> {
+    let mut reqs = Vec::new();
+    append_condition_group(&mut reqs, &r.requirements);
+    append_condition_group(&mut reqs, &r.display_requirements);
+    if let Some(cat_id) = &r.category
+        && let Some(cat) = catalog.recipe_categories.get(cat_id)
+    {
+        append_condition_group(&mut reqs, &cat.requirements);
+        append_condition_group(&mut reqs, &cat.display_requirements);
+    }
+    if let Some(sub_id) = &r.subcategory
+        && let Some(sub) = catalog.recipe_subcategories.get(sub_id)
+    {
+        append_condition_group(&mut reqs, &sub.requirements);
+        append_condition_group(&mut reqs, &sub.display_requirements);
+    }
+    reqs
+}
+
+fn is_trivial_level1_reqs(reqs: &[Requirement]) -> bool {
+    reqs.iter()
+        .all(|r| !r.is_or && matches!(&r.kind, RequirementKind::Level { level, .. } if *level <= 1))
+}
+
+fn simplify_reward_mode_recipe_groups(
+    skill_id: &str,
+    groups: Vec<(String, Vec<Requirement>)>,
+) -> (Vec<Requirement>, Vec<(String, Vec<Requirement>)>) {
+    if groups.iter().any(|(_, reqs)| is_trivial_level1_reqs(reqs)) {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut deduped: Vec<(String, Vec<Requirement>)> = Vec::new();
+    for (label, reqs) in groups {
+        if !deduped.iter().any(|(_, existing)| existing == &reqs) {
+            deduped.push((label, reqs));
+        }
+    }
+
+    let min_pure_level = deduped
+        .iter()
+        .filter_map(|(_, reqs)| match reqs.as_slice() {
+            [
+                Requirement {
+                    is_or: false,
+                    kind: RequirementKind::Level { skill_id: s, level },
+                },
+            ] if s == skill_id => Some(*level),
+            _ => None,
+        })
+        .min();
+
+    let mut pruned = Vec::with_capacity(deduped.len());
+    for (label, reqs) in deduped {
+        if let Some(min_lvl) = min_pure_level {
+            let is_min_pure = matches!(
+                reqs.as_slice(),
+                [Requirement {
+                    is_or: false,
+                    kind: RequirementKind::Level { skill_id: s, level },
+                }] if s == skill_id && *level == min_lvl
+            );
+            if !is_min_pure {
+                let (and_entries, _) = partition_condition_group(&reqs);
+                let dominated = and_entries.iter().any(|r| {
+                    matches!(
+                        &r.kind,
+                        RequirementKind::Level { skill_id: s, level }
+                            if s == skill_id && *level >= min_lvl
+                    )
+                });
+                if dominated {
+                    continue;
+                }
+            }
+        }
+        pruned.push((label, reqs));
+    }
+
+    if pruned.len() == 1 {
+        let (_, only_reqs) = pruned.remove(0);
+        (only_reqs, Vec::new())
+    } else {
+        (Vec::new(), pruned)
+    }
+}
 
 fn sanitize_chance(c: f64) -> f64 {
     if c.is_finite() {
@@ -143,6 +258,9 @@ struct IndexedSource {
     /// Alternative unlock requirement lists (at least ONE must be unlocked — e.g. any live
     /// CombatArea or Dungeon hosting an enemy). Empty means no additional gate.
     any_of_requirement_groups: Vec<(String, Vec<Requirement>)>,
+    /// Finite `ShopPurchase.default_buy_limit` when `> 0`; `None` for unlimited/non-shop sources.
+    #[serde(default)]
+    buy_limit: Option<u64>,
 }
 
 /// Pre-computed acquisition DAG index built strictly from a Tier-1-filtered [`GameCatalog`].
@@ -212,6 +330,7 @@ impl AcquisitionIndex {
                 expected_quantity_per_action: Some(qty),
                 requirements: reqs.clone(),
                 any_of_requirement_groups: Vec::new(),
+                buy_limit: None,
             };
             push_item(&r.product.item_id, make_src(r.product.quantity as f64));
             let base_hits = r.base_max_health.max(1) as f64;
@@ -243,6 +362,7 @@ impl AcquisitionIndex {
                 expected_quantity_per_action: qty,
                 requirements: reqs.clone(),
                 any_of_requirement_groups: Vec::new(),
+                buy_limit: None,
             };
             push_item(
                 &r.product.item_id,
@@ -294,6 +414,7 @@ impl AcquisitionIndex {
                 expected_quantity_per_action: qty,
                 requirements: reqs.clone(),
                 any_of_requirement_groups: Vec::new(),
+                buy_limit: None,
             };
             for prod in &r.random_products {
                 let p_drop = if total_weight > 0.0 {
@@ -346,6 +467,7 @@ impl AcquisitionIndex {
                         ),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -370,6 +492,7 @@ impl AcquisitionIndex {
                         ),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -394,6 +517,7 @@ impl AcquisitionIndex {
                         ),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -418,6 +542,7 @@ impl AcquisitionIndex {
                         ),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -435,6 +560,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(curr.quantity as f64),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -463,6 +589,7 @@ impl AcquisitionIndex {
                             expected_quantity_per_action: Some(expected),
                             requirements: reqs.clone(),
                             any_of_requirement_groups: Vec::new(),
+                            buy_limit: None,
                         },
                     );
                 } else {
@@ -481,6 +608,7 @@ impl AcquisitionIndex {
                             expected_quantity_per_action: Some(expected),
                             requirements: ev_reqs,
                             any_of_requirement_groups: Vec::new(),
+                            buy_limit: None,
                         },
                     );
                 }
@@ -488,7 +616,41 @@ impl AcquisitionIndex {
         }
 
         // 8. Alternative Reward Modes (SacrificialAnvil, AstralOfferings)
+        let has_smithing_recipes = catalog
+            .artisan_recipes
+            .values()
+            .any(|r| r.skill_id == "MelvorBase:Smithing");
         for (id, rm) in &catalog.sacrificial_anvil_reward_modes {
+            let mut base_reqs = catalog.skill_requirements("MelvorBase:Smithing");
+            append_condition_group(&mut base_reqs, &rm.unlock_requirements);
+            let mut any_of = Vec::new();
+            if has_smithing_recipes {
+                let compat: Vec<(String, Vec<Requirement>)> = catalog
+                    .artisan_recipes
+                    .values()
+                    .filter(|r| {
+                        r.skill_id == "MelvorBase:Smithing"
+                            && reward_mode_category_allowed(
+                                r.category.as_deref(),
+                                &rm.allowed_categories,
+                                &rm.disallowed_categories,
+                            )
+                    })
+                    .map(|r| {
+                        (
+                            r.display_name.clone(),
+                            artisan_recipe_extra_requirements(catalog, r),
+                        )
+                    })
+                    .collect();
+                if compat.is_empty() {
+                    continue;
+                }
+                let (folded, remaining) =
+                    simplify_reward_mode_recipe_groups("MelvorBase:Smithing", compat);
+                append_condition_group(&mut base_reqs, &folded);
+                any_of = remaining;
+            }
             let total_w: f64 = rm
                 .collectables
                 .iter()
@@ -524,30 +686,79 @@ impl AcquisitionIndex {
                         label: format!("Reward Mode: {}", rm.display_name),
                         skill_id: Some("MelvorBase:Smithing".to_string()),
                         expected_quantity_per_action: Some(p * avg),
-                        requirements: rm.unlock_requirements.clone(),
-                        any_of_requirement_groups: Vec::new(),
+                        requirements: base_reqs.clone(),
+                        any_of_requirement_groups: any_of.clone(),
+                        buy_limit: None,
                     },
                 );
             }
         }
+        let has_beastcrafting_recipes = catalog
+            .artisan_recipes
+            .values()
+            .any(|r| r.skill_id == "MelvorBase:Beastcrafting");
         for (id, rm) in &catalog.astral_offerings_reward_modes {
+            let mut rows_by_item: BTreeMap<&str, Vec<&AstralOfferingsReward>> = BTreeMap::new();
             for r in &rm.rewards {
-                let mut reqs = Vec::new();
+                rows_by_item.entry(r.item_id.as_str()).or_default().push(r);
+            }
+            for (item_id, rows) in rows_by_item {
+                let mut reqs = catalog.skill_requirements("MelvorBase:Beastcrafting");
                 append_condition_group(&mut reqs, &rm.unlock_requirements);
-                if r.min_level > 1 {
+                let mut any_of = Vec::new();
+                if has_beastcrafting_recipes {
+                    let compat: Vec<(String, Vec<Requirement>)> = catalog
+                        .artisan_recipes
+                        .values()
+                        .filter(|r| {
+                            if r.skill_id != "MelvorBase:Beastcrafting"
+                                || !reward_mode_category_allowed(
+                                    r.category.as_deref(),
+                                    &rm.allowed_categories,
+                                    &rm.disallowed_categories,
+                                )
+                            {
+                                return false;
+                            }
+                            let lvl = artisan_recipe_skill_level(r);
+                            rows.iter()
+                                .any(|row| (row.min_level..=row.max_level).contains(&lvl))
+                        })
+                        .map(|r| {
+                            (
+                                r.display_name.clone(),
+                                artisan_recipe_extra_requirements(catalog, r),
+                            )
+                        })
+                        .collect();
+                    if compat.is_empty() {
+                        continue;
+                    }
+                    let (folded, remaining) =
+                        simplify_reward_mode_recipe_groups("MelvorBase:Beastcrafting", compat);
+                    append_condition_group(&mut reqs, &folded);
+                    any_of = remaining;
+                } else if let Some(min_level) = rows.iter().map(|r| r.min_level).min()
+                    && min_level > 1
+                {
                     append_condition_group(
                         &mut reqs,
                         &[Requirement {
                             is_or: false,
                             kind: RequirementKind::Level {
                                 skill_id: "MelvorBase:Beastcrafting".to_string(),
-                                level: r.min_level,
+                                level: min_level,
                             },
                         }],
                     );
                 }
+                let expected_qty = rows
+                    .iter()
+                    .map(|r| r.quantity.max(0) as f64)
+                    .reduce(f64::max)
+                    .unwrap_or(0.0);
                 push_item(
-                    &r.item_id,
+                    item_id,
                     IndexedSource {
                         source_id: format!("reward_mode:MelvorBase:Beastcrafting:{id}"),
                         kind: SourceKind::RewardMode {
@@ -556,9 +767,10 @@ impl AcquisitionIndex {
                         },
                         label: format!("Reward Mode: {}", rm.display_name),
                         skill_id: Some("MelvorBase:Beastcrafting".to_string()),
-                        expected_quantity_per_action: Some(r.quantity as f64),
+                        expected_quantity_per_action: Some(expected_qty),
                         requirements: reqs,
-                        any_of_requirement_groups: Vec::new(),
+                        any_of_requirement_groups: any_of,
+                        buy_limit: None,
                     },
                 );
             }
@@ -578,6 +790,7 @@ impl AcquisitionIndex {
                 expected_quantity_per_action: Some(qty),
                 requirements: reqs.clone(),
                 any_of_requirement_groups: Vec::new(),
+                buy_limit: None,
             };
             for p in a.products.iter().chain(a.surveying_products.iter()) {
                 push_item(
@@ -631,6 +844,7 @@ impl AcquisitionIndex {
                                     ),
                                     requirements: reqs.clone(),
                                     any_of_requirement_groups: Vec::new(),
+                                    buy_limit: None,
                                 },
                             );
                         }
@@ -657,6 +871,7 @@ impl AcquisitionIndex {
                             expected_quantity_per_action: Some(item.quantity as f64),
                             requirements: reqs.clone(),
                             any_of_requirement_groups: Vec::new(),
+                            buy_limit: None,
                         },
                     );
                 }
@@ -674,6 +889,7 @@ impl AcquisitionIndex {
                             expected_quantity_per_action: Some(curr.quantity as f64),
                             requirements: reqs.clone(),
                             any_of_requirement_groups: Vec::new(),
+                            buy_limit: None,
                         },
                     );
                 }
@@ -709,6 +925,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(expected),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -733,6 +950,7 @@ impl AcquisitionIndex {
                                 ),
                                 requirements: reqs.clone(),
                                 any_of_requirement_groups: Vec::new(),
+                                buy_limit: None,
                             },
                         );
                     }
@@ -754,6 +972,7 @@ impl AcquisitionIndex {
                 expected_quantity_per_action: qty,
                 requirements: reqs.clone(),
                 any_of_requirement_groups: Vec::new(),
+                buy_limit: None,
             };
             let add_weighted_table =
                 |table: &[crate::WeightedItemDrop],
@@ -995,6 +1214,7 @@ impl AcquisitionIndex {
                     expected_quantity_per_action: Some(ev.base_quantity as f64 * effective_chance),
                     requirements: direct_reqs,
                     any_of_requirement_groups: any_of,
+                    buy_limit: None,
                 },
             );
         }
@@ -1019,6 +1239,7 @@ impl AcquisitionIndex {
                     expected_quantity_per_action: Some(r.product.quantity as f64),
                     requirements: reqs,
                     any_of_requirement_groups: Vec::new(),
+                    buy_limit: None,
                 },
             );
         }
@@ -1042,6 +1263,7 @@ impl AcquisitionIndex {
                     expected_quantity_per_action: Some(r.product.quantity as f64),
                     requirements: reqs,
                     any_of_requirement_groups: grain_mill_groups.clone(),
+                    buy_limit: None,
                 },
             );
         }
@@ -1065,6 +1287,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(p.quantity as f64),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: base_enclosure_groups.clone(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -1097,6 +1320,7 @@ impl AcquisitionIndex {
                             expected_quantity_per_action: Some(avg),
                             requirements: area_reqs.clone(),
                             any_of_requirement_groups: Vec::new(),
+                            buy_limit: None,
                         },
                     );
                 }
@@ -1125,6 +1349,7 @@ impl AcquisitionIndex {
                                 expected_quantity_per_action: Some(p * avg),
                                 requirements: area_reqs.clone(),
                                 any_of_requirement_groups: Vec::new(),
+                                buy_limit: None,
                             },
                         );
                     }
@@ -1143,6 +1368,7 @@ impl AcquisitionIndex {
                             expected_quantity_per_action: Some(avg),
                             requirements: area_reqs.clone(),
                             any_of_requirement_groups: Vec::new(),
+                            buy_limit: None,
                         },
                     );
                 }
@@ -1179,6 +1405,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(avg),
                         requirements: dungeon_reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -1207,6 +1434,7 @@ impl AcquisitionIndex {
                             expected_quantity_per_action: Some(p * avg),
                             requirements: dungeon_reqs.clone(),
                             any_of_requirement_groups: Vec::new(),
+                            buy_limit: None,
                         },
                     );
                 }
@@ -1225,6 +1453,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(avg),
                         requirements: dungeon_reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -1249,6 +1478,7 @@ impl AcquisitionIndex {
                 expected_quantity_per_action: Some(qty),
                 requirements: enemy_reqs.clone(),
                 any_of_requirement_groups: any_of.clone(),
+                buy_limit: None,
             };
             for fi in &enemy.drops.fixed_items {
                 let avg = avg_item_qty(fi.min_quantity, fi.max_quantity);
@@ -1279,6 +1509,7 @@ impl AcquisitionIndex {
         // 16. Shop Purchases
         for (id, shop) in &catalog.shop_purchases {
             let reqs = catalog.effective_shop_purchase_requirements(shop);
+            let buy_limit = (shop.default_buy_limit > 0).then_some(shop.default_buy_limit as u64);
             for item in &shop.provides.items {
                 push_item(
                     &item.item_id,
@@ -1292,6 +1523,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(item.quantity as f64),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit,
                     },
                 );
             }
@@ -1308,6 +1540,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(curr.quantity as f64),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit,
                     },
                 );
             }
@@ -1333,6 +1566,7 @@ impl AcquisitionIndex {
                     expected_quantity_per_action: Some(up.quantity_per_upgrade as f64),
                     requirements: reqs,
                     any_of_requirement_groups: Vec::new(),
+                    buy_limit: None,
                 },
             );
         }
@@ -1350,6 +1584,7 @@ impl AcquisitionIndex {
                     expected_quantity_per_action: Some(qty),
                     requirements: openable.requirements.clone(),
                     any_of_requirement_groups: Vec::new(),
+                    buy_limit: None,
                 };
                 for always in &openable.always_drops {
                     push_item(&always.item_id, make_src(always.quantity as f64));
@@ -1385,6 +1620,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(bury.currency_gain.quantity as f64),
                         requirements: Vec::new(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -1408,6 +1644,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(item.quantity as f64),
                         requirements: q_reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -1424,6 +1661,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(curr.quantity as f64),
                         requirements: q_reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -1449,6 +1687,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(item.quantity as f64),
                         requirements: b.requirements.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -1466,6 +1705,7 @@ impl AcquisitionIndex {
                         expected_quantity_per_action: Some(curr.quantity as f64),
                         requirements: b.requirements.clone(),
                         any_of_requirement_groups: Vec::new(),
+                        buy_limit: None,
                     },
                 );
             }
@@ -1485,6 +1725,7 @@ impl AcquisitionIndex {
                     expected_quantity_per_action: None,
                     requirements: catalog.effective_slayer_master_requirements(master),
                     any_of_requirement_groups: Vec::new(),
+                    buy_limit: None,
                 },
             );
         }
@@ -1677,6 +1918,25 @@ impl AcquisitionIndex {
                     current: None,
                 }])
             });
+        }
+        if let SourceKind::ShopPurchase { purchase_id } = &src.kind
+            && let Some(limit) = src.buy_limit
+        {
+            let bought = u64::from(profile.shop_purchase_count(purchase_id));
+            if bought >= limit {
+                return preview_locked.then(|| {
+                    RequirementStatus::Locked(vec![UnmetRequirement {
+                        kind: "ShopBuyLimit".into(),
+                        description: format!(
+                            "Shop buy limit reached for {} ({bought}/{limit})",
+                            self.lookup.label(purchase_id)
+                        ),
+                        target_id: Some(purchase_id.clone()),
+                        required: Some(limit as f64),
+                        current: Some(bought as f64),
+                    }])
+                });
+            }
         }
         // A filtered query never displays reasons for unavailable sources.
         // Check only as far as needed, retaining the diagnostic path for

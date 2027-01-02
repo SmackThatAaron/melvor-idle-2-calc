@@ -754,7 +754,7 @@ impl RequirementLookup {
         }
     }
 
-    fn label<'a>(&'a self, id: &'a str) -> &'a str {
+    pub(crate) fn label<'a>(&'a self, id: &'a str) -> &'a str {
         self.display_names
             .get(id)
             .map(String::as_str)
@@ -1652,21 +1652,28 @@ fn eval_single(
             statistic_id,
             value,
         } => {
-            let cur = profile
+            let recorded = profile
                 .simple_statistic(statistic_id)
-                .unwrap_or_else(|| match statistic_id.as_str() {
-                    "MelvorBase:AstrologyTotalMinorNodesUnlocked" => profile
+                .filter(|v| v.is_finite());
+            let cur = match statistic_id.as_str() {
+                "MelvorBase:AstrologyTotalMinorNodesUnlocked" => {
+                    let unlocked: f64 = profile
                         .astrology_constellations
                         .values()
                         .map(|c| c.unlocked_minor_nodes.len() as f64)
-                        .sum(),
-                    "MelvorBase:AstrologyTotalMajorNodesUnlocked" => profile
+                        .sum();
+                    recorded.map_or(unlocked, |v| v.max(unlocked))
+                }
+                "MelvorBase:AstrologyTotalMajorNodesUnlocked" => {
+                    let unlocked: f64 = profile
                         .astrology_constellations
                         .values()
                         .map(|c| c.unlocked_major_nodes.len() as f64)
-                        .sum(),
-                    _ => 0.0,
-                });
+                        .sum();
+                    recorded.map_or(unlocked, |v| v.max(unlocked))
+                }
+                _ => recorded.unwrap_or(0.0),
+            };
             if cur >= *value {
                 None
             } else {
