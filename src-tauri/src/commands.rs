@@ -183,6 +183,37 @@ fn rewrite_icon_opt(
     }
 }
 
+fn rewrite_mastery_rush_icons(
+    icon_manifest: &std::collections::HashMap<String, PathBuf>,
+    rep: &mut MasteryRushReport,
+) {
+    let resolve_thiev_icons = |adv: &mut ThievingSafetyAdvisory| {
+        for sug in &mut adv.suggestions {
+            rewrite_icon_opt(icon_manifest, &mut sug.icon);
+        }
+    };
+    for row in rep
+        .recommended_steps
+        .iter_mut()
+        .chain(rep.all_tasks.iter_mut())
+    {
+        rewrite_icon_opt(icon_manifest, &mut row.best_activity_icon);
+        for input in row
+            .bank_inputs
+            .iter_mut()
+            .chain(row.carryover_inputs.iter_mut())
+        {
+            rewrite_icon_str(icon_manifest, &mut input.icon);
+        }
+        for prep in &mut row.prep_steps {
+            rewrite_icon_str(icon_manifest, &mut prep.icon);
+        }
+        if let Some(adv) = row.thieving_advisory.as_mut() {
+            resolve_thiev_icons(adv);
+        }
+    }
+}
+
 /// Lock-free progress event throttle ensuring high-throughput Rayon loops emit UI progress
 /// updates at most once per `min_interval_ms` (always forwarding `done == 0` and completion).
 #[derive(Debug)]
@@ -815,27 +846,7 @@ impl AppState {
         let mut rep =
             sim_plan_mastery_rush_with_progress(&catalog, &req, Some(&cache), &token, &on_progress)
                 .map_err(|e| e.to_string())?;
-        let resolve_thiev_icons = |adv: &mut ThievingSafetyAdvisory| {
-            for sug in &mut adv.suggestions {
-                rewrite_icon_opt(&catalog.icon_manifest, &mut sug.icon);
-            }
-        };
-        for row in rep
-            .recommended_steps
-            .iter_mut()
-            .chain(rep.all_tasks.iter_mut())
-        {
-            rewrite_icon_opt(&catalog.icon_manifest, &mut row.best_activity_icon);
-            for input in &mut row.bank_inputs {
-                rewrite_icon_str(&catalog.icon_manifest, &mut input.icon);
-            }
-            for prep in &mut row.prep_steps {
-                rewrite_icon_str(&catalog.icon_manifest, &mut prep.icon);
-            }
-            if let Some(adv) = row.thieving_advisory.as_mut() {
-                resolve_thiev_icons(adv);
-            }
-        }
+        rewrite_mastery_rush_icons(&catalog.icon_manifest, &mut rep);
         Ok(rep)
     }
 
@@ -2106,6 +2117,115 @@ mod tests {
         assert_eq!(
             opt_already.as_deref(),
             Some("mi2icon://localhost/abc123.png")
+        );
+    }
+
+    #[test]
+    fn rewrite_mastery_rush_icons_rewrites_and_sanitizes_carryover_inputs() {
+        let mut manifest = std::collections::HashMap::new();
+        manifest.insert(
+            "res://Assets/Icons/copper_ore.png".to_string(),
+            PathBuf::from("/tmp/icons/abc123.png"),
+        );
+        manifest.insert(
+            "res://Assets/Icons/tin_ore.png".to_string(),
+            PathBuf::from("/tmp/icons/def456.png"),
+        );
+
+        let make_row = |carryover_icon: &str| {
+            serde_json::json!({
+                "task_id": "task_1",
+                "category_id": "easy",
+                "category_name": "Easy",
+                "points": 10,
+                "title": "Smelt Bronze",
+                "detail": "",
+                "current_progress": 0.0,
+                "target_progress": 10.0,
+                "remaining_progress": 10.0,
+                "status": "Ready",
+                "best_activity_icon": "res://Assets/Icons/copper_ore.png",
+                "progress_per_hour": 10.0,
+                "estimated_hours": 1.0,
+                "incremental_hours": 1.0,
+                "points_per_hour": 10.0,
+                "hours_per_point": 0.1,
+                "includes_upstream_crafting": false,
+                "upstream_time_share": 0.0,
+                "bank_inputs": [{
+                    "item_id": "MelvorBase:CopperOre",
+                    "item_name": "Copper Ore",
+                    "icon": "res://Assets/Icons/copper_ore.png",
+                    "qty_needed": 10,
+                    "qty_from_bank": 10
+                }],
+                "carryover_inputs": [
+                    {
+                        "item_id": "MelvorBase:TinOre",
+                        "item_name": "Tin Ore",
+                        "icon": carryover_icon,
+                        "qty_needed": 10,
+                        "qty_from_bank": 10
+                    },
+                    {
+                        "item_id": "MelvorBase:Missing",
+                        "item_name": "Missing",
+                        "icon": "res://Assets/Icons/missing_artwork.png",
+                        "qty_needed": 5,
+                        "qty_from_bank": 5
+                    }
+                ],
+                "in_recommended_plan": true,
+                "cumulative_hours": 1.0,
+                "cumulative_points": 10
+            })
+        };
+
+        let mut report: MasteryRushReport = serde_json::from_value(serde_json::json!({
+            "skill_id": "MelvorBase:Smithing",
+            "skill_name": "Smithing",
+            "total_points": 100,
+            "earned_points": 0,
+            "earned_percent": 0.0,
+            "completed_task_count": 0,
+            "total_task_count": 1,
+            "has_saved_task_progress": false,
+            "all_ranks": [],
+            "points_needed": 10,
+            "can_reach_target": true,
+            "total_rush_hours": 1.0,
+            "rush_points_gained": 10,
+            "recommended_steps": [make_row("res://Assets/Icons/tin_ore.png")],
+            "all_tasks": [make_row("res://Assets/Icons/unknown.png")]
+        }))
+        .expect("deserialize MasteryRushReport fixture");
+
+        rewrite_mastery_rush_icons(&manifest, &mut report);
+
+        let rec = &report.recommended_steps[0];
+        assert_eq!(
+            rec.best_activity_icon.as_deref(),
+            Some("mi2icon://localhost/abc123.png")
+        );
+        assert_eq!(rec.bank_inputs[0].icon, "mi2icon://localhost/abc123.png");
+        assert_eq!(
+            rec.carryover_inputs[0].icon,
+            "mi2icon://localhost/def456.png"
+        );
+        assert!(
+            rec.carryover_inputs[1].icon.is_empty(),
+            "missing_artwork carryover icon must be cleared"
+        );
+
+        let all = &report.all_tasks[0];
+        assert_eq!(all.bank_inputs[0].icon, "mi2icon://localhost/abc123.png");
+        assert!(
+            all.carryover_inputs[0].icon.is_empty(),
+            "unresolved res:// carryover icon must be cleared"
+        );
+        assert!(
+            all.carryover_inputs[1].icon.is_empty(),
+            "missing_artwork carryover icon in all_tasks must be cleared"
         );
     }
 
