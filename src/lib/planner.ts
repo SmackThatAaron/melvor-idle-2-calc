@@ -543,8 +543,24 @@ export function initialSpecificRoute(
 
 export const GUIDE_MODEL = 18;
 
+function stripNullishProps(v: unknown): unknown {
+  if (Array.isArray(v)) {
+    return v.map(stripNullishProps);
+  }
+  if (isRecord(v)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v)) {
+      if (val !== null && val !== undefined) {
+        out[k] = stripNullishProps(val);
+      }
+    }
+    return out;
+  }
+  return v;
+}
+
 export function guideConditions(profile: PlayerProfile, fingerprint?: CatalogIndexDto["fingerprint"]) {
-  return stableHash({
+  return stableHash(stripNullishProps({
     model: GUIDE_MODEL,
     fingerprint,
     mode: profile.gamemode,
@@ -574,7 +590,7 @@ export function guideConditions(profile: PlayerProfile, fingerprint?: CatalogInd
     ])),
     sources: profile.preferred_sources,
     locks: [...(profile.locked_bank_items ?? [])].sort(),
-  });
+  }));
 }
 
 export interface PinnedGuideRecord {

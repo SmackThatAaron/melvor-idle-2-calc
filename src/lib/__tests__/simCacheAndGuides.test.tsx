@@ -7,7 +7,7 @@ import { UpgradeRoiWidget } from "../../features/calculator/UpgradeRoiWidget";
 import { CombatLabView } from "../../features/combat/CombatLabView";
 import { QuestsView } from "../../features/quests/QuestsView";
 import { RankingsView } from "../../features/rankings/RankingsView";
-import { rememberRoute } from "../planner";
+import { guideConditions, rememberRoute } from "../planner";
 import { prewarmProfileCache, type PrewarmStatus } from "../prewarmCache";
 import {
   buildAfkScheduleCacheKey,
@@ -2201,6 +2201,118 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     expect(rankRow).toHaveTextContent(/Bank-Limited · 480 crafts · 1h 30m/i);
     expect(screen.getByTestId("ranking-bank-crafts-MelvorBase:StagLeatherBody")).toHaveTextContent(
       /480 crafts · \+120\.0K XP/i,
+    );
+  });
+
+  it("guideConditions produces identical hashes whether optional fields are explicit null or omitted/undefined", () => {
+    const catalog = buildCatalog();
+    const base = createDefaultProfile("hero", "Hero", catalog);
+
+    const withExplicitNulls: PlayerProfile = {
+      ...base,
+      offline_cap_hours: null,
+      afk_schedule: { SingleWindow: { hours: 8, offline_cap_hours: null } },
+      time_weather: { Pinned: { day_segment: null, weather_type: null } },
+      skill_loadouts: {
+        "MelvorBase:Attack": {
+          ...createEmptySkillLoadout(),
+          food: {
+            item_id: "MelvorBase:Shrimp",
+            depletion_mode: "Deplete",
+            quantity_override: null,
+            enabled: true,
+          },
+          potion: null,
+          bait: null,
+          trap: null,
+          ammo: null,
+          attack_stance: null,
+          magic_spell: null,
+          magic_imbuement: null,
+        },
+      },
+      hunting_animal_configs: {
+        "MelvorBase:Stag": {
+          selected_trap: null,
+          use_bait: false,
+          trapless_enabled: true,
+        },
+      },
+      slayer_preferences: {
+        ...base.slayer_preferences,
+        enemy_loadouts: {
+          "MelvorBase:Golbin": {
+            ...createEmptySkillLoadout(),
+            food: null,
+            potion: null,
+            bait: null,
+            trap: null,
+            ammo: null,
+            attack_stance: null,
+            magic_spell: null,
+            magic_imbuement: null,
+          },
+        },
+      },
+    };
+
+    const withOmittedAndUndefined: PlayerProfile = {
+      ...base,
+      offline_cap_hours: undefined,
+      afk_schedule: { SingleWindow: { hours: 8 } },
+      time_weather: { Pinned: { day_segment: undefined } },
+      skill_loadouts: {
+        "MelvorBase:Attack": {
+          equipment: {},
+          toolbelt: {},
+          food: {
+            item_id: "MelvorBase:Shrimp",
+            depletion_mode: "Deplete",
+            enabled: true,
+          },
+          extra_consumables: {},
+          prayers: {},
+          rune_depletion_mode: "Deplete",
+          prayer_depletion_mode: "Deplete",
+          trapless_enabled: false,
+        },
+      },
+      hunting_animal_configs: {
+        "MelvorBase:Stag": {
+          use_bait: false,
+          trapless_enabled: true,
+        },
+      },
+      slayer_preferences: {
+        ...base.slayer_preferences,
+        enemy_loadouts: {
+          "MelvorBase:Golbin": {
+            equipment: {},
+            toolbelt: {},
+            extra_consumables: {},
+            prayers: {},
+            rune_depletion_mode: "Deplete",
+            prayer_depletion_mode: "Deplete",
+            trapless_enabled: false,
+          },
+        },
+      },
+    };
+    delete withOmittedAndUndefined.offline_cap_hours;
+
+    expect(guideConditions(withExplicitNulls, catalog.fingerprint)).toBe(
+      guideConditions(withOmittedAndUndefined, catalog.fingerprint),
+    );
+    expect(guideConditions(withExplicitNulls, null)).toBe(
+      guideConditions(withOmittedAndUndefined, undefined),
+    );
+    // Non-nullish value changes still invalidate the hash
+    const changed = {
+      ...withOmittedAndUndefined,
+      offline_cap_hours: 12,
+    };
+    expect(guideConditions(changed, catalog.fingerprint)).not.toBe(
+      guideConditions(withOmittedAndUndefined, catalog.fingerprint),
     );
   });
 });
