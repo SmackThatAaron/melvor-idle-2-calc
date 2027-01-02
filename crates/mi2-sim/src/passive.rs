@@ -7665,34 +7665,33 @@ fn simulate_farming_allocation(
                 // Entering `CanPlant` after any harvest runs `PerformAutoCompost`
                 // independently of `auto_plant` (paying automation cost before checking
                 // compost stock), and then conditionally runs `PerformAutoPlant`.
-                let mut auto_compost_attempted = false;
+                let mut auto_compost_paid = false;
                 if !manual_plant_due
                     && plots[p_idx].detail.auto_compost
                     && let Some(cid) = plots[p_idx].detail.compost_item_id.clone()
-                {
-                    auto_compost_attempted = true;
-                    if try_pay_farming_automation_costs(
+                    && try_pay_farming_automation_costs(
                         &plots[p_idx].replant_no_compost_stats,
                         unlimited_extras,
                         stock,
                         funds,
                         outcome,
+                    )
+                {
+                    auto_compost_paid = true;
+                    if roll_shadow_or_real(
+                        stop.shadow_roll_mode,
+                        rng,
+                        plots[p_idx]
+                            .replant_no_compost_stats
+                            .compost_preservation_chance,
+                        outcome,
                     ) {
-                        if roll_shadow_or_real(
-                            stop.shadow_roll_mode,
-                            rng,
-                            plots[p_idx]
-                                .replant_no_compost_stats
-                                .compost_preservation_chance,
-                            outcome,
-                        ) {
+                        plots[p_idx].compost_applied = true;
+                    } else {
+                        let cost = [(cid.clone(), 1u64)];
+                        if try_consume_from_stock(unlimited_extras, stock, &cost) {
+                            add_u64(&mut outcome.compost_consumed, &cid, 1);
                             plots[p_idx].compost_applied = true;
-                        } else {
-                            let cost = [(cid.clone(), 1u64)];
-                            if try_consume_from_stock(unlimited_extras, stock, &cost) {
-                                add_u64(&mut outcome.compost_consumed, &cid, 1);
-                                plots[p_idx].compost_applied = true;
-                            }
                         }
                     }
                 }
@@ -7747,11 +7746,11 @@ fn simulate_farming_allocation(
                 }
 
                 // Auto-compost (when enabled) was already attempted above upon entering `CanPlant`.
+                // If auto-compost could not run due to missing automation costs (e.g. Wine) and
+                // we are doing a manual replant at this check-in (`!is_auto_replant`), allow
+                // manual composting consistently with delayed manual replant.
                 plots[p_idx].using_init_stats = !is_auto_replant;
-                let compost_id = if already_composted
-                    || auto_compost_attempted
-                    || (is_auto_replant && !plots[p_idx].detail.auto_compost)
-                {
+                let compost_id = if already_composted || auto_compost_paid || is_auto_replant {
                     None
                 } else {
                     plots[p_idx].detail.compost_item_id.clone()
@@ -13704,6 +13703,22 @@ fn simulate_ranching_group(
                 runs[d_idx].awaiting_activation && next_t >= b.active_start_hours - TIME_EPS
             })
             .collect();
+        // Once time advances strictly past an active or dormant demand's start boundary without
+        // immediate boundary petting, any inherited `deferred_pet_aged_one_tick` flag no longer
+        // applies to future petting check-ins.
+        for enc in &mut enclosures {
+            let owner = enc.owner;
+            if !runs[owner].done && next_t > batch[owner].start_hours + TIME_EPS {
+                for a in &mut enc.animals {
+                    a.deferred_pet_aged_one_tick = false;
+                }
+                for other in &mut enc.other_species {
+                    for oa in &mut other.instances {
+                        oa.deferred_pet_aged_one_tick = false;
+                    }
+                }
+            }
+        }
 
         // Exact DLL `RanchingPassiveComponent.OnTick()` order across ALL active lands in
         // `Config.Land` order:
@@ -15126,6 +15141,14 @@ fn simulate_ranching_group(
                                         if depleted {
                                             rebuild_all_ranching_stats!();
                                         }
+                                    } else if !runs[owner].awaiting_activation
+                                        && plan.schedule.is_continuous()
+                                        && lag > 0.0
+                                    {
+                                        let rebuy_t =
+                                            next_checkin_at_or_after(next_t, &plan.schedule, lag);
+                                        pending_manual_rebuy[e_idx] =
+                                            pending_manual_rebuy[e_idx].min(rebuy_t);
                                     }
                                 } else if !runs[owner].awaiting_activation
                                     && plan.schedule.is_continuous()
@@ -16907,9 +16930,8 @@ fn simulate_ranching_group(
                         if can_breed_u_with_res {
                             let limit = unassigned_lands[u_idx].animal_limit as usize;
                             let sp_order = unassigned_lands[u_idx].species_order.clone();
-                            let u_post_lo = batch
-                                .first()
-                                .and_then(|b0| sim_post_depletion_loadouts.get(&b0.tracker_idx));
+                            let u_post_lo = unassigned_tracker_idx
+                                .and_then(|ti| sim_post_depletion_loadouts.get(&ti));
                             for sid in sp_order {
                                 let total_alive = unassigned_lands[u_idx]
                                     .animals
@@ -17178,6 +17200,14 @@ fn simulate_ranching_group(
                 enc.dormant_use_treats = None;
                 enc.dormant_supplied_treats = None;
                 enc.dormant_assume_infinite_inputs = None;
+                for a in &mut enc.animals {
+                    a.deferred_pet_aged_one_tick = false;
+                }
+                for other in &mut enc.other_species {
+                    for oa in &mut other.instances {
+                        oa.deferred_pet_aged_one_tick = false;
+                    }
+                }
                 if let Some(prev_dt) = enc.dormant_tracker_idx.take()
                     && prev_dt != batch[owner].tracker_idx
                 {
@@ -19014,6 +19044,13 @@ fn simulate_ranching_group(
                     add_u64(&mut outcome.ranching_animal_minutes_alive, &other_sid, mins);
                 }
             }
+            if runs[d_idx].product_ticks > 0 {
+                add_u64(
+                    &mut outcome.harvests_completed,
+                    &b.alloc.demand.demand_id,
+                    runs[d_idx].product_ticks,
+                );
+            }
             let active = |t| passive_active_hours_at(t, &plan.schedule, offline_cap);
             let remaining = |t: f64| {
                 if t.is_finite() {
@@ -19290,6 +19327,18 @@ fn simulate_ranching_group(
         } else {
             last_time
         };
+        if end > last_time + TIME_EPS {
+            for enc in &mut own_encs {
+                for a in &mut enc.animals {
+                    a.deferred_pet_aged_one_tick = false;
+                }
+                for other in &mut enc.other_species {
+                    for oa in &mut other.instances {
+                        oa.deferred_pet_aged_one_tick = false;
+                    }
+                }
+            }
+        }
         let active = |t| passive_active_hours_at(t, &plan.schedule, offline_cap);
         let remaining = |t: f64| {
             if t.is_finite() {
@@ -31868,5 +31917,284 @@ mod phase_and_terminal_tests {
             out_r_cancel.demand_wall_hours
         );
         assert!(out_r_cancel.passive_wall_hours < 1.0);
+    }
+
+    #[test]
+    fn wave6_p2_2_run_unassigned_breed_pre_activate_uses_unassigned_tracker_idx() {
+        // Directly exercise `simulate_ranching_group` in `pre_activate_window` (`batch_entries`
+        // empty!) when an unassigned land (`L1`) carries a deferred `pending_auto_rebuys` entry
+        // that depletes a `-6000` FlatHappiness consumable on `unassigned_tracker_idx` while `L2`
+        // runs `run_unassigned_breed!` at `t = 0.0`.
+        // Without the fix (`batch.first()` instead of `unassigned_tracker_idx`), `u_post_lo` is
+        // `None`, happiness stays `0.0 < 0.75`, and `L2` stays at 2 Sheep instead of breeding to 3!
+        let mut catalog = GameCatalog {
+            ranching_land_order: vec!["L1".into(), "L2".into()],
+            ..Default::default()
+        };
+        let mk_item = |id: &str| mi2_data::Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+            capabilities: mi2_data::ItemCapabilities::default(),
+        };
+        for id in ["Meat", "Wool"] {
+            catalog.items.insert(id.into(), mk_item(id));
+        }
+        let mut sad_charm = mk_item("SadCharm");
+        sad_charm.capabilities.toolbelt = Some(mi2_data::ToolbeltCapability {
+            fits_in_slot: "MelvorBase:RanchingUtility".into(),
+            requirements: vec![],
+            bonuses: Some(mi2_data::ModifierBundle {
+                global: vec![],
+                component: vec![mi2_data::ComponentModifier {
+                    stat: mi2_data::StatKey {
+                        stats_type: "MelvorBase:RanchingAction".into(),
+                        name: "FlatHappiness".into(),
+                    },
+                    value: -6_000.0,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                combat_effect: vec![],
+            }),
+            can_equip_quantity: true,
+            consumes_on: vec![mi2_data::TypedData {
+                kind: "MelvorBase:GainExperience".into(),
+                data: serde_json::json!({}),
+            }],
+        });
+        catalog.items.insert("SadCharm".into(), sad_charm);
+
+        let mk_animal = |id: &str, prod: &str, pack: Vec<mi2_data::PackSatisfactionBonus>| {
+            mi2_data::RanchingAnimal {
+                id: id.into(),
+                display_name: id.into(),
+                display_name_plural: None,
+                icon: String::new(),
+                category: None,
+                base_experience: 10.0,
+                purchase_costs: mi2_data::CostBundle::default(),
+                base_variant_interval: 0.0,
+                lifespan_interval: 50.0 * 3_600_000.0,
+                product_interval: 10.0 * 3_600_000.0,
+                base_variant: None,
+                variants: vec![],
+                products: vec![mi2_data::ItemQty {
+                    item_id: prod.into(),
+                    quantity: 10,
+                }],
+                eats: vec![],
+                treats: vec![],
+                requires_pets: false,
+                pack_satisfaction_bonuses: pack,
+                requirements: vec![],
+                display_requirements: vec![],
+            }
+        };
+        catalog
+            .ranching_animals
+            .insert("Pig".into(), mk_animal("Pig", "Meat", vec![]));
+        catalog.ranching_animals.insert(
+            "Sheep".into(),
+            mk_animal(
+                "Sheep",
+                "Wool",
+                vec![mi2_data::PackSatisfactionBonus {
+                    id: "pack2".into(),
+                    animal_count: 2,
+                    satisfaction: 12_500.0,
+                }],
+            ),
+        );
+        let mk_enc = |id: &str, sp: &str, limit: u32| mi2_data::RanchingEnclosure {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            category: None,
+            animals: vec![sp.into()],
+            animal_limit: limit,
+            costs: mi2_data::CostBundle::default(),
+            upgrades_to: None,
+            requirements: vec![],
+            display_requirements: vec![],
+        };
+        catalog
+            .ranching_enclosures
+            .insert("PigPen".into(), mk_enc("PigPen", "Pig", 1));
+        catalog
+            .ranching_enclosures
+            .insert("SheepPen".into(), mk_enc("SheepPen", "Sheep", 3));
+
+        let mut profile = PlayerProfile {
+            afk_schedule: AfkSchedule::Continuous,
+            ..Default::default()
+        };
+        profile
+            .owned_pool
+            .bank_quantities
+            .insert("SadCharm".into(), 1);
+        profile
+            .owned_pool
+            .consumable_quantities
+            .insert("SadCharm".into(), 1);
+        let ranch_lo = SkillLoadout {
+            extra_consumables: BTreeMap::from([(
+                "MelvorBase:RanchingUtility".into(),
+                mi2_data::profile::ConsumableSlotConfig::new(
+                    "SadCharm",
+                    mi2_data::profile::DepletionMode::Deplete,
+                ),
+            )]),
+            ..Default::default()
+        };
+        profile
+            .skill_loadouts
+            .insert("MelvorBase:Ranching".into(), ranch_lo.clone());
+        for (lid, eid) in [("L1", "PigPen"), ("L2", "SheepPen")] {
+            profile.ranching.unlocked_lands.insert(lid.into());
+            profile.ranching.enclosures.insert(
+                lid.into(),
+                mi2_data::profile::RanchingEnclosureAssignment {
+                    enclosure_id: eid.into(),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mk_saved_sheep = |order_idx: usize| ActiveAnimalSim {
+            order_idx,
+            variant_id: None,
+            grew_up: true,
+            hunger: 1.0,
+            safety: Some(1.0),
+            satisfaction: 0.0,
+            wants_pets: false,
+            pet_count: 0,
+            is_sick: false,
+            active_treats: BTreeSet::new(),
+            applied_treats: BTreeSet::new(),
+            pending_treat_sync: false,
+            pending_init_treat: None,
+            deferred_pet_aged_one_tick: false,
+            fed_event_subscribed: true,
+            deferred_auto_buy_at_death: None,
+            grow_up_time: f64::INFINITY,
+            death_time: 50.0,
+            next_pet_time: f64::INFINITY,
+        };
+        let mut active_ranching = RanchContinuation::default();
+        active_ranching.lands.insert(
+            "L1".into(),
+            SavedPen {
+                first_minute: 1.0 / 60.0,
+                species: "Pig".into(),
+                enclosure: "PigPen".into(),
+                animals: vec![],
+                other_species: vec![],
+                pending_auto_rebuys: vec![(0, "Pig".into())],
+                auto_buy_species: BTreeSet::from(["Pig".into()]),
+                use_treats: false,
+                supplied_treats: None,
+                assume_infinite_inputs: false,
+                loadout: ranch_lo.clone(),
+                pending_dying_treat_consumers: vec![],
+                maintenance: 1.0,
+                product: 10.0,
+                food: 10.0,
+                upkeep: 10.0,
+                treat: 24.0,
+                breed: 1.0,
+                manual: f64::INFINITY,
+                from_pre_activation: false,
+            },
+        );
+        active_ranching.lands.insert(
+            "L2".into(),
+            SavedPen {
+                first_minute: 1.0 / 60.0,
+                species: "Sheep".into(),
+                enclosure: "SheepPen".into(),
+                animals: vec![mk_saved_sheep(0), mk_saved_sheep(1)],
+                other_species: vec![],
+                pending_auto_rebuys: vec![],
+                auto_buy_species: BTreeSet::new(),
+                use_treats: false,
+                supplied_treats: None,
+                assume_infinite_inputs: false,
+                loadout: ranch_lo,
+                pending_dying_treat_consumers: vec![],
+                maintenance: 1.0,
+                product: 10.0,
+                food: 10.0,
+                upkeep: 10.0,
+                treat: 24.0,
+                breed: 0.0, // boundary-due at t = 0.0 alongside L1's deferred auto-rebuy!
+                manual: f64::INFINITY,
+                from_pre_activation: false,
+            },
+        );
+
+        let plan = partition_passive_slots(&catalog, &profile, &[], &AfkSchedule::Continuous, true);
+        let mut global_timers = RanchGlobalTimers::default();
+        let mut pen_saved_at = BTreeMap::new();
+        let mut land_timer_queue = RanchLandTimerQueue::default();
+        let mut stock = PassiveStock::overlay(&profile.owned_pool);
+        let mut funds: BTreeMap<String, u64> = BTreeMap::new();
+        let mut shared_trackers = Vec::new();
+        let mut outcome = PassiveTrialOutcome::default();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+        let mut probe_none = |_: &PassiveStock<'_>,
+                              _: &BTreeMap<String, u64>,
+                              _: &[(String, SkillLoadout, PassiveConsumableTracker)],
+                              _: f64| BTreeMap::new();
+
+        simulate_ranching_group(
+            &catalog,
+            &profile,
+            &plan,
+            &active_ranching,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &mut probe_none,
+            0.5,
+            0.5,
+            Some((0.0, 0.5)),
+            &mut [],
+            &mut global_timers,
+            &mut pen_saved_at,
+            &mut land_timer_queue,
+            &mut stock,
+            &mut funds,
+            &mut shared_trackers,
+            &mut outcome,
+            None,
+            &mut rng,
+            PassiveStop::default(),
+        );
+
+        let l2 = outcome
+            .successor_ranching
+            .lands
+            .get("L2")
+            .expect("L2 must be saved in successor_ranching");
+        assert_eq!(
+            l2.animals.len(),
+            3,
+            "run_unassigned_breed! in pre_activate_window must read unassigned_tracker_idx post-depletion loadout and breed a 3rd Sheep"
+        );
     }
 }
