@@ -15,6 +15,16 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.31",
+    date: "2027-01-01",
+    title: "Mastery guides respect your saved progress",
+    highlights: [
+      "The simulator skips guild ranks you already own, even when your save lists only the highest rank and partial task progress.",
+      "Guides skip completed mastery tasks and show the remaining goals when a step combines multiple tasks.",
+      "For an older pinned guide, select Re-anchor guide from current save once to refresh its tasks.",
+    ],
+  },
+  {
     version: "0.1.30",
     date: "2026-12-29",
     title: "Smooth Mastery route scrolling and async icon caching on Linux",
