@@ -100,22 +100,33 @@ export function loadProfile(profileId: string): Promise<PlayerProfile> {
   return invoke<PlayerProfile>("load_profile", { profile_id: profileId }).then(normalizeLiveSkillLevels);
 }
 
-// Keep user edits ordered after any automatic save already in flight. Tauri's
-// mutex protects the file itself, but concurrently spawned tasks can race.
-const pendingSaves = new Map<string, Promise<ProfileSummary>>();
-export function saveProfile(profile: PlayerProfile, stillCurrent?: () => boolean): Promise<ProfileSummary> {
-  const write = async () => {
-    if (stillCurrent && !stillCurrent()) throw new Error("Superseded save");
-    return invoke<ProfileSummary>("save_profile", { profile });
-  };
-  const previous = pendingSaves.get(profile.id);
-  const pending = previous ? previous.then(write, write) : write();
-  pendingSaves.set(profile.id, pending);
+// Keep per-profile saves and deletes strictly ordered so queued writes never
+// race with or resurrect a deleted profile.
+const pendingProfileOps = new Map<string, Promise<unknown>>();
+const profileDeleteGen = new Map<string, number>();
+
+function enqueueProfileOp<T>(profileId: string, op: () => Promise<T>): Promise<T> {
+  const previous = pendingProfileOps.get(profileId);
+  const pending = previous ? previous.then(op, op) : op();
+  pendingProfileOps.set(profileId, pending);
   const release = () => {
-    if (pendingSaves.get(profile.id) === pending) pendingSaves.delete(profile.id);
+    if (pendingProfileOps.get(profileId) === pending) {
+      pendingProfileOps.delete(profileId);
+    }
   };
   void pending.then(release, release);
   return pending;
+}
+
+export function saveProfile(profile: PlayerProfile, stillCurrent?: () => boolean): Promise<ProfileSummary> {
+  const gen = profileDeleteGen.get(profile.id) ?? 0;
+  return enqueueProfileOp(profile.id, async () => {
+    if ((profileDeleteGen.get(profile.id) ?? 0) !== gen) {
+      throw new Error("Superseded save");
+    }
+    if (stillCurrent && !stillCurrent()) throw new Error("Superseded save");
+    return invoke<ProfileSummary>("save_profile", { profile });
+  });
 }
 
 export function cloneProfile(
@@ -131,7 +142,10 @@ export function cloneProfile(
 }
 
 export function deleteProfile(profileId: string): Promise<void> {
-  return invoke<void>("delete_profile", { profile_id: profileId });
+  profileDeleteGen.set(profileId, (profileDeleteGen.get(profileId) ?? 0) + 1);
+  return enqueueProfileOp(profileId, () =>
+    invoke<void>("delete_profile", { profile_id: profileId }),
+  );
 }
 
 export function discoverLocalSaves(): Promise<DiscoveredSave[]> {

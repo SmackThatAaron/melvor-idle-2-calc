@@ -449,9 +449,11 @@ function evaluateActivePhaseProgress(
     }
   }
 
-  // Back-propagate completion for untimed/0-XP prep steps preceding a step with live XP progress.
+  // Back-propagate completion for untimed/0-XP prep steps preceding a step with live XP progress,
+  // and for non-mastery prep steps immediately preceding a completed mastery task in a Mastery phase.
   const effectiveFracs: number[] = new Array(count).fill(0);
   let seenLaterProgress = false;
+  let nextMasteryCompleted = false;
   const laterTasks = new Set<string>();
   for (let k = count - 1; k >= 0; k--) {
     const step = steps[start + k];
@@ -460,9 +462,16 @@ function evaluateActivePhaseProgress(
     if (guild?.task_ids.length) {
       // Completion can precede expected XP. XP alone cannot finish the last
       // leg, but can still advance earlier training and resupply segments.
-      if (masteryStepDone(step, profile)) rf = 1;
-      else if (!guild.task_ids.every(id => laterTasks.has(id))) rf = 0;
+      if (masteryStepDone(step, profile)) {
+        rf = 1;
+        nextMasteryCompleted = true;
+      } else {
+        nextMasteryCompleted = false;
+        if (!guild.task_ids.every(id => laterTasks.has(id))) rf = 0;
+      }
       for (const id of guild.task_ids) laterTasks.add(id);
+    } else if (phase.kind === "Mastery" && nextMasteryCompleted) {
+      rf = 1;
     }
     if (rf !== null) {
       effectiveFracs[k] = rf;
@@ -479,11 +488,14 @@ function evaluateActivePhaseProgress(
     }
   }
 
+  const isTimedStep = (k: number) =>
+    steps[start + k].active_hours > 0 ||
+    steps[start + k].passive_hours > 0 ||
+    stepHours[k] > 0;
+
   let selectedOffset: number | null;
   if (incompleteIndices.length > 0) {
-    const timedOffset = incompleteIndices.find(
-      (k) => steps[start + k].active_hours > 0,
-    );
+    const timedOffset = incompleteIndices.find(isTimedStep);
     selectedOffset = timedOffset ?? incompleteIndices[0];
   } else if (steps.slice(start, end).some(step => step.mastery?.task_ids.length)) {
     // A missing rank may require a different task. Don't repeat the last
@@ -492,7 +504,7 @@ function evaluateActivePhaseProgress(
   } else {
     let lastTimed = count - 1;
     for (let k = count - 1; k >= 0; k--) {
-      if (steps[start + k].active_hours > 0) {
+      if (isTimedStep(k)) {
         lastTimed = k;
         break;
       }

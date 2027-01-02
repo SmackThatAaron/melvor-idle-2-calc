@@ -924,6 +924,8 @@ export function App() {
 
   const handleDeleteProfile = useCallback(
     async (profileId: string) => {
+      const deletingActive = activeProfileRef.current.id === profileId;
+      const preDeleteSeq = deletingActive ? ++profileLoadSeqRef.current : profileLoadSeqRef.current;
       await deleteProfile(profileId);
       invalidateSimCacheForProfile(profileId);
       clearProfilePlannerStorage(profileId);
@@ -935,7 +937,8 @@ export function App() {
         /* Storage is optional. */
       }
       if (!isMountedRef.current) return;
-      const loadSeq = ++profileLoadSeqRef.current;
+      if (deletingActive && preDeleteSeq !== profileLoadSeqRef.current) return;
+      const loadSeq = deletingActive ? preDeleteSeq : ++profileLoadSeqRef.current;
 
       let remaining: ProfileSummary[] | null = null;
       let listError: string | null = null;

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../App";
 import { isMasteryRankSatisfied, syncGuideWithProfile } from "../lib/guideSync";
+import { deleteProfile, saveProfile } from "../lib/ipc";
 import { foodStats } from "../lib/itemStats";
 import { remainingMasterySteps, routeIngredients, rushIngredients } from "../lib/masteryIngredients";
 import type { GuideStrategy, PlanStep } from "../lib/planner";
@@ -701,7 +702,9 @@ describe("Frontend Core hardening regressions", () => {
     const sync = syncGuideWithProfile(strategy, {}, profile, null, {
       "MelvorBase:Herblore": "MelvorBase:HerbloreRank1",
     });
-    expect(sync.liveNextAction?.step_index).toBe(1);
+    // R16-F2: passive prep step (passive_hours > 0) must be selected as liveNextAction, not skipped.
+    expect(sync.liveNextAction?.step_index).toBe(0);
+    expect(sync.liveNextAction?.active_label).toBe("Grow Herbs");
 
     const remaining = remainingMasterySteps(strategy, sync, profile);
     expect(remaining).toHaveLength(2);
@@ -714,6 +717,47 @@ describe("Frontend Core hardening regressions", () => {
     expect(seedRow?.missing).toBe(10);
     expect(herbRow?.missing).toBe(100);
     expect([...(herbRow?.sources ?? [])]).toContain("Grow Herbs");
+
+    // Instant 0h shop prep (active_hours: 0, passive_hours: 0) is skipped by liveNextAction,
+    // yet remainingMasterySteps still retains it for BOM / coveredPrep.
+    const instantShopPrep = makePlanStep({
+      activity_id: "shop_buy:MelvorBase:Vial",
+      skill_id: "MelvorBase:Shop",
+      label: "Buy Vials",
+      start_hours: 0,
+      finish_hours: 0,
+      next_interaction_hours: 0,
+      active_hours: 0,
+      passive_hours: 0,
+      inputs: { "MelvorBase:Token": 5 },
+      outputs: { "MelvorBase:Vial": 50 },
+    });
+    const vialMastery = makePlanStep({
+      activity_id: "herblore:MelvorBase:VialPotion",
+      skill_id: "MelvorBase:Herblore",
+      label: "Brew Vial Potions",
+      start_hours: 0,
+      finish_hours: 1,
+      next_interaction_hours: 1,
+      active_hours: 1,
+      passive_hours: 0,
+      inputs: { "MelvorBase:Vial": 50 },
+      outputs: {},
+      mastery: { skill_id: "MelvorBase:Herblore", task_ids: ["T_VIAL"] },
+    });
+    const shopStrategy: GuideStrategy = {
+      ...strategy,
+      route: { ...strategy.route, steps: [instantShopPrep, vialMastery] },
+    };
+    const shopSync = syncGuideWithProfile(shopStrategy, {}, profile, null, {
+      "MelvorBase:Herblore": "MelvorBase:HerbloreRank1",
+    });
+    expect(shopSync.liveNextAction?.step_index).toBe(1);
+    const shopRemaining = remainingMasterySteps(shopStrategy, shopSync, profile);
+    expect(shopRemaining).toEqual([instantShopPrep, vialMastery]);
+    const shopBom = routeIngredients(shopRemaining, profile, true);
+    expect(shopBom.find((r) => r.id === "MelvorBase:Token")?.missing).toBe(5);
+    expect([...(shopBom.find((r) => r.id === "MelvorBase:Vial")?.sources ?? [])]).toContain("Buy Vials");
 
     // Floating-point demand drift (0.1 + 0.2 - 0.1 - 0.2) must still allow upstream prep skipping.
     const floatProfile = createDefaultProfile("float", "Float");
@@ -1102,5 +1146,354 @@ describe("Frontend Core hardening regressions", () => {
     };
     profile.skill_loadouts["MelvorBase:Combat"] = combat;
     expect(equippedItemQuantityLocal(profile, "MelvorBase:ItemA")).toBe(1);
+  });
+
+  it("back-propagates completed mastery tasks onto preceding timed prep steps (R15-F1)", () => {
+    const profile = createDefaultProfile("r15-f1", "R15 F1");
+    profile.mastery_guild_task_progress = {
+      "MelvorBase:Smithing": {
+        t1: { progress: 1, completed: true, trigger_met: false },
+      },
+    };
+    const prep1 = makePlanStep({
+      activity_id: "mining:MelvorBase:Ore",
+      skill_id: "MelvorBase:Mining",
+      label: "Mine Ore for T1",
+      start_hours: 0,
+      finish_hours: 1,
+      next_interaction_hours: 1,
+      active_hours: 1,
+      inputs: {},
+      outputs: { "MelvorBase:Ore": 50 },
+      xp_by_skill: { "MelvorBase:Mining": 1000 },
+    });
+    const task1 = makePlanStep({
+      activity_id: "smithing:MelvorBase:Bar",
+      skill_id: "MelvorBase:Smithing",
+      label: "Smith T1",
+      start_hours: 1,
+      finish_hours: 2,
+      next_interaction_hours: 2,
+      active_hours: 1,
+      inputs: { "MelvorBase:Ore": 50 },
+      outputs: {},
+      xp_by_skill: { "MelvorBase:Smithing": 1000 },
+      mastery: { skill_id: "MelvorBase:Smithing", task_ids: ["t1"] },
+    });
+    const singleStrategy: GuideStrategy = {
+      label: "Fastest",
+      route: {
+        label: "Fastest",
+        hours: 2,
+        setup_hours: 0,
+        manual_switches: 1,
+        next_interaction_hours: 2,
+        wait_hours: 0,
+        check_ins: 1,
+        phases: [],
+        steps: [prep1, task1],
+        crafts: [],
+        upgrades: [],
+        buffers: [],
+        completed: 1,
+        trials: 1,
+        p10: 2,
+        p90: 2,
+        warnings: [],
+        final_levels: {},
+      },
+      macro_phases: [
+        {
+          id: "phase-m",
+          title: "Smithing Mastery",
+          summary: "",
+          kind: "Mastery",
+          start_hours: 0,
+          finish_hours: 2,
+          duration_hours: 2,
+          active_step_start: 0,
+          active_step_end: 2,
+          skills_advanced: {},
+          target_checkpoints: {},
+          synergies: [],
+          unlocks_gained: [
+            {
+              id: "guild:MelvorBase:SmithRank1",
+              kind: "MasteryGuild",
+              label: "Smith Rank 1",
+              affected_skills: ["MelvorBase:Smithing"],
+              setup_hours: 0,
+              saved_hours: 0,
+              net_hours: 0,
+              prereq_levels: {},
+            },
+          ],
+          passive_directives: [],
+        },
+      ],
+      unlock_summary: [],
+      synergy_highlights: [],
+      passive_summary: [],
+      total_hours: 2,
+      active_hours: 2,
+      passive_hours: 0,
+      is_preview: false,
+    };
+
+    // All mastery tasks in the phase are done -> prep1 must also be back-propagated done,
+    // triggering exhaustedMastery (liveNextAction === null, remainingHours === 0).
+    const doneSync = syncGuideWithProfile(singleStrategy, {}, profile, null, {
+      "MelvorBase:Smithing": "MelvorBase:SmithRank1",
+    });
+    expect(doneSync.liveNextAction).toBeNull();
+    expect(doneSync.remainingHours).toBe(0);
+    expect(doneSync.driftReasons.join(" ")).toContain("rank is still pending");
+
+    // With a second incomplete mastery task and its own prep, liveNextAction must advance to prep2.
+    const prep2 = makePlanStep({
+      activity_id: "mining:MelvorBase:Coal",
+      skill_id: "MelvorBase:Mining",
+      label: "Mine Coal for T2",
+      start_hours: 2,
+      finish_hours: 3,
+      next_interaction_hours: 3,
+      active_hours: 1,
+      inputs: {},
+      outputs: { "MelvorBase:Coal": 50 },
+    });
+    const task2 = makePlanStep({
+      activity_id: "smithing:MelvorBase:Steel",
+      skill_id: "MelvorBase:Smithing",
+      label: "Smith T2",
+      start_hours: 3,
+      finish_hours: 4.5,
+      next_interaction_hours: 4.5,
+      active_hours: 1.5,
+      inputs: { "MelvorBase:Coal": 50 },
+      outputs: {},
+      mastery: { skill_id: "MelvorBase:Smithing", task_ids: ["t2"] },
+    });
+    const twoTaskStrategy: GuideStrategy = {
+      ...singleStrategy,
+      route: { ...singleStrategy.route, hours: 4.5, steps: [prep1, task1, prep2, task2] },
+      macro_phases: [
+        {
+          ...singleStrategy.macro_phases[0],
+          finish_hours: 4.5,
+          duration_hours: 4.5,
+          active_step_end: 4,
+        },
+      ],
+    };
+    const midSync = syncGuideWithProfile(twoTaskStrategy, {}, profile, null, {
+      "MelvorBase:Smithing": "MelvorBase:SmithRank1",
+    });
+    expect(midSync.liveNextAction?.step_index).toBe(2);
+    expect(midSync.liveNextAction?.active_label).toBe("Mine Coal for T2");
+    expect(midSync.remainingHours).toBeCloseTo(2.5, 5);
+  });
+
+  it("excludes sell: steps from debiting bank stock in routeIngredients and inflating coveredPrep demand (R15-F3)", () => {
+    const profile = createDefaultProfile("r15-f3", "R15 F3");
+    profile.owned_pool.bank_quantities["MelvorBase:Log"] = 50;
+
+    const prepChop = makePlanStep({
+      activity_id: "woodcutting:MelvorBase:Log",
+      skill_id: "MelvorBase:Woodcutting",
+      label: "Chop Logs",
+      inputs: { "MelvorBase:Seed": 10 },
+      outputs: { "MelvorBase:Log": 100 },
+    });
+    const sellSurplus = makePlanStep({
+      activity_id: "sell:MelvorBase:Log",
+      skill_id: "MelvorBase:Shop",
+      label: "Sell Surplus Logs",
+      inputs: { "MelvorBase:Log": 50 },
+      outputs: {},
+    });
+    const burnMastery = makePlanStep({
+      activity_id: "firemaking:MelvorBase:Log",
+      skill_id: "MelvorBase:Firemaking",
+      label: "Burn Logs",
+      inputs: { "MelvorBase:Log": 100 },
+      outputs: {},
+      mastery: { skill_id: "MelvorBase:Firemaking", task_ids: ["T_LOG"] },
+    });
+
+    const partialBom = routeIngredients([prepChop, sellSurplus, burnMastery], profile, true);
+    const logRow = partialBom.find((r) => r.id === "MelvorBase:Log");
+    expect(logRow).toMatchObject({ covered: 50, missing: 50 });
+
+    // When bank covers all non-sell demand (100 Log), coveredPrep must skip prepChop even with sell: step present.
+    profile.owned_pool.bank_quantities["MelvorBase:Log"] = 100;
+    const fullBom = routeIngredients([prepChop, sellSurplus, burnMastery], profile, true);
+    expect(fullBom.find((r) => r.id === "MelvorBase:Seed")).toBeUndefined();
+    expect(fullBom.find((r) => r.id === "MelvorBase:Log")).toMatchObject({ covered: 100, missing: 0 });
+  });
+
+  it("serializes deleteProfile behind in-flight saves, cancels queued saves, and bumps profileLoadSeqRef before deleting active profile (R15-F4)", async () => {
+    // 1. IPC queue ordering: save1 in-flight, save2 queued, then deleteProfile ->
+    //    save1 finishes, save2 is superseded (never invokes save_profile), delete_profile runs strictly after save1,
+    //    and a subsequent save3 runs strictly after delete_profile.
+    const events: string[] = [];
+    let finishSave1!: () => void;
+    let finishDelete!: () => void;
+    let saveCalls = 0;
+
+    mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "save_profile") {
+        saveCalls += 1;
+        const p = args?.profile as { name: string };
+        events.push(`save:start:${p.name}`);
+        if (saveCalls === 1) {
+          await new Promise<void>((r) => {
+            finishSave1 = r;
+          });
+        }
+        events.push(`save:end:${p.name}`);
+        return {
+          id: "race-id",
+          name: p.name,
+          schema_version: 1,
+          total_level: 10,
+          is_demo: false,
+          updated_at_epoch_ms: 1700000000000,
+        };
+      }
+      if (cmd === "delete_profile") {
+        events.push("delete:start");
+        await new Promise<void>((r) => {
+          finishDelete = r;
+        });
+        events.push("delete:end");
+        return null;
+      }
+      return null;
+    });
+
+    const p1 = createDefaultProfile("race-id", "Save1");
+    const p2 = createDefaultProfile("race-id", "Save2");
+    const p3 = createDefaultProfile("race-id", "Save3");
+
+    const s1 = saveProfile(p1);
+    const s2 = saveProfile(p2);
+    const del = deleteProfile("race-id");
+    const s3 = saveProfile(p3);
+
+    await waitFor(() => expect(events).toEqual(["save:start:Save1"]));
+    finishSave1();
+
+    await expect(s1).resolves.toMatchObject({ name: "Save1" });
+    await expect(s2).rejects.toThrow("Superseded save");
+    await waitFor(() => expect(events).toContain("delete:start"));
+    expect(events).not.toContain("save:start:Save2");
+    expect(events).not.toContain("save:start:Save3");
+
+    finishDelete();
+    await del;
+    await expect(s3).resolves.toMatchObject({ name: "Save3" });
+    expect(events).toEqual([
+      "save:start:Save1",
+      "save:end:Save1",
+      "delete:start",
+      "delete:end",
+      "save:start:Save3",
+      "save:end:Save3",
+    ]);
+
+    // 2. App.tsx handleDeleteProfile bumps profileLoadSeqRef BEFORE awaiting deleteProfile so
+    //    an in-flight startup reimportLatestLocalSave cannot resurrect the deleted active profile.
+    const user = userEvent.setup();
+    const catalog = makeCatalog();
+    const activeHero = createDefaultProfile("save_uuid-1", "Doomed Hero", catalog);
+    activeHero.source_save_path = "/saves/hero.sav";
+
+    let resolveDiscover!: (saves: unknown[]) => void;
+    let resolveAppDelete!: () => void;
+    let saveProfileInvocations = 0;
+
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return makeSyncStatus(catalog, true, "Synced.");
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") {
+        return [
+          {
+            id: activeHero.id,
+            name: activeHero.name,
+            schema_version: activeHero.schema_version,
+            total_level: 11,
+            is_demo: false,
+            updated_at_epoch_ms: 1700000000000,
+          },
+        ];
+      }
+      if (cmd === "load_profile") return activeHero;
+      if (cmd === "discover_local_saves") {
+        return new Promise<unknown[]>((resolve) => {
+          resolveDiscover = resolve;
+        });
+      }
+      if (cmd === "import_local_save") {
+        return { profile: activeHero, warnings: [] };
+      }
+      if (cmd === "save_profile") {
+        saveProfileInvocations += 1;
+        return null;
+      }
+      if (cmd === "delete_profile") {
+        return new Promise<null>((resolve) => {
+          resolveAppDelete = () => resolve(null);
+        });
+      }
+      return null;
+    });
+
+    render(<App />);
+    await waitFor(() => expect(resolveDiscover).toBeTypeOf("function"));
+
+    // Switch to Profile tab so the Delete Profile button renders while startup reimport is suspended in discover_local_saves.
+    await user.click(screen.getByRole("tab", { name: /Profile & Loadouts/i }));
+    const deleteTrigger = await screen.findByRole("button", { name: /Delete profile Doomed Hero/i });
+    await user.click(deleteTrigger);
+    const confirmDeleteBtn = await screen.findByRole("button", { name: "Delete Profile" });
+    await user.click(confirmDeleteBtn);
+
+    await waitFor(() => expect(resolveAppDelete).toBeTypeOf("function"));
+
+    // Resolve discover_local_saves WHILE deleteProfile is still awaiting: reimport must see bumped loadSeq and abort.
+    await act(async () => {
+      resolveDiscover([
+        {
+          path: "/saves/hero.sav",
+          steam_id: "123",
+          file_name: "hero.sav",
+          is_backup: false,
+          modified_epoch_ms: 1700000001000,
+          header: {
+            version: 1,
+            uuid: "uuid-1",
+            character_name: "Doomed Hero",
+            gamemode: "Standard",
+            timestamp_binary: 0,
+            active_entity_name: "",
+            active_action_name: "",
+            total_level: 11,
+            gp: 0,
+            slayer_coins: 0,
+            is_demo: false,
+          },
+        },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(saveProfileInvocations).toBe(0);
+
+    await act(async () => {
+      resolveAppDelete();
+    });
+    expect(saveProfileInvocations).toBe(0);
   });
 });

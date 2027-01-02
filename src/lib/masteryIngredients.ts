@@ -143,6 +143,7 @@ export function remainingMasterySteps(strategy: GuideStrategy, sync: GuideSyncSt
 function coveredPrep(steps: PlanStep[], profile: PlayerProfile) {
   const demand = new Map<string, number>();
   for (const step of steps) {
+    if (step.activity_id.startsWith("sell:")) continue;
     for (const [id, n] of Object.entries(step.inputs)) {
       if (!(n > 0)) continue;
       demand.set(id, n + (demand.get(id) ?? 0));
@@ -151,6 +152,7 @@ function coveredPrep(steps: PlanStep[], profile: PlayerProfile) {
   const skip = new Set<PlanStep>();
   for (let i = steps.length - 1; i >= 0; i--) {
     const step = steps[i];
+    if (step.activity_id.startsWith("sell:")) continue;
     const demandedProducts = Object.entries(step.outputs).filter(
       ([id, n]) => n > 0 && demand.has(id),
     );
@@ -180,13 +182,12 @@ export function routeIngredients(steps: PlanStep[], profile: PlayerProfile, useB
   const available = (id: string) => stock.get(id) ??
     (useBank ? getEffectiveConsumableQty(profile.owned_pool, id) : 0);
   for (const step of steps) {
-    if (skip?.has(step)) continue;
+    if (skip?.has(step) || step.activity_id.startsWith("sell:")) continue;
     for (const [id, count] of Object.entries(step.inputs)) {
       if (!(count > 0)) continue;
       const have = available(id);
       const used = Math.min(have, count);
       stock.set(id, have - used);
-      if (step.activity_id.startsWith("sell:")) continue;
       const row = ingredient(rows, id);
       row.covered += used;
       row.missing += count - used;
