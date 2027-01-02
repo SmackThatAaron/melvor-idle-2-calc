@@ -1,4 +1,5 @@
 import { PlannerLink } from "../planner/PlannerLink";
+import { MasteryIngredients } from "../planner/MasteryIngredients";
 import {
   AlertTriangle,
   ArrowRight,
@@ -1250,6 +1251,10 @@ export function MasteryRushPanel({
           </div>
 
           {/* Estimated plan */}
+          {!visiblePlan?.isPrior && report.recommended_steps.length > 0 && (
+            <MasteryIngredients catalog={catalog} rush={report} useBank={useBankStock}
+              partial={!report.can_reach_target} onOpen={onOpenTargetInCalculator} />
+          )}
           {report.recommended_steps.length > 0 && (
             <RecommendedPath report={report} onOpenTargetInCalculator={onOpenTargetInCalculator} />
           )}

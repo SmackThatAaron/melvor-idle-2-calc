@@ -2166,6 +2166,14 @@ describe("MasteryRushPanel background prewarm handoff", () => {
     expect(prepBox).toHaveTextContent(/Banana/);
     expect(prepBox).toHaveTextContent(/×226/);
     expect(within(prepBox).getByRole("button", { name: "Open" })).toBeInTheDocument();
+    const list = within(screen.getByRole("region", { name: "Mastery ingredients" }));
+    expect(list.getByRole("row", { name: /Sweet Dough/ })).toHaveTextContent("108");
+    expect(list.queryByText("Banana")).toBeNull();
+    fireEvent.click(list.getByRole("button", { name: /All inputs/ }));
+    expect(list.getByRole("row", { name: /Banana/ })).toHaveTextContent("226");
+    expect(list.getByRole("row", { name: /Flour/ })).toHaveTextContent("60");
+    fireEvent.click(list.getByRole("button", { name: "Open Sweet Dough in calculator" }));
+    expect(onOpenTarget).toHaveBeenCalledWith({ Item: { item_id: "sweet_dough" } });
   });
 
   it("AUD-UI-09, AUD-UI-18, AUD-UI-19: MasteryRushPanel clears prior plan on error, stops row navigation on ThievingAdvisoryBadge click, and avoids spurious cancel after completion", async () => {

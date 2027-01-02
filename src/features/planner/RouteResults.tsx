@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { MasteryIngredients } from "./MasteryIngredients";
 import { AlertTriangle, Clock3, ShieldCheck } from "lucide-react";
 import { ItemStats } from "../../components/ItemStats";
 import { GameIcon } from "../../components/GameIcon";
@@ -285,10 +286,12 @@ function BackgroundReminder({ profile }: { profile: PlayerProfile }) {
 
 export function RouteResults({
   profile,
+  showIngredients,
   report,
   catalog,
 }: {
   profile?: PlayerProfile;
+  showIngredients?: boolean;
   report: PlannerReport;
   catalog: CatalogIndexDto;
 }) {
@@ -440,6 +443,10 @@ export function RouteResults({
                 />
               )}
             </div>
+          )}
+          {profile && showIngredients && (
+            <MasteryIngredients catalog={catalog} profile={profile} plan={plan}
+              useBank partial={plan.completed === 0} />
           )}
           <section className="route-card">
             <h2>{next ? "Batch timeline" : plan.steps.length ? "What to do" : "Goal already reached"}</h2>

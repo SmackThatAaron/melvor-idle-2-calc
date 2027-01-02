@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { MasteryIngredients } from "./MasteryIngredients";
 import {
   CheckCircle2,
   ChevronRight,
@@ -325,6 +326,11 @@ export function GuideResults({
             </button>
           )}
         </div>
+      )}
+
+      {sync && !sync.allTargetsReached && (
+        <MasteryIngredients catalog={catalog} profile={profile} strategy={strategy} sync={sync}
+          useBank={guide.use_bank_stock} partial={incomplete || guide.is_preview} />
       )}
 
       {/* Phased Macro Roadmap with Expandable Exact Steps */}

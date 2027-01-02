@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { syncGuideWithProfile } from "../../../lib/guideSync";
+import { remainingMasterySteps } from "../../../lib/masteryIngredients";
 import { guideConditions, type GuideStrategy, type PinnedGuideRecord } from "../../../lib/planner";
 import { createDefaultProfile, createEmptySkillLoadout } from "../../../lib/types";
 
@@ -149,11 +150,14 @@ describe("guideSync", () => {
     const sync = () => syncGuideWithProfile(strategy, {}, profile, null, { [sid]: "Master" });
     expect(sync().liveNextAction?.step_index).toBe(0);
     expect(sync().liveNextAction?.active_label).toBe("Mine · Get Tin");
+    expect(remainingMasterySteps(strategy, sync(), profile)).toEqual(strategy.route.steps);
     profile.mastery_guild_task_progress[sid].Tin = done;
+    expect(remainingMasterySteps(strategy, sync(), profile)).toEqual(strategy.route.steps.slice(1));
     expect(sync().liveNextAction?.step_index).toBe(1);
     expect(sync().liveNextAction?.upcoming_unlock).toBe("Master");
     expect(sync().remainingHours).toBeCloseTo(11.9);
     profile.mastery_guild_task_progress[sid].Coal = done;
+    expect(remainingMasterySteps(strategy, sync(), profile)).toEqual([]);
     expect(sync().liveNextAction).toBeNull();
     expect(sync().driftReasons[0]).toContain("rank is still pending");
     expect(sync().allTargetsReached).toBe(false);

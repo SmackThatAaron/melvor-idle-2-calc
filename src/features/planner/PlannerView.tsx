@@ -1266,6 +1266,7 @@ export function PlannerView({
           ) : view ? (
             <RouteResults
               key={retry + String(view.report.deep)}
+              showIngredients={!!submitted && "Mastery" in submitted.goal && !view.stale}
               report={view.report}
               profile={profile}
               catalog={catalog}
