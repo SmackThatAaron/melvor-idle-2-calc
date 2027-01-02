@@ -2066,11 +2066,13 @@ fn grow_farming_item_honestly(
         *newly_produced.entry(id.clone()).or_default() += n;
     }
     let end_h = (dir.start_hours + dir.duration_hours).max(trial.elapsed_hours);
-    advance_elapsed_after_passives(
+    let written_plots = lane.take_written_farming_plots();
+    advance_elapsed_after_passives_with_written(
         catalog,
         &mut trial,
         &profile_before,
         std::slice::from_ref(&dir),
+        Some(&written_plots),
         end_h,
     );
     *ledger = trial;
@@ -2078,10 +2080,39 @@ fn grow_farming_item_honestly(
     true
 }
 
+fn farming_recipe_id_from_activity<'a>(
+    catalog: &GameCatalog,
+    activity_id: &'a str,
+) -> Option<&'a str> {
+    if let Some(id) = activity_id.strip_prefix("farming:")
+        && catalog.farming_recipes.contains_key(id)
+    {
+        return Some(id);
+    }
+    if catalog.farming_recipes.contains_key(activity_id) {
+        return Some(activity_id);
+    }
+    if let Some(rest) = activity_id.strip_prefix("passive:") {
+        if catalog.farming_recipes.contains_key(rest) {
+            return Some(rest);
+        }
+        for (idx, ch) in rest.char_indices() {
+            if ch == ':' {
+                let candidate = &rest[idx + 1..];
+                if catalog.farming_recipes.contains_key(candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Advance `ledger.elapsed_hours` to `end_h` after `grow_item`/`finish_passive_chunk`
 /// without double-aging Farming plots that were already simulated and written by `dirs`.
 /// Untouched plots age across `[ledger.elapsed_hours, end_h]`, while any newly written
 /// plot finishing at `t_f < end_h` ages only across `[t_f, end_h]`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn advance_elapsed_after_passives(
     catalog: &GameCatalog,
     ledger: &mut Ledger,
@@ -2089,23 +2120,37 @@ fn advance_elapsed_after_passives(
     dirs: &[PassiveDirective],
     end_h: f64,
 ) {
-    let mut written_finish: BTreeMap<String, f64> = BTreeMap::new();
-    for d in dirs {
-        if d.lane == "Farming"
-            && let Some(recipe_id) = d.activity_id.strip_prefix("farming:")
-        {
-            let plan = crate::passive::training_slots(
-                catalog,
-                profile_before,
-                crate::passive::PassiveDemand::farming(recipe_id, 0),
-            );
-            let finish = d.start_hours + d.duration_hours;
-            for alloc in &plan.allocations {
-                for slot in &alloc.assigned_slots {
-                    if let crate::passive::PassiveSlotRef::FarmingPlot { plot_id, .. } = &slot.slot
-                    {
-                        let entry = written_finish.entry(plot_id.clone()).or_insert(finish);
-                        *entry = entry.max(finish);
+    advance_elapsed_after_passives_with_written(catalog, ledger, profile_before, dirs, None, end_h);
+}
+
+fn advance_elapsed_after_passives_with_written(
+    catalog: &GameCatalog,
+    ledger: &mut Ledger,
+    profile_before: &PlayerProfile,
+    dirs: &[PassiveDirective],
+    explicit_written: Option<&BTreeMap<String, f64>>,
+    end_h: f64,
+) {
+    let mut written_finish: BTreeMap<String, f64> = explicit_written.cloned().unwrap_or_default();
+    if explicit_written.is_none() {
+        for d in dirs {
+            if d.lane == "Farming"
+                && let Some(recipe_id) = farming_recipe_id_from_activity(catalog, &d.activity_id)
+            {
+                let plan = crate::passive::training_slots(
+                    catalog,
+                    profile_before,
+                    crate::passive::PassiveDemand::farming(recipe_id, 0),
+                );
+                let finish = d.start_hours + d.duration_hours;
+                for alloc in &plan.allocations {
+                    for slot in &alloc.assigned_slots {
+                        if let crate::passive::PassiveSlotRef::FarmingPlot { plot_id, .. } =
+                            &slot.slot
+                        {
+                            let entry = written_finish.entry(plot_id.clone()).or_insert(finish);
+                            *entry = entry.max(finish);
+                        }
                     }
                 }
             }
@@ -2502,31 +2547,49 @@ fn execute_ready_instants(
                                 })
                                 .collect()
                         };
-                        let mut target_qty = {
+                        let target_qty = if shop.costs.items.is_empty() {
                             let avail_gp = max_surplus_gp(
                                 catalog,
                                 campaign,
                                 applied,
-                                &reserve_for(affordable),
+                                &BTreeMap::new(),
                                 &ledger.profile,
                                 newly_produced,
                                 allowance,
                             );
                             affordable.min(copies_for(cash.saturating_add(avail_gp)))
+                        } else {
+                            let mut lo = cash_qty.saturating_add(1);
+                            let mut hi = affordable;
+                            let mut best = cash_qty;
+                            while lo <= hi {
+                                let mid = lo + (hi - lo) / 2;
+                                let avail_gp = max_surplus_gp(
+                                    catalog,
+                                    campaign,
+                                    applied,
+                                    &reserve_for(mid),
+                                    &ledger.profile,
+                                    newly_produced,
+                                    allowance,
+                                );
+                                if gp
+                                    .checked_mul(mid)
+                                    .is_some_and(|req_gp| cash.saturating_add(avail_gp) >= req_gp)
+                                {
+                                    best = mid;
+                                    if mid == u64::MAX {
+                                        break;
+                                    }
+                                    lo = mid + 1;
+                                } else if mid == 0 {
+                                    break;
+                                } else {
+                                    hi = mid - 1;
+                                }
+                            }
+                            best
                         };
-                        if target_qty <= cash_qty && !shop.costs.items.is_empty() {
-                            let probe_qty = cash_qty.saturating_add(1).min(affordable);
-                            let avail_gp = max_surplus_gp(
-                                catalog,
-                                campaign,
-                                applied,
-                                &reserve_for(probe_qty),
-                                &ledger.profile,
-                                newly_produced,
-                                allowance,
-                            );
-                            target_qty = probe_qty.min(copies_for(cash.saturating_add(avail_gp)));
-                        }
                         if target_qty > cash_qty {
                             let target_need = gp.saturating_mul(target_qty);
                             let reserved = reserve_for(target_qty);
@@ -6847,7 +6910,15 @@ fn complete_unfinished_targets(
                 .map(|d| d.start_hours + d.duration_hours)
                 .fold(ledger.elapsed_hours, f64::max);
             let adv_h = (end_h - start_h).max(0.0);
-            advance_elapsed_after_passives(catalog, ledger, &profile_before, &dirs, end_h);
+            let written_plots = passive_lane.take_written_farming_plots();
+            advance_elapsed_after_passives_with_written(
+                catalog,
+                ledger,
+                &profile_before,
+                &dirs,
+                Some(&written_plots),
+                end_h,
+            );
             let mut skills_advanced = BTreeMap::new();
             let mut target_checkpoints = BTreeMap::new();
             for (sid, &before_lvl) in &levels_before {
@@ -10405,7 +10476,7 @@ mod tests {
             primary_skill_id: Some(FARMING.into()),
             epoch_idx: 0,
             min_level_required: 1,
-            kind: ActivityKind::Passive(PassiveLane::Farming),
+            kind: ActivityKind::Passive(super::super::matrix::PassiveLane::Farming),
             xp_per_unit: BTreeMap::from([(FARMING.into(), 20.0)]),
             inputs_per_unit: BTreeMap::from([("test:Seed".into(), 10.0)]),
             action: ColumnAction::Passive {
@@ -10497,5 +10568,540 @@ mod tests {
             "MiningGate setup_hours must reflect only Mining (~0.2-0.5h), not 5h proactive replenishment, got {:.2}h",
             gate_milestone.setup_hours
         );
+    }
+
+    #[test]
+    fn w6_v2_01_advance_elapsed_after_passives_handles_passive_farming_activity_id_and_written_plots()
+     {
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Farming".into(),
+            mi2_data::Skill {
+                id: "MelvorBase:Farming".into(),
+                display_name: "Farming".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        for id in ["test:Seed", "test:Flower"] {
+            catalog.items.insert(
+                id.into(),
+                mi2_data::Item {
+                    id: id.into(),
+                    display_name: id.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: mi2_data::CurrencyQty {
+                        currency_id: GOLD.into(),
+                        quantity: 1,
+                    },
+                    capabilities: mi2_data::ItemCapabilities::default(),
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                },
+            );
+        }
+        for cat in ["cat:Written", "cat:Untouched"] {
+            catalog.farming_categories.insert(
+                cat.into(),
+                mi2_data::FarmingCategory {
+                    id: cat.into(),
+                    display_name: cat.into(),
+                    icon: String::new(),
+                    disease_value_adjuster: 0.0,
+                    pest_value_adjuster: 0.0,
+                    can_water: false,
+                    can_compost: false,
+                    attracts_disease: false,
+                    attracts_pests: false,
+                    watering_modifier_template: vec![],
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+        }
+        for (pid, cat) in [
+            ("plot:written", "cat:Written"),
+            ("plot:untouched", "cat:Untouched"),
+        ] {
+            catalog.farming_plots.insert(
+                pid.into(),
+                mi2_data::FarmingPlot {
+                    id: pid.into(),
+                    display_name: pid.into(),
+                    category: cat.into(),
+                    costs: mi2_data::CostBundle::default(),
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+        }
+        let mk_flower =
+            |id: &str, cat: &str, interval_ms: f64, grown_ms: f64| mi2_data::FarmingRecipe {
+                id: id.into(),
+                display_name: id.into(),
+                icon: String::new(),
+                category: cat.into(),
+                base_experience: 100.0,
+                base_interval: interval_ms,
+                product: mi2_data::ItemQty {
+                    item_id: "test:Flower".into(),
+                    quantity: 1,
+                },
+                ingredients: mi2_data::CostBundle {
+                    items: vec![mi2_data::ItemQty {
+                        item_id: "test:Seed".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: mi2_data::CostBundle::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: grown_ms,
+                bonuses_when_grown: Some(mi2_data::ModifierBundle::default()),
+                can_water: Some(false),
+                can_compost: Some(false),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+                requirements: vec![],
+                display_requirements: vec![],
+            };
+        catalog.farming_recipes.insert(
+            "test:WrittenFlower".into(),
+            mk_flower(
+                "test:WrittenFlower",
+                "cat:Written",
+                3_600_000.0,
+                14_400_000.0,
+            ),
+        );
+        catalog.farming_recipes.insert(
+            "test:UntouchedFlower".into(),
+            mk_flower(
+                "test:UntouchedFlower",
+                "cat:Untouched",
+                3_600_000.0,
+                18_000_000.0,
+            ),
+        );
+
+        let mut base_profile = PlayerProfile {
+            afk_schedule: mi2_data::profile::AfkSchedule::Continuous,
+            ..Default::default()
+        };
+        base_profile.set_skill_level("MelvorBase:Farming", 1);
+        base_profile.owned_pool.set_bank_quantity("test:Seed", 5);
+        for pid in ["plot:written", "plot:untouched"] {
+            base_profile.farming.unlocked_plots.insert(pid.into());
+            base_profile.unlocked_farming_plots.insert(pid.into());
+        }
+        base_profile.farming.plot_assignments.insert(
+            "plot:untouched".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                recipe_id: Some("test:UntouchedFlower".into()),
+                providing_bonuses: true,
+                is_growing: Some(false),
+                ..Default::default()
+            },
+        );
+        base_profile
+            .farming
+            .bonus_ticks_left
+            .insert("plot:untouched".into(), 5 * 216_000);
+
+        // Case A: Fallback resolution handles `passive:MelvorBase:Farming:e0:{recipe_id}` and bare `{recipe_id}`.
+        for act_id in [
+            "passive:MelvorBase:Farming:e0:test:WrittenFlower",
+            "test:WrittenFlower",
+        ] {
+            let profile_before = base_profile.clone();
+            let mut ledger = Ledger::new(
+                base_profile.clone(),
+                mi2_data::profile::AfkSchedule::Continuous,
+            );
+            let mut res = crate::passive::PassiveTrialOutcome::default();
+            res.successor_plots.insert(
+                "plot:written".into(),
+                mi2_data::profile::FarmingPlotAssignment {
+                    recipe_id: Some("test:WrittenFlower".into()),
+                    providing_bonuses: true,
+                    is_growing: Some(false),
+                    ..Default::default()
+                },
+            );
+            res.successor_bonus_ticks_left
+                .insert("plot:written".into(), 4 * 216_000);
+            ledger.credit_passive(&catalog, res);
+            let dirs = vec![PassiveDirective {
+                lane: "Farming".into(),
+                activity_id: act_id.into(),
+                label: "WrittenFlower".into(),
+                slots: 1,
+                start_hours: 0.0,
+                duration_hours: 2.0,
+                supplies_needed: BTreeMap::new(),
+                expected_outputs: BTreeMap::new(),
+                expected_xp: 100.0,
+                note: String::new(),
+            }];
+            advance_elapsed_after_passives(&catalog, &mut ledger, &profile_before, &dirs, 3.0);
+            assert_eq!(
+                ledger
+                    .profile
+                    .farming
+                    .bonus_ticks_left
+                    .get("plot:untouched"),
+                Some(&(2 * 216_000)),
+                "untouched plot must age 3h for {act_id}"
+            );
+            assert_eq!(
+                ledger.profile.farming.bonus_ticks_left.get("plot:written"),
+                Some(&(3 * 216_000)),
+                "written plot finishing at t=2h must age only 1h across [2, 3], not 3h, for {act_id}"
+            );
+        }
+
+        // Case B: End-to-end `PassiveLaneEngine::finish_passive_chunk` -> `take_written_farming_plots`
+        // with `matrix.rs` activity_id `"passive:MelvorBase:Farming:e0:test:WrittenFlower"`.
+        // Two plots in `cat:Written`: `plot:written` has pre-applied `test:FastCompost` (`FlatInterval = -1.8M ms`
+        // -> matures at 0.5h with 4h bonus ticks), while `plot:written_slow` has no compost (1.0h growth -> still
+        // growing at t=0.75h, keeping the passive chunk continuing and completing at finish = 0.75h).
+        catalog.items.insert(
+            "test:FastCompost".into(),
+            mi2_data::Item {
+                id: "test:FastCompost".into(),
+                display_name: "Fast Compost".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: GOLD.into(),
+                    quantity: 1,
+                },
+                capabilities: mi2_data::ItemCapabilities {
+                    compost: Some(mi2_data::CompostCapability {
+                        compost_modifier_template: vec![mi2_data::ComponentModifier {
+                            stat: mi2_data::StatKey {
+                                stats_type: "MelvorBase:FarmingAction".into(),
+                                name: "FlatInterval".into(),
+                            },
+                            value: -1_800_000.0,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        }],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        if let Some(cat) = catalog.farming_categories.get_mut("cat:Written") {
+            cat.can_compost = true;
+        }
+        if let Some(r) = catalog.farming_recipes.get_mut("test:WrittenFlower") {
+            r.can_compost = Some(true);
+        }
+        catalog.farming_plots.insert(
+            "plot:written_slow".into(),
+            mi2_data::FarmingPlot {
+                id: "plot:written_slow".into(),
+                display_name: "plot:written_slow".into(),
+                category: "cat:Written".into(),
+                costs: mi2_data::CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        base_profile
+            .farming
+            .unlocked_plots
+            .insert("plot:written_slow".into());
+        base_profile
+            .unlocked_farming_plots
+            .insert("plot:written_slow".into());
+        base_profile
+            .owned_pool
+            .set_bank_quantity("test:FastCompost", 1);
+        base_profile.farming.plot_assignments.insert(
+            "plot:written".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                compost_item_id: Some("test:FastCompost".into()),
+                ..Default::default()
+            },
+        );
+        let mut matrix = super::super::matrix::ActivityMatrix {
+            target_levels: BTreeMap::from([("MelvorBase:Farming".into(), 2)]),
+            starting_levels: BTreeMap::from([("MelvorBase:Farming".into(), 1)]),
+            ..Default::default()
+        };
+        matrix.columns.push(super::super::matrix::ActivityColumn {
+            id: "passive:MelvorBase:Farming:e0:test:WrittenFlower".into(),
+            label: "WrittenFlower".into(),
+            primary_skill_id: Some("MelvorBase:Farming".into()),
+            epoch_idx: 0,
+            min_level_required: 1,
+            kind: ActivityKind::Passive(super::super::matrix::PassiveLane::Farming),
+            passive_bucket: Some(super::super::matrix::PassiveSlotBucket::FarmingCategory(
+                "cat:Written".into(),
+            )),
+            xp_per_unit: BTreeMap::from([("MelvorBase:Farming".into(), 100.0)]),
+            inputs_per_unit: BTreeMap::from([("test:Seed".into(), 1.0)]),
+            action: ColumnAction::Passive {
+                target: crate::passive::PassiveTarget::Farming {
+                    recipe_id: "test:WrittenFlower".into(),
+                },
+                loadout: SkillLoadout::default(),
+            },
+            ..Default::default()
+        });
+        let mut lane =
+            PassiveLaneEngine::from_lp(&catalog, &matrix, &super::super::lp::LpSolution::default());
+        let profile_before = base_profile.clone();
+        let mut ledger = Ledger::new(base_profile, mi2_data::profile::AfkSchedule::Continuous);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(601);
+        let dirs = lane.finish_passive_chunk(
+            &catalog,
+            &mut ledger,
+            0.0,
+            0.75,
+            &mut rng,
+            &SimJobToken::new(),
+        );
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(
+            dirs[0].activity_id,
+            "passive:MelvorBase:Farming:e0:test:WrittenFlower"
+        );
+        let written_finish = dirs[0].start_hours + dirs[0].duration_hours;
+        assert!(
+            (written_finish - 0.75).abs() < 1e-6,
+            "expected flower chunk to finish at 0.75h, got {written_finish}h"
+        );
+        let written_plots = lane.take_written_farming_plots();
+        assert!(
+            written_plots.contains_key("plot:written"),
+            "take_written_farming_plots must record exact plot:written from t.successor_plots: {written_plots:?}"
+        );
+        let bonus_before_advance = ledger
+            .profile
+            .farming
+            .bonus_ticks_left
+            .get("plot:written")
+            .copied()
+            .expect("watered plot:written must be providing bonuses at finish=0.75h");
+        advance_elapsed_after_passives_with_written(
+            &catalog,
+            &mut ledger,
+            &profile_before,
+            &dirs,
+            Some(&written_plots),
+            3.0,
+        );
+        let expected_aged_ticks = ((3.0 - written_finish) * 216_000.0).round() as u32;
+        assert_eq!(
+            ledger
+                .profile
+                .farming
+                .bonus_ticks_left
+                .get("plot:untouched"),
+            Some(&(2 * 216_000)),
+            "untouched plot must age full 3h"
+        );
+        assert_eq!(
+            ledger.profile.farming.bonus_ticks_left.get("plot:written"),
+            Some(&(bonus_before_advance - expected_aged_ticks)),
+            "written plot must age ONLY across [written_finish, 3.0], never double-aged across [0, written_finish]"
+        );
+    }
+
+    #[test]
+    fn w6_v2_06_shop_buy_hybrid_item_gp_binary_searches_exact_max_batch() {
+        use mi2_data::{
+            CostBundle, Currency, CurrencyQty, Item, ItemCapabilities, ItemQty, ShopProvides,
+            ShopPurchase,
+        };
+        let mut catalog = GameCatalog::default();
+        catalog.currencies.insert(
+            GOLD.into(),
+            Currency {
+                id: GOLD.into(),
+                display_name: "GP".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        for (id, price) in [("test:Gem", 10i64), ("test:Junk", 10), ("test:Relic", 1)] {
+            catalog.items.insert(
+                id.into(),
+                Item {
+                    id: id.into(),
+                    display_name: id.into(),
+                    display_name_plural: None,
+                    description: None,
+                    icon: String::new(),
+                    sells_for: CurrencyQty {
+                        currency_id: GOLD.into(),
+                        quantity: price,
+                    },
+                    capabilities: ItemCapabilities::default(),
+                    bank_tags: vec![],
+                    ignore_completion: false,
+                },
+            );
+        }
+        // Hybrid shop: 1 Gem + 10 GP per Relic.
+        catalog.shop_purchases.insert(
+            "shop:HybridRelic".into(),
+            ShopPurchase {
+                id: "shop:HybridRelic".into(),
+                display_name: "Hybrid Relic".into(),
+                icon: String::new(),
+                description: None,
+                subcategory: String::new(),
+                provides: ShopProvides {
+                    items: vec![ItemQty {
+                        item_id: "test:Relic".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                    bonuses: None,
+                },
+                costs: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:Gem".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![CurrencyQty {
+                        currency_id: GOLD.into(),
+                        quantity: 10,
+                    }],
+                },
+                allow_bulk_purchase: true,
+                default_buy_limit: 0,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+
+        let mut matrix = super::super::matrix::ActivityMatrix {
+            allow_sell_surplus: true,
+            ..Default::default()
+        };
+        matrix.columns.push(super::super::matrix::ActivityColumn {
+            id: "shop_buy:shop:HybridRelic".into(),
+            label: "Buy Hybrid Relic".into(),
+            kind: ActivityKind::Instant,
+            action: ColumnAction::ShopBuy {
+                purchase_id: "shop:HybridRelic".into(),
+            },
+            ..Default::default()
+        });
+        let campaign = CampaignState {
+            setup_budget: Default::default(),
+            access: vec![],
+            training: vec![],
+            profile: PlayerProfile::default(),
+            matrix,
+            overlay: super::super::lp::LpOverlay::default(),
+            lp: super::super::lp::LpSolution::default(),
+            unlocks: vec![],
+            applied_ids: BTreeSet::new(),
+        };
+
+        // Case A: 0 GP cash, 10 newly produced Gems (10 GP each), rem = 10 -> exact max is 5 copies!
+        let mut profile_a = PlayerProfile::default();
+        profile_a.owned_pool.set_currency(GOLD, 0);
+        profile_a.owned_pool.set_bank_quantity("test:Gem", 10);
+        let mut ledger_a = Ledger::new(profile_a, mi2_data::profile::AfkSchedule::Continuous);
+        let mut remaining_a = BTreeMap::from([(0usize, 10u64)]);
+        let mut newly_a = BTreeMap::from([("test:Gem".into(), 10u64)]);
+        let mut allowance_a = BTreeMap::from([("test:Gem".into(), 10u64)]);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(606);
+        execute_ready_instants(
+            &catalog,
+            &campaign,
+            &BTreeSet::new(),
+            &mut ledger_a,
+            &mut remaining_a,
+            &BTreeSet::new(),
+            &mut allowance_a,
+            &mut newly_a,
+            &mut rng,
+        );
+        assert_eq!(
+            ledger_a.profile.owned_pool.bank_quantity("test:Relic"),
+            5,
+            "10 Gems (10 GP each) for (1 Gem + 10 GP) must buy exact max 5 copies, not 1"
+        );
+        assert_eq!(ledger_a.profile.owned_pool.bank_quantity("test:Gem"), 0);
+        assert_eq!(remaining_a.get(&0).copied(), Some(5));
+
+        // Case B: 0 GP cash, 10 Gems + 1 unrelated Junk (10 GP) -> exact max is still 5 copies
+        // (even though unrelated Junk alone covers qty=1, binary search must still find 5!).
+        let mut profile_b = PlayerProfile::default();
+        profile_b.owned_pool.set_currency(GOLD, 0);
+        profile_b.owned_pool.set_bank_quantity("test:Gem", 10);
+        profile_b.owned_pool.set_bank_quantity("test:Junk", 1);
+        let mut ledger_b = Ledger::new(profile_b, mi2_data::profile::AfkSchedule::Continuous);
+        let mut remaining_b = BTreeMap::from([(0usize, 10u64)]);
+        let mut newly_b = BTreeMap::from([("test:Gem".into(), 10u64), ("test:Junk".into(), 1u64)]);
+        let mut allowance_b = newly_b.clone();
+        execute_ready_instants(
+            &catalog,
+            &campaign,
+            &BTreeSet::new(),
+            &mut ledger_b,
+            &mut remaining_b,
+            &BTreeSet::new(),
+            &mut allowance_b,
+            &mut newly_b,
+            &mut rng,
+        );
+        assert_eq!(
+            ledger_b.profile.owned_pool.bank_quantity("test:Relic"),
+            5,
+            "10 Gems + 1 unrelated Junk must still binary-search exact max 5 copies"
+        );
+        assert_eq!(remaining_b.get(&0).copied(), Some(5));
+
+        // Case C: 0 GP cash, 10 Gems + 2 unrelated Junk (20 GP) -> exact max is 6 copies
+        // (6 Gems reserved + 4 Gems sold for 40 GP + 2 Junk sold for 20 GP = 60 GP).
+        let mut profile_c = PlayerProfile::default();
+        profile_c.owned_pool.set_currency(GOLD, 0);
+        profile_c.owned_pool.set_bank_quantity("test:Gem", 10);
+        profile_c.owned_pool.set_bank_quantity("test:Junk", 2);
+        let mut ledger_c = Ledger::new(profile_c, mi2_data::profile::AfkSchedule::Continuous);
+        let mut remaining_c = BTreeMap::from([(0usize, 10u64)]);
+        let mut newly_c = BTreeMap::from([("test:Gem".into(), 10u64), ("test:Junk".into(), 2u64)]);
+        let mut allowance_c = newly_c.clone();
+        execute_ready_instants(
+            &catalog,
+            &campaign,
+            &BTreeSet::new(),
+            &mut ledger_c,
+            &mut remaining_c,
+            &BTreeSet::new(),
+            &mut allowance_c,
+            &mut newly_c,
+            &mut rng,
+        );
+        assert_eq!(
+            ledger_c.profile.owned_pool.bank_quantity("test:Relic"),
+            6,
+            "10 Gems + 2 Junk must binary-search exact max 6 copies"
+        );
+        assert_eq!(remaining_c.get(&0).copied(), Some(4));
     }
 }

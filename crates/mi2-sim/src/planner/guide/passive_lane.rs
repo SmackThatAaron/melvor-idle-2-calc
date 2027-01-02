@@ -224,6 +224,9 @@ pub struct PassiveLaneEngine {
     pub harvested_items: BTreeMap<String, u64>,
     /// Cumulative supplies consumed by the passive lane.
     pub consumed_supplies: BTreeMap<String, u64>,
+    /// Exact Farming plot IDs written by the most recent `finish_passive_chunk` / `grow_item`
+    /// call mapped to the timestamp through which their bonus timers are already aged.
+    last_written_farming_plots: BTreeMap<String, f64>,
 }
 
 /// Supplies and unlocks available when a concurrent job could have started.
@@ -411,7 +414,12 @@ impl PassiveLaneEngine {
             templates,
             harvested_items: BTreeMap::new(),
             consumed_supplies: BTreeMap::new(),
+            last_written_farming_plots: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn take_written_farming_plots(&mut self) -> BTreeMap<String, f64> {
+        std::mem::take(&mut self.last_written_farming_plots)
     }
 
     /// Stop producing surplus once there is no purchase left to finance.
@@ -982,7 +990,8 @@ impl PassiveLaneEngine {
             }
         }
 
-        for plot_id in t.successor_plots.keys() {
+        let new_plots: BTreeSet<String> = t.successor_plots.keys().cloned().collect();
+        for plot_id in &new_plots {
             opening.farming.bonus_ticks_left.remove(plot_id);
         }
         opening
@@ -996,6 +1005,41 @@ impl PassiveLaneEngine {
         ledger.credit_passive(catalog, t);
 
         let actual_wall_h = passive_wall_hours.min(total_wall_h);
+        let finish = from_hours + actual_wall_h;
+        if ledger.elapsed_hours > finish && !new_plots.is_empty() {
+            // Age only the newly credited plot assignments across `[finish, ledger.elapsed_hours]`
+            // without re-aging pre-existing plots that already aged to `ledger.elapsed_hours`
+            // (leaving `opening` un-aged at `finish` for any subsequent chunk in this window).
+            let mut other_plots = BTreeMap::new();
+            for plot_id in ledger
+                .profile
+                .farming
+                .plot_assignments
+                .keys()
+                .filter(|id| !new_plots.contains(*id))
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                if let Some(a) = ledger.profile.farming.plot_assignments.remove(&plot_id) {
+                    other_plots.insert(plot_id, a);
+                }
+            }
+            crate::passive::age_farming_bonuses(
+                catalog,
+                &mut ledger.profile,
+                finish,
+                ledger.elapsed_hours,
+            );
+            ledger.profile.farming.plot_assignments.extend(other_plots);
+        }
+        let aged_to = finish.max(ledger.elapsed_hours);
+        for plot_id in new_plots {
+            let entry = self
+                .last_written_farming_plots
+                .entry(plot_id)
+                .or_insert(aged_to);
+            *entry = entry.max(aged_to);
+        }
         let dir = PassiveDirective {
             lane: lane.as_str().into(),
             activity_id: activity_id.to_string(),
@@ -1557,6 +1601,31 @@ impl PassiveLaneEngine {
         winners
     }
 
+    fn any_continuing_for_leveling(&self, catalog: &GameCatalog, ledger: &Ledger) -> bool {
+        [PassiveLane::Farming, PassiveLane::Ranching]
+            .into_iter()
+            .any(|lane| {
+                let sid = Self::lane_skill_id(lane);
+                if self.remaining_xp(&ledger.profile, sid).unwrap_or_default() <= 1e-9 {
+                    return false;
+                }
+                let level = ledger.profile.skill_level(sid);
+                self.templates.iter().any(|(bucket, list)| {
+                    bucket.lane() == lane
+                        && list.iter().any(|tpl| {
+                            tpl.min_level_required <= level
+                                && passive_target_unlocked(catalog, &ledger.profile, &tpl.target)
+                                && has_continuing_target(
+                                    catalog,
+                                    &ledger.profile,
+                                    &ledger.ranching,
+                                    &tpl.target,
+                                )
+                        })
+                })
+            })
+    }
+
     /// Replenish each input once, net of the inventory shared by all plots.
     #[allow(clippy::too_many_arguments)]
     pub fn required_replenishments_for_lane(
@@ -1569,14 +1638,22 @@ impl PassiveLaneEngine {
         excluded_skills: &BTreeSet<String>,
         token: &SimJobToken,
     ) -> Vec<(String, u64)> {
-        let orders = self.leveling_orders(
-            catalog,
-            LevelingWindow::next(ledger, window_hours),
-            lane,
-            Some(failed),
-            excluded_skills,
-            token,
-        );
+        let window = if self.any_continuing_for_leveling(catalog, ledger) {
+            LevelingWindow::next(ledger, window_hours)
+        } else {
+            LevelingWindow {
+                profile: &ledger.profile,
+                ranching: &ledger.ranching,
+                start: crate::passive::next_checkin_at_or_after(
+                    ledger.elapsed_hours,
+                    &ledger.profile.afk_schedule,
+                    0.,
+                ),
+                hours: window_hours,
+            }
+        };
+        let orders =
+            self.leveling_orders(catalog, window, lane, Some(failed), excluded_skills, token);
         let mut order = Vec::new();
         let mut total = BTreeMap::<String, u64>::new();
         for w in orders {
@@ -1608,6 +1685,7 @@ impl PassiveLaneEngine {
         rng: &mut Xoshiro256PlusPlus,
         token: &SimJobToken,
     ) -> Option<PassiveDirective> {
+        self.last_written_farming_plots.clear();
         let CropOrder {
             recipe,
             quantity,
@@ -1695,30 +1773,12 @@ impl PassiveLaneEngine {
         rng: &mut Xoshiro256PlusPlus,
         token: &SimJobToken,
     ) -> Vec<PassiveDirective> {
+        self.last_written_farming_plots.clear();
         if chunk_hours <= 1e-6 {
             return Vec::new();
         }
         let lanes = [PassiveLane::Farming, PassiveLane::Ranching];
-        let any_continuing = lanes.into_iter().any(|lane| {
-            let sid = Self::lane_skill_id(lane);
-            if self.remaining_xp(&ledger.profile, sid).unwrap_or_default() <= 1e-9 {
-                return false;
-            }
-            let level = ledger.profile.skill_level(sid);
-            self.templates.iter().any(|(bucket, list)| {
-                bucket.lane() == lane
-                    && list.iter().any(|tpl| {
-                        tpl.min_level_required <= level
-                            && passive_target_unlocked(catalog, &ledger.profile, &tpl.target)
-                            && has_continuing_target(
-                                catalog,
-                                &ledger.profile,
-                                &ledger.ranching,
-                                &tpl.target,
-                            )
-                    })
-            })
-        });
+        let any_continuing = self.any_continuing_for_leveling(catalog, ledger);
         let (launch, saved_ledger) = if any_continuing {
             (from_hours, None)
         } else {
@@ -3283,6 +3343,380 @@ mod tests {
                 >= 10,
             "Crop B should utilize the remaining ~8h wall-time, got {:?}",
             dirs[1].expected_outputs
+        );
+    }
+
+    #[test]
+    fn w6_v2_02_run_passive_chunk_ages_early_finishing_flower_to_ledger_elapsed_hours() {
+        let (mut catalog, mut profile) = test_farming_catalog();
+        // Add a second independent category with an untouched active flower plot.
+        catalog.farming_categories.insert(
+            "test:UntouchedCat".into(),
+            FarmingCategory {
+                id: "test:UntouchedCat".into(),
+                display_name: "Untouched".into(),
+                icon: String::new(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                can_water: false,
+                can_compost: false,
+                attracts_disease: false,
+                attracts_pests: false,
+                watering_modifier_template: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_plots.insert(
+            "test:UntouchedPlot".into(),
+            FarmingPlot {
+                id: "test:UntouchedPlot".into(),
+                display_name: "Untouched Plot".into(),
+                category: "test:UntouchedCat".into(),
+                costs: CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_recipes.insert(
+            "test:UntouchedFlower".into(),
+            FarmingRecipe {
+                id: "test:UntouchedFlower".into(),
+                display_name: "Untouched Flower".into(),
+                icon: String::new(),
+                category: "test:UntouchedCat".into(),
+                base_experience: 10.0,
+                base_interval: 3_600_000.0,
+                product: ItemQty {
+                    item_id: "test:Crop".into(),
+                    quantity: 1,
+                },
+                ingredients: CostBundle::default(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: CostBundle::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 36_000_000.0,
+                bonuses_when_grown: Some(mi2_data::ModifierBundle::default()),
+                can_water: Some(false),
+                can_compost: Some(false),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        // Make `test:Crop` a flower with 4h bonus duration. Two plots in `test:Cat`:
+        // `test:Plot1` has pre-applied `test:FastCompost` (`FlatInterval = -1.8M ms` -> matures at 0.5h with 4h bonus),
+        // `test:Plot2` has no compost (1.0h growth -> still growing at remaining_slot_hours-capped finish = 0.75h).
+        catalog.items.insert(
+            "test:FastCompost".into(),
+            Item {
+                id: "test:FastCompost".into(),
+                display_name: "Fast Compost".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities {
+                    compost: Some(mi2_data::CompostCapability {
+                        compost_modifier_template: vec![mi2_data::ComponentModifier {
+                            stat: mi2_data::StatKey {
+                                stats_type: "MelvorBase:FarmingAction".into(),
+                                name: "FlatInterval".into(),
+                            },
+                            value: -1_800_000.0,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        }],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        if let Some(cat) = catalog.farming_categories.get_mut("test:Cat") {
+            cat.can_compost = true;
+        }
+        catalog.farming_plots.insert(
+            "test:Plot2".into(),
+            FarmingPlot {
+                id: "test:Plot2".into(),
+                display_name: "Plot 2".into(),
+                category: "test:Cat".into(),
+                costs: CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        if let Some(r) = catalog.farming_recipes.get_mut("test:Crop") {
+            r.base_interval = 3_600_000.0;
+            r.base_experience = 100.0;
+            r.grown_interval = 14_400_000.0; // 4h bonus
+            r.bonuses_when_grown = Some(mi2_data::ModifierBundle::default());
+            r.can_compost = Some(true);
+        }
+        profile.afk_schedule = mi2_data::profile::AfkSchedule::Continuous;
+        profile.set_skill_level("MelvorBase:Farming", 1);
+        profile.owned_pool.set_bank_quantity("test:Seed", 20);
+        for pid in ["test:Plot2", "test:UntouchedPlot"] {
+            profile.farming.unlocked_plots.insert(pid.into());
+            profile.unlocked_farming_plots.insert(pid.into());
+        }
+        profile.owned_pool.set_bank_quantity("test:FastCompost", 1);
+        profile.farming.plot_assignments.insert(
+            "test:Plot1".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                compost_item_id: Some("test:FastCompost".into()),
+                ..Default::default()
+            },
+        );
+        profile.farming.plot_assignments.insert(
+            "test:UntouchedPlot".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                recipe_id: Some("test:UntouchedFlower".into()),
+                providing_bonuses: true,
+                is_growing: Some(false),
+                ..Default::default()
+            },
+        );
+        profile
+            .farming
+            .bonus_ticks_left
+            .insert("test:UntouchedPlot".into(), 10 * 216_000);
+
+        let make_engine = || {
+            let bucket = PassiveSlotBucket::FarmingCategory("test:Cat".into());
+            let mut engine = PassiveLaneEngine::default();
+            // 2 slots * 0.75h = 1.5 slot-hours -> `remaining_slot_hours`-capped finish at t = 0.75h!
+            engine.assignments.push(LaneAssignment {
+                bucket,
+                skill_id: "MelvorBase:Farming".into(),
+                min_level_required: 1,
+                activity_id: "passive:MelvorBase:Farming:e0:test:Crop".into(),
+                label: "Flower".into(),
+                target: PassiveTarget::Farming {
+                    recipe_id: "test:Crop".into(),
+                },
+                remaining_slot_hours: 1.5,
+                supplies_route: true,
+                sale_only: false,
+                pending_wall_hours: 0.0,
+                inputs_per_slot_hr: BTreeMap::from([("test:Seed".into(), 1.0)]),
+            });
+            engine
+        };
+
+        // Case A: Window [0, 3]h -> Flower finishes at 0.75h (Plot1 matured at 0.5h -> 3.75h bonus at finish),
+        // then ages across [0.75, 3.0] (2.25h) -> 1.5h bonus left!
+        let mut ledger_partial =
+            Ledger::new(profile.clone(), mi2_data::profile::AfkSchedule::Continuous);
+        let window_partial = PassiveWindow::start(&ledger_partial);
+        ledger_partial.advance_elapsed(&catalog, 3.0);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(602);
+        let dirs_partial = make_engine().advance_window(
+            &catalog,
+            &mut ledger_partial,
+            &window_partial,
+            &mut rng,
+            &SimJobToken::new(),
+        );
+        assert_eq!(dirs_partial.len(), 1);
+        let finish_a = dirs_partial[0].start_hours + dirs_partial[0].duration_hours;
+        assert!(
+            (finish_a - 0.75).abs() < 1e-6,
+            "expected remaining_slot_hours-capped finish at 0.75h, got {finish_a}h"
+        );
+        assert_eq!(
+            ledger_partial
+                .profile
+                .farming
+                .bonus_ticks_left
+                .get("test:UntouchedPlot"),
+            Some(&(7 * 216_000)),
+            "untouched plot must stay aged once across [0, 3] (10h - 3h = 7h)"
+        );
+        let ticks_a = ledger_partial
+            .profile
+            .farming
+            .bonus_ticks_left
+            .get("test:Plot1")
+            .copied()
+            .expect("written flower should still have 1.5h bonus left at t=3");
+        // Plot1 matured at 0.5h with 4.0h bonus (expires at 4.5h) -> at t=3.0h, 1.5h remains!
+        let expected_a = (1.5_f64 * 216_000.0).round() as u32;
+        assert!(
+            ticks_a.abs_diff(expected_a) <= 2,
+            "written flower bonus must age across [finish={finish_a}, 3.0]: got {ticks_a}, expected {expected_a}"
+        );
+
+        // Case B: Window [0, 6]h -> Plot1 matured at 0.5h (expires at 4.5h), ages across [0.75, 6.0] -> EXPIRED!
+        let mut ledger_expired = Ledger::new(profile, mi2_data::profile::AfkSchedule::Continuous);
+        let window_expired = PassiveWindow::start(&ledger_expired);
+        ledger_expired.advance_elapsed(&catalog, 6.0);
+        let dirs_expired = make_engine().advance_window(
+            &catalog,
+            &mut ledger_expired,
+            &window_expired,
+            &mut rng,
+            &SimJobToken::new(),
+        );
+        assert_eq!(dirs_expired.len(), 1);
+        assert_eq!(
+            ledger_expired
+                .profile
+                .farming
+                .bonus_ticks_left
+                .get("test:UntouchedPlot"),
+            Some(&(4 * 216_000)),
+            "untouched plot must stay aged once across [0, 6] (10h - 6h = 4h)"
+        );
+        assert!(
+            !ledger_expired
+                .profile
+                .farming
+                .bonus_ticks_left
+                .contains_key("test:Plot1"),
+            "expired early-finishing flower must have 0 bonus ticks left at t=6, got {:?}",
+            ledger_expired
+                .profile
+                .farming
+                .bonus_ticks_left
+                .get("test:Plot1")
+        );
+        assert!(
+            !ledger_expired
+                .profile
+                .farming
+                .plot_assignments
+                .get("test:Plot1")
+                .is_some_and(|a| a.providing_bonuses),
+            "expired early-finishing flower must not still claim providing_bonuses=true"
+        );
+    }
+
+    #[test]
+    fn w6_v2_03_required_replenishments_snaps_to_checkin_when_no_continuing_target() {
+        let (mut catalog, mut profile) = test_farming_catalog();
+        // Make `test:Seed` obtainable via shop so `required_replenishments_for_lane` recognizes it.
+        catalog.shop_purchases.insert(
+            "shop:Seed".into(),
+            mi2_data::ShopPurchase {
+                id: "shop:Seed".into(),
+                display_name: "Seed".into(),
+                icon: String::new(),
+                description: None,
+                subcategory: String::new(),
+                provides: mi2_data::ShopProvides {
+                    items: vec![ItemQty {
+                        item_id: "test:Seed".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                    bonuses: None,
+                },
+                costs: CostBundle {
+                    items: vec![],
+                    currencies: vec![CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 1,
+                    }],
+                },
+                allow_bulk_purchase: true,
+                default_buy_limit: 0,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+        // 1h growth cycle, 1 seed per harvest, 100 XP -> Lv 1 -> Lv 10 needs 1154 XP.
+        if let Some(r) = catalog.farming_recipes.get_mut("test:Crop") {
+            r.base_interval = 3_600_000.0;
+            r.base_experience = 100.0;
+            r.ingredients.items[0].quantity = 1;
+        }
+        // Check-ins every 24h (`SingleWindow { hours: 24.0 }`): check-ins at t=0, 24, 48, ...
+        // Starting off-check-in at t = 0.5h (next check-in at t = 24.0h, 23.5h away):
+        // Under the old un-snapped `LevelingWindow::next(&ledger, 24.0)`, shrunk horizon was only
+        // `0.5 + 24.0 - 24.0 = 0.5h` (< 1.0h growth -> 0 harvests / 0 seeds!).
+        let schedule = mi2_data::profile::AfkSchedule::SingleWindow {
+            hours: 24.0,
+            offline_cap_hours: None,
+        };
+        profile.afk_schedule = schedule.clone();
+        profile.set_skill_level("MelvorBase:Farming", 1);
+        profile.owned_pool.set_bank_quantity("test:Seed", 0);
+
+        let bucket = PassiveSlotBucket::FarmingCategory("test:Cat".into());
+        let mut engine = PassiveLaneEngine::default();
+        engine.target_levels.insert("MelvorBase:Farming".into(), 10);
+        engine.templates.insert(
+            bucket,
+            vec![PassiveTemplate {
+                min_level_required: 1,
+                activity_id: "passive:MelvorBase:Farming:e0:test:Crop".into(),
+                label: "Crop".into(),
+                target: PassiveTarget::Farming {
+                    recipe_id: "test:Crop".into(),
+                },
+                xp_per_slot_hr: 100.0,
+                inputs_per_slot_hr: BTreeMap::from([("test:Seed".into(), 1.0)]),
+            }],
+        );
+
+        let mut ledger = Ledger::new(profile.clone(), schedule.clone());
+        ledger.elapsed_hours = 0.5;
+        let token = SimJobToken::new();
+        let repl = engine.required_replenishments_for_lane(
+            &catalog,
+            &ledger,
+            PassiveLane::Farming,
+            24.0,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &token,
+        );
+        let quoted_seeds = repl
+            .iter()
+            .find(|(id, _)| id == "test:Seed")
+            .map(|(_, q)| *q)
+            .unwrap_or(0);
+        assert!(
+            quoted_seeds >= 1,
+            "off-check-in replenishment with no continuing crop must snap to next check-in (t=24) and quote full 24h window seeds, got {repl:?}"
+        );
+
+        // Supply the quoted seeds and verify `finish_passive_chunk` uses them without starving.
+        ledger
+            .profile
+            .owned_pool
+            .set_bank_quantity("test:Seed", quoted_seeds);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(603);
+        let dirs =
+            engine
+                .clone()
+                .finish_passive_chunk(&catalog, &mut ledger, 0.5, 24.0, &mut rng, &token);
+        assert!(
+            !dirs.is_empty(),
+            "finish_passive_chunk must complete harvests with replenished seeds"
+        );
+        let used_seeds = dirs[0]
+            .supplies_needed
+            .get("test:Seed")
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            quoted_seeds, used_seeds,
+            "replenishment quote ({quoted_seeds}) must match finish_passive_chunk snapped window demand ({used_seeds})"
         );
     }
 }

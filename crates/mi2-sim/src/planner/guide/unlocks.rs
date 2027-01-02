@@ -726,8 +726,13 @@ impl CampaignUnlock {
                 {
                     return false;
                 }
+                if profile.farming.unlocked_plots.is_empty()
+                    && !profile.unlocked_farming_plots.is_empty()
+                {
+                    profile.farming.unlocked_plots = profile.unlocked_farming_plots.clone();
+                }
                 profile.farming.unlocked_plots.insert(plot_id.clone());
-                profile.unlocked_farming_plots.insert(plot_id.clone());
+                profile.unlocked_farming_plots = profile.farming.unlocked_plots.clone();
                 true
             }
             UnlockEffect::Ranching(inv) => inv.apply(catalog, profile).is_ok(),
@@ -2537,7 +2542,7 @@ pub(crate) fn discover_campaign_unlocks(
                 ));
                 break;
             }
-            let Some((dh, ic, cc, pl)) = estimate_item_acquisition_hours(
+            let Some((dh, ic, cc, mut pl)) = estimate_item_acquisition_hours(
                 catalog,
                 profile,
                 &food_item.id,
@@ -2547,6 +2552,9 @@ pub(crate) fn discover_campaign_unlocks(
             ) else {
                 continue;
             };
+            if !add_supply_requirements(catalog, profile, sol, excluded, &ic, &mut pl) {
+                continue;
+            }
             if pl.is_empty() {
                 chosen = Some((food_item, dh, ic, cc, pl));
                 break;
@@ -4406,6 +4414,267 @@ mod tests {
                 .any(|u| u.id == "food:MelvorBase:Combat:test:Lobster"),
             "must skip unobtainable foods and pick highest-healing obtainable food (Lobster), got: {:?}",
             found_b.iter().map(|u| &u.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn w6_v2_04_food_discovery_validates_ingredient_supply_requirements() {
+        let mut catalog = GameCatalog::default();
+        for (sid, name, is_combat) in [
+            ("MelvorBase:Attack", "Attack", true),
+            ("MelvorBase:Cooking", "Cooking", false),
+            ("MelvorBase:Fishing", "Fishing", false),
+            ("MelvorBase:Mining", "Mining", false),
+        ] {
+            catalog.skills.insert(
+                sid.into(),
+                mi2_data::Skill {
+                    id: sid.into(),
+                    display_name: name.into(),
+                    icon: String::new(),
+                    category: None,
+                    is_combat,
+                    requirements: vec![],
+                },
+            );
+        }
+        let mk_item = |id: &str, name: &str, heal: Option<i64>| mi2_data::Item {
+            id: id.into(),
+            display_name: name.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: mi2_data::ItemCapabilities {
+                food: heal.map(|h| mi2_data::FoodCapability {
+                    base_healing: h,
+                    bonuses: None,
+                    bonuses_component: None,
+                }),
+                ..Default::default()
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        for (id, name, heal) in [
+            ("test:UnobtainableSpice", "Unobtainable Spice", None),
+            ("test:ExcludedOre", "Excluded Ore", None),
+            ("test:HighFish", "High Fish", None),
+            ("test:RawShrimp", "Raw Shrimp", None),
+            ("test:MegaFeast", "Mega Feast", Some(500)),
+            ("test:ExcludedStew", "Excluded Stew", Some(400)),
+            ("test:HighLevelCake", "High Level Cake", Some(300)),
+            ("test:Shrimp", "Shrimp", Some(30)),
+        ] {
+            catalog.items.insert(id.into(), mk_item(id, name, heal));
+        }
+        // RawShrimp: Lv 1 Fishing. HighFish: Lv 50 Fishing. ExcludedOre: Lv 1 Mining (excluded).
+        catalog.fishing_recipes.insert(
+            "fish:Shrimp".into(),
+            mi2_data::FishingRecipe {
+                id: "fish:Shrimp".into(),
+                display_name: "Shrimp Spot".into(),
+                icon: String::new(),
+                location: "loc:Pond".into(),
+                subcategory: None,
+                base_experience: 10.0,
+                base_min_interval: 1000.0,
+                base_max_interval: 1000.0,
+                fish_chance: 1.0,
+                junk_item: None,
+                random_products: vec![mi2_data::WeightedItemDrop {
+                    item_id: "test:RawShrimp".into(),
+                    min_quantity: 1,
+                    max_quantity: 1,
+                    weight: 100.0,
+                }],
+                special_products: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.fishing_recipes.insert(
+            "fish:HighFish".into(),
+            mi2_data::FishingRecipe {
+                id: "fish:HighFish".into(),
+                display_name: "High Fish Spot".into(),
+                icon: String::new(),
+                location: "loc:Deep".into(),
+                subcategory: None,
+                base_experience: 50.0,
+                base_min_interval: 2000.0,
+                base_max_interval: 2000.0,
+                fish_chance: 1.0,
+                junk_item: None,
+                random_products: vec![mi2_data::WeightedItemDrop {
+                    item_id: "test:HighFish".into(),
+                    min_quantity: 1,
+                    max_quantity: 1,
+                    weight: 100.0,
+                }],
+                special_products: vec![],
+                requirements: vec![mi2_data::requirements::Requirement {
+                    is_or: false,
+                    kind: mi2_data::requirements::RequirementKind::Level {
+                        skill_id: "MelvorBase:Fishing".into(),
+                        level: 50,
+                    },
+                }],
+                display_requirements: vec![],
+            },
+        );
+        catalog.mining_recipes.insert(
+            "mine:ExcludedOre".into(),
+            mi2_data::MiningRecipe {
+                id: "mine:ExcludedOre".into(),
+                display_name: "Excluded Ore".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1000.0,
+                base_product_chance: 1.0,
+                product: mi2_data::ItemQty {
+                    item_id: "test:ExcludedOre".into(),
+                    quantity: 1,
+                },
+                random_products_per_hit: vec![],
+                bar_item: None,
+                stone_item: None,
+                essence_item: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        // All 4 foods are Lv 1 Cooking recipes differing ONLY in ingredient obtainability/prereqs!
+        for (rid, ing, prod) in [
+            ("cook:MegaFeast", "test:UnobtainableSpice", "test:MegaFeast"),
+            ("cook:ExcludedStew", "test:ExcludedOre", "test:ExcludedStew"),
+            ("cook:HighLevelCake", "test:HighFish", "test:HighLevelCake"),
+            ("cook:Shrimp", "test:RawShrimp", "test:Shrimp"),
+        ] {
+            catalog.cooking_recipes.insert(
+                rid.into(),
+                mi2_data::CookingRecipe {
+                    id: rid.into(),
+                    display_name: rid.into(),
+                    icon: String::new(),
+                    category: Some("MelvorBase:BasicRecipes".into()),
+                    subcategory: None,
+                    base_experience: 10.0,
+                    base_interval: 2000.0,
+                    difficulty: 0.0,
+                    ingredients: mi2_data::CostBundle {
+                        items: vec![mi2_data::ItemQty {
+                            item_id: ing.into(),
+                            quantity: 1,
+                        }],
+                        currencies: vec![],
+                    },
+                    products: vec![mi2_data::ChanceItemQty {
+                        item_id: prod.into(),
+                        quantity: 1,
+                        chance: 1.0,
+                        is_collectable: false,
+                    }],
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+        }
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Attack", 1);
+        profile.set_skill_level("MelvorBase:Cooking", 1);
+        profile.set_skill_level("MelvorBase:Fishing", 1);
+        profile.set_skill_level("MelvorBase:Mining", 1);
+        let matrix = ActivityMatrix {
+            target_levels: BTreeMap::from([("MelvorBase:Attack".into(), 10)]),
+            ..Default::default()
+        };
+        let excluded = BTreeSet::from(["MelvorBase:Mining".to_string()]);
+        let runner = SimRunner::new(std::sync::Arc::new(catalog), profile.clone());
+        let found = discover_campaign_unlocks(
+            &runner,
+            &profile,
+            &matrix,
+            &LpSolution::default(),
+            &excluded,
+            &BTreeSet::new(),
+            &SimJobToken::new(),
+            |_| {},
+        )
+        .expect("food discovery with ingredient validation succeeds");
+
+        let food_ids: Vec<&str> = found
+            .iter()
+            .filter(|u| u.id.starts_with("food:"))
+            .map(|u| u.id.as_str())
+            .collect();
+        assert_eq!(
+            food_ids,
+            vec!["food:MelvorBase:Combat:test:Shrimp"],
+            "high-heal foods with unobtainable/excluded/high-level ingredients must not shadow obtainable Lv 1 Shrimp"
+        );
+    }
+
+    #[test]
+    fn w6_v2_05_farming_plot_unlock_effect_preserves_legacy_unlocked_plots() {
+        let mut catalog = GameCatalog::default();
+        for pid in ["plot:Legacy1", "plot:New2"] {
+            catalog.farming_plots.insert(
+                pid.into(),
+                mi2_data::FarmingPlot {
+                    id: pid.into(),
+                    display_name: pid.into(),
+                    category: "cat:Allot".into(),
+                    costs: mi2_data::CostBundle::default(),
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+        }
+        let mut profile = PlayerProfile::default();
+        profile.unlocked_farming_plots.insert("plot:Legacy1".into());
+        assert!(profile.farming.unlocked_plots.is_empty());
+
+        let unlock = CampaignUnlock {
+            id: "farming_plot:plot:New2".into(),
+            kind: UnlockKind::Farming,
+            label: "Unlock plot:New2".into(),
+            affected_skills: BTreeSet::from(["MelvorBase:Farming".into()]),
+            item_costs: BTreeMap::new(),
+            currency_costs: BTreeMap::new(),
+            prereq_levels: BTreeMap::new(),
+            direct_setup_hours: 0.0,
+            extra_passive_slots: BTreeMap::new(),
+            extra_passive_bucket_slots: BTreeMap::new(),
+            enables_columns: BTreeSet::new(),
+            unblocks_deficit: false,
+            effect: UnlockEffect::FarmingPlot {
+                plot_id: "plot:New2".into(),
+            },
+        };
+        assert!(unlock.apply_verified_to_profile(&catalog, &mut profile));
+        assert!(
+            profile.farming.unlocked_plots.contains("plot:Legacy1")
+                && profile.farming.unlocked_plots.contains("plot:New2"),
+            "canonical farming.unlocked_plots must retain pre-existing legacy plot alongside New2: {:?}",
+            profile.farming.unlocked_plots
+        );
+        assert_eq!(
+            profile.unlocked_farming_plots, profile.farming.unlocked_plots,
+            "legacy mirror must stay synced with canonical unlocked_plots"
+        );
+        profile.sync_unlock_mirrors();
+        assert!(
+            profile.is_farming_plot_unlocked("plot:Legacy1")
+                && profile.is_farming_plot_unlocked("plot:New2"),
+            "sync_unlock_mirrors must preserve both legacy and newly unlocked plots"
         );
     }
 }
