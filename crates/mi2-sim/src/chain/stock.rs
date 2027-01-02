@@ -665,6 +665,14 @@ struct Choice<'a> {
 }
 
 impl Search<'_, '_> {
+    fn path_key(&self, items: &[String]) -> String {
+        match self.consumable_path {
+            Some(prefix) if items.len() <= 1 => prefix.to_string(),
+            Some(prefix) => format!("{prefix}/{}", node_path_key(&items[1..])),
+            None => node_path_key(items),
+        }
+    }
+
     fn capacity(
         &mut self,
         kind: &SourceKind,
@@ -697,10 +705,7 @@ impl Search<'_, '_> {
             let mut conversion = None;
             if !items.contains(&id) && self.remaining > 0 {
                 items.push(id.clone());
-                let path = match self.consumable_path {
-                    Some(prefix) => format!("{prefix}/{}", node_path_key(&items[1..])),
-                    None => node_path_key(items),
-                };
+                let path = self.path_key(items);
                 let subs = access::item_sources_for_chain(
                     self.catalog,
                     self.req,
@@ -741,6 +746,7 @@ impl Search<'_, '_> {
         sources: &mut Vec<String>,
         pin: Option<&String>,
     ) -> Option<Choice<'a>> {
+        let path = self.path_key(items);
         let mut best: Option<Choice<'a>> = None;
         for c in candidates {
             if self.remaining == 0 {
@@ -751,7 +757,15 @@ impl Search<'_, '_> {
                 || !(self.req.preview_locked || c.status.is_unlocked())
                 || !is_repeatable_source(self.catalog, c)
                 || !convertible(self.catalog, &c.kind)
-                || source_would_cycle(self.catalog, self.req, items.last()?, c, items, sources)
+                || source_would_cycle(
+                    self.catalog,
+                    self.req,
+                    items.last()?,
+                    Some(&path),
+                    c,
+                    items,
+                    sources,
+                )
             {
                 continue;
             }

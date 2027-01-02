@@ -228,6 +228,7 @@ fn failed_inputs(
                                 catalog,
                                 req,
                                 &node.item_id,
+                                Some(&node.node_path_key),
                                 source,
                                 &items,
                                 &sources,

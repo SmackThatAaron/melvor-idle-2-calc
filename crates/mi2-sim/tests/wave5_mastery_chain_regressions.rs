@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mi2_data::acquisition::AcquisitionIndex;
@@ -5,12 +6,16 @@ use mi2_data::profile::{ConsumableSlotConfig, DepletionMode, PlayerProfile, Skil
 use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
     ArtisanRecipe, ChanceItemQty, ComponentModifier, CostBundle, Currency, CurrencyQty,
-    GameCatalog, HerblorePotionGroup, HerblorePotionPotency, HerbloreRecipe, Item,
-    ItemCapabilities, ItemQty, MasteryGuildCategory, MasteryGuildRank, MasteryGuildTask,
-    ModifierBundle, RanchingAnimal, RanchingEnclosure, RanchingLand, RanchingTreat, ShopProvides,
-    ShopPurchase, Skill, StatKey, ToolbeltCapability, TypedData,
+    FarmingCategory, FarmingPlot, FarmingRecipe, FoodCapability, GameCatalog, HerblorePotionGroup,
+    HerblorePotionPotency, HerbloreRecipe, Item, ItemCapabilities, ItemQty, MasteryGuildCategory,
+    MasteryGuildRank, MasteryGuildTask, ModifierBundle, OvergrowthEffect, RanchingAnimal,
+    RanchingEnclosure, RanchingLand, RanchingTreat, ShopProvides, ShopPurchase, Skill, StatKey,
+    ThievingRecipe, ToolbeltCapability, TypedData, WeightedItemDrop, WoodcuttingRecipe,
 };
-use mi2_sim::chain::{CalcMode, ChainRequest, ChainTarget, ObjectiveMetric, RateDenominator};
+use mi2_sim::chain::{
+    CalcMode, ChainNodeOverride, ChainRequest, ChainTarget, NodeReport, ObjectiveMetric,
+    RateDenominator,
+};
 use mi2_sim::mastery::{MasteryRushRequest, MasteryTaskStatus, plan_mastery_rush};
 use mi2_sim::runner::{SimJobToken, SimRunner};
 use serde_json::json;
@@ -19,6 +24,9 @@ const GOLD: &str = "MelvorBase:GoldPieces";
 const SMITHING: &str = "MelvorBase:Smithing";
 const HERBLORE: &str = "MelvorBase:Herblore";
 const RANCHING: &str = "MelvorBase:Ranching";
+const WOODCUTTING: &str = "MelvorBase:Woodcutting";
+const FARMING: &str = "MelvorBase:Farming";
+const THIEVING: &str = "MelvorBase:Thieving";
 
 fn mk_skill(id: &str, name: &str) -> Skill {
     Skill {
@@ -1373,4 +1381,968 @@ fn bug6_max_from_stock_executes_root_shop_purchase_and_sell_item() {
         "expected 400 GP spent for 4 packs, got {}",
         rep_conv.direct_gp
     );
+}
+
+fn find_node_by_item<'a>(node: &'a NodeReport, item_id: &str) -> Option<&'a NodeReport> {
+    if node.item_id == item_id {
+        return Some(node);
+    }
+    for ch in &node.children {
+        if let Some(found) = find_node_by_item(ch, item_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Bug 7 (Wave 6 P1 #1): `finite_consumables::build_projection` must decrement
+/// `seg_profile.woodcutting_overgrowth` across finite segments so post-depletion segments
+/// and `tail_seg` do not double-count Bush Overgrowth, and `rate_with_spent` must evaluate
+/// per-segment `seg.goal_rate` (including `seg.is_initial_charged`, with finite `cap` using
+/// `seg_duration = seg_h`) for `ItemStatistic` and `ActionGainItemValue` overgrowth goals.
+#[test]
+fn bug7_finite_consumable_overgrowth_no_double_count_and_exact_segment_cap() {
+    let mut c = GameCatalog::default();
+    c.skills
+        .insert(WOODCUTTING.into(), mk_skill(WOODCUTTING, "Woodcutting"));
+    c.currencies
+        .insert(GOLD.into(), mk_currency(GOLD, "Gold Pieces", "GP"));
+    c.items.insert(
+        "MelvorBase:Berry".into(),
+        mk_item("MelvorBase:Berry", "Berry", 10),
+    );
+    // Finite Deplete potion: -50% WoodcuttingAction interval (2s/cut charged vs 4s/cut unbuffed),
+    // burning 1 charge per tree/bush cut.
+    c.items.insert(
+        "MelvorBase:ChopPot".into(),
+        mk_deplete_potion(
+            "MelvorBase:ChopPot",
+            "Chop Potion",
+            "MelvorBase:WoodcuttingCutTree",
+            vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:WoodcuttingAction".into(),
+                    name: "PercentInterval".into(),
+                },
+                value: -0.5,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+        ),
+    );
+    // Bush recipe: 1 HP, 4s/cut unbuffed (900 cuts/hr), 2s/cut charged (1800 cuts/hr), 1 Berry/cut base.
+    c.woodcutting_recipes.insert(
+        "MelvorBase:BerryBush".into(),
+        WoodcuttingRecipe {
+            id: "MelvorBase:BerryBush".into(),
+            display_name: "Berry Bush".into(),
+            icon: String::new(),
+            category: Some("MelvorBase:Bushes".into()),
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 4_000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:Berry".into(),
+                quantity: 1,
+            },
+            base_max_health: 1,
+            random_products_per_hit: vec![],
+            random_products_per_cut: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    // Overgrowth effect: +2 FlatProductQuantity (3 Berries/cut while overgrown, 1/cut after).
+    c.overgrowth_effects.insert(
+        "MelvorBase:LushGrowth".into(),
+        OvergrowthEffect {
+            id: "MelvorBase:LushGrowth".into(),
+            display_name: "Lush Growth".into(),
+            icon: String::new(),
+            applies_to_category: "MelvorBase:Bushes".into(),
+            bonuses: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:WoodcuttingAction".into(),
+                    name: "FlatProductQuantity".into(),
+                },
+                value: 2.0,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+        },
+    );
+
+    let cat_id = "MelvorBase:WcCat";
+    mk_rank_and_cat(&mut c, WOODCUTTING, cat_id, 10);
+
+    let mk_profile = |pot_charges: u64, og_charges: u32| {
+        let mut p = PlayerProfile::default();
+        p.set_skill_level(WOODCUTTING, 1);
+        p.owned_pool
+            .set_bank_quantity("MelvorBase:ChopPot", pot_charges);
+        p.owned_pool
+            .set_consumable_quantity("MelvorBase:ChopPot", pot_charges);
+        p.skill_loadouts.insert(
+            WOODCUTTING.into(),
+            SkillLoadout {
+                potion: Some(ConsumableSlotConfig::new(
+                    "MelvorBase:ChopPot",
+                    DepletionMode::Deplete,
+                )),
+                ..SkillLoadout::default()
+            },
+        );
+        if og_charges > 0 {
+            p.woodcutting_overgrowth.insert(
+                "MelvorBase:BerryBush".into(),
+                BTreeMap::from([("MelvorBase:LushGrowth".into(), og_charges)]),
+            );
+        }
+        p
+    };
+
+    // Subcase A & B: 5 overgrowth charges (< 10 potion charges).
+    // Seg 0 (10 cuts @ 2s = 20s): 5 overgrown * 3 + 5 normal * 1 = 20 Berries.
+    // Tail (80 cuts @ 4s = 320s): 80 normal * 1 = 80 Berries (0 overgrowth left!).
+    // Exact total = 340s = 340 / 3600 h for BOTH ItemStatistic (100 Berries) and ActionGainItemValue (1000 GP).
+    let tasks_expiring_in_seg0: [(&str, Option<serde_json::Value>, Option<serde_json::Value>); 2] = [
+        (
+            "MelvorBase:BerryItemTask",
+            None,
+            Some(json!({
+                "Type": "MelvorBase:ItemStatistic",
+                "Data": {
+                    "Statistic": "MelvorBase:WoodcuttingItemGained",
+                    "Item": "MelvorBase:Berry",
+                    "Value": 100.0
+                }
+            })),
+        ),
+        (
+            "MelvorBase:BerryValueTask",
+            Some(json!({
+                "Type": "MelvorBase:ActionGainItemValue",
+                "Data": {
+                    "Currency": GOLD,
+                    "Item": "MelvorBase:Berry",
+                    "MaxProgress": 1000.0
+                }
+            })),
+            None,
+        ),
+    ];
+    for (tid, goal, cond_goal) in tasks_expiring_in_seg0 {
+        let mut cat = c.clone();
+        cat.mastery_guild_tasks.insert(
+            tid.into(),
+            MasteryGuildTask {
+                id: tid.into(),
+                skill_id: Some(WOODCUTTING.into()),
+                category: cat_id.into(),
+                custom_description: None,
+                goal,
+                condition_goal: cond_goal,
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+        cat.acquisition_index = AcquisitionIndex::build(&cat);
+        let req = MasteryRushRequest {
+            profile: mk_profile(10, 5),
+            skill_id: WOODCUTTING.into(),
+            target_rank_id: Some(format!("{WOODCUTTING}:Rank1")),
+            use_bank_stock: true,
+            include_locked: false,
+            min_thieving_success_chance: None,
+        };
+        let report = plan_mastery_rush(&cat, &req, None, &SimJobToken::new()).unwrap();
+        let row = report
+            .all_tasks
+            .iter()
+            .find(|r| r.task_id == tid)
+            .expect("task row");
+        assert_eq!(row.status, MasteryTaskStatus::Ready, "{tid}");
+        let expected_h = 340.0 / 3_600.0;
+        assert!(
+            (row.estimated_hours - expected_h).abs() < 1e-4,
+            "{tid} (5 og, 10 pot): expected 340s ({expected_h:.6}h), got {:.2}s ({:.6}h)",
+            row.estimated_hours * 3_600.0,
+            row.estimated_hours
+        );
+    }
+
+    // Subcase C: 15 overgrowth charges (> 10 potion charges).
+    // Seg 0 (10 cuts @ 2s = 20s): 10 overgrown * 3 = 30 Berries -> 5 overgrowth charges left for tail!
+    // Tail: 5 overgrown * 3 = 15 Berries @ 4s (20s) + 55 normal * 1 = 55 Berries @ 4s (220s) = 240s.
+    // Exact total = 260s = 260 / 3600 h (double-counting all 15 in tail would wrongly give 180s!).
+    {
+        let mut cat = c.clone();
+        cat.mastery_guild_tasks.insert(
+            "MelvorBase:SpanningTask".into(),
+            MasteryGuildTask {
+                id: "MelvorBase:SpanningTask".into(),
+                skill_id: Some(WOODCUTTING.into()),
+                category: cat_id.into(),
+                custom_description: None,
+                goal: None,
+                condition_goal: Some(json!({
+                    "Type": "MelvorBase:ItemStatistic",
+                    "Data": {
+                        "Statistic": "MelvorBase:WoodcuttingItemGained",
+                        "Item": "MelvorBase:Berry",
+                        "Value": 100.0
+                    }
+                })),
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+        cat.acquisition_index = AcquisitionIndex::build(&cat);
+        let req = MasteryRushRequest {
+            profile: mk_profile(10, 15),
+            skill_id: WOODCUTTING.into(),
+            target_rank_id: Some(format!("{WOODCUTTING}:Rank1")),
+            use_bank_stock: true,
+            include_locked: false,
+            min_thieving_success_chance: None,
+        };
+        let report = plan_mastery_rush(&cat, &req, None, &SimJobToken::new()).unwrap();
+        let row = report
+            .all_tasks
+            .iter()
+            .find(|r| r.task_id == "MelvorBase:SpanningTask")
+            .expect("spanning task row");
+        assert_eq!(row.status, MasteryTaskStatus::Ready);
+        let expected_h = 260.0 / 3_600.0;
+        assert!(
+            (row.estimated_hours - expected_h).abs() < 1e-4,
+            "spanning (15 og, 10 pot): expected 260s ({expected_h:.6}h), got {:.2}s ({:.6}h)",
+            row.estimated_hours * 3_600.0,
+            row.estimated_hours
+        );
+    }
+
+    // Subcase D: Incidental progress (`duration > 0.0` branch in `rate_with_spent`).
+    // Primary fast task: Cut 30 BerryBush (10*2s + 20*4s = 100s), with 5 og + 10 pot.
+    // Incidental task: Gain 100 Berries.
+    // During those 100s, player gains 5*3 + 5*1 + 20*1 = 40 Berries (remaining = 60 Berries @ 4s = 240s).
+    // Total plan hours across both tasks = 100s + 240s = 340s!
+    {
+        let mut cat = c;
+        cat.mastery_guild_tasks.insert(
+            "MelvorBase:Cut30".into(),
+            mk_task(
+                "MelvorBase:Cut30",
+                WOODCUTTING,
+                cat_id,
+                json!({
+                    "Type": "MelvorBase:WoodcuttingCutTree",
+                    "Data": { "Recipe": "MelvorBase:BerryBush", "MaxProgress": 30.0 }
+                }),
+            ),
+        );
+        cat.mastery_guild_tasks.insert(
+            "MelvorBase:Gain100".into(),
+            MasteryGuildTask {
+                id: "MelvorBase:Gain100".into(),
+                skill_id: Some(WOODCUTTING.into()),
+                category: cat_id.into(),
+                custom_description: None,
+                goal: None,
+                condition_goal: Some(json!({
+                    "Type": "MelvorBase:ItemStatistic",
+                    "Data": {
+                        "Statistic": "MelvorBase:WoodcuttingItemGained",
+                        "Item": "MelvorBase:Berry",
+                        "Value": 100.0
+                    }
+                })),
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+        cat.acquisition_index = AcquisitionIndex::build(&cat);
+        let req = MasteryRushRequest {
+            profile: mk_profile(10, 5),
+            skill_id: WOODCUTTING.into(),
+            target_rank_id: Some(format!("{WOODCUTTING}:Rank1")),
+            use_bank_stock: true,
+            include_locked: false,
+            min_thieving_success_chance: None,
+        };
+        let report = plan_mastery_rush(&cat, &req, None, &SimJobToken::new()).unwrap();
+        assert_eq!(report.recommended_steps.len(), 2);
+        let total_s: f64 = report
+            .recommended_steps
+            .iter()
+            .map(|s| s.estimated_hours * 3_600.0)
+            .sum();
+        assert!(
+            (total_s - 340.0).abs() < 1.0,
+            "incidental progress over 100s (5 og, 10 pot) must yield 40 Berries leaving 240s (total 340s), got {total_s:.2}s (steps={:?})",
+            report
+                .recommended_steps
+                .iter()
+                .map(|s| (&s.task_id, s.estimated_hours * 3_600.0))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Bug 8 (Wave 6 P1 #2): `resolve_pending_passive_nodes` must deposit `deferred_passive_surplus`
+/// into `byproduct_pool` under `nidx` (the passive child) rather than `entry.parent_idx`, so:
+/// (A) `discard_unfunded_production` on an unfunded parent does not wipe genuinely harvested
+/// passive child stock, and
+/// (B) on a funded parent, `surplus_gp` and `keep_byproduct` attribution belong to the passive child.
+#[test]
+fn bug8_deferred_passive_surplus_attributed_to_passive_child() {
+    let build_catalog = |include_unobtainable: bool| {
+        let mut c = GameCatalog::default();
+        c.skills
+            .insert(SMITHING.into(), mk_skill(SMITHING, "Smithing"));
+        c.skills
+            .insert(FARMING.into(), mk_skill(FARMING, "Farming"));
+        c.currencies
+            .insert(GOLD.into(), mk_currency(GOLD, "Gold Pieces", "GP"));
+
+        c.items
+            .insert("test:Herb".into(), mk_item("test:Herb", "Herb", 25));
+        c.items.insert(
+            "test:UnobtainableGem".into(),
+            mk_item("test:UnobtainableGem", "Unobtainable Gem", 100),
+        );
+        c.items
+            .insert("test:Elixir".into(), mk_item("test:Elixir", "Elixir", 500));
+
+        // 100% PreservationChance so Artisan crafts require 2 Herb upfront (demanding passive harvest)
+        // while consuming 0 Herb (`actual = 0 < required = 2` -> `deferred_passive_surplus` fires!).
+        c.shop_purchases.insert(
+            "test:PreserveAll".into(),
+            ShopPurchase {
+                id: "test:PreserveAll".into(),
+                display_name: "Preserve All".into(),
+                icon: String::new(),
+                description: None,
+                subcategory: "test:Shop".into(),
+                costs: CostBundle::default(),
+                allow_bulk_purchase: false,
+                default_buy_limit: 1,
+                provides: ShopProvides {
+                    bonuses: Some(ModifierBundle {
+                        component: vec![ComponentModifier {
+                            stat: StatKey {
+                                stats_type: "MelvorBase:ArtisanAction".into(),
+                                name: "PreservationChance".into(),
+                            },
+                            value: 1.0,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        }],
+                        ..ModifierBundle::default()
+                    }),
+                    ..ShopProvides::default()
+                },
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+
+        c.farming_categories.insert(
+            "test:HerbCat".into(),
+            FarmingCategory {
+                id: "test:HerbCat".into(),
+                display_name: "Herb Patch".into(),
+                icon: String::new(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                can_water: false,
+                can_compost: false,
+                attracts_disease: false,
+                attracts_pests: false,
+                watering_modifier_template: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        c.farming_plots.insert(
+            "test:HerbPlot".into(),
+            FarmingPlot {
+                id: "test:HerbPlot".into(),
+                display_name: "Herb Plot".into(),
+                category: "test:HerbCat".into(),
+                costs: CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        c.farming_recipes.insert(
+            "test:GrowHerb".into(),
+            FarmingRecipe {
+                id: "test:GrowHerb".into(),
+                display_name: "Grow Herb".into(),
+                icon: String::new(),
+                category: "test:HerbCat".into(),
+                base_experience: 10.0,
+                base_interval: 60_000.0,
+                product: ItemQty {
+                    item_id: "test:Herb".into(),
+                    quantity: 2,
+                },
+                ingredients: CostBundle::default(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: CostBundle::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: None,
+                can_water: Some(false),
+                can_compost: Some(false),
+                attracts_disease: Some(false),
+                attracts_pests: Some(false),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+
+        let mut items = vec![ItemQty {
+            item_id: "test:Herb".into(),
+            quantity: 2,
+        }];
+        if include_unobtainable {
+            items.push(ItemQty {
+                item_id: "test:UnobtainableGem".into(),
+                quantity: 1,
+            });
+        }
+        c.artisan_recipes.insert(
+            "test:MakeElixir".into(),
+            ArtisanRecipe {
+                id: "test:MakeElixir".into(),
+                skill_id: SMITHING.into(),
+                display_name: "Make Elixir".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 2_000.0,
+                steps: 1,
+                ingredients: CostBundle {
+                    items,
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "test:Elixir".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        c.acquisition_index = AcquisitionIndex::build(&c);
+        Arc::new(c)
+    };
+
+    let mk_profile = || {
+        let mut p = PlayerProfile::default();
+        p.set_skill_level(SMITHING, 1);
+        p.set_skill_level(FARMING, 1);
+        p.shop_purchases.insert("test:PreserveAll".into(), 1);
+        p.farming.unlocked_plots.insert("test:HerbPlot".into());
+        p.sync_unlock_mirrors();
+        p
+    };
+
+    // Part A: Unfunded parent (missing UnobtainableGem). Passive Farming child genuinely harvests
+    // 2 Herb, which must survive `discard_unfunded_production` in `net_surplus_byproducts`!
+    {
+        let cat = build_catalog(true);
+        let p = mk_profile();
+        let runner = SimRunner::new(Arc::clone(&cat), p.clone());
+        let mut req = ChainRequest::new(
+            p,
+            ChainTarget::Item {
+                item_id: "test:Elixir".into(),
+            },
+        );
+        req.mode = CalcMode::TargetQuantity(1);
+        req.objective = ObjectiveMetric::FastestTime;
+        req.stage1_trials = 1;
+        req.stage2_trials = 1;
+        req.use_bank_for_submaterials = true;
+        let rep = runner
+            .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+            .expect("unfunded parent chain");
+        assert!(
+            rep.root.qty_produced < 0.5,
+            "Elixir must be unfunded, got {}",
+            rep.root.qty_produced
+        );
+        let herb_node = find_node_by_item(&rep.root, "test:Herb").expect("Herb passive child");
+        assert!(
+            herb_node.qty_farmed >= 2.0 - 1e-6,
+            "passive Farming child must harvest 2 Herb, got {}",
+            herb_node.qty_farmed
+        );
+        let herb_surplus = rep
+            .net_surplus_byproducts
+            .get("test:Herb")
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            herb_surplus >= 2.0 - 1e-6,
+            "unfunded parent must NOT wipe deferred passive child surplus Herb from byproduct_pool (got {herb_surplus})"
+        );
+    }
+
+    // Part B: Funded parent. Preserved passive Herb surplus GP must be attributed to the passive
+    // Herb child node (NOT root Elixir), and a path-qualified `keep_byproduct` override on
+    // `"test:Elixir/test:Herb"` must silence `byproduct_gp`!
+    {
+        let cat = build_catalog(false);
+        let p = mk_profile();
+        let runner = SimRunner::new(Arc::clone(&cat), p.clone());
+        let mut req = ChainRequest::new(
+            p.clone(),
+            ChainTarget::Item {
+                item_id: "test:Elixir".into(),
+            },
+        );
+        req.mode = CalcMode::TargetQuantity(1);
+        req.objective = ObjectiveMetric::FastestTime;
+        req.stage1_trials = 1;
+        req.stage2_trials = 1;
+        req.use_bank_for_submaterials = true;
+        let rep = runner
+            .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+            .expect("funded parent chain");
+        let herb_node = find_node_by_item(&rep.root, "test:Herb").expect("Herb passive child");
+        assert!(
+            rep.root.surplus_gp.abs() < 1e-6,
+            "parent Elixir must NOT receive passive child Herb's surplus_gp, got {}",
+            rep.root.surplus_gp
+        );
+        assert!(
+            (herb_node.surplus_gp - 50.0).abs() < 1e-6,
+            "passive child Herb must receive surplus_gp = 2 * 25 = 50 GP, got {}",
+            herb_node.surplus_gp
+        );
+
+        let mut req_keep = req;
+        req_keep.node_overrides.insert(
+            "test:Elixir/test:Herb".into(),
+            ChainNodeOverride {
+                keep_byproduct: Some(true),
+                ..ChainNodeOverride::default()
+            },
+        );
+        let rep_keep = runner
+            .run_chain_two_stage(&req_keep, &SimJobToken::new(), |_| {})
+            .expect("funded parent chain with keep_byproduct");
+        assert!(
+            rep_keep.byproduct_gp.abs() < 1e-6,
+            "path-qualified keep_byproduct on passive child must be honored for deferred_passive_surplus, got byproduct_gp={}",
+            rep_keep.byproduct_gp
+        );
+    }
+}
+
+/// Bug 9 (Wave 6 P2 #3): `source_would_cycle` must accept and forward `path_key` at all
+/// callers (`chain/stock.rs`, `chain/stock/mix.rs`, `runner/sourcing.rs`) so path-qualified
+/// overrides equipping cyclic `SelfSustain` access consumables or passive foods are pruned.
+#[test]
+fn bug9_source_would_cycle_respects_path_key_in_stock_mix_and_sourcing() {
+    // Part A: `chain/stock.rs` + `chain/stock/mix.rs` under `CalcMode::MaxFromStock` with
+    // `no_bank_consumables = true`.
+    // Root `test:RootPot` is crafted from `1x test:Mid` (`MakeRoot`).
+    // `test:Mid` has two artisan conversions:
+    //   - `MakeMidCyclic`: 1x RawA -> 1x Mid, requires ToolbeltItemEquipped(Smithing, RootPot)
+    //     (10 RawA in bank, so looks higher-capacity unless cycle-pruned via path_key!)
+    //   - `MakeMidSafe`: 1x RawB -> 1x Mid (4 RawB in bank, no access requirement).
+    // Path-qualified override `"test:RootPot/test:Mid"` equips `RootPot` as `SelfSustain` potion,
+    // making `MakeMidCyclic` cyclic ONLY along `"test:RootPot/test:Mid"`!
+    {
+        let mut c = GameCatalog::default();
+        c.skills
+            .insert(SMITHING.into(), mk_skill(SMITHING, "Smithing"));
+        c.currencies
+            .insert(GOLD.into(), mk_currency(GOLD, "Gold Pieces", "GP"));
+        c.items
+            .insert("test:Mid".into(), mk_item("test:Mid", "Mid", 10));
+        c.items
+            .insert("test:RawA".into(), mk_item("test:RawA", "Raw A", 5));
+        c.items
+            .insert("test:RawB".into(), mk_item("test:RawB", "Raw B", 5));
+        c.items.insert(
+            "test:RootPot".into(),
+            mk_deplete_potion(
+                "test:RootPot",
+                "Root Potion",
+                "MelvorBase:ArtisanCreateRecipe",
+                vec![],
+            ),
+        );
+
+        c.artisan_recipes.insert(
+            "test:MakeRoot".into(),
+            ArtisanRecipe {
+                id: "test:MakeRoot".into(),
+                skill_id: SMITHING.into(),
+                display_name: "Make Root".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 2_000.0,
+                steps: 1,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:Mid".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "test:RootPot".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        c.artisan_recipes.insert(
+            "test:MakeMidCyclic".into(),
+            ArtisanRecipe {
+                id: "test:MakeMidCyclic".into(),
+                skill_id: SMITHING.into(),
+                display_name: "Make Mid Cyclic".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1_000.0,
+                steps: 1,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:RawA".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "test:Mid".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::ToolbeltItemEquipped {
+                        skill_id: SMITHING.into(),
+                        item_id: "test:RootPot".into(),
+                        quantity: 1,
+                    },
+                }],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        c.artisan_recipes.insert(
+            "test:MakeMidSafe".into(),
+            ArtisanRecipe {
+                id: "test:MakeMidSafe".into(),
+                skill_id: SMITHING.into(),
+                display_name: "Make Mid Safe".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 2_000.0,
+                steps: 1,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:RawB".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "test:Mid".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        c.acquisition_index = AcquisitionIndex::build(&c);
+
+        let mut p = PlayerProfile::default();
+        p.set_skill_level(SMITHING, 1);
+        p.owned_pool.set_bank_quantity("test:RawA", 10);
+        p.owned_pool.set_bank_quantity("test:RawB", 4);
+        // Equip RootPot on base loadout so MakeMidCyclic's ToolbeltItemEquipped requirement is unlocked,
+        // while the path-qualified override `"test:RootPot/test:Mid"` sets it to SelfSustain.
+        p.owned_pool.set_bank_quantity("test:RootPot", 20);
+        p.owned_pool.set_consumable_quantity("test:RootPot", 20);
+        let mut base_lo = SkillLoadout {
+            potion: Some(ConsumableSlotConfig::new(
+                "test:RootPot",
+                DepletionMode::Deplete,
+            )),
+            ..SkillLoadout::default()
+        };
+        base_lo
+            .toolbelt
+            .insert("MelvorBase:Potion".into(), "test:RootPot".into());
+        p.skill_loadouts.insert(SMITHING.into(), base_lo);
+
+        let mut path_lo = SkillLoadout {
+            potion: Some(ConsumableSlotConfig::new(
+                "test:RootPot",
+                DepletionMode::SelfSustain,
+            )),
+            ..SkillLoadout::default()
+        };
+        path_lo
+            .toolbelt
+            .insert("MelvorBase:Potion".into(), "test:RootPot".into());
+
+        let runner = SimRunner::new(Arc::new(c), p.clone());
+        let mut req = ChainRequest::new(
+            p,
+            ChainTarget::Item {
+                item_id: "test:RootPot".into(),
+            },
+        );
+        req.mode = CalcMode::TargetQuantity(4);
+        req.objective = ObjectiveMetric::FastestTime;
+        req.stage1_trials = 1;
+        req.stage2_trials = 1;
+        req.use_bank_for_submaterials = true;
+        req.node_overrides.insert(
+            "test:RootPot/test:Mid".into(),
+            ChainNodeOverride {
+                loadout: Some(path_lo),
+                ..ChainNodeOverride::default()
+            },
+        );
+
+        let rep = runner
+            .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+            .expect("TargetQuantity chain with path-cyclic access consumable");
+        assert!(
+            (rep.output_quantity - 4.0).abs() < 1e-6,
+            "stock pricing/selection must prune path-cyclic MakeMidCyclic and produce 4 via MakeMidSafe, got {}",
+            rep.output_quantity
+        );
+        let has_cyclic = rep
+            .root
+            .children
+            .iter()
+            .any(|ch| ch.source_id.contains("MakeMidCyclic"));
+        assert!(
+            !has_cyclic,
+            "MakeMidCyclic must NOT be selected or supplemented as a StockSupplement branch: {:?}",
+            rep.root
+                .children
+                .iter()
+                .map(|c| &c.source_id)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // Part B: `runner/sourcing.rs` safety/exhaustion fallback discovery must pass
+    // `Some(&node.node_path_key)` to `source_would_cycle` so a path-qualified override equipping
+    // `test:RootFood` as `SelfSustain` passive food on `"test:RootFood/test:Mid"` prunes the cyclic
+    // Thieving alternative rather than selecting it.
+    {
+        let mut c = GameCatalog::default();
+        c.skills
+            .insert(SMITHING.into(), mk_skill(SMITHING, "Smithing"));
+        c.skills
+            .insert(THIEVING.into(), mk_skill(THIEVING, "Thieving"));
+        c.currencies
+            .insert(GOLD.into(), mk_currency(GOLD, "Gold Pieces", "GP"));
+
+        let mut root_food = mk_item("test:RootFood", "Root Food", 10);
+        root_food.capabilities.food = Some(FoodCapability {
+            base_healing: 25,
+            bonuses: Some(ModifierBundle {
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:ThievingAction".into(),
+                        name: "PercentInterval".into(),
+                    },
+                    value: -0.1,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                ..ModifierBundle::default()
+            }),
+            bonuses_component: None,
+        });
+        c.items.insert("test:RootFood".into(), root_food);
+        c.items
+            .insert("test:Mid".into(), mk_item("test:Mid", "Mid", 10));
+        c.items
+            .insert("test:Scarce".into(), mk_item("test:Scarce", "Scarce", 5));
+
+        c.artisan_recipes.insert(
+            "test:MakeRootFood".into(),
+            ArtisanRecipe {
+                id: "test:MakeRootFood".into(),
+                skill_id: SMITHING.into(),
+                display_name: "Make Root Food".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 2_000.0,
+                steps: 1,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:Mid".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "test:RootFood".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        // Bank-limited artisan source for Mid (only 1 Scarce in bank; cannot meet TargetQuantity(3)).
+        c.artisan_recipes.insert(
+            "test:MakeMidFromScarce".into(),
+            ArtisanRecipe {
+                id: "test:MakeMidFromScarce".into(),
+                skill_id: SMITHING.into(),
+                display_name: "Make Mid From Scarce".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1_000.0,
+                steps: 1,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "test:Scarce".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "test:Mid".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        // Thieving source for Mid: deals damage -> checks path-qualified SelfSustain passive food!
+        c.thieving_recipes.insert(
+            "test:ThieveMid".into(),
+            ThievingRecipe {
+                id: "test:ThieveMid".into(),
+                display_name: "Thieve Mid".into(),
+                icon: String::new(),
+                category: "test:Cat".into(),
+                recipe_type: None,
+                base_experience: 10.0,
+                base_interval: 1_000.0,
+                stages: 1,
+                damage: 5,
+                perception: 0.0,
+                base_currency_loot_chance: 0.0,
+                currency_reward: None,
+                base_common_loot_chance: 1.0,
+                common_drop_table: vec![WeightedItemDrop {
+                    item_id: "test:Mid".into(),
+                    weight: 100.0,
+                    min_quantity: 1,
+                    max_quantity: 1,
+                }],
+                base_rare_loot_chance: 0.0,
+                rare_drop_table: vec![],
+                completion_drop_table: vec![],
+                heist_bonuses: vec![],
+                requirements: vec![],
+                access_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        c.acquisition_index = AcquisitionIndex::build(&c);
+
+        let mut p = PlayerProfile::default();
+        p.set_skill_level(SMITHING, 50);
+        p.set_skill_level(THIEVING, 50);
+        p.set_skill_level("MelvorBase:Hitpoints", 50);
+        p.owned_pool.set_bank_quantity("test:Scarce", 1);
+
+        let path_lo = SkillLoadout {
+            food: Some(ConsumableSlotConfig::new(
+                "test:RootFood",
+                DepletionMode::SelfSustain,
+            )),
+            ..SkillLoadout::default()
+        };
+
+        let runner = SimRunner::new(Arc::new(c), p.clone());
+        let mut req = ChainRequest::new(
+            p,
+            ChainTarget::Item {
+                item_id: "test:RootFood".into(),
+            },
+        );
+        req.mode = CalcMode::TargetQuantity(3);
+        req.objective = ObjectiveMetric::FastestTime;
+        req.stage1_trials = 1;
+        req.stage2_trials = 1;
+        req.use_bank_for_submaterials = true;
+        req.node_overrides.insert(
+            "test:RootFood/test:Mid".into(),
+            ChainNodeOverride {
+                loadout: Some(path_lo),
+                ..ChainNodeOverride::default()
+            },
+        );
+
+        let rep = runner
+            .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+            .expect("chain with exhausted bank and path-cyclic ThieveMid");
+        let mid_node = find_node_by_item(&rep.root, "test:Mid").expect("Mid node");
+        assert!(
+            mid_node.source_id.contains("MakeMidFromScarce"),
+            "sourcing fallback must prune path-cyclic ThieveMid via node_path_key and keep MakeMidFromScarce, got {}",
+            mid_node.source_id
+        );
+    }
 }

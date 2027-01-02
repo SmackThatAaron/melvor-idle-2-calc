@@ -3323,6 +3323,9 @@ pub(super) fn build_projection(
         } else {
             if eff_seg_duration > 1e-12 {
                 seg.hours = eff_seg_duration;
+                if matches!(sa, SkillActionTarget::Woodcutting { .. }) {
+                    decrement_woodcutting_overgrowth(&mut seg_profile, target_id, &seg);
+                }
                 segments.push(seg);
                 for (id, burn) in &burn_per_hour {
                     if let Some(stock) = remaining_stock.get_mut(id) {
@@ -3539,6 +3542,25 @@ pub(super) fn miss_probability_with_spent(
     used_model.then_some(total_miss.clamp(0.0, 1.0))
 }
 
+fn decrement_woodcutting_overgrowth(profile: &mut PlayerProfile, target_id: &str, seg: &Segment) {
+    if !seg.hours.is_finite() || seg.hours <= 0.0 || seg.actions_per_hr <= 0.0 {
+        return;
+    }
+    let cuts = (seg.actions_per_hr * seg.hours - 1e-8).ceil().max(0.0) as u32;
+    if cuts == 0 {
+        return;
+    }
+    if let Some(effects) = profile.woodcutting_overgrowth.get_mut(target_id) {
+        effects.retain(|_, n| {
+            *n = n.saturating_sub(cuts);
+            *n > 0
+        });
+        if effects.is_empty() {
+            profile.woodcutting_overgrowth.remove(target_id);
+        }
+    }
+}
+
 pub(super) fn rate_with_spent(
     catalog: &GameCatalog,
     activity: &ActivityRate,
@@ -3558,6 +3580,11 @@ pub(super) fn rate_with_spent(
     let eff_spent = spent.unwrap_or(&empty_spent);
     let eff_segs = p.effective_segments(Some(catalog), eff_spent);
     let mut rem_stock = p.remaining_stock(eff_spent);
+    let use_seg_overgrowth = activity.payouts.overgrowth.is_some()
+        && matches!(
+            goal_type(goal),
+            "MelvorBase:ItemStatistic" | "MelvorBase:ActionGainItemValue"
+        );
 
     if duration > 0.0 {
         let mut rem_h = duration;
@@ -3579,7 +3606,7 @@ pub(super) fn rate_with_spent(
                 return 0.0;
             }
             deduct_segment_burn(seg, take_h, &mut rem_stock, None);
-            let r = if seg.is_initial_charged {
+            let r = if seg.is_initial_charged && !use_seg_overgrowth {
                 charged_rate
             } else {
                 seg.goal_rate(
@@ -3604,7 +3631,7 @@ pub(super) fn rate_with_spent(
                 if !seg.is_safe {
                     return 0.0;
                 }
-                return if seg.is_initial_charged {
+                return if seg.is_initial_charged && !use_seg_overgrowth {
                     charged_rate
                 } else {
                     seg.goal_rate(catalog, &activity.target_id, goal, charged_rate, 0.0, 0.0)
@@ -3625,35 +3652,75 @@ pub(super) fn rate_with_spent(
             // Extending into an unsafe post-depletion segment is forbidden.
             return 0.0;
         }
-        let r = if seg.is_initial_charged {
-            charged_rate
-        } else {
-            seg.goal_rate(
-                catalog,
-                &activity.target_id,
-                goal,
-                charged_rate,
-                rem_prog,
-                0.0,
-            )
-        };
         if seg_h.is_finite() {
-            let cap = seg_h * r.max(0.0);
-            if rem_prog <= cap + 1e-12 && r > 1e-9 {
-                total_h += rem_prog / r;
-                rem_prog = 0.0;
-                break;
+            let cap_r = if use_seg_overgrowth {
+                seg.goal_rate(catalog, &activity.target_id, goal, charged_rate, 0.0, seg_h)
+            } else if seg.is_initial_charged {
+                charged_rate
+            } else {
+                seg.goal_rate(
+                    catalog,
+                    &activity.target_id,
+                    goal,
+                    charged_rate,
+                    rem_prog,
+                    0.0,
+                )
+            };
+            let cap = seg_h * cap_r.max(0.0);
+            if rem_prog <= cap + 1e-12 {
+                let mut r = if use_seg_overgrowth {
+                    seg.goal_rate(
+                        catalog,
+                        &activity.target_id,
+                        goal,
+                        charged_rate,
+                        rem_prog,
+                        0.0,
+                    )
+                } else {
+                    cap_r
+                };
+                if r <= 1e-9 && use_seg_overgrowth && cap > 1e-9 {
+                    r = seg.goal_rate(
+                        catalog,
+                        &activity.target_id,
+                        goal,
+                        charged_rate,
+                        rem_prog.min(cap * (1.0 - 1e-12)),
+                        0.0,
+                    );
+                }
+                if r > 1e-9 {
+                    total_h += rem_prog / r;
+                    rem_prog = 0.0;
+                    break;
+                }
             }
             deduct_segment_burn(seg, seg_h, &mut rem_stock, None);
             rem_prog -= cap;
             total_h += seg_h;
-        } else if r > 1e-9 {
-            total_h += rem_prog / r;
-            rem_prog = 0.0;
-            break;
         } else {
-            // Finite segments cannot finish the goal and the unbuffed tail rate is zero -> unreachable.
-            return 0.0;
+            let r = if seg.is_initial_charged && !use_seg_overgrowth {
+                charged_rate
+            } else {
+                seg.goal_rate(
+                    catalog,
+                    &activity.target_id,
+                    goal,
+                    charged_rate,
+                    rem_prog,
+                    0.0,
+                )
+            };
+            if r > 1e-9 {
+                total_h += rem_prog / r;
+                rem_prog = 0.0;
+                break;
+            } else {
+                // Finite segments cannot finish the goal and the unbuffed tail rate is zero -> unreachable.
+                return 0.0;
+            }
         }
     }
 

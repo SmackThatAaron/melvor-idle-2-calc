@@ -4470,6 +4470,7 @@ pub(crate) fn source_would_cycle(
     catalog: &GameCatalog,
     req: &ChainRequest,
     item_id: &str,
+    path_key: Option<&str>,
     src: &CandidateSource,
     ancestor_items: &[String],
     ancestor_sources: &[String],
@@ -4478,7 +4479,7 @@ pub(crate) fn source_would_cycle(
         catalog,
         req,
         item_id,
-        None,
+        path_key,
         src,
         ancestor_items,
         ancestor_sources,
@@ -11653,7 +11654,6 @@ struct ByproductCredit {
 
 #[derive(Clone)]
 struct DeferredPassiveSurplus {
-    parent_idx: usize,
     child_idx: usize,
     actual_remaining: u64,
     required_remaining: u64,
@@ -14228,7 +14228,6 @@ fn execute_dag_node_demand(
                     ledger
                         .deferred_passive_surplus
                         .push(DeferredPassiveSurplus {
-                            parent_idx: node_idx,
                             child_idx,
                             actual_remaining: actual.saturating_sub(available),
                             required_remaining: required.saturating_sub(available),
@@ -15341,11 +15340,7 @@ fn resolve_pending_passive_nodes(
                     samples[nidx].qty_released += extra_released as f64;
                     let unused = avail.saturating_sub(entry.actual_remaining);
                     if unused > 0 {
-                        ledger.deposit_byproduct(
-                            entry.parent_idx,
-                            &plan.nodes[nidx].item_id,
-                            unused,
-                        );
+                        ledger.deposit_byproduct(nidx, &plan.nodes[nidx].item_id, unused);
                     }
                 }
             }

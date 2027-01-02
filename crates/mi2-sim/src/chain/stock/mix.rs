@@ -92,7 +92,15 @@ pub(crate) fn with_stock_supplements(
                 || scope.avoids(&alt.source_id)
                 || !active_recipe(catalog, &alt.kind)
                 || !is_repeatable_source(catalog, &alt)
-                || source_would_cycle(catalog, req, &node.item_id, &alt, &items, &sources)
+                || source_would_cycle(
+                    catalog,
+                    req,
+                    &node.item_id,
+                    Some(&node.node_path_key),
+                    &alt,
+                    &items,
+                    &sources,
+                )
                 || (stock.capacity(&alt.kind, &mut items, &mut sources).0 == 0
                     && !can_draw_side_drops(catalog, req, base, node, &alt.kind))
             {
