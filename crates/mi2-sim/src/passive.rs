@@ -11528,15 +11528,17 @@ fn simulate_ranching_group(
             let any_existing_at_start = !enc.animals.is_empty()
                 || enc.other_species.iter().any(|o| !o.instances.is_empty())
                 || !enc.pending_dying_treat_consumers.is_empty();
-            let has_dying_at_start = enc
-                .animals
-                .iter()
-                .any(|a| a.death_time <= start_hours + TIME_EPS)
-                || enc.other_species.iter().any(|o| {
-                    o.instances
-                        .iter()
-                        .any(|oa| oa.death_time <= start_hours + TIME_EPS)
-                });
+            let has_dying_at_start = enc.animals.iter().any(|a| {
+                a.death_time <= start_hours + TIME_EPS
+                    || (!a.grew_up && a.grow_up_time <= start_hours + TIME_EPS)
+                    || a.next_pet_time <= start_hours + TIME_EPS
+            }) || enc.other_species.iter().any(|o| {
+                o.instances.iter().any(|oa| {
+                    oa.death_time <= start_hours + TIME_EPS
+                        || (oa.is_child && oa.grow_up_time <= start_hours + TIME_EPS)
+                        || (o.requires_pets && oa.next_pet_time <= start_hours + TIME_EPS)
+                })
+            });
             // Defer manual startup stocking whenever a BreedTimer is due at `start_hours`,
             // regardless of current population eligibility, so manual stocking cannot turn an
             // initially ineligible 1-animal pen into an eligible 2-animal pen before BreedTimer runs.
@@ -12238,9 +12240,11 @@ fn simulate_ranching_group(
             let saved_maint_due = next_maint_time <= pen_origin + TIME_EPS;
             let saved_treat_due = next_treat_time <= pen_origin + TIME_EPS;
             let saved_breed_due = next_breed_time <= pen_origin + TIME_EPS;
-            let has_dying_at_start = land_animals
-                .iter()
-                .any(|a| a.death_time <= pen_origin + TIME_EPS);
+            let has_dying_at_start = land_animals.iter().any(|a| {
+                a.death_time <= pen_origin + TIME_EPS
+                    || (a.is_child && a.grow_up_time <= pen_origin + TIME_EPS)
+                    || a.next_pet_time <= pen_origin + TIME_EPS
+            });
             out_lands.push(UnassignedLandSim {
                 land_id: lid.clone(),
                 enclosure_id: enc_id.to_owned(),
