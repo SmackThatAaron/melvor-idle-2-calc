@@ -61,6 +61,57 @@ pub enum SaveError {
     CorruptData(String),
 }
 
+mod timestamp_binary_serde {
+    use std::fmt;
+
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S>(value: &i64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<i64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct I64OrStringVisitor;
+
+        impl de::Visitor<'_> for I64OrStringVisitor {
+            type Value = i64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an i64 or a base-10 string representing an i64")
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(v)
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                i64::try_from(v).map_err(|_| E::custom(format!("i64 out of range: {v}")))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                v.parse::<i64>().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(I64OrStringVisitor)
+    }
+}
+
 /// Decoded `SaveHeader` metadata from the head of a `.sav` stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveHeaderPreview {
@@ -68,6 +119,7 @@ pub struct SaveHeaderPreview {
     pub uuid: String,
     pub character_name: String,
     pub gamemode: String,
+    #[serde(with = "timestamp_binary_serde")]
     pub timestamp_binary: i64,
     pub active_entity_name: String,
     pub active_action_name: String,
@@ -2042,5 +2094,52 @@ mod xp_curve_tests {
         assert_eq!(agility_technique_xp_for_level(10), 3_043.0);
         assert_eq!(agility_technique_xp_for_level(50), 17_994_955.0);
         assert_eq!(agility_technique_level_from_xp(3_043.0, 50), 10);
+    }
+
+    #[test]
+    fn save_header_timestamp_binary_roundtrips_as_lossless_json_string_and_accepts_legacy_int() {
+        let sample = |ts: i64| SaveHeaderPreview {
+            version: 34,
+            uuid: "uuid-1".to_string(),
+            character_name: "Hero".to_string(),
+            gamemode: "Standard".to_string(),
+            timestamp_binary: ts,
+            active_entity_name: "Woodcutting".to_string(),
+            active_action_name: "Oak Tree".to_string(),
+            total_level: 100,
+            gp: 5000,
+            slayer_coins: 250,
+            is_demo: false,
+        };
+
+        // Full 64-bit .NET DateTime.ToBinary() values exceed JS Number.MAX_SAFE_INTEGER (2^53 - 1)
+        // and include negative values (DateTimeKind.Local sets bit 63).
+        for ts in [
+            0_i64,
+            9_007_199_254_740_993_i64, // Number.MAX_SAFE_INTEGER + 2
+            -8_584_512_345_678_901_234_i64,
+            i64::MAX,
+            i64::MIN,
+        ] {
+            let header = sample(ts);
+            let value = serde_json::to_value(&header).expect("serialize header");
+            assert_eq!(
+                value["timestamp_binary"],
+                serde_json::Value::String(ts.to_string()),
+                "timestamp_binary must serialize as exact base-10 JSON string"
+            );
+            let roundtripped: SaveHeaderPreview =
+                serde_json::from_value(value).expect("deserialize string timestamp_binary");
+            assert_eq!(roundtripped, header);
+        }
+
+        // Backwards compatibility: legacy JSON integer values (positive, zero, negative) still deserialize.
+        for legacy_ts in [0_i64, 123_456_789_i64, i64::MAX, i64::MIN] {
+            let mut value = serde_json::to_value(sample(0)).expect("serialize template");
+            value["timestamp_binary"] = serde_json::json!(legacy_ts);
+            let decoded: SaveHeaderPreview =
+                serde_json::from_value(value).expect("deserialize legacy integer timestamp_binary");
+            assert_eq!(decoded.timestamp_binary, legacy_ts);
+        }
     }
 }

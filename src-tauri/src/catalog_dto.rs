@@ -4,7 +4,7 @@ use mi2_data::availability::{
     DISABLED_EQUIPMENT_SLOTS, DISABLED_FARMING_CATEGORIES, DISABLED_PRAYER_SLOTS,
     DISABLED_SHOP_PURCHASES, Tier1FilterStats,
 };
-use mi2_data::requirements::Requirement;
+use mi2_data::requirements::{Requirement, append_condition_group};
 use mi2_data::{CostBundle, CurrencyQty, GameCatalog, Item, ItemQty, SchemaWarning};
 use mi2_pck::pck::GameFingerprint;
 use mi2_sim::chain::ChainTarget;
@@ -771,6 +771,15 @@ fn planner_output_only(c: &GameCatalog) -> BTreeSet<String> {
     for id in c.item_upgrades.values().flat_map(|r| &r.root_items) {
         ids.remove(id);
     }
+    for i in c
+        .quests
+        .values()
+        .flat_map(|q| &q.steps)
+        .flat_map(|s| &s.tasks)
+        .flat_map(|t| &t.cost_items)
+    {
+        ids.remove(&i.item_id);
+    }
     ids
 }
 
@@ -1422,7 +1431,17 @@ pub fn build_catalog_index(
                 m.areas
                     .iter()
                     .filter_map(|aid| catalog.combat_areas.get(aid))
-                    .flat_map(|a| a.enemies.iter().cloned()),
+                    .flat_map(|a| a.enemies.iter().cloned())
+                    .chain(
+                        m.areas
+                            .iter()
+                            .filter_map(|aid| catalog.dungeons.get(aid))
+                            .flat_map(|d| {
+                                d.waves
+                                    .iter()
+                                    .flat_map(|w| w.enemies.iter().map(|we| we.enemy_id.clone()))
+                            }),
+                    ),
             );
             SlayerMasterSummaryDto {
                 id: m.id.clone(),
@@ -1482,12 +1501,17 @@ pub fn build_catalog_index(
     let quests = catalog
         .quests
         .values()
-        .map(|q| QuestSummaryDto {
-            id: q.id.clone(),
-            display_name: q.display_name.clone(),
-            category: q.category.clone(),
-            step_count: q.step_count,
-            requirements: q.requirements.clone(),
+        .map(|q| {
+            let mut requirements = Vec::new();
+            append_condition_group(&mut requirements, &q.requirements);
+            append_condition_group(&mut requirements, &q.display_requirements);
+            QuestSummaryDto {
+                id: q.id.clone(),
+                display_name: q.display_name.clone(),
+                category: q.category.clone(),
+                step_count: q.step_count,
+                requirements,
+            }
         })
         .collect();
 
@@ -1968,9 +1992,10 @@ mod tests {
     use super::*;
     use mi2_data::requirements::RequirementKind;
     use mi2_data::{
-        ArtisanRecipe, ChanceItemQty, FarmingPlot, ItemCapabilities, MiningRecipe,
-        RanchingEnclosure, RanchingEnclosureUpgrade, RanchingLand, RecipeCategory, Skill,
-        SlayerMaster, WoodcuttingRecipe,
+        ArtisanRecipe, ChanceItemQty, CombatArea, DropPool, Dungeon, DungeonWave, DungeonWaveEnemy,
+        FarmingPlot, ItemCapabilities, MiningRecipe, Quest, QuestRewards, QuestStep, QuestStepTask,
+        QuestVisualRequirements, RanchingEnclosure, RanchingEnclosureUpgrade, RanchingLand,
+        RecipeCategory, Skill, SlayerMaster, WoodcuttingRecipe,
     };
 
     fn plain_item(id: &str) -> Item {
@@ -2449,6 +2474,216 @@ mod tests {
         assert_eq!(
             upgrade.requirements,
             vec![ranching_skill_req, upg_req, upg_disp]
+        );
+    }
+
+    #[test]
+    fn planner_output_only_excludes_quest_task_cost_items() {
+        let mut catalog = GameCatalog::default();
+        for id in ["MelvorBase:QuestTurnIn", "MelvorBase:PureOutput"] {
+            catalog.items.insert(id.to_string(), plain_item(id));
+        }
+
+        catalog.quests.insert(
+            "MelvorBase:TurnInQuest".to_string(),
+            Quest {
+                id: "MelvorBase:TurnInQuest".to_string(),
+                display_name: "Turn-In Quest".to_string(),
+                description: None,
+                category: None,
+                step_count: 1,
+                ignore_completion: false,
+                steps: vec![QuestStep {
+                    id: "step_0".to_string(),
+                    tasks: vec![QuestStepTask {
+                        id: "task_0".to_string(),
+                        cost_items: vec![ItemQty {
+                            item_id: "MelvorBase:QuestTurnIn".to_string(),
+                            quantity: 5,
+                        }],
+                        ..QuestStepTask::default()
+                    }],
+                    ..QuestStep::default()
+                }],
+                visual_required: QuestVisualRequirements::default(),
+                visual_recommended: QuestVisualRequirements::default(),
+                rewards: QuestRewards::default(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+
+        let dto = build_catalog_index(&catalog, None);
+        assert!(
+            !dto.planner_output_only.contains("MelvorBase:QuestTurnIn"),
+            "Quest task cost_items input must not be marked planner_output_only"
+        );
+        assert!(
+            dto.planner_output_only.contains("MelvorBase:PureOutput"),
+            "Unreferenced output-only item should remain in planner_output_only"
+        );
+    }
+
+    #[test]
+    fn slayer_master_enemy_ids_expand_combat_areas_and_dungeons() {
+        let mut catalog = GameCatalog::default();
+        catalog.combat_areas.insert(
+            "MelvorBase:OpenField".to_string(),
+            CombatArea {
+                id: "MelvorBase:OpenField".to_string(),
+                display_name: "Open Field".to_string(),
+                icon: String::new(),
+                category: "MelvorBase:Standard".to_string(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec![
+                    "MelvorBase:Goblin".to_string(),
+                    "MelvorBase:SharedMob".to_string(),
+                ],
+                passives: Vec::new(),
+                effect: None,
+                rewards: None,
+                unlock_requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.dungeons.insert(
+            "MelvorBase:CryptDungeon".to_string(),
+            Dungeon {
+                id: "MelvorBase:CryptDungeon".to_string(),
+                display_name: "Crypt Dungeon".to_string(),
+                icon: String::new(),
+                category: "MelvorBase:Dungeons".to_string(),
+                difficulty: None,
+                darkness: 0,
+                waves: vec![
+                    DungeonWave {
+                        enemies: vec![
+                            DungeonWaveEnemy {
+                                enemy_id: "MelvorBase:SharedMob".to_string(),
+                                weight: 1.0,
+                            },
+                            DungeonWaveEnemy {
+                                enemy_id: "MelvorBase:CryptGhoul".to_string(),
+                                weight: 1.0,
+                            },
+                        ],
+                        count: 2,
+                    },
+                    DungeonWave {
+                        enemies: vec![DungeonWaveEnemy {
+                            enemy_id: "MelvorBase:CryptBoss".to_string(),
+                            weight: 1.0,
+                        }],
+                        count: 1,
+                    },
+                ],
+                rewards: DropPool::default(),
+                passives: Vec::new(),
+                effect: None,
+                unlock_requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.slayer_masters.insert(
+            "MelvorBase:DungeonMaster".to_string(),
+            SlayerMaster {
+                id: "MelvorBase:DungeonMaster".to_string(),
+                display_name: "Dungeon Master".to_string(),
+                icon: String::new(),
+                areas: vec![
+                    "MelvorBase:OpenField".to_string(),
+                    "MelvorBase:CryptDungeon".to_string(),
+                ],
+                unlock_requirements: Vec::new(),
+                base_task_length: 10,
+                reroll_cost: CurrencyQty {
+                    currency_id: "MelvorBase:GP".to_string(),
+                    quantity: 100,
+                },
+                block_slots: Vec::new(),
+                block_cost: CurrencyQty {
+                    currency_id: "MelvorBase:GP".to_string(),
+                    quantity: 500,
+                },
+                reward_currency: "MelvorBase:SlayerCoins".to_string(),
+            },
+        );
+
+        let dto = build_catalog_index(&catalog, None);
+        let master = dto
+            .slayer_masters
+            .iter()
+            .find(|m| m.id == "MelvorBase:DungeonMaster")
+            .expect("slayer master present");
+        assert_eq!(
+            master.enemy_ids,
+            vec![
+                "MelvorBase:CryptBoss",
+                "MelvorBase:CryptGhoul",
+                "MelvorBase:Goblin",
+                "MelvorBase:SharedMob",
+            ]
+        );
+    }
+
+    #[test]
+    fn quest_dto_exports_combined_requirements_and_display_requirements() {
+        let mut catalog = GameCatalog::default();
+        let req = Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Woodcutting".to_string(),
+                level: 10,
+            },
+        };
+        let disp_head = Requirement {
+            is_or: true,
+            kind: RequirementKind::QuestComplete {
+                quest_id: "MelvorBase:IntroQuest".to_string(),
+            },
+        };
+        let disp_alt = Requirement {
+            is_or: true,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Mining".to_string(),
+                level: 20,
+            },
+        };
+        catalog.quests.insert(
+            "MelvorBase:CombinedQuest".to_string(),
+            Quest {
+                id: "MelvorBase:CombinedQuest".to_string(),
+                display_name: "Combined Quest".to_string(),
+                description: None,
+                category: None,
+                step_count: 2,
+                ignore_completion: false,
+                steps: Vec::new(),
+                visual_required: QuestVisualRequirements::default(),
+                visual_recommended: QuestVisualRequirements::default(),
+                rewards: QuestRewards::default(),
+                requirements: vec![req.clone()],
+                display_requirements: vec![disp_head.clone(), disp_alt.clone()],
+            },
+        );
+
+        let dto = build_catalog_index(&catalog, None);
+        let quest = dto
+            .quests
+            .iter()
+            .find(|q| q.id == "MelvorBase:CombinedQuest")
+            .expect("quest present");
+        assert_eq!(
+            quest.requirements,
+            vec![
+                req,
+                Requirement {
+                    is_or: false,
+                    ..disp_head
+                },
+                disp_alt,
+            ]
         );
     }
 }

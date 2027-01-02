@@ -1476,7 +1476,7 @@ describe("Frontend Core hardening regressions", () => {
             uuid: "uuid-1",
             character_name: "Doomed Hero",
             gamemode: "Standard",
-            timestamp_binary: 0,
+            timestamp_binary: "0",
             active_entity_name: "",
             active_action_name: "",
             total_level: 11,

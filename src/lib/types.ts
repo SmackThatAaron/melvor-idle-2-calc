@@ -476,7 +476,7 @@ export interface SaveHeaderPreview {
   uuid: string;
   character_name: string;
   gamemode: string;
-  timestamp_binary: number;
+  timestamp_binary: string;
   active_entity_name: string;
   active_action_name: string;
   total_level: number;

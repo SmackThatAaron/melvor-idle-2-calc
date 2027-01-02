@@ -1552,7 +1552,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
           uuid: "char1",
           character_name: "Imported Hero",
           gamemode: "Standard",
-          timestamp_binary: 0,
+          timestamp_binary: "0",
           active_entity_name: "Woodcutting",
           active_action_name: "Oak Tree",
           total_level: 612,
