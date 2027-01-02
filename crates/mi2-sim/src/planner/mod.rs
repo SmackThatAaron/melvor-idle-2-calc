@@ -1339,6 +1339,11 @@ fn run_mastery_on_ledger_seeded(
                         }
                     }
                 }
+                mastery::backfill_owned_mastery_guild_bonuses(
+                    runner.catalog(),
+                    &mut out.ledger.profile,
+                    skill_id,
+                );
                 let rank_met = crate::mastery::owns_rank(
                     runner.catalog(),
                     &out.ledger.profile,

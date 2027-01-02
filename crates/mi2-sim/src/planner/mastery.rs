@@ -8,6 +8,27 @@ use crate::mastery::{MasteryRushRequest, MasteryRushTaskRow, plan_mastery_with_h
 use crate::skills::StopCondition;
 use mi2_data::requirements::{RequirementKind, evaluate_requirements};
 
+/// Record `mastery_guild_bonuses` IDs for any ranks on `skill` that `profile` already
+/// owns (e.g. legacy profiles with `mastery_guild_ranks` populated without bonus IDs)
+/// without double-awarding their one-time item or currency rewards.
+pub(super) fn backfill_owned_mastery_guild_bonuses(
+    catalog: &GameCatalog,
+    profile: &mut PlayerProfile,
+    skill: &str,
+) {
+    for bonus in catalog.mastery_guild_bonuses.values() {
+        if bonus.requirements.iter().any(|r| {
+            matches!(
+                &r.kind,
+                RequirementKind::MasteryGuildRank { skill_id, .. } if skill_id == skill
+            )
+        }) && evaluate_requirements(&bonus.requirements, profile, catalog).is_unlocked()
+        {
+            profile.mastery_guild_bonuses.insert(bonus.id.clone());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Task {
     skill: String,
@@ -1000,6 +1021,7 @@ impl Context<'_> {
                 }
             }
         }
+        backfill_owned_mastery_guild_bonuses(self.catalog(), profile, &t.skill);
         if !milestone.ranks.is_empty() {
             let ranks = milestone
                 .ranks

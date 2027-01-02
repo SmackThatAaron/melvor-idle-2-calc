@@ -1041,7 +1041,9 @@ fn quest5_and_ranch_cap_regressions() {
         .iter()
         .find(|q| q.quest_id == "q:VisualGated")
         .expect("VisualGated quest");
-    assert_eq!(qv.status, QuestStatus::Available);
+    // Unmet non-Level VisualOnlyRequiredRequirements (e.g. QuestComplete in MQ14/MQ17)
+    // lock quest status so the quest is not counted in available_quests alongside unmet_prerequisites.
+    assert_eq!(qv.status, QuestStatus::Locked);
     assert!(
         !qv.ready_to_start,
         "unmet non-Level VisualOnlyRequiredRequirements must block ready_to_start"

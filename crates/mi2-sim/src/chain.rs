@@ -9332,8 +9332,9 @@ fn pinned_candidate(candidates: &[CandidateSource], source_id: &str) -> Option<C
 }
 
 /// A previously pinned reward may disappear from the unlocked list after
-/// a claim. Keep that pin visibly blocked instead of silently replacing it
-/// with a different quest, a craft, or a fight.
+/// a claim (or when no eligible reward-mode recipe is unlocked yet). Keep that
+/// pin visibly blocked instead of silently replacing it with a different quest,
+/// a craft, or a fight.
 fn explicit_source(
     catalog: &GameCatalog,
     req: &ChainRequest,
@@ -9343,7 +9344,10 @@ fn explicit_source(
     source_id: &str,
 ) -> Option<CandidateSource> {
     pinned_candidate(candidates, source_id).or_else(|| {
-        if !source_id.starts_with("quest:") && !source_id.starts_with("mastery_guild:") {
+        if !source_id.starts_with("quest:")
+            && !source_id.starts_with("mastery_guild:")
+            && !source_id.starts_with("reward_mode:")
+        {
             return None;
         }
         let index = &catalog.acquisition_index;
