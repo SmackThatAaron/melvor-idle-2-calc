@@ -5211,7 +5211,7 @@ pub struct CombatSessionState {
     /// from `owned_pool.bank_quantities` once depleted).
     pub item_stocks: BTreeMap<String, u64>,
     /// Tracks whether `item_stocks` has changes not yet flushed into `self.profile.owned_pool`.
-    profile_stocks_dirty: bool,
+    pub(super) profile_stocks_dirty: bool,
     /// Tracks which item IDs have already had an explicit `quantity_override` seeded once so
     /// switching loadouts back and forth in Slayer never resets depleted overrides.
     pub initialized_override_items: BTreeSet<String>,
@@ -6625,38 +6625,39 @@ fn run_enemy_encounter_inner(
         session.elapsed_ticks += 1;
         snapshot_dirty |= session.advance_rare_event_timer(1);
 
-        // CombatEffects.Tick() still runs during spawning for lingering player DoTs
+        // CombatEffects.Tick() still runs during spawning for lingering player DoTs.
+        // Keep final-proc DoTs live until after event resolution so their own modifiers apply.
         if !session.player_effects.player.is_empty() {
-            let eff_events = session.player_effects.tick_all();
-            if !eff_events.is_empty() {
-                if snapshot_dirty || session.player_effects.generation != last_effects_gen {
-                    if snapshot_dirty {
-                        rebuild_snapshot_preserving_buffers(
-                            catalog,
-                            session,
-                            &mut snap,
-                            enemy,
-                            enemy_stance,
-                            area_id,
-                            is_dungeon,
-                            cfg,
-                            &mut sample,
-                            true,
-                        );
-                        snapshot_dirty = false;
-                    }
-                    refresh_live_combat_stats(
+            if snapshot_dirty || session.player_effects.generation != last_effects_gen {
+                if snapshot_dirty {
+                    rebuild_snapshot_preserving_buffers(
                         catalog,
                         session,
-                        &snap,
-                        &mut p_stats,
-                        &mut e_stats,
-                        &mut last_effects_gen,
-                        None,
-                        None,
-                        None,
+                        &mut snap,
+                        enemy,
+                        enemy_stance,
+                        area_id,
+                        is_dungeon,
+                        cfg,
+                        &mut sample,
+                        true,
                     );
+                    snapshot_dirty = false;
                 }
+                refresh_live_combat_stats(
+                    catalog,
+                    session,
+                    &snap,
+                    &mut p_stats,
+                    &mut e_stats,
+                    &mut last_effects_gen,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            let eff_events = session.player_effects.tick_all_deferred();
+            if !eff_events.is_empty() {
                 if let Some(guild) = &mut session.guild {
                     guild.select(catalog, &snap);
                 }
@@ -6749,6 +6750,7 @@ fn run_enemy_encounter_inner(
                             &mut snapshot_dirty,
                             rng,
                             0,
+                            false,
                         );
                     }
                     EffectTickEvent::HealTarget {
@@ -6764,6 +6766,7 @@ fn run_enemy_encounter_inner(
                     _ => {}
                 }
             }
+            session.player_effects.purge_expired_dots();
             if player_is_dying {
                 apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
                 session.player_effects.clear_all();
@@ -6819,7 +6822,9 @@ fn run_enemy_encounter_inner(
     }
     record_snapshot_lethal_warnings(catalog, &snap, &mut sample);
 
-    // 2. StartFighting(): reset Ward & ArmourBroken for both Player & Enemy, initialize Enemy HP
+    // 2. StartFighting(): ensure spawned enemy starts with clean effects, reset Ward & ArmourBroken
+    // for both Player & Enemy, and initialize turn state synchronized with any lingering Player Stun.
+    session.player_effects.clear_side(CombatSide::Enemy);
     let mut player_ward = p_stats.max_ward;
     let mut player_armour_broken = false;
     let mut player_last_dmg_dealt: i64 = 0;
@@ -6831,17 +6836,26 @@ fn run_enemy_encounter_inner(
     let mut enemy_is_dying = false;
 
     let mut player_turn_timer = CombatTickTimer::default();
-    let mut player_turn = TurnActionState::Attack {
-        attack: roll_next_attack(&snap.player_attacks, rng),
-        turn_id: 1,
-        is_executing: false,
-        is_started: false,
-        hit_timer: CombatTickTimer::default(),
-        current_hit_index: 0,
-        current_hit_count: 0,
-        total_attack_count: 0,
-        total_hit_count: 0,
-    };
+    let mut player_turn =
+        if let Some(turns_left) = session.player_effects.active_stun_turns(CombatSide::Player) {
+            TurnActionState::Stunned {
+                turn_id: 1,
+                turns_left,
+                is_executing: false,
+            }
+        } else {
+            TurnActionState::Attack {
+                attack: roll_next_attack(&snap.player_attacks, rng),
+                turn_id: 1,
+                is_executing: false,
+                is_started: false,
+                hit_timer: CombatTickTimer::default(),
+                current_hit_index: 0,
+                current_hit_count: 0,
+                total_attack_count: 0,
+                total_hit_count: 0,
+            }
+        };
     player_turn_timer.start_with_interval(p_stats.attack_interval_ms);
 
     let mut enemy_turn_timer = CombatTickTimer::default();
@@ -7000,38 +7014,40 @@ fn run_enemy_encounter_inner(
         snapshot_dirty |= session.advance_rare_event_timer(1);
 
         // ---- Step 1: CombatEffects.Tick() ----
+        // Refresh stats BEFORE ticking and defer removing final-proc DoTs until after
+        // `process_effect_events` so the final proc resolves with its own modifiers still active.
         if session.player_effects.has_any_effects() {
-            let eff_events = session.player_effects.tick_all();
-            if !eff_events.is_empty() {
-                if snapshot_dirty || session.player_effects.generation != last_effects_gen {
-                    if snapshot_dirty {
-                        rebuild_snapshot_preserving_buffers(
-                            catalog,
-                            session,
-                            &mut snap,
-                            enemy,
-                            enemy_stance,
-                            area_id,
-                            is_dungeon,
-                            cfg,
-                            &mut sample,
-                            true,
-                        );
-                        snapshot_dirty = false;
-                        pending_lethal_check = false;
-                    }
-                    refresh_live_combat_stats(
+            if snapshot_dirty || session.player_effects.generation != last_effects_gen {
+                if snapshot_dirty {
+                    rebuild_snapshot_preserving_buffers(
                         catalog,
                         session,
-                        &snap,
-                        &mut p_stats,
-                        &mut e_stats,
-                        &mut last_effects_gen,
-                        Some(&mut enemy_hp),
-                        Some(&mut player_ward),
-                        Some(&mut enemy_ward),
+                        &mut snap,
+                        enemy,
+                        enemy_stance,
+                        area_id,
+                        is_dungeon,
+                        cfg,
+                        &mut sample,
+                        true,
                     );
+                    snapshot_dirty = false;
+                    pending_lethal_check = false;
                 }
+                refresh_live_combat_stats(
+                    catalog,
+                    session,
+                    &snap,
+                    &mut p_stats,
+                    &mut e_stats,
+                    &mut last_effects_gen,
+                    Some(&mut enemy_hp),
+                    Some(&mut player_ward),
+                    Some(&mut enemy_ward),
+                );
+            }
+            let eff_events = session.player_effects.tick_all_deferred();
+            if !eff_events.is_empty() {
                 if pending_lethal_check {
                     record_snapshot_lethal_warnings(catalog, &snap, &mut sample);
                     pending_lethal_check = false;
@@ -7069,6 +7085,7 @@ fn run_enemy_encounter_inner(
                     &mut snapshot_dirty,
                     rng,
                 );
+                session.player_effects.purge_expired_dots();
             }
         }
 
@@ -8321,6 +8338,7 @@ fn perform_single_attack_hit(
                                 snapshot_dirty,
                                 rng,
                                 0,
+                                true,
                             );
                             // Character Lifesteal to Enemy on reflected damage (`Health.Damaged`)
                             if def_stats.lifesteal > 0.0 && *enemy_hp > 0 {
@@ -8398,6 +8416,7 @@ fn perform_single_attack_hit(
                         snapshot_dirty,
                         rng,
                         0,
+                        true,
                     );
                     // Lifesteal to Enemy
                     if actual > 0 && atk_stats.lifesteal > 0.0 && *enemy_hp > 0 {
@@ -8970,6 +8989,7 @@ fn apply_player_damage_with_side_effects(
     snapshot_dirty: &mut bool,
     rng: &mut Xoshiro256PlusPlus,
     depth: u8,
+    enemy_active: bool,
 ) {
     let ae_out = apply_player_damage(
         session,
@@ -9023,7 +9043,7 @@ fn apply_player_damage_with_side_effects(
             }
         }
     } else if ae_out.triggers > 0 {
-        fire_effect_triggers(
+        fire_effect_triggers_with_enemy_active(
             catalog,
             session,
             snap,
@@ -9054,6 +9074,7 @@ fn apply_player_damage_with_side_effects(
             snapshot_dirty,
             rng,
             depth,
+            enemy_active,
         );
         *snapshot_dirty |= consume_triggers_for_event(
             catalog,
@@ -9507,6 +9528,7 @@ fn process_effect_events_with_depth(
                             snapshot_dirty,
                             rng,
                             depth.saturating_add(1),
+                            true,
                         );
                         a
                     }
@@ -9836,46 +9858,52 @@ fn apply_single_effect(
     } else if outcome.interrupt_turn {
         match target {
             CombatSide::Player => {
-                if player_turn.is_started_attack() {
-                    side_eff.unbuffer_side = Some(CombatSide::Player);
+                // Never overwrite an active Stunned turn with an Attack turn.
+                if !matches!(player_turn, TurnActionState::Stunned { .. }) {
+                    if player_turn.is_started_attack() {
+                        side_eff.unbuffer_side = Some(CombatSide::Player);
+                    }
+                    if player_turn.is_executing() {
+                        side_eff.fire_turn_ended_side = Some(CombatSide::Player);
+                    }
+                    let next_turn_id = player_turn.turn_id().wrapping_add(1);
+                    *player_turn = TurnActionState::Attack {
+                        attack: roll_next_attack(&snap.player_attacks, rng),
+                        turn_id: next_turn_id,
+                        is_executing: false,
+                        is_started: false,
+                        hit_timer: CombatTickTimer::default(),
+                        current_hit_index: 0,
+                        current_hit_count: 0,
+                        total_attack_count: 0,
+                        total_hit_count: 0,
+                    };
+                    player_turn_timer.start_with_interval(p_stats.attack_interval_ms);
                 }
-                if player_turn.is_executing() {
-                    side_eff.fire_turn_ended_side = Some(CombatSide::Player);
-                }
-                let next_turn_id = player_turn.turn_id().wrapping_add(1);
-                *player_turn = TurnActionState::Attack {
-                    attack: roll_next_attack(&snap.player_attacks, rng),
-                    turn_id: next_turn_id,
-                    is_executing: false,
-                    is_started: false,
-                    hit_timer: CombatTickTimer::default(),
-                    current_hit_index: 0,
-                    current_hit_count: 0,
-                    total_attack_count: 0,
-                    total_hit_count: 0,
-                };
-                player_turn_timer.start_with_interval(p_stats.attack_interval_ms);
             }
             CombatSide::Enemy => {
-                if enemy_turn.is_started_attack() {
-                    side_eff.unbuffer_side = Some(CombatSide::Enemy);
+                // Never overwrite an active Stunned turn with an Attack turn.
+                if !matches!(enemy_turn, TurnActionState::Stunned { .. }) {
+                    if enemy_turn.is_started_attack() {
+                        side_eff.unbuffer_side = Some(CombatSide::Enemy);
+                    }
+                    if enemy_turn.is_executing() {
+                        side_eff.fire_turn_ended_side = Some(CombatSide::Enemy);
+                    }
+                    let next_turn_id = enemy_turn.turn_id().wrapping_add(1);
+                    *enemy_turn = TurnActionState::Attack {
+                        attack: roll_next_attack(&snap.enemy_attacks, rng),
+                        turn_id: next_turn_id,
+                        is_executing: false,
+                        is_started: false,
+                        hit_timer: CombatTickTimer::default(),
+                        current_hit_index: 0,
+                        current_hit_count: 0,
+                        total_attack_count: 0,
+                        total_hit_count: 0,
+                    };
+                    enemy_turn_timer.start_with_interval(e_stats.attack_interval_ms);
                 }
-                if enemy_turn.is_executing() {
-                    side_eff.fire_turn_ended_side = Some(CombatSide::Enemy);
-                }
-                let next_turn_id = enemy_turn.turn_id().wrapping_add(1);
-                *enemy_turn = TurnActionState::Attack {
-                    attack: roll_next_attack(&snap.enemy_attacks, rng),
-                    turn_id: next_turn_id,
-                    is_executing: false,
-                    is_started: false,
-                    hit_timer: CombatTickTimer::default(),
-                    current_hit_index: 0,
-                    current_hit_count: 0,
-                    total_attack_count: 0,
-                    total_hit_count: 0,
-                };
-                enemy_turn_timer.start_with_interval(e_stats.attack_interval_ms);
             }
         }
     }
@@ -10100,6 +10128,71 @@ fn fire_effect_triggers(
     rng: &mut Xoshiro256PlusPlus,
     depth: u8,
 ) {
+    fire_effect_triggers_with_enemy_active(
+        catalog,
+        session,
+        snap,
+        owner,
+        kind,
+        p_stats,
+        e_stats,
+        enemy_hp,
+        player_ward,
+        enemy_ward,
+        player_armour_broken,
+        enemy_armour_broken,
+        player_last_dmg_dealt,
+        enemy_last_dmg_dealt,
+        player_is_attacking,
+        enemy_is_attacking,
+        player_is_dying,
+        enemy_is_dying,
+        lethal_oneshot_death,
+        food_exhaustion_death,
+        player_turn,
+        player_turn_timer,
+        enemy_turn,
+        enemy_turn_timer,
+        sample,
+        snapshot_dirty,
+        rng,
+        depth,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fire_effect_triggers_with_enemy_active(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    snap: &mut FightStaticSnapshot,
+    owner: CombatSide,
+    kind: CombatEffectTriggerKind,
+    p_stats: &LiveCombatantStats,
+    e_stats: &LiveCombatantStats,
+    enemy_hp: &mut i64,
+    player_ward: i64,
+    enemy_ward: i64,
+    player_armour_broken: bool,
+    enemy_armour_broken: bool,
+    player_last_dmg_dealt: i64,
+    enemy_last_dmg_dealt: i64,
+    player_is_attacking: bool,
+    enemy_is_attacking: bool,
+    player_is_dying: &mut bool,
+    enemy_is_dying: &mut bool,
+    lethal_oneshot_death: &mut bool,
+    food_exhaustion_death: &mut bool,
+    player_turn: &mut TurnActionState,
+    player_turn_timer: &mut CombatTickTimer,
+    enemy_turn: &mut TurnActionState,
+    enemy_turn_timer: &mut CombatTickTimer,
+    sample: &mut EncounterSample,
+    snapshot_dirty: &mut bool,
+    rng: &mut Xoshiro256PlusPlus,
+    depth: u8,
+    enemy_active: bool,
+) {
     if snap.shared.combat_effect_triggers.is_empty() {
         return;
     }
@@ -10126,6 +10219,9 @@ fn fire_effect_triggers(
             RelativeTarget::SelfChar => owner,
             RelativeTarget::TargetChar => owner.opposite(),
         };
+        if !enemy_active && target == CombatSide::Enemy {
+            continue;
+        }
         apply_single_effect_with_interrupt_depth(
             catalog,
             session,
@@ -11427,9 +11523,11 @@ fn apply_unprotected_death_penalty(
         return;
     }
     let item_id = if chosen_slot == "MelvorBase:Ammo" {
-        snap.player_ammo_item_id
-            .clone()
-            .or_else(|| session.base_loadout.equipment.get(chosen_slot).cloned())
+        session
+            .base_loadout
+            .equipment
+            .get(chosen_slot)
+            .cloned()
             .or_else(|| {
                 session
                     .base_loadout
@@ -11437,6 +11535,13 @@ fn apply_unprotected_death_penalty(
                     .as_ref()
                     .filter(|a| a.enabled)
                     .map(|a| a.item_id.clone())
+            })
+            .or_else(|| {
+                let weapon_id = session.base_loadout.equipment.get("MelvorBase:Weapon");
+                snap.player_ammo_item_id
+                    .as_ref()
+                    .filter(|ammo_id| weapon_id != Some(*ammo_id))
+                    .cloned()
             })
     } else {
         session.base_loadout.equipment.get(chosen_slot).cloned()
@@ -11466,6 +11571,15 @@ fn apply_unprotected_death_penalty(
         }
         let lost = ((qty as f64 * 0.1).floor() as u64).max(1).min(qty);
         session.consume_stock(&item_id, lost, DepletionMode::Deplete);
+        if session.stock_of(&item_id) == 0 {
+            if snap.player_ammo_item_id.as_deref() == Some(item_id.as_str())
+                || chosen_slot == "MelvorBase:Ammo"
+            {
+                session.mask.ammo_active = false;
+            }
+            session.mask.depleted_items.insert(item_id.clone());
+            session.invalidate_loadout_snapshots();
+        }
         *sample.items_lost_on_death.entry(item_id).or_default() += lost;
     } else {
         *sample

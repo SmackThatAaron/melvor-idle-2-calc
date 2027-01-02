@@ -1298,15 +1298,29 @@ impl CombatEffectsStore {
         }
     }
 
+    /// Returns the maximum remaining stun turns on `side`, if any active `Stun` effect exists.
+    pub(crate) fn active_stun_turns(&self, side: CombatSide) -> Option<i64> {
+        self.list(side)
+            .iter()
+            .filter_map(|effect| match effect.state {
+                ActiveEffectState::Stun { turns_left, .. } if turns_left > 0 => Some(turns_left),
+                _ => None,
+            })
+            .max()
+    }
+
     /// Number of idle ticks before any timer-driven effect emits an event.
     pub(super) fn ticks_before_proc(&self) -> u64 {
         self.player
             .iter()
             .chain(&self.enemy)
             .filter_map(|effect| match effect.state {
-                ActiveEffectState::DamageOverTime { ticks_left, .. } => {
-                    Some(ticks_left.saturating_sub(1))
-                }
+                ActiveEffectState::DamageOverTime {
+                    ticks_left,
+                    proc_count,
+                    procs_done,
+                    ..
+                } if procs_done < proc_count => Some(ticks_left.saturating_sub(1)),
                 _ => None,
             })
             .min()
@@ -1315,22 +1329,36 @@ impl CombatEffectsStore {
 
     pub(super) fn skip_idle_ticks(&mut self, ticks: u64) {
         for effect in self.player.iter_mut().chain(&mut self.enemy) {
-            if let ActiveEffectState::DamageOverTime { ticks_left, .. } = &mut effect.state {
-                *ticks_left -= ticks;
+            if let ActiveEffectState::DamageOverTime {
+                ticks_left,
+                proc_count,
+                procs_done,
+                ..
+            } = &mut effect.state
+                && *procs_done < *proc_count
+            {
+                *ticks_left = ticks_left.saturating_sub(ticks);
             }
         }
     }
 
-    /// Ticks all active timer-driven effects (DoT & Bleed) on both characters (`CombatEffects.Tick()`).
+    /// Ticks all active timer-driven effects (DoT & Bleed) on both characters (`CombatEffects.Tick()`),
+    /// immediately removing DoTs that completed their final proc.
     pub fn tick_all(&mut self) -> Vec<EffectTickEvent> {
+        let events = self.tick_all_deferred();
+        self.purge_expired_dots();
+        events
+    }
+
+    /// Ticks all active timer-driven effects (DoT & Bleed) while keeping final-proc DoTs live
+    /// until [`Self::purge_expired_dots`] runs after damage resolution, so a final proc still
+    /// benefits from its own modifiers (`PercentDamageTaken`, `FlatProtectionRating`,
+    /// `FlatMaxHitpoints`, `CombatEffect::PercentDamageTaken`, `EffectLifesteal`).
+    pub(crate) fn tick_all_deferred(&mut self) -> Vec<EffectTickEvent> {
         let mut events = Vec::new();
-        let mut mutated = false;
         for side in [CombatSide::Player, CombatSide::Enemy] {
             let list = self.list_mut(side);
-            let mut idx = 0;
-            while idx < list.len() {
-                let mut remove_now = false;
-                let item = &mut list[idx];
+            for item in list.iter_mut() {
                 let source = item.source;
                 let target = item.target;
                 if let ActiveEffectState::DamageOverTime {
@@ -1343,6 +1371,9 @@ impl CombatEffectsStore {
                     ..
                 } = &mut item.state
                 {
+                    if *procs_done >= *proc_count {
+                        continue;
+                    }
                     *ticks_left = ticks_left.saturating_sub(1);
                     if *ticks_left == 0 {
                         events.push(EffectTickEvent::DealEffectDamage {
@@ -1353,25 +1384,39 @@ impl CombatEffectsStore {
                             damage_type: damage_type.clone(),
                         });
                         *procs_done += 1;
-                        if *procs_done >= *proc_count {
-                            remove_now = true;
-                        } else {
+                        if *procs_done < *proc_count {
                             *ticks_left = *proc_interval_ticks;
                         }
                     }
                 }
-                if remove_now {
-                    list.remove(idx);
-                    mutated = true;
-                } else {
-                    idx += 1;
-                }
+            }
+        }
+        events
+    }
+
+    /// Removes DoT/Bleed effects whose final proc has already been resolved and bumps `generation`.
+    pub(crate) fn purge_expired_dots(&mut self) {
+        let mut mutated = false;
+        for side in [CombatSide::Player, CombatSide::Enemy] {
+            let list = self.list_mut(side);
+            let before = list.len();
+            list.retain(|item| {
+                !matches!(
+                    item.state,
+                    ActiveEffectState::DamageOverTime {
+                        proc_count,
+                        procs_done,
+                        ..
+                    } if procs_done >= proc_count
+                )
+            });
+            if list.len() != before {
+                mutated = true;
             }
         }
         if mutated {
             self.generation = self.generation.wrapping_add(1);
         }
-        events
     }
 
     /// Processes `Target.TurnEnded` for `side` (EndOfTurnDamage, EndOfTurnHealing, Stun,

@@ -1874,7 +1874,11 @@ impl ResolvedContext<'_> {
                     let Some(s) = val.as_str() else {
                         return false;
                     };
-                    if self.prayer_id.as_deref() != Some(s) && !self.active_prayers.contains(s) {
+                    let matched = match self.prayer_id.as_deref() {
+                        Some(pid) => pid == s,
+                        None => self.active_prayers.contains(s),
+                    };
+                    if !matched {
                         return false;
                     }
                 }

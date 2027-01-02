@@ -535,7 +535,7 @@ fn base_catalog() -> GameCatalog {
                     "MelvorBase:Prayer",
                     "FlatPrayerCost",
                     -3.0,
-                    Some(json!({"SlotType": PRAYER_KIND, "Prayer": "test:OffPrayer", "Currency": PRAYER_POINTS})),
+                    Some(json!({"SlotType": PRAYER_KIND, "Currency": PRAYER_POINTS})),
                 )],
                 ..Default::default()
             }),

@@ -471,6 +471,8 @@ impl<'a> MatchingTask<'a> {
         snap: &super::tick::FightStaticSnapshot,
         out: &mut super::CombatTrialOutcome,
         consumed: &BTreeMap<String, u64>,
+        prayer_consumed: u64,
+        food_consumed_by_item: &BTreeMap<String, u64>,
         prior_loot: &BTreeMap<String, u64>,
         rng: &mut Xoshiro256PlusPlus,
     ) -> bool {
@@ -479,9 +481,9 @@ impl<'a> MatchingTask<'a> {
             &mut out.required_items,
             &mut out.required_prayer_points,
             consumed,
-            out.prayer_points_consumed,
+            prayer_consumed,
             &mut out.food_required_by_item,
-            &out.food_consumed_by_item,
+            food_consumed_by_item,
             prior_loot,
         );
         session.flush_profile_stocks();
@@ -524,6 +526,8 @@ impl<'a> MatchingTask<'a> {
             self.task = next_assignment(catalog, session, self.master, &self.config, rng);
         }
         out.slayer_task_update = Some(self.task.clone());
+        out.slayer_task_updates
+            .insert(self.master.id.clone(), self.task.clone());
         self.task.enemy_id.as_deref() == Some(&enemy.id)
     }
 }
@@ -1024,7 +1028,7 @@ pub(crate) fn run_slayer_with_debits(
             .first()
             .map(|s| s.stance_id.as_str())
             .unwrap_or("MelvorBase:Stab");
-        let check_snap = session.get_or_build_snapshot(
+        let mut active_snap = session.get_or_build_snapshot(
             catalog,
             enemy,
             first_stance,
@@ -1034,7 +1038,7 @@ pub(crate) fn run_slayer_with_debits(
         );
         // Compute per-task Slayer XP/Coins/TaskDoubling using the ACTIVE per-monster loadout +
         // style, stance, combat_area_id, and enemy_id, refreshing mid-task if mask, active bonus
-        // events, or Slayer level change!
+        // events, combat levels, or player style/stance change!
         let env_now = (
             session.active_astrology_bonus_event.clone(),
             session.active_rare_bonus_event.clone(),
@@ -1047,8 +1051,8 @@ pub(crate) fn run_slayer_with_debits(
         let kill_key = (
             assigned_enemy_id.clone(),
             assigned_area_id.clone(),
-            check_snap.player_style.clone(),
-            check_snap.player_stance.clone(),
+            active_snap.player_style.clone(),
+            active_snap.player_stance.clone(),
         );
         let mut kill_sl_stats = if let Some((lo, mk, stats)) = kill_stats_cache.get(&kill_key)
             && *lo == session.base_loadout
@@ -1065,8 +1069,8 @@ pub(crate) fn run_slayer_with_debits(
                 master,
                 &assigned_enemy_id,
                 &assigned_area_id,
-                &check_snap.player_style,
-                &check_snap.player_stance,
+                &active_snap.player_style,
+                &active_snap.player_stance,
                 &task_cfg,
             );
             kill_stats_cache.insert(
@@ -1082,7 +1086,11 @@ pub(crate) fn run_slayer_with_debits(
         let mut last_sl_mask = session.mask.clone();
         let mut last_sl_astro = session.active_astrology_bonus_event.clone();
         let mut last_sl_rare = session.active_rare_bonus_event.clone();
-        let mut last_sl_level = session.profile.skill_level("MelvorBase:Slayer");
+        let mut last_sl_levels = super::cache::CombatLevelBracket::from_profile(&session.profile);
+        let mut last_sl_style_stance = (
+            active_snap.player_style.clone(),
+            active_snap.player_stance.clone(),
+        );
         let enemy_base_hp = base_hp(enemy);
 
         // 4. Execute kills until task_progress >= task_length or stop condition met
@@ -1172,6 +1180,9 @@ pub(crate) fn run_slayer_with_debits(
                     &entry,
                     &task_cfg,
                 );
+                if let Some(entry_snap) = entry.snapshot.as_ref() {
+                    active_snap = entry_snap.clone();
+                }
                 out.used_cache = true;
                 let (emptied, eff_req, eff_cons, avail, used) = super::food::settle_costs_borrowed(
                     &session,
@@ -1218,7 +1229,7 @@ pub(crate) fn run_slayer_with_debits(
                         .or_default() += eff_cons;
                 }
                 if drawn.ammo_consumed > 0
-                    && let Some(ammo_id) = check_snap
+                    && let Some(ammo_id) = active_snap
                         .player_ammo_item_id
                         .as_deref()
                         .map(str::to_owned)
@@ -1344,7 +1355,7 @@ pub(crate) fn run_slayer_with_debits(
                 out.prayer_points_consumed += drawn.prayer_points_consumed;
                 out.ammo_consumed += drawn.ammo_consumed;
                 if drawn.ammo_consumed > 0
-                    && let Some(ammo_id) = check_snap
+                    && let Some(ammo_id) = active_snap
                         .player_ammo_item_id
                         .clone()
                         .or_else(|| super::resolved_loadout_ammo_id(catalog, &session.base_loadout))
@@ -1369,7 +1380,7 @@ pub(crate) fn run_slayer_with_debits(
                 for (k, &v) in &drawn.consumables_consumed {
                     *out.consumables_consumed.entry(k.clone()).or_insert(0) += v;
                 }
-                let prior_food_loot = check_snap
+                let prior_food_loot = active_snap
                     .configured_supplies
                     .food
                     .as_ref()
@@ -1443,7 +1454,7 @@ pub(crate) fn run_slayer_with_debits(
                 }
 
                 record_slayer_kill_reward_requirements(
-                    &check_snap,
+                    &active_snap,
                     &mut out.required_items,
                     &mut out.required_prayer_points,
                     &consumed_by_item,
@@ -1452,11 +1463,17 @@ pub(crate) fn run_slayer_with_debits(
                     &out.food_consumed_by_item,
                     &prior_food_loot,
                 );
-                let cur_sl_level = session.profile.skill_level("MelvorBase:Slayer");
+                let cur_sl_levels =
+                    super::cache::CombatLevelBracket::from_profile(&session.profile);
+                let cur_style_stance = (
+                    active_snap.player_style.clone(),
+                    active_snap.player_stance.clone(),
+                );
                 if session.mask != last_sl_mask
                     || session.active_astrology_bonus_event != last_sl_astro
                     || session.active_rare_bonus_event != last_sl_rare
-                    || cur_sl_level != last_sl_level
+                    || cur_sl_levels != last_sl_levels
+                    || cur_style_stance != last_sl_style_stance
                 {
                     session.flush_profile_stocks();
                     kill_sl_stats = compute_slayer_kill_reward_stats(
@@ -1467,14 +1484,15 @@ pub(crate) fn run_slayer_with_debits(
                         master,
                         &assigned_enemy_id,
                         &assigned_area_id,
-                        &check_snap.player_style,
-                        &check_snap.player_stance,
+                        &active_snap.player_style,
+                        &active_snap.player_stance,
                         &task_cfg,
                     );
                     last_sl_mask = session.mask.clone();
                     last_sl_astro = session.active_astrology_bonus_event.clone();
                     last_sl_rare = session.active_rare_bonus_event.clone();
-                    last_sl_level = cur_sl_level;
+                    last_sl_levels = cur_sl_levels;
+                    last_sl_style_stance = cur_style_stance;
                 }
 
                 out.total_kills += 1;
@@ -1502,7 +1520,7 @@ pub(crate) fn run_slayer_with_debits(
                 }
                 continue;
             } else {
-                let (s, _) = run_enemy_encounter(
+                let (s, fresh_snap) = run_enemy_encounter(
                     catalog,
                     &mut session,
                     enemy,
@@ -1513,6 +1531,7 @@ pub(crate) fn run_slayer_with_debits(
                     remaining_ticks,
                     rng,
                 );
+                active_snap = fresh_snap;
                 Some(s)
             };
             let mut sample = cached_drawn.unwrap();
@@ -1531,7 +1550,7 @@ pub(crate) fn run_slayer_with_debits(
             );
             out.food_exhausted |= emptied || sample.food_exhaustion_death;
 
-            let prior_food_loot = check_snap
+            let prior_food_loot = active_snap
                 .configured_supplies
                 .food
                 .as_ref()
@@ -1547,7 +1566,7 @@ pub(crate) fn run_slayer_with_debits(
             record_slayer_encounter_accounting(
                 catalog,
                 &session,
-                check_snap.player_ammo_item_id.as_deref(),
+                active_snap.player_ammo_item_id.as_deref(),
                 &sample,
                 &assigned_enemy_id,
                 &mut out,
@@ -1587,9 +1606,10 @@ pub(crate) fn run_slayer_with_debits(
                 continue;
             }
 
-            // Recompute per-kill Slayer reward stats if mask, active bonus events, or Slayer level changed mid-task!
+            // Recompute per-kill Slayer reward stats if mask, active bonus events, combat levels,
+            // or active player style/stance changed mid-task!
             record_slayer_kill_reward_requirements(
-                &check_snap,
+                &active_snap,
                 &mut out.required_items,
                 &mut out.required_prayer_points,
                 &consumed_by_item,
@@ -1598,11 +1618,16 @@ pub(crate) fn run_slayer_with_debits(
                 &out.food_consumed_by_item,
                 &prior_food_loot,
             );
-            let cur_sl_level = session.profile.skill_level("MelvorBase:Slayer");
+            let cur_sl_levels = super::cache::CombatLevelBracket::from_profile(&session.profile);
+            let cur_style_stance = (
+                active_snap.player_style.clone(),
+                active_snap.player_stance.clone(),
+            );
             if session.mask != last_sl_mask
                 || session.active_astrology_bonus_event != last_sl_astro
                 || session.active_rare_bonus_event != last_sl_rare
-                || cur_sl_level != last_sl_level
+                || cur_sl_levels != last_sl_levels
+                || cur_style_stance != last_sl_style_stance
             {
                 session.flush_profile_stocks();
                 kill_sl_stats = compute_slayer_kill_reward_stats(
@@ -1613,14 +1638,15 @@ pub(crate) fn run_slayer_with_debits(
                     master,
                     &assigned_enemy_id,
                     &assigned_area_id,
-                    &check_snap.player_style,
-                    &check_snap.player_stance,
+                    &active_snap.player_style,
+                    &active_snap.player_stance,
                     &task_cfg,
                 );
                 last_sl_mask = session.mask.clone();
                 last_sl_astro = session.active_astrology_bonus_event.clone();
                 last_sl_rare = session.active_rare_bonus_event.clone();
-                last_sl_level = cur_sl_level;
+                last_sl_levels = cur_sl_levels;
+                last_sl_style_stance = cur_style_stance;
             }
 
             // Kill succeeded -> ProgressTask()

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rustc_hash::FxHashMap;
 
@@ -84,6 +84,9 @@ pub struct MicroBracketEntry {
     pub enemy_worst_case_hit: i64,
     pub auto_eat_safe_max_hit: f64,
     stationary_hp: Option<f64>,
+    /// Any `quantity > 1` `EquipmentItemEquipped`/`ToolbeltItemEquipped` thresholds on items
+    /// consumed by this bracket so `can_safely_bootstrap_next` drops to literal ticks before crossing.
+    qty_gate_thresholds: Vec<(String, Vec<u64>)>,
 }
 
 impl MicroBracketEntry {
@@ -153,6 +156,7 @@ impl MicroBracketEntry {
             enemy_worst_case_hit,
             auto_eat_safe_max_hit,
             stationary_hp: None,
+            qty_gate_thresholds: Vec::new(),
         }
     }
 
@@ -286,6 +290,9 @@ type InFlightSlot = Arc<Mutex<Option<Option<Arc<MicroBracketEntry>>>>>;
 
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
+type QtyGateMap = FxHashMap<String, Vec<u64>>;
+type QtyGateCache = Option<(Weak<()>, Arc<QtyGateMap>)>;
+
 /// Thread-safe (`RwLock`-sharded) cache of literal tick-simulated combat encounter samples keyed
 /// by `(target_id, loadout_hash, level_bracket, env_hash)`.
 ///
@@ -305,6 +312,7 @@ pub struct MicroBracketCache {
     max_entries_per_shard: usize,
     entries: [RwLock<ShardEntries>; BRACKET_SHARDS],
     in_flight: Mutex<FxHashMap<MicroBracketKey, InFlightSlot>>,
+    qty_gates: RwLock<QtyGateCache>,
 }
 
 impl Default for MicroBracketCache {
@@ -332,6 +340,7 @@ impl MicroBracketCache {
             max_entries_per_shard: max_entries_per_shard.max(1),
             entries: std::array::from_fn(|_| RwLock::new(ShardEntries::default())),
             in_flight: Mutex::new(FxHashMap::default()),
+            qty_gates: RwLock::new(None),
         }
     }
 
@@ -353,7 +362,24 @@ impl MicroBracketCache {
             max_entries_per_shard: DEFAULT_MAX_ENTRIES_PER_SHARD,
             entries: std::array::from_fn(|_| RwLock::new(ShardEntries::default())),
             in_flight: Mutex::new(FxHashMap::default()),
+            qty_gates: RwLock::new(None),
         }
+    }
+
+    fn qty_gates_for(&self, catalog: &GameCatalog) -> Arc<FxHashMap<String, Vec<u64>>> {
+        let id = catalog.identity.downgrade();
+        if let Ok(guard) = self.qty_gates.read()
+            && let Some((weak, map)) = guard.as_ref()
+            && weak.upgrade().is_some()
+            && Weak::ptr_eq(weak, &id)
+        {
+            return Arc::clone(map);
+        }
+        let built = Arc::new(collect_qty_gate_thresholds(catalog));
+        if let Ok(mut guard) = self.qty_gates.write() {
+            *guard = Some((id, Arc::clone(&built)));
+        }
+        built
     }
 
     /// Returns hit/miss counters from the most recently published ranking scan.
@@ -478,6 +504,24 @@ impl MicroBracketCache {
             .flatten();
         let epoch = self.clear_epoch.load(Ordering::Acquire);
         let cfg_key = hash_cfg_env(cfg);
+
+        // If dirty item stock crossed any `quantity > 1` EquipmentItemEquipped/ToolbeltItemEquipped
+        // gate threshold, invalidate cached env & bracket handle before consulting them.
+        if session.profile_stocks_dirty {
+            let qty_gates = self.qty_gates_for(catalog);
+            if !qty_gates.is_empty()
+                && session.item_stocks.iter().any(|(item_id, &rem)| {
+                    qty_gates.get(item_id).is_some_and(|thresholds| {
+                        let old = session.profile.owned_pool.consumable_quantity(item_id);
+                        thresholds.iter().any(|&q| (old >= q) != (rem >= q))
+                    })
+                })
+            {
+                session.cached_env_hash.set(None);
+                session.cached_bracket_handle.borrow_mut().take();
+            }
+        }
+
         if let Some(handle) = session.cached_bracket_handle.get_mut()
             && handle.cache_id == self.cache_id
             && handle.clear_epoch == epoch
@@ -849,6 +893,37 @@ pub fn can_safely_bootstrap_next(
     for (item_id, &max_req) in &entry.max_required_items {
         if session_item_is_deplete(catalog, session, entry.snapshot.as_ref(), item_id)
             && session.stock_of(item_id) < max_req
+        {
+            return false;
+        }
+    }
+
+    // Drop to literal ticks before any consumed item crosses a `quantity > 1`
+    // EquipmentItemEquipped / ToolbeltItemEquipped gate threshold.
+    for (item_id, thresholds) in &entry.qty_gate_thresholds {
+        if !session_item_is_deplete(catalog, session, entry.snapshot.as_ref(), item_id) {
+            continue;
+        }
+        let max_burn = entry
+            .max_items_consumed
+            .iter()
+            .find(|(id, _)| id == item_id)
+            .map_or(0, |(_, q)| *q)
+            .max(
+                entry
+                    .max_consumables_consumed
+                    .get(item_id)
+                    .copied()
+                    .unwrap_or(0),
+            );
+        if max_burn == 0 {
+            continue;
+        }
+        let stock = session.stock_of(item_id);
+        let margin = max_burn.saturating_mul(2).max(1);
+        if thresholds
+            .iter()
+            .any(|&q| stock >= q && stock.saturating_sub(margin) < q)
         {
             return false;
         }
@@ -1249,6 +1324,7 @@ fn populate_bracket(
         }
         let mut entry = MicroBracketEntry::from_samples(samples, last_snap, worst_hit, min_safe);
         entry.stationary_hp = stationary_hp;
+        entry.qty_gate_thresholds = filter_entry_qty_gates(catalog, &entry);
         Some(entry)
     } else {
         let enemy = catalog.enemies.get(target_id)?;
@@ -1280,8 +1356,62 @@ fn populate_bracket(
         }
         let mut entry = MicroBracketEntry::from_samples(samples, last_snap, worst_hit, min_safe);
         entry.stationary_hp = stationary_hp;
+        entry.qty_gate_thresholds = filter_entry_qty_gates(catalog, &entry);
         Some(entry)
     }
+}
+
+fn collect_qty_gate_thresholds(catalog: &GameCatalog) -> FxHashMap<String, Vec<u64>> {
+    use mi2_data::requirements::RequirementKind;
+
+    let mut map: FxHashMap<String, Vec<u64>> = FxHashMap::default();
+    catalog.visit_requirements(|group| {
+        for req in group {
+            match &req.kind {
+                RequirementKind::EquipmentItemEquipped { item_id, quantity }
+                | RequirementKind::ToolbeltItemEquipped {
+                    item_id, quantity, ..
+                } if *quantity > 1 => {
+                    map.entry(item_id.clone())
+                        .or_default()
+                        .push(u64::from(*quantity));
+                }
+                _ => {}
+            }
+        }
+    });
+    for thresholds in map.values_mut() {
+        thresholds.sort_unstable();
+        thresholds.dedup();
+    }
+    map
+}
+
+fn filter_entry_qty_gates(
+    catalog: &GameCatalog,
+    entry: &MicroBracketEntry,
+) -> Vec<(String, Vec<u64>)> {
+    let all = collect_qty_gate_thresholds(catalog);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (id, qty) in &entry.max_items_consumed {
+        if *qty > 0
+            && let Some(ts) = all.get(id)
+        {
+            out.push((id.clone(), ts.clone()));
+        }
+    }
+    for (id, &qty) in &entry.max_consumables_consumed {
+        if qty > 0
+            && !out.iter().any(|(existing, _)| existing == id)
+            && let Some(ts) = all.get(id)
+        {
+            out.push((id.clone(), ts.clone()));
+        }
+    }
+    out
 }
 
 // ==================== Deterministic FNV-1a Hashing for Keys ====================
@@ -1538,6 +1668,37 @@ fn hash_cfg_env(cfg: &CombatSimConfig) -> u64 {
     h.finish()
 }
 
+// Evaluated unconditionally in `stats.rs` even when `cfg.ignore_unlock_requirements == true`.
+fn hash_unconditional_equipment_unlocks(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    h: &mut FnvHasher,
+) {
+    use mi2_data::requirements::{Requirement, RequirementKind, requirements_met};
+
+    let mut hash_group = |group: &[Requirement]| {
+        if group.iter().any(|req| {
+            matches!(
+                req.kind,
+                RequirementKind::EquipmentItemEquipped { .. }
+                    | RequirementKind::ToolbeltItemEquipped { .. }
+                    | RequirementKind::CharacterUsingCombatStyle { .. }
+            )
+        }) {
+            requirements_met(group, profile, catalog).hash(h);
+        }
+    };
+    for bonus in catalog.mastery_guild_bonuses.values() {
+        hash_group(&bonus.requirements);
+    }
+    for dist in catalog.thieving_distractions.values() {
+        hash_group(&dist.requirements);
+    }
+    for heist in catalog.thieving_heist_bonuses.values() {
+        hash_group(&heist.requirements);
+    }
+}
+
 // Fight snapshots evaluate these gates against the profile, which may differ
 // from the requested kit. Include fallback spells too. Only resolve groups
 // that read equipment, once per session environment, so unrelated tool swaps
@@ -1579,15 +1740,6 @@ fn hash_equipment_unlocks(catalog: &GameCatalog, profile: &PlayerProfile, h: &mu
     for tech in catalog.agility_techniques.values() {
         hash_group(&tech.unlock_requirements);
     }
-    for bonus in catalog.mastery_guild_bonuses.values() {
-        hash_group(&bonus.requirements);
-    }
-    for dist in catalog.thieving_distractions.values() {
-        hash_group(&dist.requirements);
-    }
-    for heist in catalog.thieving_heist_bonuses.values() {
-        hash_group(&heist.requirements);
-    }
     for item in catalog.items.values() {
         if let Some(eq) = &item.capabilities.equipment {
             hash_group(&eq.requirements);
@@ -1610,10 +1762,11 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
     cfg.ignore_unlock_requirements.hash(&mut h);
     cfg.max_duration_hours.to_bits().hash(&mut h);
 
-    if !cfg.ignore_unlock_requirements
-        && let Some(catalog) = catalog
-    {
-        hash_equipment_unlocks(catalog, profile, &mut h);
+    if let Some(catalog) = catalog {
+        hash_unconditional_equipment_unlocks(catalog, profile, &mut h);
+        if !cfg.ignore_unlock_requirements {
+            hash_equipment_unlocks(catalog, profile, &mut h);
+        }
     }
 
     // Hash ALL skill levels (non-combat levels can unlock equipment/prayers/toolbelt/conditions!)
@@ -1857,9 +2010,12 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
         }
     } else {
         0u8.hash(&mut h);
-        let has_any_toolbelts = profile.has_any_skill_toolbelts();
-        has_any_toolbelts.hash(&mut h);
-        if !has_any_toolbelts {
+        // Hash legacy flat `equipped_toolbelt_items` only when non-empty and active so adding
+        // an unrelated skill's toolbelt does not churn bracket keys when legacy toolbelt is empty.
+        let legacy_toolbelt_active =
+            !profile.has_any_skill_toolbelts() && !profile.equipped_toolbelt_items.is_empty();
+        legacy_toolbelt_active.hash(&mut h);
+        if legacy_toolbelt_active {
             hash_unordered(
                 profile.equipped_toolbelt_items.iter(),
                 |(k, v), eh| {

@@ -518,12 +518,21 @@ impl CombatTrialOutcome {
                 .cloned()
                 .map(CombatCompletion::Bonus),
         );
-        events.extend(
-            self.slayer_task_update
-                .iter()
-                .cloned()
-                .map(CombatCompletion::Assignment),
-        );
+        if !self.slayer_task_updates.is_empty() {
+            events.extend(
+                self.slayer_task_updates
+                    .values()
+                    .cloned()
+                    .map(CombatCompletion::Assignment),
+            );
+        } else {
+            events.extend(
+                self.slayer_task_update
+                    .iter()
+                    .cloned()
+                    .map(CombatCompletion::Assignment),
+            );
+        }
         events
     }
     fn kill_events(&self) -> Vec<CombatCompletion> {
@@ -592,6 +601,10 @@ pub struct CombatTrialOutcome {
     pub bonus_updates: Vec<crate::skills::BonusUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slayer_task_update: Option<SlayerTaskUpdate>,
+    /// Per-master Slayer task updates (preserves every active master updated across multi-master
+    /// Dungeon waves without overwriting earlier masters).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slayer_task_updates: BTreeMap<String, SlayerTaskUpdate>,
     pub elapsed_ticks: u64,
     pub elapsed_hours: f64,
     pub kills: u64,
@@ -1019,7 +1032,7 @@ fn simulate_from_start(
                     .as_ref()
                     .map_or(cfg, slayer::MatchingTask::config);
                 let prior_kills = out.kills;
-                let prior_loot = assignment.as_ref().map(|_| out.items_looted.clone());
+                let mut prior_loot: Option<BTreeMap<String, u64>> = None;
                 let cache_eligible = assignment.is_none()
                     && session.guild.is_none()
                     && session.active_astrology_bonus_event.is_none()
@@ -1061,8 +1074,12 @@ fn simulate_from_start(
                         &consumed_by_item,
                     );
                     apply_bootstrapped_sample_to_session(catalog, &mut session, drawn, &entry, cfg);
-                    if last_snap.is_none() {
-                        last_snap = entry.snapshot.clone();
+                    if let Some(entry_snap) = entry.snapshot.as_ref()
+                        && last_snap.as_ref().is_none_or(|cur| {
+                            !std::sync::Arc::ptr_eq(&cur.shared, &entry_snap.shared)
+                        })
+                    {
+                        last_snap = Some(entry_snap.clone());
                         last_snap_mask = Some(session.mask.clone());
                     }
                     out.used_cache = true;
@@ -1091,12 +1108,24 @@ fn simulate_from_start(
                     } else {
                         None
                     };
-                    if eff_cons > 0
+                    if (eff_req > 0 || eff_cons > 0)
                         && let Some(food) = &session.base_loadout.food
+                        && food.enabled
                     {
-                        *out.food_consumed_by_item
+                        let prior = out
+                            .food_consumed_by_item
+                            .get(&food.item_id)
+                            .copied()
+                            .unwrap_or(0);
+                        let peak = out
+                            .food_required_by_item
                             .entry(food.item_id.clone())
-                            .or_default() += eff_cons;
+                            .or_default();
+                        *peak = (*peak).max(prior.saturating_add(eff_req));
+                        if eff_cons > 0 {
+                            out.food_consumed_by_item
+                                .insert(food.item_id.clone(), prior + eff_cons);
+                        }
                     }
                     if drawn.ammo_consumed > 0
                         && let Some(ammo_id) = last_snap
@@ -1147,12 +1176,29 @@ fn simulate_from_start(
                         &mut out.food_from_loot,
                         &mut out.runes_from_loot,
                     );
-                    if sample.food_consumed > 0
+                    // Capture post-settle prior loot BEFORE adding this kill's new drops so
+                    // food already eaten mid-fight cannot falsely offset kill-reward requirements.
+                    if assignment.is_some() {
+                        prior_loot = Some(out.items_looted.clone());
+                    }
+                    if (sample.food_required > 0 || sample.food_consumed > 0)
                         && let Some(food) = &session.base_loadout.food
+                        && food.enabled
                     {
-                        *out.food_consumed_by_item
+                        let prior = out
+                            .food_consumed_by_item
+                            .get(&food.item_id)
+                            .copied()
+                            .unwrap_or(0);
+                        let peak = out
+                            .food_required_by_item
                             .entry(food.item_id.clone())
-                            .or_default() += sample.food_consumed;
+                            .or_default();
+                        *peak = (*peak).max(prior.saturating_add(sample.food_required));
+                        if sample.food_consumed > 0 {
+                            out.food_consumed_by_item
+                                .insert(food.item_id.clone(), prior + sample.food_consumed);
+                        }
                     }
                     if sample.ammo_consumed > 0
                         && let Some(ammo_id) = last_snap
@@ -1179,7 +1225,10 @@ fn simulate_from_start(
                 if out.kills > prior_kills
                     && let (Some(task), Some(snap), Some(loot)) =
                         (&mut assignment, last_snap.as_ref(), prior_loot)
-                    && !task.credit(
+                {
+                    let prayer_consumed = out.prayer_points_consumed;
+                    let food_consumed_by_item = out.food_consumed_by_item.clone();
+                    if !task.credit(
                         catalog,
                         &mut session,
                         enemy,
@@ -1187,11 +1236,13 @@ fn simulate_from_start(
                         snap,
                         &mut out,
                         &consumed_by_item,
+                        prayer_consumed,
+                        &food_consumed_by_item,
                         &loot,
                         rng,
-                    )
-                {
-                    assignment = None;
+                    ) {
+                        assignment = None;
+                    }
                 }
             }
         }
@@ -1311,8 +1362,12 @@ fn simulate_from_start(
                         &consumed_by_item,
                     );
                     apply_bootstrapped_sample_to_session(catalog, &mut session, drawn, &entry, cfg);
-                    if last_snap.is_none() {
-                        last_snap = entry.snapshot.clone();
+                    if let Some(entry_snap) = entry.snapshot.as_ref()
+                        && last_snap.as_ref().is_none_or(|cur| {
+                            !std::sync::Arc::ptr_eq(&cur.shared, &entry_snap.shared)
+                        })
+                    {
+                        last_snap = Some(entry_snap.clone());
                         last_snap_mask = Some(session.mask.clone());
                     }
                     out.used_cache = true;
@@ -1341,12 +1396,24 @@ fn simulate_from_start(
                     } else {
                         None
                     };
-                    if eff_cons > 0
+                    if (eff_req > 0 || eff_cons > 0)
                         && let Some(food) = &session.base_loadout.food
+                        && food.enabled
                     {
-                        *out.food_consumed_by_item
+                        let prior = out
+                            .food_consumed_by_item
+                            .get(&food.item_id)
+                            .copied()
+                            .unwrap_or(0);
+                        let peak = out
+                            .food_required_by_item
                             .entry(food.item_id.clone())
-                            .or_default() += eff_cons;
+                            .or_default();
+                        *peak = (*peak).max(prior.saturating_add(eff_req));
+                        if eff_cons > 0 {
+                            out.food_consumed_by_item
+                                .insert(food.item_id.clone(), prior + eff_cons);
+                        }
                     }
                     if drawn.ammo_consumed > 0
                         && let Some(ammo_id) = last_snap
@@ -1410,12 +1477,24 @@ fn simulate_from_start(
                         &mut out.food_from_loot,
                         &mut out.runes_from_loot,
                     );
-                    if sample.food_consumed > 0
+                    if (sample.food_required > 0 || sample.food_consumed > 0)
                         && let Some(food) = &session.base_loadout.food
+                        && food.enabled
                     {
-                        *out.food_consumed_by_item
+                        let prior = out
+                            .food_consumed_by_item
+                            .get(&food.item_id)
+                            .copied()
+                            .unwrap_or(0);
+                        let peak = out
+                            .food_required_by_item
                             .entry(food.item_id.clone())
-                            .or_default() += sample.food_consumed;
+                            .or_default();
+                        *peak = (*peak).max(prior.saturating_add(sample.food_required));
+                        if sample.food_consumed > 0 {
+                            out.food_consumed_by_item
+                                .insert(food.item_id.clone(), prior + sample.food_consumed);
+                        }
                     }
                     if sample.ammo_consumed > 0
                         && let Some(ammo_id) = last_snap
@@ -1449,12 +1528,14 @@ fn simulate_from_start(
     {
         out.pre_depletion_auto_eat = Some(snap.auto_eat_cfg.clone());
     }
-    // A window can end on the tick a finite supply (e.g. food or prayer) depletes, before
-    // the next snapshot rebuild. Refresh final_stats / encounter_summary for post-trial state
-    // without letting this post-stop snapshot raise a false lethal_oneshot_warning.
+    // A window can end on the tick a finite supply (e.g. food or prayer) depletes or a
+    // combat skill levels up on the final kill, before the next snapshot rebuild. Refresh
+    // final_stats / encounter_summary for post-trial state without letting this post-stop
+    // snapshot raise a false lethal_oneshot_warning.
     if let Some(snap) = last_snap.as_mut()
         && (last_snap_mask.as_ref() != Some(&session.mask)
-            || (cfg.collect_stat_provenance && !snap.shared.has_stat_provenance))
+            || (cfg.collect_stat_provenance && !snap.shared.has_stat_provenance)
+            || snap_levels_differ(&session.profile, &snap.player_base_levels))
         && let Some(enemy) = catalog.enemies.get(&snap.enemy_id)
     {
         session.flush_profile_stocks();
@@ -1470,6 +1551,8 @@ fn simulate_from_start(
             cfg,
         );
     }
+    let by_item_food_required: u64 = out.food_required_by_item.values().copied().sum();
+    out.food_required = out.food_required.max(by_item_food_required);
     out.restore_food_totals();
     finalize_combat_outcome(&mut out, &session, last_snap.as_ref(), catalog);
     out.final_hp = session
@@ -1488,6 +1571,23 @@ fn simulate_from_start(
         out.mastery_increments = tracker.finish();
     }
     out
+}
+
+fn snap_levels_differ(profile: &PlayerProfile, snap_base_levels: &BTreeMap<String, u32>) -> bool {
+    let bracket = cache::CombatLevelBracket::from_profile(profile);
+    let pairs = [
+        ("MelvorBase:Attack", bracket.attack),
+        ("MelvorBase:Strength", bracket.strength),
+        ("MelvorBase:Defence", bracket.defence),
+        ("MelvorBase:Hitpoints", bracket.hitpoints),
+        ("MelvorBase:Ranged", bracket.ranged),
+        ("MelvorBase:Magic", bracket.magic),
+        ("MelvorBase:Prayer", bracket.prayer),
+        ("MelvorBase:Slayer", bracket.slayer),
+    ];
+    pairs
+        .into_iter()
+        .any(|(skill_id, cur)| snap_base_levels.get(skill_id).copied().unwrap_or(1) != cur)
 }
 
 /// Simulates a full Slayer Master task loop (`SlayerMaster` uniform pool over non-blocked
@@ -1628,6 +1728,7 @@ pub(crate) fn project_slayer_outcome(sl: SlayerTaskOutcome) -> CombatTrialOutcom
         mastery_increments: sl.mastery_increments,
         bonus_updates: sl.bonus_updates,
         slayer_task_update: sl.slayer_task_update,
+        slayer_task_updates: BTreeMap::new(),
         elapsed_ticks: sl.elapsed_ticks,
         elapsed_hours: sl.elapsed_hours,
         kills: sl.total_kills,

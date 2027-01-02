@@ -140,7 +140,40 @@ pub(super) fn run_dungeon_clear_with_tasks(
             if wave_sample.kills > 0 {
                 *agg.dungeon_enemy_kills.entry(enemy_id.into()).or_default() += wave_sample.kills;
                 if let Some(i) = matching_idx {
-                    let empty = BTreeMap::new();
+                    let mut eff_prior_loot = prior_loot.cloned().unwrap_or_default();
+                    let mut eff_food_consumed_by_item = out.food_consumed_by_item.clone();
+                    let mut eff_consumed = consumed_by_item.clone();
+                    for (k, &v) in &agg.items_consumed {
+                        *eff_consumed.entry(k.clone()).or_default() += v;
+                    }
+                    if agg.food_consumed > 0
+                        && let Some(food) = session.base_loadout.food.as_ref().filter(|f| f.enabled)
+                    {
+                        let id = &food.item_id;
+                        let available = eff_prior_loot.get(id).copied().unwrap_or(0);
+                        let used = agg.food_consumed.min(available);
+                        if used > 0 {
+                            if let Some(n) = eff_prior_loot.get_mut(id) {
+                                *n -= used;
+                                if *n == 0 {
+                                    eff_prior_loot.remove(id);
+                                }
+                            }
+                            if let Some(c) = eff_consumed.get_mut(id) {
+                                *c = c.saturating_sub(used);
+                                if *c == 0 {
+                                    eff_consumed.remove(id);
+                                }
+                            }
+                        }
+                        let net_food = agg.food_consumed - used;
+                        if net_food > 0 {
+                            *eff_food_consumed_by_item.entry(id.clone()).or_default() += net_food;
+                        }
+                    }
+                    let eff_prayer = out
+                        .prayer_points_consumed
+                        .saturating_add(agg.prayer_points_consumed);
                     assignments[i].credit(
                         catalog,
                         session,
@@ -148,8 +181,10 @@ pub(super) fn run_dungeon_clear_with_tasks(
                         &dungeon.id,
                         &snap,
                         out,
-                        consumed_by_item,
-                        prior_loot.unwrap_or(&empty),
+                        &eff_consumed,
+                        eff_prayer,
+                        &eff_food_consumed_by_item,
+                        &eff_prior_loot,
                         rng,
                     );
                 }
@@ -171,7 +206,11 @@ pub(super) fn run_dungeon_clear_with_tasks(
                 return (agg, last_snap);
             }
             kills_done += wave_sample.kills;
-            if let Some((cid, target_qty)) = target_currency {
+            // Only return early on `target_currency` before the final wave boss; defeating the
+            // final wave must still grant `dungeon_clears = 1` and roll the completion chest.
+            if kills_done < total_wave_enemies
+                && let Some((cid, target_qty)) = target_currency
+            {
                 let earned = if crate::chain::is_gp_currency(cid) {
                     out.currency_looted
                         .iter()
