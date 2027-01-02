@@ -1286,13 +1286,15 @@ impl PlayerProfile {
             .filter(|id| id.as_str() == item_id)
             .count() as u32;
 
+        let has_conflicting_ammo_slot = loadout
+            .equipment
+            .iter()
+            .any(|(slot_id, eq_id)| is_ammo_slot_key(slot_id) && eq_id != item_id);
+
         let matching_consumable = loadout
             .ammo
             .as_ref()
-            .filter(|c| {
-                c.item_id == item_id
-                    && (slots_equipped > 0 || !loadout.equipment.contains_key("MelvorBase:Ammo"))
-            })
+            .filter(|c| c.item_id == item_id && !has_conflicting_ammo_slot)
             .or_else(|| {
                 loadout
                     .extra_consumables
@@ -1300,8 +1302,10 @@ impl PlayerProfile {
                     .find(|(slot_id, c)| {
                         c.item_id == item_id
                             && is_equipment_extra_consumable_slot(loadout, slot_id)
-                            && (slots_equipped > 0
-                                || !loadout.equipment.contains_key(slot_id.as_str()))
+                            && loadout
+                                .equipment
+                                .get(slot_id.as_str())
+                                .is_none_or(|eq| eq == item_id)
                     })
                     .map(|(_, c)| c)
             });
@@ -1382,9 +1386,7 @@ impl PlayerProfile {
         let matching_consumable = loadout
             .potion
             .as_ref()
-            .filter(|p| {
-                p.item_id == item_id && (slots_equipped > 0 || !has_conflicting_potion_slot)
-            })
+            .filter(|p| p.item_id == item_id && !has_conflicting_potion_slot)
             .or_else(|| {
                 loadout
                     .extra_consumables
@@ -1392,8 +1394,10 @@ impl PlayerProfile {
                     .find(|(slot_id, c)| {
                         c.item_id == item_id
                             && is_toolbelt_extra_consumable_slot(loadout, slot_id)
-                            && (slots_equipped > 0
-                                || !loadout.toolbelt.contains_key(slot_id.as_str()))
+                            && loadout
+                                .toolbelt
+                                .get(slot_id.as_str())
+                                .is_none_or(|eq| eq == item_id)
                     })
                     .map(|(_, c)| c)
             });
@@ -1874,6 +1878,11 @@ fn is_known_equipment_slot_key(slot_id: &str) -> bool {
             | "AmmoSlot"
             | "Quiver"
     )
+}
+
+fn is_ammo_slot_key(slot_id: &str) -> bool {
+    let local = slot_id.rsplit_once(':').map_or(slot_id, |(_, l)| l);
+    matches!(local, "Ammo" | "AmmoSlot" | "Quiver")
 }
 
 fn is_potion_slot_key(slot_id: &str) -> bool {

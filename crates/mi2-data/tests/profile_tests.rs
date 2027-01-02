@@ -973,3 +973,117 @@ fn test_load_and_list_profiles_reject_symlinks_and_oversized_files() {
     let summaries = list_profiles(&profiles_dir).expect("list skips oversized/symlink");
     assert!(summaries.is_empty());
 }
+
+#[test]
+fn test_cross_slot_stale_consumable_does_not_override_other_equipped_slot() {
+    let mut profile = PlayerProfile::default();
+
+    // 1. Toolbelt: ItemA equipped in WoodcuttingUtility2 while WoodcuttingPotionSlot holds NewPotion,
+    //    and stale `potion` config still points to ItemA (both enabled qty 50 and disabled).
+    profile.skill_loadouts.insert(
+        "MelvorBase:Woodcutting".to_string(),
+        SkillLoadout {
+            toolbelt: BTreeMap::from([
+                (
+                    "MelvorBase:WoodcuttingUtility2".to_string(),
+                    "MelvorBase:ItemA".to_string(),
+                ),
+                (
+                    "MelvorBase:WoodcuttingPotionSlot".to_string(),
+                    "MelvorBase:NewPotion".to_string(),
+                ),
+                (
+                    "MelvorBase:WoodcuttingUtility1".to_string(),
+                    "MelvorBase:OtherUtility".to_string(),
+                ),
+            ]),
+            potion: Some(ConsumableSlotConfig {
+                item_id: "MelvorBase:ItemA".to_string(),
+                depletion_mode: DepletionMode::Deplete,
+                quantity_override: Some(50),
+                enabled: true,
+            }),
+            extra_consumables: BTreeMap::from([(
+                "MelvorBase:WoodcuttingUtility1".to_string(),
+                ConsumableSlotConfig {
+                    item_id: "MelvorBase:ItemA".to_string(),
+                    depletion_mode: DepletionMode::Deplete,
+                    quantity_override: Some(75),
+                    enabled: true,
+                },
+            )]),
+            ..SkillLoadout::default()
+        },
+    );
+    assert_eq!(
+        profile.toolbelt_equipped_quantity("MelvorBase:Woodcutting", "MelvorBase:ItemA"),
+        1,
+        "stale potion / conflicting toolbelt extra_consumable must not override other toolbelt slot"
+    );
+
+    // Even when stale potion is disabled, the non-conflicting utility slot still counts as 1
+    profile
+        .skill_loadouts
+        .get_mut("MelvorBase:Woodcutting")
+        .unwrap()
+        .potion
+        .as_mut()
+        .unwrap()
+        .enabled = false;
+    assert_eq!(
+        profile.toolbelt_equipped_quantity("MelvorBase:Woodcutting", "MelvorBase:ItemA"),
+        1
+    );
+
+    // 2. Equipment: ItemA equipped in Weapon while Ammo holds OtherAmmo and Offhand holds Shield,
+    //    with stale `ammo` and stale `extra_consumables["MelvorBase:Offhand"]` pointing to ItemA.
+    profile.skill_loadouts.insert(
+        "MelvorBase:Combat".to_string(),
+        SkillLoadout {
+            equipment: BTreeMap::from([
+                (
+                    "MelvorBase:Weapon".to_string(),
+                    "MelvorBase:ItemA".to_string(),
+                ),
+                (
+                    "MelvorBase:Ammo".to_string(),
+                    "MelvorBase:OtherAmmo".to_string(),
+                ),
+                (
+                    "MelvorBase:Offhand".to_string(),
+                    "MelvorBase:Shield".to_string(),
+                ),
+            ]),
+            ammo: Some(ConsumableSlotConfig {
+                item_id: "MelvorBase:ItemA".to_string(),
+                depletion_mode: DepletionMode::Deplete,
+                quantity_override: Some(50),
+                enabled: true,
+            }),
+            extra_consumables: BTreeMap::from([(
+                "MelvorBase:Offhand".to_string(),
+                ConsumableSlotConfig {
+                    item_id: "MelvorBase:ItemA".to_string(),
+                    depletion_mode: DepletionMode::Deplete,
+                    quantity_override: Some(60),
+                    enabled: true,
+                },
+            )]),
+            ..SkillLoadout::default()
+        },
+    );
+    assert_eq!(
+        profile.equipped_item_quantity("MelvorBase:ItemA"),
+        1,
+        "stale ammo / conflicting offhand extra_consumable must not override Weapon slot"
+    );
+
+    // Same when AmmoSlot alias is used in equipment
+    let combat = profile.skill_loadouts.get_mut("MelvorBase:Combat").unwrap();
+    combat.equipment.remove("MelvorBase:Ammo");
+    combat.equipment.insert(
+        "MelvorBase:AmmoSlot".to_string(),
+        "MelvorBase:OtherAmmo".to_string(),
+    );
+    assert_eq!(profile.equipped_item_quantity("MelvorBase:ItemA"), 1);
+}
