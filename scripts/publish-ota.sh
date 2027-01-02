@@ -59,10 +59,36 @@ then
 fi
 
 if ! python3 - "$OTA_SSH_HOST" "$OTA_REMOTE_DIR" "$OTA_CONTAINER" <<'PY'
-import posixpath, re, sys
+import ipaddress, posixpath, re, sys
 host, remote_dir, container = sys.argv[1:4]
-if not re.fullmatch(r'[A-Za-z0-9._@:+][A-Za-z0-9._@:+%-]*', host):
-    print(f"ERROR: Invalid OTA_SSH_HOST {host!r}", file=sys.stderr)
+
+def is_valid_ssh_host(value: str) -> bool:
+    if not value or value.startswith("-"):
+        return False
+    user_part, sep, target = value.rpartition("@")
+    if sep:
+        if not re.fullmatch(r"[A-Za-z0-9._+-]+", user_part):
+            return False
+    else:
+        target = value
+    if not target:
+        return False
+    if target.startswith("[") or target.endswith("]") or ":" in target:
+        if not (target.startswith("[") and target.endswith("]")):
+            return False
+        inner = target[1:-1]
+        addr, zone_sep, zone = inner.partition("%")
+        if zone_sep and not re.fullmatch(r"[A-Za-z0-9._-]+", zone):
+            return False
+        try:
+            ipaddress.IPv6Address(addr)
+        except ValueError:
+            return False
+        return True
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", target))
+
+if not is_valid_ssh_host(host):
+    print(f"ERROR: Invalid OTA_SSH_HOST {host!r} (use hostname/IPv4 or bracketed [IPv6], optional user@ prefix)", file=sys.stderr)
     sys.exit(1)
 if (
     not re.fullmatch(r'/[A-Za-z0-9._/-]+', remote_dir)
@@ -78,6 +104,8 @@ PY
 then
   exit 1
 fi
+# ssh expects unbracketed IPv6 destinations while scp requires [ipv6]:path brackets.
+OTA_SSH_TARGET="${OTA_SSH_HOST//[\[\]]/}"
 
 WITH_WINDOWS=0
 WINDOWS_DIR=""
@@ -238,7 +266,9 @@ REMOTE_STAGE=""
 cleanup() {
   rm -rf "$TMP_DIR"
   if [[ -n "$REMOTE_STAGE" ]]; then
-    ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "rm -rf '${REMOTE_STAGE}'" >/dev/null 2>&1 || true
+    local cleanup_cmd
+    printf -v cleanup_cmd 'rm -rf -- %q' "$REMOTE_STAGE"
+    ssh -o ConnectTimeout=10 "$OTA_SSH_TARGET" "$cleanup_cmd" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -357,7 +387,9 @@ fi
 REMOTE_LATEST_PATH=""
 if [[ -z "$WIN_URL" ]]; then
   echo "WARNING: Partial-platform publish active (Windows=no)." >&2
-  if ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "test -f '${OTA_REMOTE_DIR}/latest.json' && cat '${OTA_REMOTE_DIR}/latest.json'" > "$TMP_DIR/remote-latest.json" 2>/dev/null; then
+  _REMOTE_LATEST_CMD=""
+  printf -v _REMOTE_LATEST_CMD 'test -f %q && cat %q' "${OTA_REMOTE_DIR}/latest.json" "${OTA_REMOTE_DIR}/latest.json"
+  if ssh -o ConnectTimeout=10 "$OTA_SSH_TARGET" "$_REMOTE_LATEST_CMD" > "$TMP_DIR/remote-latest.json" 2>/dev/null; then
     REMOTE_LATEST_PATH="$TMP_DIR/remote-latest.json"
   else
     rm -f "$TMP_DIR/remote-latest.json"
@@ -445,8 +477,10 @@ hydrate_remote_artifact() {
   local release_dir="$1"
   local candidate="$2"
   local fallback_glob="${3:-}"
-  ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" \
-    "RELEASE_DIR='${release_dir}' CANDIDATE='${candidate}' FALLBACK_GLOB='${fallback_glob}' sh -eu" <<'REMOTE_SH' 2>/dev/null || true
+  local remote_cmd
+  printf -v remote_cmd 'RELEASE_DIR=%q CANDIDATE=%q FALLBACK_GLOB=%q sh -eu' \
+    "$release_dir" "$candidate" "$fallback_glob"
+  ssh -o ConnectTimeout=10 "$OTA_SSH_TARGET" "$remote_cmd" <<'REMOTE_SH' 2>/dev/null || true
 if [ ! -d "$RELEASE_DIR" ]; then
   exit 1
 fi
@@ -864,7 +898,16 @@ PY
 fi
 
 echo "==> Publishing v${VERSION} to ${OTA_SSH_HOST}:${OTA_REMOTE_DIR}..."
-_RAW_REMOTE_STAGE="$(ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "mkdir -p '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && chmod 755 '${OTA_REMOTE_DIR}/releases' '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && d=\$(mktemp -d '${OTA_REMOTE_DIR}/.stage-v${VERSION}.XXXXXX') && mkdir -p \"\$d/releases\" \"\$d/root\" \"\$d/assets\" \"\$d/conf\" && printf '%s\n' \"\$d\"")"
+_STAGE_MKDIR_CMD=""
+printf -v _STAGE_MKDIR_CMD \
+  'mkdir -p %q %q && chmod 755 %q %q %q && d=$(mktemp -d %q) && mkdir -p "$d/releases" "$d/root" "$d/assets" "$d/conf" && printf "%%s\n" "$d"' \
+  "${OTA_REMOTE_DIR}/releases/v${VERSION}" \
+  "${OTA_REMOTE_DIR}/assets" \
+  "${OTA_REMOTE_DIR}/releases" \
+  "${OTA_REMOTE_DIR}/releases/v${VERSION}" \
+  "${OTA_REMOTE_DIR}/assets" \
+  "${OTA_REMOTE_DIR}/.stage-v${VERSION}.XXXXXX"
+_RAW_REMOTE_STAGE="$(ssh -o ConnectTimeout=10 "$OTA_SSH_TARGET" "$_STAGE_MKDIR_CMD")"
 if ! python3 - "$_RAW_REMOTE_STAGE" "$OTA_REMOTE_DIR" "$VERSION" <<'PY'
 import re, sys
 stage, remote_dir, version = sys.argv[1:4]
@@ -901,26 +944,175 @@ python3 - "$REPO_ROOT/src/lib/changelog.ts" "$TMP_DIR/changelog.json" "$VERSION"
 import json, pathlib, re, sys
 ts_path, out_path, version, notes, pub_date = sys.argv[1:]
 src = pathlib.Path(ts_path).read_text(encoding="utf-8")
-m = re.search(r"BUILTIN_RELEASE_NOTES\s*:\s*ReleaseNoteEntry\[\]\s*=\s*(\[[\s\S]*?\n\]);", src)
-releases = []
-if m:
-    block = m.group(1)
-    # Extract entries cleanly via regex matching version/date/title/highlights
-    for em in re.finditer(r"\{([\s\S]*?)\n\s*\}", block):
-        body = em.group(1)
-        vm = re.search(r'version:\s*"([^"]+)"', body)
-        dm = re.search(r'date:\s*"([^"]*)"', body)
-        tm = re.search(r'title:\s*"([^"]*)"', body)
-        hm = re.search(r'highlights:\s*\[([\s\S]*?)\]', body)
-        if not vm:
+
+def parse_builtin_release_notes(text: str):
+    m = re.search(r"BUILTIN_RELEASE_NOTES\b[^=]*=\s*", text)
+    if not m:
+        return []
+    pos = m.end()
+    n = len(text)
+
+    def skip_ws_and_comments(i: int) -> int:
+        while i < n:
+            if text[i].isspace():
+                i += 1
+            elif text.startswith("//", i):
+                nl = text.find("\n", i + 2)
+                i = n if nl == -1 else nl + 1
+            elif text.startswith("/*", i):
+                end = text.find("*/", i + 2)
+                i = n if end == -1 else end + 2
+            else:
+                break
+        return i
+
+    def decode_js_string(i: int):
+        quote = text[i]
+        i += 1
+        out = []
+        escapes = {
+            "n": "\n",
+            "r": "\r",
+            "t": "\t",
+            "b": "\b",
+            "f": "\f",
+            "v": "\v",
+            "0": "\0",
+            "\\": "\\",
+            "'": "'",
+            '"': '"',
+            "`": "`",
+        }
+        while i < n:
+            ch = text[i]
+            if ch == quote:
+                return "".join(out), i + 1
+            if ch == "\\":
+                i += 1
+                if i >= n:
+                    break
+                esc = text[i]
+                if esc == "\n":
+                    i += 1
+                elif esc == "\r":
+                    i += 2 if i + 1 < n and text[i + 1] == "\n" else 1
+                elif esc in escapes:
+                    out.append(escapes[esc])
+                    i += 1
+                elif esc == "x" and i + 2 < n and re.fullmatch(r"[0-9A-Fa-f]{2}", text[i + 1 : i + 3]):
+                    out.append(chr(int(text[i + 1 : i + 3], 16)))
+                    i += 3
+                elif esc == "u":
+                    if i + 1 < n and text[i + 1] == "{":
+                        close = text.find("}", i + 2)
+                        if close != -1 and re.fullmatch(r"[0-9A-Fa-f]+", text[i + 2 : close]):
+                            cp = int(text[i + 2 : close], 16)
+                            if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+                                out.append(chr(cp))
+                                i = close + 1
+                                continue
+                    if i + 4 < n and re.fullmatch(r"[0-9A-Fa-f]{4}", text[i + 1 : i + 5]):
+                        cp = int(text[i + 1 : i + 5], 16)
+                        i += 5
+                        if 0xD800 <= cp <= 0xDBFF and i + 5 < n and text[i : i + 2] == "\\u" and re.fullmatch(r"[0-9A-Fa-f]{4}", text[i + 2 : i + 6]):
+                            lo = int(text[i + 2 : i + 6], 16)
+                            if 0xDC00 <= lo <= 0xDFFF:
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                                i += 6
+                        if not (0xD800 <= cp <= 0xDFFF):
+                            out.append(chr(cp))
+                    else:
+                        out.append(esc)
+                        i += 1
+                else:
+                    out.append(esc)
+                    i += 1
+            else:
+                out.append(ch)
+                i += 1
+        raise ValueError("Unterminated string literal in changelog.ts")
+
+    def parse_value(i: int):
+        i = skip_ws_and_comments(i)
+        if i >= n:
+            raise ValueError("Unexpected EOF in changelog.ts")
+        ch = text[i]
+        if ch in ('"', "'", "`"):
+            val, i = decode_js_string(i)
+            while True:
+                nxt = skip_ws_and_comments(i)
+                if nxt < n and text[nxt] == "+":
+                    nxt2 = skip_ws_and_comments(nxt + 1)
+                    if nxt2 < n and text[nxt2] in ('"', "'", "`"):
+                        part, i = decode_js_string(nxt2)
+                        val += part
+                        continue
+                break
+            return val, i
+        if ch == "[":
+            arr = []
+            i += 1
+            while True:
+                i = skip_ws_and_comments(i)
+                if i >= n:
+                    raise ValueError("Unterminated array in changelog.ts")
+                if text[i] == "]":
+                    return arr, i + 1
+                val, i = parse_value(i)
+                arr.append(val)
+                i = skip_ws_and_comments(i)
+                if i < n and text[i] == ",":
+                    i += 1
+        if ch == "{":
+            obj = {}
+            i += 1
+            while True:
+                i = skip_ws_and_comments(i)
+                if i >= n:
+                    raise ValueError("Unterminated object in changelog.ts")
+                if text[i] == "}":
+                    return obj, i + 1
+                if text[i] in ('"', "'"):
+                    key, i = decode_js_string(i)
+                else:
+                    km = re.match(r"[A-Za-z_$][A-Za-z0-9_$]*", text[i:])
+                    if not km:
+                        raise ValueError(f"Expected object key at offset {i}")
+                    key = km.group(0)
+                    i += len(key)
+                i = skip_ws_and_comments(i)
+                if i >= n or text[i] != ":":
+                    raise ValueError(f"Expected ':' after key {key!r}")
+                val, i = parse_value(i + 1)
+                obj[key] = val
+                i = skip_ws_and_comments(i)
+                if i < n and text[i] == ",":
+                    i += 1
+        raise ValueError(f"Unsupported value token {ch!r} at offset {i}")
+
+    pos = skip_ws_and_comments(pos)
+    if pos >= n or text[pos] != "[":
+        return []
+    raw_entries, _ = parse_value(pos)
+    parsed = []
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
             continue
-        highlights = re.findall(r'"((?:[^"\\]|\\.)*)"', hm.group(1)) if hm else []
-        releases.append({
-            "version": vm.group(1),
-            "date": dm.group(1) if dm else "",
-            "title": tm.group(1) if tm else f"v{vm.group(1)}",
-            "highlights": [h.replace('\\"', '"') for h in highlights],
+        ver = entry.get("version")
+        if not isinstance(ver, str) or not ver:
+            continue
+        date = entry.get("date")
+        title = entry.get("title")
+        hl = entry.get("highlights")
+        parsed.append({
+            "version": ver,
+            "date": date if isinstance(date, str) else "",
+            "title": title if isinstance(title, str) else f"v{ver}",
+            "highlights": [h for h in hl if isinstance(h, str)] if isinstance(hl, list) else [],
         })
+    return parsed
+
+releases = parse_builtin_release_notes(src)
 if not any(r["version"] == version for r in releases):
     releases.insert(0, {
         "version": version,
@@ -950,8 +1142,10 @@ if [[ "${#CONF_FILES[@]}" -gt 0 ]]; then
   scp -q "${CONF_FILES[@]}" "${OTA_SSH_HOST}:${REMOTE_STAGE}/conf/"
 fi
 
-ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" \
-  "REMOTE_STAGE='${REMOTE_STAGE}' OTA_REMOTE_DIR='${OTA_REMOTE_DIR}' VERSION='${VERSION}' OTA_CONTAINER='${OTA_CONTAINER}' sh -eu" <<'REMOTE_DEPLOY'
+_DEPLOY_CMD=""
+printf -v _DEPLOY_CMD 'REMOTE_STAGE=%q OTA_REMOTE_DIR=%q VERSION=%q OTA_CONTAINER=%q sh -eu' \
+  "$REMOTE_STAGE" "$OTA_REMOTE_DIR" "$VERSION" "$OTA_CONTAINER"
+ssh -o ConnectTimeout=10 "$OTA_SSH_TARGET" "$_DEPLOY_CMD" <<'REMOTE_DEPLOY'
 chmod 644 "$REMOTE_STAGE/assets/icon.png" \
           "$REMOTE_STAGE/releases/"* \
           "$REMOTE_STAGE/root/"*

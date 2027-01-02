@@ -25,6 +25,10 @@ if (!File.Exists(dllPath))
 var alc = new AssemblyLoadContext("MelvorOracle", isCollectible: false);
 alc.Resolving += (ctx, name) =>
 {
+    if (string.IsNullOrEmpty(name.Name))
+    {
+        return null;
+    }
     var candidate = Path.Combine(dllDir, name.Name + ".dll");
     return File.Exists(candidate) ? ctx.LoadFromAssemblyPath(candidate) : null;
 };

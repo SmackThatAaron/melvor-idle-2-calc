@@ -161,8 +161,23 @@ pub fn resolve_icon_response(icons_dir: &Path, request_uri_or_path: &str) -> Ico
     }
 }
 
+fn allowed_cors_origin(origin: Option<&HeaderValue>) -> Option<&'static str> {
+    let raw = origin?.to_str().ok()?;
+    match raw {
+        "tauri://localhost" => Some("tauri://localhost"),
+        "http://tauri.localhost" => Some("http://tauri.localhost"),
+        "https://tauri.localhost" => Some("https://tauri.localhost"),
+        #[cfg(debug_assertions)]
+        "http://localhost:5173" => Some("http://localhost:5173"),
+        #[cfg(debug_assertions)]
+        "http://127.0.0.1:5173" => Some("http://127.0.0.1:5173"),
+        _ => None,
+    }
+}
+
 fn build_http_response_with_len(
     method: &Method,
+    cors_origin: Option<&'static str>,
     status: u16,
     content_type: &'static str,
     cache_control: Option<&'static str>,
@@ -180,11 +195,18 @@ fn build_http_response_with_len(
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, body_len.to_string())
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::VARY, HeaderValue::from_static("Origin"))
         .header(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         );
+
+    if let Some(origin) = cors_origin {
+        builder = builder.header(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static(origin),
+        );
+    }
 
     if let Some(cc) = cache_control {
         builder = builder.header(header::CACHE_CONTROL, cc);
@@ -197,10 +219,15 @@ fn build_http_response_with_len(
     })
 }
 
-fn build_http_response(method: &Method, icon_resp: IconResponse) -> Response<Vec<u8>> {
+fn build_http_response(
+    method: &Method,
+    cors_origin: Option<&'static str>,
+    icon_resp: IconResponse,
+) -> Response<Vec<u8>> {
     let body_len = icon_resp.body.len();
     build_http_response_with_len(
         method,
+        cors_origin,
         icon_resp.status,
         icon_resp.content_type,
         icon_resp.cache_control,
@@ -238,9 +265,10 @@ pub fn handle_tauri_icon_request(icons_dir: &Path, request: Request<Vec<u8>>) ->
         return method_not_allowed_response();
     }
 
+    let cors_origin = allowed_cors_origin(request.headers().get(header::ORIGIN));
     let raw_uri = request.uri().to_string();
     let icon_resp = resolve_icon_response(icons_dir, &raw_uri);
-    build_http_response(&method, icon_resp)
+    build_http_response(&method, cors_origin, icon_resp)
 }
 
 #[derive(Clone)]
@@ -296,18 +324,21 @@ impl IconProtocolCache {
             return Some(method_not_allowed_response());
         }
 
+        let cors_origin = allowed_cors_origin(request.headers().get(header::ORIGIN));
         let raw_uri = request.uri().to_string();
         let filename = match extract_and_validate_filename(&raw_uri) {
             Ok(name) => name,
             Err(404) => {
                 return Some(build_http_response(
                     method,
+                    cors_origin,
                     IconResponse::not_found("icon not found"),
                 ));
             }
             Err(_) => {
                 return Some(build_http_response(
                     method,
+                    cors_origin,
                     IconResponse::forbidden("forbidden icon path"),
                 ));
             }
@@ -326,6 +357,7 @@ impl IconProtocolCache {
             };
             build_http_response_with_len(
                 method,
+                cors_origin,
                 200,
                 entry.content_type,
                 Some(CACHE_CONTROL_IMMUTABLE),
@@ -343,15 +375,21 @@ impl IconProtocolCache {
         }
 
         let method = request.method().clone();
+        let cors_origin = allowed_cors_origin(request.headers().get(header::ORIGIN));
         let raw_uri = request.uri().to_string();
         let filename = match extract_and_validate_filename(&raw_uri) {
             Ok(name) => name,
             Err(404) => {
-                return build_http_response(&method, IconResponse::not_found("icon not found"));
+                return build_http_response(
+                    &method,
+                    cors_origin,
+                    IconResponse::not_found("icon not found"),
+                );
             }
             Err(_) => {
                 return build_http_response(
                     &method,
+                    cors_origin,
                     IconResponse::forbidden("forbidden icon path"),
                 );
             }
@@ -384,7 +422,7 @@ impl IconProtocolCache {
             }
         }
 
-        build_http_response(&method, icon_resp)
+        build_http_response(&method, cors_origin, icon_resp)
     }
 
     pub fn cached_count(&self) -> usize {

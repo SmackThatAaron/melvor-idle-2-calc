@@ -383,6 +383,11 @@ impl JobCoordinator {
     }
 
     fn channel_ctrl(&self, channel: SimChannel) -> &Arc<ChannelControl> {
+        debug_assert_ne!(
+            channel,
+            SimChannel::All,
+            "channel_ctrl requires a concrete SimChannel, not SimChannel::All"
+        );
         match channel {
             SimChannel::Chain | SimChannel::All => &self.chain,
             SimChannel::Rankings => &self.rankings,
@@ -930,5 +935,13 @@ mod tests {
         let mut bad_unresolved = "res://Assets/Icons/unknown.png".to_string();
         rewrite_icon_field(&catalog, &mut bad_unresolved);
         assert!(bad_unresolved.is_empty());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "channel_ctrl requires a concrete SimChannel")]
+    fn channel_ctrl_rejects_sim_channel_all_in_debug() {
+        let jobs = JobCoordinator::new();
+        let _ = jobs.channel_ctrl(SimChannel::All);
     }
 }

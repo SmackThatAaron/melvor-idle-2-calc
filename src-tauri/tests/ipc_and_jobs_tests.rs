@@ -1197,7 +1197,7 @@ fn test_tauri_icon_http_handler_methods_and_headers() {
     let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8 ".to_vec();
     fs::write(icons_dir.join(webp_name), &webp_bytes).unwrap();
 
-    // GET valid icon -> 200 + image/webp + Cache-Control + nosniff + CORS
+    // GET valid icon -> 200 + image/webp + Cache-Control + nosniff + scoped CORS (no wildcard)
     let req_get = tauri::http::Request::builder()
         .method("GET")
         .uri(format_icon_url(webp_name))
@@ -1214,7 +1214,72 @@ fn test_tauri_icon_http_handler_methods_and_headers() {
         resp_get.headers().get("x-content-type-options").unwrap(),
         "nosniff"
     );
+    assert_eq!(resp_get.headers().get("vary").unwrap(), "Origin");
+    assert!(
+        resp_get
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
+        "Requests without Origin must not emit wildcard Access-Control-Allow-Origin"
+    );
     assert_eq!(resp_get.body(), &webp_bytes);
+
+    // Allowed Tauri origins are reflected; untrusted origins are not granted CORS.
+    for allowed in [
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ] {
+        let req_origin = tauri::http::Request::builder()
+            .method("GET")
+            .uri(format_icon_url(webp_name))
+            .header("origin", allowed)
+            .body(Vec::new())
+            .unwrap();
+        let resp_origin = handle_tauri_icon_request(&icons_dir, req_origin);
+        assert_eq!(resp_origin.status(), 200);
+        assert_eq!(
+            resp_origin
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(allowed)
+        );
+    }
+
+    let req_dev = tauri::http::Request::builder()
+        .method("GET")
+        .uri(format_icon_url(webp_name))
+        .header("origin", "http://localhost:5173")
+        .body(Vec::new())
+        .unwrap();
+    let resp_dev = handle_tauri_icon_request(&icons_dir, req_dev);
+    assert_eq!(
+        resp_dev
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        if cfg!(debug_assertions) {
+            Some("http://localhost:5173")
+        } else {
+            None
+        }
+    );
+
+    let req_untrusted = tauri::http::Request::builder()
+        .method("GET")
+        .uri(format_icon_url(webp_name))
+        .header("origin", "https://evil.example")
+        .body(Vec::new())
+        .unwrap();
+    let resp_untrusted = handle_tauri_icon_request(&icons_dir, req_untrusted);
+    assert_eq!(resp_untrusted.status(), 200);
+    assert!(
+        resp_untrusted
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
 
     // HEAD valid icon -> 200 + empty body + Content-Length preserved
     let req_head = tauri::http::Request::builder()

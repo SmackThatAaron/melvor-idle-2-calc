@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$(git rev-parse --show-toplevel)"
+
 FAST=0
 FUZZ=0
 PRICING=0
@@ -45,7 +48,7 @@ if [[ "$PRICING" -eq 1 ]]; then
 fi
 
 if [[ "$COVERAGE" -eq 1 ]]; then
-  exec "$(dirname "$0")/coverage-report.sh"
+  exec "$SCRIPT_DIR/coverage-report.sh"
 fi
 
 if [[ "$FULL_CATALOG" -eq 1 ]]; then
@@ -70,10 +73,10 @@ if [[ "$FULL_CATALOG" -eq 1 ]]; then
   echo "==> [full-catalog] mi2-save --test owned_shop -- --ignored"
   cargo test --offline --release -p mi2-save --test owned_shop -- --ignored
   STEAM_DIR="${MELVOR_DATA_DIR:-$HOME/.local/share/Steam/steamapps/common/Melvor Idle 2/data_GamesByMalcs.Melvor2_linuxbsd_x86_64}"
-  if [[ -f "$STEAM_DIR/GamesByMalcs.Melvor2.dll" && -x "$(dirname "$0")/dll-oracle.sh" ]]; then
+  if [[ -f "$STEAM_DIR/GamesByMalcs.Melvor2.dll" && -x "$SCRIPT_DIR/dll-oracle.sh" ]]; then
     if command -v dotnet >/dev/null 2>&1; then
       echo "==> [full-catalog] live DLL formula oracle"
-      "$(dirname "$0")/dll-oracle.sh"
+      "$SCRIPT_DIR/dll-oracle.sh"
     else
       echo "==> [full-catalog] skipping live DLL formula oracle (dotnet not installed on this host)"
     fi

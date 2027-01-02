@@ -29,8 +29,8 @@ use mi2_sim::quests::{
     plan_quest_progression as sim_plan_quest_progression,
 };
 use mi2_sim::runner::{
-    AlternativePreview, CombatLabReport, CombatLabRequest, SimJobToken, SimRunner, SkillRankingRow,
-    UpgradeRoiReport, UpgradeRoiRequest,
+    AlternativePreview, CombatLabReport, CombatLabRequest, SimError, SimJobToken, SimRunner,
+    SkillRankingRow, UpgradeRoiReport, UpgradeRoiRequest,
 };
 use mi2_sim::schedule::AfkScheduleReport;
 use mi2_sim::seeds::{
@@ -1276,33 +1276,75 @@ fn save_settings_atomic(path: &Path, settings: &AppSettings) -> Result<(), Strin
 
 // ==================== Tauri v2 IPC Command Wrappers ====================
 
+fn run_on_worker_thread<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let handle = std::thread::Builder::new()
+        .name("mi2-cmd-worker".to_string())
+        .stack_size(crate::WORKER_STACK_SIZE)
+        .spawn(f)
+        .map_err(|e| format!("failed to spawn command worker thread: {e}"))?;
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                format!("command worker panicked: {s}")
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                format!("command worker panicked: {s}")
+            } else {
+                "command worker panicked unexpectedly".to_string()
+            };
+            Err(msg)
+        }
+    }
+}
+
+/// Dispatches lightweight metadata, profile/cache I/O, cancellation, or job-launcher work onto
+/// Tokio's blocking pool without spinning a dedicated 8 MiB simulation worker thread.
+async fn run_blocking_light<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("background task panicked or was cancelled: {e}"))?
+}
+
 async fn run_blocking<T, F>(f: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
+    tauri::async_runtime::spawn_blocking(move || run_on_worker_thread(f))
+        .await
+        .map_err(|e| format!("background task panicked or was cancelled: {e}"))?
+}
+
+/// Dispatches a cancellable simulation onto an 8 MiB worker thread, exiting cleanly before
+/// spawning the worker thread if `token` was already superseded or cancelled.
+async fn run_blocking_sim<T, F>(token: SimJobToken, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(SimJobToken) -> Result<T, String> + Send + 'static,
+{
+    if token.is_cancelled() {
+        return Err(SimError::Cancelled.to_string());
+    }
     tauri::async_runtime::spawn_blocking(move || {
-        let handle = std::thread::Builder::new()
-            .name("mi2-cmd-worker".to_string())
-            .stack_size(crate::WORKER_STACK_SIZE)
-            .spawn(f)
-            .map_err(|e| format!("failed to spawn command worker thread: {e}"))?;
-        match handle.join() {
-            Ok(res) => res,
-            Err(payload) => {
-                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                    format!("command worker panicked: {s}")
-                } else if let Some(s) = payload.downcast_ref::<String>() {
-                    format!("command worker panicked: {s}")
-                } else {
-                    "command worker panicked unexpectedly".to_string()
-                };
-                Err(msg)
-            }
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled.to_string());
         }
+        run_on_worker_thread(move || f(token))
     })
     .await
     .map_err(|e| format!("background task panicked or was cancelled: {e}"))?
+}
+
+fn resolve_import_save_to_profiles(save_to_profiles: Option<bool>) -> bool {
+    save_to_profiles.unwrap_or(true)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1311,7 +1353,7 @@ pub async fn detect_steam_install(
     custom_path: Option<String>,
 ) -> Result<Option<SteamInstallDto>, String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.detect_steam_install_core(custom_path.as_deref())).await
+    run_blocking_light(move || st.detect_steam_install_core(custom_path.as_deref())).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1335,7 +1377,7 @@ pub async fn get_catalog_index(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<CatalogIndexDto, String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.get_catalog_index_core()).await
+    run_blocking_light(move || st.get_catalog_index_core()).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1343,7 +1385,7 @@ pub async fn list_profiles(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<ProfileSummary>, String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.list_profiles_core()).await
+    run_blocking_light(move || st.list_profiles_core()).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1352,7 +1394,7 @@ pub async fn load_profile(
     profile_id: String,
 ) -> Result<PlayerProfile, String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.load_profile_core(&profile_id)).await
+    run_blocking_light(move || st.load_profile_core(&profile_id)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1361,7 +1403,7 @@ pub async fn save_profile(
     profile: PlayerProfile,
 ) -> Result<ProfileSummary, String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.save_profile_core(profile)).await
+    run_blocking_light(move || st.save_profile_core(profile)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1372,7 +1414,7 @@ pub async fn clone_profile(
     new_name: String,
 ) -> Result<PlayerProfile, String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.clone_profile_core(&source_id, &new_id, &new_name)).await
+    run_blocking_light(move || st.clone_profile_core(&source_id, &new_id, &new_name)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1381,7 +1423,7 @@ pub async fn delete_profile(
     profile_id: String,
 ) -> Result<(), String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.delete_profile_core(&profile_id)).await
+    run_blocking_light(move || st.delete_profile_core(&profile_id)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1389,7 +1431,7 @@ pub async fn discover_local_saves(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<DiscoveredSave>, String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || Ok(st.discover_local_saves_core())).await
+    run_blocking_light(move || Ok(st.discover_local_saves_core())).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1399,7 +1441,7 @@ pub async fn import_local_save(
     save_to_profiles: Option<bool>,
 ) -> Result<SaveImportDto, String> {
     let st = Arc::clone(state.inner());
-    let persist = save_to_profiles.unwrap_or(false);
+    let persist = resolve_import_save_to_profiles(save_to_profiles);
     run_blocking(move || st.import_local_save_core(&path, persist)).await
 }
 
@@ -1410,12 +1452,25 @@ pub async fn start_chain_sim(
     req: ChainRequest,
 ) -> Result<JobStartedDto, String> {
     let token = state.jobs().bump_next_token(SimChannel::Chain);
+    let job_id = token.generation();
+    if token.is_cancelled() {
+        return Ok(JobStartedDto { job_id });
+    }
     let st = Arc::clone(state.inner());
     let sink: Arc<dyn SimEventSink> = Arc::new(TauriEventSink::new(app));
-    let started = run_blocking(move || st.start_chain_sim_with_token(req, sink, token)).await?;
-    Ok(JobStartedDto {
-        job_id: started.job_id,
+    let job_id = run_blocking_light(move || {
+        if token.is_cancelled() {
+            return Ok(job_id);
+        }
+        st.jobs().wait_emit_barrier(SimChannel::Chain);
+        if token.is_cancelled() {
+            return Ok(job_id);
+        }
+        st.start_chain_sim_with_token(req, sink, token)
+            .map(|started| started.job_id)
     })
+    .await?;
+    Ok(JobStartedDto { job_id })
 }
 
 const CHANNEL_PREVIEW_ALTERNATIVES: SimChannel = SimChannel::Alternatives;
@@ -1433,7 +1488,10 @@ pub async fn preview_alternatives(
 ) -> Result<Vec<AlternativePreview>, String> {
     let token = state.jobs().bump_next_token(CHANNEL_PREVIEW_ALTERNATIVES);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.preview_alternatives_with_token(req, node_path, token)).await
+    run_blocking_sim(token, move |token| {
+        st.preview_alternatives_with_token(req, node_path, token)
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1443,13 +1501,25 @@ pub async fn start_skill_rankings(
     req: RankingRequest,
 ) -> Result<JobStartedDto, String> {
     let token = state.jobs().bump_next_token(CHANNEL_SKILL_RANKINGS);
+    let job_id = token.generation();
+    if token.is_cancelled() {
+        return Ok(JobStartedDto { job_id });
+    }
     let st = Arc::clone(state.inner());
     let sink: Arc<dyn SimEventSink> = Arc::new(TauriEventSink::new(app));
-    let started =
-        run_blocking(move || st.start_skill_rankings_with_token(req, sink, token)).await?;
-    Ok(JobStartedDto {
-        job_id: started.job_id,
+    let job_id = run_blocking_light(move || {
+        if token.is_cancelled() {
+            return Ok(job_id);
+        }
+        st.jobs().wait_emit_barrier(CHANNEL_SKILL_RANKINGS);
+        if token.is_cancelled() {
+            return Ok(job_id);
+        }
+        st.start_skill_rankings_with_token(req, sink, token)
+            .map(|started| started.job_id)
     })
+    .await?;
+    Ok(JobStartedDto { job_id })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1459,7 +1529,10 @@ pub async fn evaluate_upgrade_roi(
 ) -> Result<UpgradeRoiReport, String> {
     let token = state.jobs().bump_next_token(CHANNEL_UPGRADE_ROI);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.evaluate_upgrade_roi_with_token(req, token)).await
+    run_blocking_sim(token, move |token| {
+        st.evaluate_upgrade_roi_with_token(req, token)
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1469,7 +1542,7 @@ pub async fn run_auto_equip(
 ) -> Result<AutoEquipResult, String> {
     let token = state.jobs().bump_next_token(SimChannel::AutoEquip);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.run_auto_equip_with_token(req, token)).await
+    run_blocking_sim(token, move |token| st.run_auto_equip_with_token(req, token)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1479,7 +1552,7 @@ pub async fn run_combat_lab(
 ) -> Result<CombatLabReport, String> {
     let token = state.jobs().bump_next_token(SimChannel::CombatLab);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.run_combat_lab_with_token(req, token)).await
+    run_blocking_sim(token, move |token| st.run_combat_lab_with_token(req, token)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1489,7 +1562,10 @@ pub async fn optimize_afk_schedule(
 ) -> Result<AfkScheduleReport, String> {
     let token = state.jobs().bump_next_token(SimChannel::AfkSchedule);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.optimize_afk_schedule_with_token(req, token)).await
+    run_blocking_sim(token, move |token| {
+        st.optimize_afk_schedule_with_token(req, token)
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1504,9 +1580,12 @@ pub async fn prewarm_skill_rankings(
     let st = Arc::clone(state.inner());
     let emit_token = token.clone();
     let throttle = ProgressThrottle::new(100);
-    run_blocking(move || {
+    run_blocking_sim(token, move |token| {
+        st.jobs().wait_emit_barrier(channel);
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled.to_string());
+        }
         st.bg_pool.install(|| {
-            st.jobs().wait_emit_barrier(channel);
             let st_emit = Arc::clone(&st);
             st.prewarm_skill_rankings_with_token(req, token, move |done, total, name| {
                 if !emit_token.is_cancelled() && throttle.should_emit(done, total) {
@@ -1535,11 +1614,13 @@ pub async fn prewarm_upgrade_roi(
     let channel = SimChannel::Prewarm;
     let token = state.jobs().bump_next_token(channel);
     let st = Arc::clone(state.inner());
-    run_blocking(move || {
-        st.bg_pool.install(|| {
-            st.jobs().wait_emit_barrier(channel);
-            st.evaluate_upgrade_roi_with_token(req, token)
-        })
+    run_blocking_sim(token, move |token| {
+        st.jobs().wait_emit_barrier(channel);
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled.to_string());
+        }
+        st.bg_pool
+            .install(|| st.evaluate_upgrade_roi_with_token(req, token))
     })
     .await
 }
@@ -1568,9 +1649,12 @@ pub async fn plan_route(
     let app_progress = app.clone();
     let app_preview = app;
     let bg_throttle = ProgressThrottle::new(100);
-    run_blocking(move || {
+    run_blocking_sim(token, move |token| {
+        st.jobs().wait_emit_barrier(channel);
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled.to_string());
+        }
         let run_inner = |st: &Arc<AppState>| {
-            st.jobs().wait_emit_barrier(channel);
             let st_progress = Arc::clone(st);
             let st_preview = Arc::clone(st);
             st.plan_route_with_callbacks(
@@ -1651,8 +1735,11 @@ pub async fn plan_mastery_rush(
     let emit_token = token.clone();
     let skill_id = req.skill_id.clone();
     let throttle = ProgressThrottle::new(100);
-    run_blocking(move || {
+    run_blocking_sim(token, move |token| {
         st.jobs().wait_emit_barrier(channel);
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled.to_string());
+        }
         let st_emit = Arc::clone(&st);
         st.plan_mastery_rush_with_token(req, token, move |done, total, phase| {
             if !emit_token.is_cancelled() && throttle.should_emit(done, total) {
@@ -1685,9 +1772,12 @@ pub async fn prewarm_mastery_rush(
     let st = Arc::clone(state.inner());
     let emit_token = token.clone();
     let throttle = ProgressThrottle::new(100);
-    run_blocking(move || {
+    run_blocking_sim(token, move |token| {
+        st.jobs().wait_emit_barrier(channel);
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled.to_string());
+        }
         st.bg_pool.install(|| {
-            st.jobs().wait_emit_barrier(channel);
             st.plan_mastery_rush_with_token(req, token, |done, total, name| {
                 if !emit_token.is_cancelled() && throttle.should_emit(done, total) {
                     st.jobs().emit_with_barrier(channel, &emit_token, || {
@@ -1714,7 +1804,10 @@ pub async fn plan_quest_progression(
 ) -> Result<QuestProgressionReport, String> {
     let token = state.jobs().bump_next_token(CHANNEL_QUEST_PROGRESSION);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.plan_quest_progression_with_token(req, token)).await
+    run_blocking_sim(token, move |token| {
+        st.plan_quest_progression_with_token(req, token)
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1725,11 +1818,13 @@ pub async fn prewarm_quest_progression(
     let channel = SimChannel::Prewarm;
     let token = state.jobs().bump_next_token(channel);
     let st = Arc::clone(state.inner());
-    run_blocking(move || {
-        st.bg_pool.install(|| {
-            st.jobs().wait_emit_barrier(channel);
-            st.plan_quest_progression_with_token(req, token)
-        })
+    run_blocking_sim(token, move |token| {
+        st.jobs().wait_emit_barrier(channel);
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled.to_string());
+        }
+        st.bg_pool
+            .install(|| st.plan_quest_progression_with_token(req, token))
     })
     .await
 }
@@ -1740,7 +1835,7 @@ pub async fn list_farming_seeds(
     profile: PlayerProfile,
 ) -> Result<Vec<SeedCatalogEntry>, String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.list_farming_seeds_core(profile)).await
+    run_blocking_light(move || st.list_farming_seeds_core(profile)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1750,7 +1845,10 @@ pub async fn plan_seed_finder(
 ) -> Result<SeedFinderReport, String> {
     let token = state.jobs().bump_next_token(CHANNEL_SEED_FINDER);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.plan_seed_finder_with_token(req, token)).await
+    run_blocking_sim(token, move |token| {
+        st.plan_seed_finder_with_token(req, token)
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1771,7 +1869,7 @@ pub async fn cancel_sim(
 ) -> Result<CancelSimDto, String> {
     let dto = state.jobs().bump_cancel(channel);
     let st = Arc::clone(state.inner());
-    run_blocking(move || {
+    run_blocking_light(move || {
         st.jobs().wait_emit_barrier(channel);
         Ok(dto)
     })
@@ -1795,7 +1893,7 @@ pub async fn load_sim_cache_bucket(
     bucket: String,
 ) -> Result<Option<String>, String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.load_sim_cache_bucket_core(&bucket)).await
+    run_blocking_light(move || st.load_sim_cache_bucket_core(&bucket)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1805,7 +1903,7 @@ pub async fn save_sim_cache_bucket(
     payload: String,
 ) -> Result<(), String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.save_sim_cache_bucket_core(&bucket, &payload)).await
+    run_blocking_light(move || st.save_sim_cache_bucket_core(&bucket, &payload)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1814,13 +1912,13 @@ pub async fn delete_sim_cache_bucket(
     bucket: String,
 ) -> Result<(), String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.delete_sim_cache_bucket_core(&bucket)).await
+    run_blocking_light(move || st.delete_sim_cache_bucket_core(&bucket)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn clear_native_sim_cache(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || {
+    run_blocking_light(move || {
         st.clear_native_sim_cache_core();
         Ok(())
     })
@@ -1833,7 +1931,7 @@ pub async fn clear_native_sim_cache_for_profile(
     profile_id: String,
 ) -> Result<(), String> {
     let st = Arc::clone(state.inner());
-    run_blocking(move || {
+    run_blocking_light(move || {
         st.clear_native_sim_cache_for_profile_core(&profile_id);
         Ok(())
     })
@@ -2037,5 +2135,33 @@ mod tests {
         let dto = state.get_catalog_index_core().expect("catalog dto");
         assert_eq!(dto.fingerprint, Some(fp.clone()));
         assert_eq!(state.get_sync_status_core().fingerprint, Some(fp));
+    }
+
+    #[test]
+    fn import_local_save_omitted_save_to_profiles_defaults_to_true() {
+        assert!(resolve_import_save_to_profiles(None));
+        assert!(resolve_import_save_to_profiles(Some(true)));
+        assert!(!resolve_import_save_to_profiles(Some(false)));
+    }
+
+    #[test]
+    fn run_blocking_sim_early_exits_when_token_already_cancelled() {
+        let jobs = JobCoordinator::new();
+        let token = jobs.bump_next_token(SimChannel::UpgradeRoi);
+        let _ = jobs.bump_cancel(SimChannel::UpgradeRoi);
+        assert!(token.is_cancelled());
+
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_flag = Arc::clone(&called);
+        let res: Result<(), String> =
+            tauri::async_runtime::block_on(run_blocking_sim(token, move |_tok| {
+                called_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            }));
+        assert_eq!(res, Err(SimError::Cancelled.to_string()));
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "cancelled token must exit before invoking simulation closure or spawning worker thread"
+        );
     }
 }

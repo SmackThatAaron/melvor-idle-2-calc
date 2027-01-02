@@ -10,8 +10,9 @@ if [[ ! -f "$STEAM_DIR/GamesByMalcs.Melvor2.dll" ]]; then
   exit 1
 fi
 
-TMP_JSON="$(mktemp -t mi2-dll-oracle-XXXXXX.json)"
-trap 'rm -f "$TMP_JSON"' EXIT
+TMP_DIR="$(mktemp -d)"
+TMP_JSON="$TMP_DIR/mi2-dll-oracle.json"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "==> Generating ground-truth vectors from GamesByMalcs.Melvor2.dll"
 ARTIFACTS_DIR="$ROOT/target/dll-oracle"
