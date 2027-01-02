@@ -470,6 +470,11 @@ impl GameCatalog {
                 record_bundle(&eff.modifiers, out);
             }
         }
+        for row in self.dungeons.values() {
+            if let Some(eff) = &row.effect {
+                record_bundle(&eff.modifiers, out);
+            }
+        }
         for row in self.combat_area_categories.values() {
             if let Some(b) = &row.bonuses {
                 record_bundle(b, out);
@@ -2265,5 +2270,67 @@ mod availability_tests {
         assert!(!requirements_met_with_lookup(&cross_req, &p_none, &lookup));
         assert!(!requirements_met_with_lookup(&cross_req, &p_empty, &lookup));
         assert!(!evaluate_requirements_with_lookup(&cross_req, &p_none, &lookup).is_unlocked());
+    }
+
+    #[test]
+    fn collect_level_scaling_skills_scans_dungeon_effects() {
+        let mut catalog = GameCatalog::default();
+        catalog.dungeons.insert(
+            "MelvorBase:TestDungeon".into(),
+            crate::Dungeon {
+                id: "MelvorBase:TestDungeon".into(),
+                display_name: "Test Dungeon".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                waves: Vec::new(),
+                rewards: crate::DropPool::default(),
+                passives: Vec::new(),
+                effect: Some(crate::CombatAreaEffect {
+                    magnitude: 1,
+                    modifiers: crate::ModifierBundle {
+                        global: vec![crate::GlobalModifier {
+                            stat_group: "MelvorBase:Damage".into(),
+                            value: 1.0,
+                            condition: None,
+                            scaling: Some(crate::TypedData {
+                                kind: "MelvorBase:Level".into(),
+                                data: serde_json::json!({
+                                    "Experience": { "Entity": "MelvorBase:Attack" }
+                                }),
+                            }),
+                        }],
+                        ..Default::default()
+                    },
+                }),
+                unlock_requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.dungeons.insert(
+            "MelvorBase:PlainDungeon".into(),
+            crate::Dungeon {
+                id: "MelvorBase:PlainDungeon".into(),
+                display_name: "Plain Dungeon".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                waves: Vec::new(),
+                rewards: crate::DropPool::default(),
+                passives: Vec::new(),
+                effect: None,
+                unlock_requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+
+        let mut out = std::collections::BTreeSet::new();
+        catalog.collect_level_scaling_skills(&mut out);
+        assert_eq!(
+            out,
+            std::collections::BTreeSet::from(["MelvorBase:Attack".to_string()])
+        );
     }
 }

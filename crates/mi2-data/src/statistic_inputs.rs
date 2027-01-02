@@ -44,7 +44,19 @@ fn track(targets: &mut Targets, kind: &RequirementKind) -> bool {
             statistic_id,
             currency_id,
             ..
-        } => (statistic_id, currency_id),
+        } => {
+            if statistic_id.is_empty() || currency_id.is_empty() {
+                return false;
+            }
+            let set = targets.entry(statistic_id.clone()).or_default();
+            set.insert(currency_id.clone());
+            if currency_id == "MelvorBase:GoldPieces" {
+                set.insert("MelvorBase:GP".to_string());
+            } else if currency_id == "MelvorBase:GP" {
+                set.insert("MelvorBase:GoldPieces".to_string());
+            }
+            return true;
+        }
         AgilityCourseStatistic {
             statistic_id,
             course_id,
@@ -326,5 +338,69 @@ mod tests {
             "Type":"other:Future", "Data": { "Statistic": "Mystery" }
         }));
         assert!(collect(&catalog).is_none());
+    }
+
+    #[test]
+    fn currency_statistic_tracks_gp_and_gold_pieces_aliases() {
+        let mut targets = Targets::new();
+        assert!(track(
+            &mut targets,
+            &RequirementKind::CurrencyStatistic {
+                statistic_id: "MelvorBase:CurrencyGained".into(),
+                currency_id: "MelvorBase:GoldPieces".into(),
+                value: 100.,
+            },
+        ));
+        assert_eq!(
+            targets["MelvorBase:CurrencyGained"],
+            BTreeSet::from(["MelvorBase:GoldPieces".into(), "MelvorBase:GP".into()])
+        );
+
+        assert!(track(
+            &mut targets,
+            &RequirementKind::CurrencyStatistic {
+                statistic_id: "MelvorBase:CurrencySpent".into(),
+                currency_id: "MelvorBase:GP".into(),
+                value: 50.,
+            },
+        ));
+        assert_eq!(
+            targets["MelvorBase:CurrencySpent"],
+            BTreeSet::from(["MelvorBase:GP".into(), "MelvorBase:GoldPieces".into()])
+        );
+
+        assert!(track(
+            &mut targets,
+            &RequirementKind::CurrencyStatistic {
+                statistic_id: "MelvorBase:CurrencyGained".into(),
+                currency_id: "MelvorBase:SlayerCoins".into(),
+                value: 10.,
+            },
+        ));
+        assert_eq!(
+            targets["MelvorBase:CurrencyGained"],
+            BTreeSet::from([
+                "MelvorBase:GoldPieces".into(),
+                "MelvorBase:GP".into(),
+                "MelvorBase:SlayerCoins".into(),
+            ])
+        );
+
+        assert!(!track(
+            &mut targets,
+            &RequirementKind::CurrencyStatistic {
+                statistic_id: String::new(),
+                currency_id: "MelvorBase:GP".into(),
+                value: 1.,
+            },
+        ));
+        assert!(!track(
+            &mut targets,
+            &RequirementKind::CurrencyStatistic {
+                statistic_id: "MelvorBase:CurrencyGained".into(),
+                currency_id: String::new(),
+                value: 1.,
+            },
+        ));
     }
 }
