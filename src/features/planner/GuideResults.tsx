@@ -357,7 +357,7 @@ export function GuideResults({
           <span>
             Check-ins <b>{strategy.route.check_ins}</b>
           </span>
-          {Object.keys(guide.mastery_targets ?? {}).length > 0 && (
+          {!guide.is_preview && Object.keys(guide.mastery_targets ?? {}).length > 0 && (
             <span>
               Mastery Guilds{" "}
               <b>

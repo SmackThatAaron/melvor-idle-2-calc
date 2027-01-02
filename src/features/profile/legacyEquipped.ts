@@ -1,11 +1,73 @@
 import type { PlayerProfile, SkillLoadout } from "../../lib/types";
 
+const KNOWN_EQUIPMENT_SLOT_LOCALS = new Set([
+  "Head",
+  "Helmet",
+  "Body",
+  "Platebody",
+  "Legs",
+  "Platelegs",
+  "Feet",
+  "Boots",
+  "Hands",
+  "Gloves",
+  "Back",
+  "Cape",
+  "Neck",
+  "Amulet",
+  "Ring",
+  "Ring1",
+  "Ring2",
+  "RingSlot1",
+  "RingSlot2",
+  "Weapon",
+  "WeaponSlot",
+  "Offhand",
+  "OffhandSlot",
+  "Shield",
+  "Ammo",
+  "AmmoSlot",
+  "Quiver",
+  "Passive",
+]);
+
+function isToolbeltExtraSlot(loadout: SkillLoadout, slotId: string): boolean {
+  if (Object.prototype.hasOwnProperty.call(loadout.equipment, slotId)) {
+    return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(loadout.toolbelt, slotId)) {
+    return true;
+  }
+  const idx = slotId.lastIndexOf(":");
+  const local = idx >= 0 ? slotId.slice(idx + 1) : slotId;
+  return !KNOWN_EQUIPMENT_SLOT_LOCALS.has(local);
+}
+
+function hasAnySkillToolbelts(profile: PlayerProfile): boolean {
+  return Object.values(profile.skill_loadouts).some(
+    (loadout) =>
+      Boolean(loadout) &&
+      (Object.values(loadout.toolbelt ?? {}).some(Boolean) ||
+        loadout.potion != null ||
+        Object.keys(loadout.extra_consumables ?? {}).some((slotId) =>
+          isToolbeltExtraSlot(loadout, slotId),
+        )),
+  );
+}
+
 /**
  * Rebuilds legacy `equipped_items` (from `skill_loadouts["MelvorBase:Combat"].equipment`)
  * and `equipped_toolbelt_items` (from all `skill_loadouts[*].toolbelt`) to match
  * `crates/mi2-data/src/profile.rs` mirror semantics.
+ *
+ * When neither `profile` nor `previousProfile` owns any per-skill toolbelt entries,
+ * legacy `equipped_toolbelt_items` is preserved intact so non-toolbelt edits on legacy
+ * profiles never wipe toolbelt unlocks.
  */
-export function syncLegacyEquippedMirrors(profile: PlayerProfile): PlayerProfile {
+export function syncLegacyEquippedMirrors(
+  profile: PlayerProfile,
+  previousProfile?: PlayerProfile,
+): PlayerProfile {
   const combatLoadout = profile.skill_loadouts["MelvorBase:Combat"];
   const equippedItems: Record<string, number> = combatLoadout
     ? {}
@@ -17,12 +79,20 @@ export function syncLegacyEquippedMirrors(profile: PlayerProfile): PlayerProfile
     }
   }
 
-  const equippedToolbeltItems: Record<string, number> = {};
-  for (const loadout of Object.values(profile.skill_loadouts)) {
-    if (!loadout?.toolbelt) continue;
-    for (const itemId of Object.values(loadout.toolbelt)) {
-      if (!itemId) continue;
-      equippedToolbeltItems[itemId] = (equippedToolbeltItems[itemId] ?? 0) + 1;
+  const shouldRebuildToolbelt =
+    hasAnySkillToolbelts(profile) ||
+    (previousProfile != null && hasAnySkillToolbelts(previousProfile));
+
+  const equippedToolbeltItems: Record<string, number> = shouldRebuildToolbelt
+    ? {}
+    : { ...profile.equipped_toolbelt_items };
+  if (shouldRebuildToolbelt) {
+    for (const loadout of Object.values(profile.skill_loadouts)) {
+      if (!loadout?.toolbelt) continue;
+      for (const itemId of Object.values(loadout.toolbelt)) {
+        if (!itemId) continue;
+        equippedToolbeltItems[itemId] = (equippedToolbeltItems[itemId] ?? 0) + 1;
+      }
     }
   }
 

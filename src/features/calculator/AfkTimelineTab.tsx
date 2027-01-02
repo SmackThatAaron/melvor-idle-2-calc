@@ -28,6 +28,7 @@ import {
   formatCacheAge,
   getCachedAfkSchedule,
   setCachedAfkSchedule,
+  subscribeSimCache,
 } from "../../lib/simCache";
 import { acquireForegroundSim, type ForegroundReleaseFn } from "../../lib/simScheduler";
 import type {
@@ -133,6 +134,18 @@ function SupplyForecast({ supply, catalog }: {
   );
 }
 
+interface InFlightAfkRun {
+  cacheKey: string;
+  profileId: string;
+  promise: Promise<AfkScheduleReport>;
+  subscribers: number;
+}
+
+// Coordinate concurrent AfkTimelineTab instances (e.g. afkFocus preset) so they
+// share one in-flight optimizeAfkSchedule request on SimChannel::AfkSchedule and
+// only cancel the backend channel when the last active subscriber detaches.
+let activeAfkRun: InFlightAfkRun | null = null;
+
 export interface AfkTimelineTabProps {
   chainRequest: ChainRequest | null;
   report: ChainSimulationReport | null;
@@ -162,7 +175,9 @@ export function AfkTimelineTab({
 
   const isMountedRef = useRef(true);
   const loadingRef = useRef(false);
+  const forceRefreshingRef = useRef(false);
   const reqSeqRef = useRef(0);
+  const subscribedRunRef = useRef<InFlightAfkRun | null>(null);
   const foregroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
 
   const releaseForegroundSlot = useCallback(() => {
@@ -173,19 +188,28 @@ export function AfkTimelineTab({
     }
   }, []);
 
+  const detachActiveRun = useCallback((allowCancel = true) => {
+    const run = subscribedRunRef.current;
+    if (!run) return;
+    subscribedRunRef.current = null;
+    run.subscribers = Math.max(0, run.subscribers - 1);
+    if (allowCancel && run.subscribers === 0 && activeAfkRun === run) {
+      activeAfkRun = null;
+      void cancelSim("afk_schedule").catch(() => {});
+    }
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
-      const wasLoading = loadingRef.current;
       isMountedRef.current = false;
       loadingRef.current = false;
+      forceRefreshingRef.current = false;
       reqSeqRef.current += 1;
       releaseForegroundSlot();
-      if (wasLoading) {
-        void cancelSim("afk_schedule").catch(() => {});
-      }
+      detachActiveRun(true);
     };
-  }, [releaseForegroundSlot]);
+  }, [releaseForegroundSlot, detachActiveRun]);
 
   const effectiveSchedule = chainRequest?.afk_schedule ?? profile.afk_schedule;
 
@@ -202,6 +226,14 @@ export function AfkTimelineTab({
     [chainRequest, effectiveSchedule],
   );
 
+  const currentCacheKey = useMemo(
+    () =>
+      fundedRequest
+        ? buildAfkScheduleCacheKey(fundedRequest, effectiveSchedule, catalog)
+        : null,
+    [fundedRequest, effectiveSchedule, catalog],
+  );
+
   const matchedFetchedReport =
     fetchedBundle &&
     fetchedBundle.request === fundedRequest &&
@@ -213,16 +245,17 @@ export function AfkTimelineTab({
 
   const runOptimize = useCallback(
     async (forceRefresh = false) => {
-      if (!fundedRequest) return;
+      if (!fundedRequest || !currentCacheKey) return;
       const reqSnapshot = fundedRequest;
       const schedSnapshot = effectiveSchedule;
-      const cacheKey = buildAfkScheduleCacheKey(reqSnapshot, schedSnapshot, catalog);
+      const cacheKey = currentCacheKey;
       const lookup = forceRefresh ? null : getCachedAfkSchedule(cacheKey);
 
       if (lookup && lookup.profileId === reqSnapshot.profile.id) {
-        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         loadingRef.current = false;
+        forceRefreshingRef.current = false;
+        detachActiveRun(true);
         releaseForegroundSlot();
         setFetchedBundle({
           request: reqSnapshot,
@@ -232,28 +265,66 @@ export function AfkTimelineTab({
         setCachedFromAtMs(lookup.savedAtMs);
         setLoading(false);
         setError(null);
-        if (wasLoading) {
-          void cancelSim("afk_schedule").catch(() => {});
-        }
         return;
       }
 
       setCachedFromAtMs(null);
       const seq = ++reqSeqRef.current;
       loadingRef.current = true;
+      forceRefreshingRef.current = forceRefresh;
       setLoading(true);
       setError(null);
       const release = acquireForegroundSim();
       const prevRelease = foregroundReleaseRef.current;
       foregroundReleaseRef.current = release;
       prevRelease?.();
+
+      let run: InFlightAfkRun;
+      if (
+        !forceRefresh &&
+        activeAfkRun &&
+        activeAfkRun.cacheKey === cacheKey &&
+        activeAfkRun.profileId === reqSnapshot.profile.id
+      ) {
+        if (subscribedRunRef.current !== activeAfkRun) {
+          detachActiveRun(true);
+          activeAfkRun.subscribers += 1;
+          subscribedRunRef.current = activeAfkRun;
+        }
+        run = activeAfkRun;
+      } else {
+        detachActiveRun(false);
+        const created: InFlightAfkRun = {
+          cacheKey,
+          profileId: reqSnapshot.profile.id,
+          promise: optimizeAfkSchedule({
+            chain_request: reqSnapshot,
+            schedule: schedSnapshot,
+          }),
+          subscribers: 1,
+        };
+        activeAfkRun = created;
+        subscribedRunRef.current = created;
+        void created.promise.then(
+          () => {
+            if (activeAfkRun === created) activeAfkRun = null;
+          },
+          () => {
+            if (activeAfkRun === created) activeAfkRun = null;
+          },
+        );
+        run = created;
+      }
+
       try {
-        const res = await optimizeAfkSchedule({
-          chain_request: reqSnapshot,
-          schedule: schedSnapshot,
-        });
+        const res = await run.promise;
+        if (subscribedRunRef.current === run) {
+          subscribedRunRef.current = null;
+          run.subscribers = Math.max(0, run.subscribers - 1);
+        }
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
         loadingRef.current = false;
+        forceRefreshingRef.current = false;
         setCachedAfkSchedule(cacheKey, reqSnapshot.profile.id, res);
         setCachedFromAtMs(null);
         setFetchedBundle({
@@ -263,8 +334,13 @@ export function AfkTimelineTab({
         });
         setLoading(false);
       } catch (err) {
+        if (subscribedRunRef.current === run) {
+          subscribedRunRef.current = null;
+          run.subscribers = Math.max(0, run.subscribers - 1);
+        }
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
         loadingRef.current = false;
+        forceRefreshingRef.current = false;
         setLoading(false);
         const msg = err instanceof Error ? err.message : String(err);
         if (/cancelled/i.test(msg)) {
@@ -278,28 +354,63 @@ export function AfkTimelineTab({
         release();
       }
     },
-    [fundedRequest, effectiveSchedule, catalog, releaseForegroundSlot],
+    [fundedRequest, effectiveSchedule, catalog, currentCacheKey, detachActiveRun, releaseForegroundSlot],
   );
+
+  // Live-hydrate if another AfkTimelineTab instance or background run populates the afk cache bucket.
+  useEffect(() => {
+    if (!currentCacheKey || !fundedRequest || report?.afk_schedule_report) return;
+    return subscribeSimCache((bucket, key) => {
+      if (bucket !== "afk" || key !== currentCacheKey) return;
+      if (forceRefreshingRef.current) return;
+      const hit = getCachedAfkSchedule(currentCacheKey);
+      if (!hit || hit.profileId !== fundedRequest.profile.id || !isMountedRef.current) return;
+      reqSeqRef.current += 1;
+      loadingRef.current = false;
+      detachActiveRun(false);
+      releaseForegroundSlot();
+      setFetchedBundle({
+        request: fundedRequest,
+        catalog,
+        report: hit.value,
+      });
+      setCachedFromAtMs(hit.savedAtMs);
+      setLoading(false);
+      setError(null);
+    });
+  }, [
+    currentCacheKey,
+    fundedRequest,
+    catalog,
+    report?.afk_schedule_report,
+    detachActiveRun,
+    releaseForegroundSlot,
+  ]);
 
   // Auto-optimize on tab mount / request update if ChainSimulationReport did not already include it
   useEffect(() => {
     if (report?.afk_schedule_report || !chainRequest ||
         (chainRequest.mode === "AfkSchedule" && isChainRunning)) {
-      const wasLoading = loadingRef.current;
       setCachedFromAtMs(null);
       reqSeqRef.current += 1;
       loadingRef.current = false;
+      forceRefreshingRef.current = false;
       releaseForegroundSlot();
+      detachActiveRun(true);
       setFetchedBundle(null);
       setError(null);
       setLoading(false);
-      if (wasLoading) {
-        void cancelSim("afk_schedule").catch(() => {});
-      }
       return;
     }
     void runOptimize();
-  }, [report?.afk_schedule_report, chainRequest, isChainRunning, runOptimize, releaseForegroundSlot]);
+  }, [
+    report?.afk_schedule_report,
+    chainRequest,
+    isChainRunning,
+    runOptimize,
+    releaseForegroundSlot,
+    detachActiveRun,
+  ]);
 
   const skillNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -467,6 +578,23 @@ export function AfkTimelineTab({
         <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-800 bg-slate-900/60 py-10 text-xs text-slate-400">
           <RefreshCw className="h-4 w-4 animate-spin text-amber-400" aria-hidden="true" />
           Auto-balancing supply chain across your AFK check-in blocks…
+        </div>
+      )}
+
+      {!loading && !waitingForParentAfk && !error && !displaySummary && chainRequest && (
+        <div
+          data-testid="afk-cancelled-empty-state"
+          className="flex flex-col items-center justify-center gap-2 rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-10 text-center text-xs text-slate-400"
+        >
+          <span>Cancelled — click Re-Optimize</span>
+          <button
+            type="button"
+            onClick={() => void runOptimize(true)}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Re-Optimize
+          </button>
         </div>
       )}
 

@@ -325,7 +325,7 @@ export function SkillMethodsWidget({
 
   const targetXp = standardXpForLevel(targetLevel);
   const currentLevelStartXp = standardXpForLevel(currentLevel);
-  const xpRemaining = Math.max(0, targetXp - currentXp);
+  const xpRemaining = isAggregateCombat ? 0 : Math.max(0, targetXp - currentXp);
   const progressPct =
     targetXp > currentLevelStartXp
       ? Math.min(100, Math.max(0, ((currentXp - currentLevelStartXp) / (targetXp - currentLevelStartXp)) * 100))

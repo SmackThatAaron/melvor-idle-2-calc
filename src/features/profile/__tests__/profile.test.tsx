@@ -1579,6 +1579,16 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
         });
       }
       if (cmd === "import_local_save") return importDto;
+      if (cmd === "save_profile") {
+        return {
+          id: importedProfile.id,
+          name: importedProfile.name,
+          schema_version: 1,
+          total_level: 612,
+          is_demo: false,
+          updated_at_epoch_ms: Date.now(),
+        };
+      }
       throw new Error(`Unexpected IPC call: ${cmd}`);
     });
 

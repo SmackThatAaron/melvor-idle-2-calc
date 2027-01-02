@@ -137,7 +137,10 @@ export function LoadoutBuilder({
   const [autoEquipping, setAutoEquipping] = useState(false);
   const [autoEquipError, setAutoEquipError] = useState<string | null>(null);
   const [autoEquipResult, setAutoEquipResult] = useState<AutoEquipResult | null>(null);
-  const [previousLoadout, setPreviousLoadout] = useState<SkillLoadout | null>(null);
+  const [previousLoadout, setPreviousLoadout] = useState<{
+    loadout: SkillLoadout;
+    hadEnemyOverride: boolean;
+  } | null>(null);
 
   const isMountedRef = useRef(true);
   const requestSeqRef = useRef(0);
@@ -145,6 +148,8 @@ export function LoadoutBuilder({
   const autoEquipReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const profileRef = useRef(profile);
   profileRef.current = profile;
+  const prevProfilePropRef = useRef(profile);
+  const lastCommittedProfileRef = useRef(profile);
 
   const releaseAutoEquipSlot = useCallback(() => {
     const rel = autoEquipReleaseRef.current;
@@ -201,6 +206,16 @@ export function LoadoutBuilder({
     resetAutoEquipState();
   }, [profile.id, loadoutSkillKey, enemyOverrideId, selectedTargetKey, resetAutoEquipState]);
 
+  // Reset stale Auto-Equip Undo state whenever `profile` changes externally (e.g. same-ID .sav re-import).
+  useEffect(() => {
+    if (profile === prevProfilePropRef.current) return;
+    prevProfilePropRef.current = profile;
+    if (profile !== lastCommittedProfileRef.current) {
+      lastCommittedProfileRef.current = profile;
+      resetAutoEquipState();
+    }
+  }, [profile, resetAutoEquipState]);
+
   const activeLoadout: SkillLoadout = useMemo(() => {
     if (isCombatContext && enemyOverrideId) {
       return (
@@ -212,9 +227,14 @@ export function LoadoutBuilder({
     return profile.skill_loadouts[loadoutSkillKey] ?? createEmptySkillLoadout();
   }, [profile, loadoutSkillKey, enemyOverrideId, isCombatContext]);
 
+  const emitProfileChange = (nextProfile: PlayerProfile) => {
+    lastCommittedProfileRef.current = nextProfile;
+    onChangeProfile(nextProfile);
+  };
+
   const commitLoadout = (
     nextLoadout: SkillLoadout,
-    options: { cancelPendingAutoEquip?: boolean } = {},
+    options: { cancelPendingAutoEquip?: boolean; preserveAutoEquipBanner?: boolean } = {},
   ) => {
     if (options.cancelPendingAutoEquip !== false) {
       const wasAutoEquipping = autoEquippingRef.current;
@@ -226,9 +246,14 @@ export function LoadoutBuilder({
         void cancelSim("auto_equip").catch(() => {});
       }
     }
+    if (!options.preserveAutoEquipBanner) {
+      setAutoEquipResult(null);
+      setAutoEquipError(null);
+      setPreviousLoadout(null);
+    }
     const latestProfile = profileRef.current;
     if (isCombatContext && enemyOverrideId) {
-      onChangeProfile({
+      emitProfileChange({
         ...latestProfile,
         slayer_preferences: {
           ...latestProfile.slayer_preferences,
@@ -241,14 +266,17 @@ export function LoadoutBuilder({
       return;
     }
 
-    onChangeProfile(
-      syncLegacyEquippedMirrors({
-        ...latestProfile,
-        skill_loadouts: {
-          ...latestProfile.skill_loadouts,
-          [loadoutSkillKey]: nextLoadout,
+    emitProfileChange(
+      syncLegacyEquippedMirrors(
+        {
+          ...latestProfile,
+          skill_loadouts: {
+            ...latestProfile.skill_loadouts,
+            [loadoutSkillKey]: nextLoadout,
+          },
         },
-      }),
+        latestProfile,
+      ),
     );
   };
 
@@ -433,6 +461,11 @@ export function LoadoutBuilder({
     [skillToolbeltSlots],
   );
 
+  const nonPotionToolbeltSlots = useMemo(
+    () => skillToolbeltSlots.filter((slot) => !isPotionToolbeltSlot(slot)),
+    [skillToolbeltSlots],
+  );
+
   const ammoSlotId = useMemo(
     () =>
       catalog.equipment_slots.find(
@@ -464,10 +497,12 @@ export function LoadoutBuilder({
       slotId === "MelvorBase:Ammo" ||
       catalog.equipment_slots.find((s) => s.id === slotId)?.fits_type === "MelvorBase:Ammo";
     const nextEquip = { ...activeLoadout.equipment };
+    const nextExtra = { ...activeLoadout.extra_consumables };
     let nextAmmo = activeLoadout.ammo;
     if (!itemId) {
       const removedId = nextEquip[slotId];
       delete nextEquip[slotId];
+      delete nextExtra[slotId];
       if (isAmmoSlot || (removedId && nextAmmo?.item_id === removedId)) {
         nextAmmo = null;
       }
@@ -478,6 +513,7 @@ export function LoadoutBuilder({
         const other = itemMap.get(otherItemId);
         if (other?.occupies_slots.includes(slotId)) {
           delete nextEquip[otherSlot];
+          delete nextExtra[otherSlot];
         }
       }
       // Clear secondary slots occupied by the newly equipped item.
@@ -486,11 +522,15 @@ export function LoadoutBuilder({
         for (const occ of chosen.occupies_slots) {
           if (occ !== slotId) {
             delete nextEquip[occ];
+            delete nextExtra[occ];
             if (occ === ammoSlotId || occ === "MelvorBase:Ammo") {
               nextAmmo = null;
             }
           }
         }
+      }
+      if (nextExtra[slotId] && nextExtra[slotId].item_id !== itemId) {
+        delete nextExtra[slotId];
       }
       nextEquip[slotId] = itemId;
       if (isAmmoSlot) {
@@ -517,6 +557,7 @@ export function LoadoutBuilder({
     commitLoadout({
       ...activeLoadout,
       equipment: nextEquip,
+      extra_consumables: nextExtra,
       ammo: nextAmmo,
       attack_stance: nextAttackStance,
     });
@@ -526,10 +567,12 @@ export function LoadoutBuilder({
     const slotDef = catalog.toolbelt_slots.find((s) => s.id === slotId);
     const isPotSlot = slotDef ? isPotionToolbeltSlot(slotDef) : /potion/i.test(slotId);
     const nextTb = { ...activeLoadout.toolbelt };
+    const nextExtra = { ...activeLoadout.extra_consumables };
     let nextPotion = activeLoadout.potion ?? null;
     if (!itemId) {
       const removedId = nextTb[slotId];
       delete nextTb[slotId];
+      delete nextExtra[slotId];
       if (isPotSlot || (removedId && nextPotion?.item_id === removedId)) {
         nextPotion = null;
       }
@@ -538,10 +581,20 @@ export function LoadoutBuilder({
       for (const [otherSlotId, otherItemId] of Object.entries(nextTb)) {
         if (otherSlotId !== slotId && otherItemId === itemId) {
           delete nextTb[otherSlotId];
+          delete nextExtra[otherSlotId];
         }
+      }
+      for (const [otherSlotId, otherCfg] of Object.entries(nextExtra)) {
+        if (otherSlotId !== slotId && otherCfg.item_id === itemId) {
+          delete nextExtra[otherSlotId];
+        }
+      }
+      if (nextExtra[slotId] && nextExtra[slotId].item_id !== itemId) {
+        delete nextExtra[slotId];
       }
       nextTb[slotId] = itemId;
       if (isPotSlot) {
+        delete nextExtra[slotId];
         const samePotion = nextPotion?.item_id === itemId;
         nextPotion = {
           item_id: itemId,
@@ -551,7 +604,12 @@ export function LoadoutBuilder({
         };
       }
     }
-    commitLoadout({ ...activeLoadout, toolbelt: nextTb, potion: nextPotion });
+    commitLoadout({
+      ...activeLoadout,
+      toolbelt: nextTb,
+      extra_consumables: nextExtra,
+      potion: nextPotion,
+    });
   };
 
   const updateConsumableSlot = (
@@ -633,6 +691,9 @@ export function LoadoutBuilder({
     };
     if (field === "ammo") {
       const nextEquip = { ...activeLoadout.equipment };
+      const nextExtra = { ...activeLoadout.extra_consumables };
+      delete nextExtra[ammoSlotId];
+      delete nextExtra["MelvorBase:Ammo"];
       if (nextSlot.enabled) {
         // H3: Evict weapons that occupy the ammo slot (Javelins, Boomerangs, 2H Throwing Hammers).
         for (const [otherSlot, otherItemId] of Object.entries(nextEquip)) {
@@ -643,6 +704,7 @@ export function LoadoutBuilder({
             other?.occupies_slots.includes("MelvorBase:Ammo")
           ) {
             delete nextEquip[otherSlot];
+            delete nextExtra[otherSlot];
           }
         }
         nextEquip[ammoSlotId] = itemId;
@@ -663,6 +725,7 @@ export function LoadoutBuilder({
       commitLoadout({
         ...activeLoadout,
         equipment: nextEquip,
+        extra_consumables: nextExtra,
         ammo: nextSlot,
         attack_stance: nextAttackStance,
       });
@@ -670,7 +733,11 @@ export function LoadoutBuilder({
     }
     if (field === "potion") {
       const nextTb = { ...activeLoadout.toolbelt };
+      const nextExtra = { ...activeLoadout.extra_consumables };
       clearPotionToolbelt(nextTb, existing?.item_id);
+      for (const slot of activePotionToolbeltSlots) {
+        delete nextExtra[slot.id];
+      }
       if (nextSlot.enabled) {
         const itemDef = itemMap.get(itemId);
         const matchingSlot =
@@ -680,12 +747,19 @@ export function LoadoutBuilder({
           for (const [otherSlotId, otherItemId] of Object.entries(nextTb)) {
             if (otherSlotId !== matchingSlot.id && otherItemId === itemId) {
               delete nextTb[otherSlotId];
+              delete nextExtra[otherSlotId];
             }
           }
           nextTb[matchingSlot.id] = itemId;
+          delete nextExtra[matchingSlot.id];
         }
       }
-      commitLoadout({ ...activeLoadout, toolbelt: nextTb, potion: nextSlot });
+      commitLoadout({
+        ...activeLoadout,
+        toolbelt: nextTb,
+        extra_consumables: nextExtra,
+        potion: nextSlot,
+      });
       return;
     }
     commitLoadout({
@@ -709,6 +783,14 @@ export function LoadoutBuilder({
     setAutoEquipError(null);
     const snapshotBefore = activeLoadout;
     const startedProfile = profileRef.current;
+    const hadEnemyOverrideBefore = Boolean(
+      isCombatContext &&
+        enemyOverrideId &&
+        Object.prototype.hasOwnProperty.call(
+          startedProfile.slayer_preferences.enemy_loadouts,
+          enemyOverrideId,
+        ),
+    );
     let reqProfile = startedProfile;
     if (isCombatContext && !enemyOverrideId && "Combat" in effectiveTarget.target) {
       const combatTarget = effectiveTarget.target.Combat;
@@ -745,9 +827,15 @@ export function LoadoutBuilder({
       }
       autoEquippingRef.current = false;
       setAutoEquipping(false);
-      setPreviousLoadout(snapshotBefore);
+      setPreviousLoadout({
+        loadout: snapshotBefore,
+        hadEnemyOverride: hadEnemyOverrideBefore,
+      });
       setAutoEquipResult(res);
-      commitLoadout(res.recommended_loadout, { cancelPendingAutoEquip: false });
+      commitLoadout(res.recommended_loadout, {
+        cancelPendingAutoEquip: false,
+        preserveAutoEquipBanner: true,
+      });
     } catch (err) {
       if (!isMountedRef.current || seq !== requestSeqRef.current) return;
       autoEquippingRef.current = false;
@@ -902,7 +990,7 @@ export function LoadoutBuilder({
         if (!(it.is_consumable || it.can_equip_quantity)) return false;
         if (!it.is_toolbelt || !it.toolbelt_slot) return false;
         if (usedItemIds.has(it.id)) return false;
-        const matchesActiveSlot = skillToolbeltSlots.some((s) =>
+        const matchesActiveSlot = nonPotionToolbeltSlots.some((s) =>
           itemMatchesToolbeltSlot(it, s),
         );
         if (!matchesActiveSlot) return false;
@@ -923,7 +1011,7 @@ export function LoadoutBuilder({
           activeLoadout,
         ).unlocked,
       }));
-  }, [catalog, profile, previewLocked, skillToolbeltSlots, activeLoadout]);
+  }, [catalog, profile, previewLocked, nonPotionToolbeltSlots, activeLoadout]);
 
   const equippedWeapon = useMemo(() => {
     const directId = activeLoadout.equipment["MelvorBase:Weapon"];
@@ -1025,7 +1113,7 @@ export function LoadoutBuilder({
                           const latestProfile = profileRef.current;
                           const next = { ...latestProfile.slayer_preferences.enemy_loadouts };
                           delete next[enemyOverrideId];
-                          onChangeProfile({
+                          emitProfileChange({
                             ...latestProfile,
                             slayer_preferences: {
                               ...latestProfile.slayer_preferences,
@@ -1165,7 +1253,24 @@ export function LoadoutBuilder({
                 <button
                   type="button"
                   onClick={() => {
-                    commitLoadout(previousLoadout);
+                    if (isCombatContext && enemyOverrideId && !previousLoadout.hadEnemyOverride) {
+                      const latestProfile = profileRef.current;
+                      const nextEnemyLoadouts = {
+                        ...latestProfile.slayer_preferences.enemy_loadouts,
+                      };
+                      delete nextEnemyLoadouts[enemyOverrideId];
+                      emitProfileChange({
+                        ...latestProfile,
+                        slayer_preferences: {
+                          ...latestProfile.slayer_preferences,
+                          enemy_loadouts: nextEnemyLoadouts,
+                        },
+                      });
+                      setPreviousLoadout(null);
+                      setAutoEquipResult(null);
+                      return;
+                    }
+                    commitLoadout(previousLoadout.loadout);
                     setPreviousLoadout(null);
                     setAutoEquipResult(null);
                   }}
@@ -1820,24 +1925,39 @@ export function LoadoutBuilder({
                   if (!itemId) return;
                   e.target.value = "";
                   const chosenItem = itemMap.get(itemId);
-                  const matchingSlots = skillToolbeltSlots.filter((s) =>
+                  const matchingSlots = nonPotionToolbeltSlots.filter((s) =>
                     itemMatchesToolbeltSlot(chosenItem, s),
                   );
                   const chosenSlot =
+                    matchingSlots.find(
+                      (s) => !activeLoadout.extra_consumables[s.id] && !activeLoadout.toolbelt[s.id],
+                    ) ??
                     matchingSlots.find((s) => !activeLoadout.extra_consumables[s.id]) ??
                     matchingSlots[0];
                   if (!chosenSlot) return;
+                  const nextTb = { ...activeLoadout.toolbelt };
+                  const nextExtra = { ...activeLoadout.extra_consumables };
+                  for (const [otherSlotId, otherItemId] of Object.entries(nextTb)) {
+                    if (otherSlotId !== chosenSlot.id && otherItemId === itemId) {
+                      delete nextTb[otherSlotId];
+                    }
+                  }
+                  for (const [otherSlotId, otherCfg] of Object.entries(nextExtra)) {
+                    if (otherSlotId !== chosenSlot.id && otherCfg.item_id === itemId) {
+                      delete nextExtra[otherSlotId];
+                    }
+                  }
+                  nextTb[chosenSlot.id] = itemId;
+                  nextExtra[chosenSlot.id] = {
+                    item_id: itemId,
+                    depletion_mode: "Deplete",
+                    quantity_override: null,
+                    enabled: true,
+                  };
                   commitLoadout({
                     ...activeLoadout,
-                    extra_consumables: {
-                      ...activeLoadout.extra_consumables,
-                      [chosenSlot.id]: {
-                        item_id: itemId,
-                        depletion_mode: "Deplete",
-                        quantity_override: null,
-                        enabled: true,
-                      },
-                    },
+                    toolbelt: nextTb,
+                    extra_consumables: nextExtra,
                   });
                 }}
                 className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200"
@@ -1887,9 +2007,22 @@ export function LoadoutBuilder({
                         type="button"
                         aria-label={`Remove ${label}`}
                         onClick={() => {
-                          const next = { ...activeLoadout.extra_consumables };
-                          delete next[slotKey];
-                          commitLoadout({ ...activeLoadout, extra_consumables: next });
+                          const nextExtra = { ...activeLoadout.extra_consumables };
+                          delete nextExtra[slotKey];
+                          const nextTb = { ...activeLoadout.toolbelt };
+                          if (nextTb[slotKey] === cfg.item_id) {
+                            delete nextTb[slotKey];
+                          }
+                          const nextEquip = { ...activeLoadout.equipment };
+                          if (nextEquip[slotKey] === cfg.item_id) {
+                            delete nextEquip[slotKey];
+                          }
+                          commitLoadout({
+                            ...activeLoadout,
+                            equipment: nextEquip,
+                            toolbelt: nextTb,
+                            extra_consumables: nextExtra,
+                          });
                         }}
                         className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/15"
                       >

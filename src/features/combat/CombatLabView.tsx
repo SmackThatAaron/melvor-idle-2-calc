@@ -571,13 +571,16 @@ export function CombatLabView({
               },
             },
           }
-        : syncLegacyEquippedMirrors({
-            ...profile,
-            skill_loadouts: {
-              ...profile.skill_loadouts,
-              "MelvorBase:Combat": activeAutoEquipResult.recommended_loadout,
+        : syncLegacyEquippedMirrors(
+            {
+              ...profile,
+              skill_loadouts: {
+                ...profile.skill_loadouts,
+                "MelvorBase:Combat": activeAutoEquipResult.recommended_loadout,
+              },
             },
-          });
+            profile,
+          );
     const seq = autoEquipSeqRef.current;
     setSavingAutoEquip(true);
     try {

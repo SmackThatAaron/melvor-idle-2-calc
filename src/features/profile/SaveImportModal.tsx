@@ -2,7 +2,7 @@ import { AlertTriangle, CheckCircle2, FileUp, FolderOpen, RefreshCw, X } from "l
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { formatCompact, formatTimestamp } from "../../lib/format";
-import { discoverLocalSaves, importLocalSave, pickSaveFile } from "../../lib/ipc";
+import { discoverLocalSaves, importLocalSave, pickSaveFile, saveProfile } from "../../lib/ipc";
 import type { DiscoveredSave, SaveImportDto } from "../../lib/types";
 
 export interface SaveImportModalProps {
@@ -31,6 +31,8 @@ export function SaveImportModal({
   const [manualPath, setManualPath] = useState("");
   const [saveToProfiles, setSaveToProfiles] = useState(true);
   const [importingPath, setImportingPath] = useState<string | null>(null);
+  const [committingSave, setCommittingSave] = useState(false);
+  const committingSaveRef = useRef(false);
   const [browsing, setBrowsing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [importResult, setImportResult] = useState<SaveImportDto | null>(null);
@@ -66,6 +68,8 @@ export function SaveImportModal({
     if (open) {
       setError(null);
       setImportingPath(null);
+      committingSaveRef.current = false;
+      setCommittingSave(false);
       setBrowsing(false);
       setImportResult(null);
       if (dialog && !dialog.open) {
@@ -79,6 +83,8 @@ export function SaveImportModal({
       browseSeqRef.current += 1;
       setLoadingSaves(false);
       setImportingPath(null);
+      committingSaveRef.current = false;
+      setCommittingSave(false);
       setBrowsing(false);
       setError(null);
       setImportResult(null);
@@ -104,10 +110,14 @@ export function SaveImportModal({
     };
 
     const onPointerDown = (e: PointerEvent) => {
+      if (committingSaveRef.current) {
+        pressedOutsideRef.current = false;
+        return;
+      }
       pressedOutsideRef.current = isOutside(e);
     };
     const onPointerUp = (e: PointerEvent) => {
-      if (pressedOutsideRef.current && isOutside(e)) {
+      if (!committingSaveRef.current && pressedOutsideRef.current && isOutside(e)) {
         dialog.close();
       }
       pressedOutsideRef.current = false;
@@ -131,6 +141,8 @@ export function SaveImportModal({
     browseSeqRef.current += 1;
     setLoadingSaves(false);
     setImportingPath(null);
+    committingSaveRef.current = false;
+    setCommittingSave(false);
     setBrowsing(false);
     setError(null);
     setImportResult(null);
@@ -152,8 +164,22 @@ export function SaveImportModal({
     setError(null);
     setImportResult(null);
     try {
-      const dto = await importLocalSave(trimmed, shouldPersist);
+      // Decode read-only first so closing mid-import never overwrites disk out of sync with UI.
+      const dto = await importLocalSave(trimmed, false);
       if (!isMountedRef.current || seq !== importSeqRef.current) return;
+      if (shouldPersist) {
+        committingSaveRef.current = true;
+        setCommittingSave(true);
+        try {
+          await saveProfile(dto.profile);
+        } finally {
+          committingSaveRef.current = false;
+          if (isMountedRef.current) {
+            setCommittingSave(false);
+          }
+        }
+        if (!isMountedRef.current || seq !== importSeqRef.current) return;
+      }
       setImportingPath(null);
       setImportResult(dto);
       onImported(dto, shouldPersist);
@@ -183,12 +209,17 @@ export function SaveImportModal({
     }
   };
 
-  const closedByProp = { closedby: "any" } as Record<string, string>;
+  const closedByProp = { closedby: committingSave ? "none" : "any" } as Record<string, string>;
 
   return (
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
+      onCancel={(e) => {
+        if (committingSaveRef.current) {
+          e.preventDefault();
+        }
+      }}
       onClose={handleNativeClose}
       className="w-full max-w-2xl text-slate-100"
       {...closedByProp}
@@ -202,9 +233,12 @@ export function SaveImportModal({
         </div>
         <button
           type="button"
-          onClick={onClose}
+          disabled={committingSave}
+          onClick={() => {
+            if (!committingSaveRef.current) onClose();
+          }}
           aria-label="Close save import dialog"
-          className="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+          className="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <X className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -404,8 +438,11 @@ export function SaveImportModal({
         <div className="flex justify-end border-t border-slate-800 pt-3">
           <button
             type="button"
-            onClick={onClose}
-            className="rounded-md border border-slate-700 bg-slate-800 px-4 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+            disabled={committingSave}
+            onClick={() => {
+              if (!committingSaveRef.current) onClose();
+            }}
+            className="rounded-md border border-slate-700 bg-slate-800 px-4 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             Done
           </button>

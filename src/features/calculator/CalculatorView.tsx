@@ -340,7 +340,7 @@ export function CalculatorView({
   );
 
   const matchesQuote = rankingSelection && selectedTarget && settings &&
-    mode === settings.mode && !selfSupply && objective === settings.objective &&
+    stableStringify(mode) === stableStringify(settings.mode) && !selfSupply && objective === settings.objective &&
     progressionMode === settings.progression_mode && denominator === settings.denominator &&
     previewLocked === settings.preview_locked && keepByproducts.length === 0 &&
     stableStringify(nodeOverrides) === stableStringify(rankedGear(
@@ -623,7 +623,7 @@ export function CalculatorView({
           no_bank_consumables: true,
         }),
       }),
-      fund_gp: settings && mode === settings.mode
+      fund_gp: settings && stableStringify(mode) === stableStringify(settings.mode)
         ? settings.fund_gp
         : mode === "AfkSchedule" || (typeof mode === "object" &&
           ("TargetQuantity" in mode || "TargetLevel" in mode || "TargetXp" in mode)),
@@ -1115,18 +1115,35 @@ export function CalculatorView({
 
   const handleToggleDropKeep = useCallback(
     (itemId: string, keep: boolean) => {
+      const globalKeep = profile.keep_items ?? [];
       setOverrideBundle((prev) => {
         const baseOverrides =
           prev.targetKey === currentTargetKey ? { ...prev.nodeOverrides } : {};
         const baseKeep = new Set(
           prev.targetKey === currentTargetKey ? prev.keepByproducts : [],
         );
-        if (keep) baseKeep.add(itemId);
-        else baseKeep.delete(itemId);
-        baseOverrides[itemId] = {
-          ...(baseOverrides[itemId] ?? {}),
-          keep_byproduct: keep,
-        };
+        if (keep) {
+          baseKeep.add(itemId);
+          baseOverrides[itemId] = {
+            ...(baseOverrides[itemId] ?? {}),
+            keep_byproduct: true,
+          };
+        } else {
+          baseKeep.delete(itemId);
+          if (globalKeep.includes(itemId)) {
+            baseOverrides[itemId] = {
+              ...(baseOverrides[itemId] ?? {}),
+              keep_byproduct: false,
+            };
+          } else if (baseOverrides[itemId]) {
+            const { keep_byproduct: _removed, ...rest } = baseOverrides[itemId];
+            if (Object.keys(rest).length === 0) {
+              delete baseOverrides[itemId];
+            } else {
+              baseOverrides[itemId] = rest;
+            }
+          }
+        }
         return {
           targetKey: currentTargetKey,
           nodeOverrides: baseOverrides,
@@ -1134,7 +1151,7 @@ export function CalculatorView({
         };
       });
     },
-    [currentTargetKey],
+    [currentTargetKey, profile.keep_items],
   );
 
   const fishingActivityControls = useMemo(() => {
@@ -1185,7 +1202,15 @@ export function CalculatorView({
     const traplessEval = animal.enable_trapless
       ? evaluateRequirementsLocal(animal.trapless_requirements ?? [], profile, catalog)
       : { unlocked: false, reasons: [] };
-    const huntingLoadout = chainRequest?.node_overrides?.[animal_id]?.loadout ??
+    const rootKey =
+      report?.root.node_path_key ??
+      rankingSelection?.nodeKey ??
+      Object.keys(nodeOverrides).find(
+        (k) => !k.includes("/") && Boolean(nodeOverrides[k]?.loadout),
+      ) ??
+      animal_id;
+    const huntingLoadout =
+      chainRequest?.node_overrides?.[rootKey]?.loadout ??
       defaultHuntingLoadout(catalog, chainRequest?.profile ?? profile, animal_id);
     const bankQtys = profile.owned_pool.bank_quantities;
     const consQtys = profile.owned_pool.consumable_quantities;
@@ -1205,6 +1230,7 @@ export function CalculatorView({
       : null;
     return {
       animal,
+      rootKey,
       huntingLoadout,
       traplessEnabled: Boolean(huntingLoadout.trapless_enabled),
       traplessUnlocked: animal.enable_trapless && traplessEval.unlocked,
@@ -1218,12 +1244,20 @@ export function CalculatorView({
         ? (consQtys[animal.preferred_bait] ?? bankQtys[animal.preferred_bait] ?? 0)
         : 0,
     };
-  }, [catalog, selectedTarget, profile, chainRequest]);
+  }, [
+    catalog,
+    selectedTarget,
+    profile,
+    chainRequest,
+    report?.root.node_path_key,
+    rankingSelection?.nodeKey,
+    nodeOverrides,
+  ]);
 
   const handleUpdateHuntingSetup = useCallback(
     (patch: { trapless?: boolean; trapItemId?: string }) => {
       if (!huntingActivityControls) return;
-      const { animal, huntingLoadout: prevLoadout } = huntingActivityControls;
+      const { animal, rootKey, huntingLoadout: prevLoadout } = huntingActivityControls;
       const nextLoadout = { ...prevLoadout };
       if (patch.trapless !== undefined) {
         nextLoadout.trapless_enabled = patch.trapless;
@@ -1246,8 +1280,8 @@ export function CalculatorView({
       }
       // An explicit Auto Equip or ranked root owns its kit, including its
       // other equipment. Adjust that pin without copying it onto the profile.
-      if (nodeOverrides[animal.id]?.loadout) {
-        updateNodeOverride(animal.id, (prev) => ({ ...prev, loadout: nextLoadout }));
+      if (nodeOverrides[rootKey]?.loadout) {
+        updateNodeOverride(rootKey, (prev) => ({ ...prev, loadout: nextLoadout }));
         return;
       }
       onChangeProfile({
@@ -1402,13 +1436,16 @@ export function CalculatorView({
               },
             },
           }
-        : syncLegacyEquippedMirrors({
-            ...profile,
-            skill_loadouts: {
-              ...profile.skill_loadouts,
-              [skill_id]: recommended_loadout,
+        : syncLegacyEquippedMirrors(
+            {
+              ...profile,
+              skill_loadouts: {
+                ...profile.skill_loadouts,
+                [skill_id]: recommended_loadout,
+              },
             },
-          });
+            profile,
+          );
     const seq = autoEquipSeqRef.current;
     setSavingAutoEquip(true);
     try {
