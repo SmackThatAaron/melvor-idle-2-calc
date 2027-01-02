@@ -454,7 +454,7 @@ mod tests {
         assert!(r_pos0 > r_nan);
         assert!(r_good > r_nan);
 
-        let mut list = vec![r_good, r_nan, r_neg0, r_pos0, r_nan];
+        let mut list = [r_good, r_nan, r_neg0, r_pos0, r_nan];
         list.sort();
         for w in list.windows(2) {
             assert!(w[0] <= w[1]);
