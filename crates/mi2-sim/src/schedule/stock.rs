@@ -511,6 +511,7 @@ impl DemandRows {
                     id,
                     any_known_rune,
                     preview_locked,
+                    matches!(&step.target, ChainTarget::Combat(_)),
                 )
             };
             let name = item_display_name(catalog, id);

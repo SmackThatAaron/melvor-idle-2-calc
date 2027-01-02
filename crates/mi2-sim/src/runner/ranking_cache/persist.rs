@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tempfile::Builder as TempFileBuilder;
 
 /// Bump whenever persisted schema or dependency semantics change.
-pub(crate) const RANKING_CACHE_FORMAT_VERSION: u32 = 10;
+pub(crate) const RANKING_CACHE_FORMAT_VERSION: u32 = 11;
 /// Bump whenever simulation engine / RNG / ranking math changes (mirrors frontend `CACHE_VERSION`).
 pub(crate) const RANKING_ENGINE_VERSION: u32 = 53;
 

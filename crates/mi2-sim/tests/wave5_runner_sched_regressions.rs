@@ -1,18 +1,21 @@
 use std::sync::Arc;
 
 use mi2_data::acquisition::AcquisitionIndex;
-use mi2_data::profile::{AfkSchedule, DepletionMode, PlayerProfile, SkillLoadout};
+use mi2_data::profile::{
+    AfkSchedule, ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout,
+};
 use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
     ArtisanRecipe, AttackStance, ChanceItemQty, CombatStatsBlock, ComponentModifier, CostBundle,
-    Currency, CurrencyQty, EquipmentCapability, EquipmentSlot, FiremakingRecipe, FishingLocation,
-    FishingRecipe, GameCatalog, HuntingAnimal, HuntingLocation, Item, ItemCapabilities, ItemQty,
-    MagicSpell, ModifierBundle, Quest, QuestStep, QuestStepTask, QuestVisualRequirements,
-    SacrificialAnvilRewardMode, ShopProvides, ShopPurchase, Skill, SpellBook, StatKey,
-    ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeaponType, WeightedItemDrop,
-    WoodcuttingRecipe,
+    Currency, CurrencyQty, DropPool, Enemy, EquipmentCapability, EquipmentSlot, FiremakingRecipe,
+    FishingLocation, FishingRecipe, GameCatalog, HuntingAnimal, HuntingLocation, Imbuement, Item,
+    ItemCapabilities, ItemQty, MagicSpell, ModifierBundle, Quest, QuestStep, QuestStepTask,
+    QuestVisualRequirements, SacrificialAnvilRewardMode, ShopProvides, ShopPurchase, Skill,
+    SpellBook, StatKey, ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeaponType,
+    WeightedItemDrop, WoodcuttingRecipe,
 };
 use mi2_sim::chain::{CalcMode, ChainRequest, ChainTarget, ObjectiveMetric};
+use mi2_sim::combat::CombatTarget;
 use mi2_sim::optimizer::precompute_owned_combat_presets;
 use mi2_sim::quests::{QuestProgressionRequest, plan_quest_progression};
 use mi2_sim::runner::{RankingSimOptions, SimJobToken, SimRunner};
@@ -1615,5 +1618,671 @@ fn bug6_optimizer_combat_presets_magic_spells_infinite_and_self_sustain() {
     assert!(
         !sustain_empty.iter().any(|p| p.style_label == "Magic"),
         "SelfSustain mode with 0 banked runes and no refill source must emit 0 Magic presets"
+    );
+}
+
+// =========================================================================
+// Wave 6 Finding 1 [P1]: DirectSkillDep must track baseline skill loadout,
+// baseline consumable stocks, and validate baseline against all closure
+// guards whenever `owned` is `Some(...)`.
+// =========================================================================
+#[test]
+fn w6_finding1_direct_skill_dep_tracks_baseline_loadout_stocks_and_closure_guards() {
+    let mut c = GameCatalog::default();
+    add_gold(&mut c);
+    for (id, name) in [
+        (FISHING, "Fishing"),
+        (WOODCUTTING, "Woodcutting"),
+        (SMITHING, "Smithing"),
+    ] {
+        c.skills.insert(id.into(), mk_skill(id, name, false));
+    }
+
+    c.toolbelt_slots.insert(
+        "test:CharmSlot".into(),
+        ToolbeltSlot {
+            id: "test:CharmSlot".into(),
+            display_name: "Charm Slot".into(),
+            skill_id: None,
+            fits_type: "test:CharmType".into(),
+            unlock_requirements: vec![],
+        },
+    );
+
+    let mk_charm = |id: &str, name: &str, sell_gp: i64, dbl: f64, consumes: bool| {
+        let mut item = mk_item(id, name, sell_gp);
+        item.capabilities.toolbelt = Some(ToolbeltCapability {
+            fits_in_slot: "test:CharmType".into(),
+            can_equip_quantity: consumes,
+            bonuses: Some(ModifierBundle {
+                global: vec![],
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:FishingAction".into(),
+                        name: "DoublingChance".into(),
+                    },
+                    value: dbl,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                combat_effect: vec![],
+            }),
+            requirements: vec![],
+            consumes_on: if consumes {
+                vec![TypedData {
+                    kind: "MelvorBase:GainExperience".into(),
+                    data: serde_json::json!({}),
+                }]
+            } else {
+                vec![]
+            },
+        });
+        item
+    };
+
+    // CostlyCharm: huge doubling (+1.0) on RichFish (1000 GP), loses GP on CheapFish (5 GP).
+    c.items.insert(
+        "test:CostlyCharm".into(),
+        mk_charm("test:CostlyCharm", "Costly Charm", 200, 1.0, true),
+    );
+    // CheapCharmA: non-consumable +10% doubling (0 GP cost).
+    c.items.insert(
+        "test:CheapCharmA".into(),
+        mk_charm("test:CheapCharmA", "Cheap Charm A", 1, 0.10, false),
+    );
+    // CheapCharmB: consumable +50% doubling, 0 GP sell value, craftable from CharmDust.
+    // On RichFish (1000 GP), CostlyCharm (+100% - 200 GP = +800 GP/act) clearly beats CheapCharmB (+500 GP/act),
+    // while on CheapFish (5 GP), CheapCharmB (+2.5 GP/act) clearly beats CostlyCharm (-195 GP/act).
+    c.items.insert(
+        "test:CheapCharmB".into(),
+        mk_charm("test:CheapCharmB", "Cheap Charm B", 0, 0.50, true),
+    );
+    c.items.insert(
+        "test:CharmDust".into(),
+        mk_item("test:CharmDust", "Charm Dust", 0),
+    );
+    // Woodcutting charm (+100% WoodcuttingAction DoublingChance) used in `skill_loadouts[WOODCUTTING]`
+    // to prove that a baseline Fishing `SelfSustain` loadout falls out of `DirectSkillDep` (which
+    // ignores Woodcutting loadouts) into `EffectiveProfileState`.
+    let mut wc_charm = mk_item("test:WcDustCharm", "WC Dust Charm", 1);
+    wc_charm.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "test:CharmType".into(),
+        can_equip_quantity: false,
+        bonuses: Some(ModifierBundle {
+            global: vec![],
+            component: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:WoodcuttingAction".into(),
+                    name: "DoublingChance".into(),
+                },
+                value: 1.0,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            combat_effect: vec![],
+        }),
+        requirements: vec![],
+        consumes_on: vec![],
+    });
+    c.items.insert(wc_charm.id.clone(), wc_charm);
+    // Slow Woodcutting source for CharmDust so SelfSustain gathering is visibly slower than bank stock.
+    c.woodcutting_recipes.insert(
+        "test:GatherDust".into(),
+        WoodcuttingRecipe {
+            id: "test:GatherDust".into(),
+            display_name: "Gather Dust".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 1.0,
+            base_interval: 10_000.0,
+            product: ItemQty {
+                item_id: "test:CharmDust".into(),
+                quantity: 1,
+            },
+            base_max_health: 0,
+            random_products_per_hit: vec![],
+            random_products_per_cut: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.artisan_recipes.insert(
+        "test:CraftCharmB".into(),
+        ArtisanRecipe {
+            id: "test:CraftCharmB".into(),
+            skill_id: SMITHING.into(),
+            display_name: "Craft Charm B".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 1.0,
+            base_interval: 2_000.0,
+            steps: 1,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "test:CharmDust".into(),
+                    quantity: 1,
+                }],
+                currencies: vec![],
+            },
+            products: vec![ChanceItemQty {
+                item_id: "test:CheapCharmB".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: vec![],
+            display_requirements: vec![],
+            goal_categories: vec![],
+        },
+    );
+
+    c.fishing_locations.insert(
+        "test:Coast".into(),
+        FishingLocation {
+            id: "test:Coast".into(),
+            display_name: "Coast".into(),
+            icon: String::new(),
+            requirements: vec![],
+            display_requirements: vec![],
+            priority_requirements: vec![],
+        },
+    );
+    c.items
+        .insert("test:RichFish".into(), mk_item("test:RichFish", "Rich Fish", 1000));
+    c.items
+        .insert("test:CheapFish".into(), mk_item("test:CheapFish", "Cheap Fish", 5));
+    c.fishing_recipes.insert(
+        "test:AFishRich".into(),
+        FishingRecipe {
+            id: "test:AFishRich".into(),
+            display_name: "Rich Spot".into(),
+            icon: String::new(),
+            location: "test:Coast".into(),
+            subcategory: None,
+            base_experience: 10.0,
+            base_min_interval: 1_000.0,
+            base_max_interval: 1_000.0,
+            fish_chance: 1.0,
+            junk_item: None,
+            random_products: vec![WeightedItemDrop {
+                item_id: "test:RichFish".into(),
+                min_quantity: 1,
+                max_quantity: 1,
+                weight: 1.0,
+            }],
+            special_products: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.fishing_recipes.insert(
+        "test:BFishCheap".into(),
+        FishingRecipe {
+            id: "test:BFishCheap".into(),
+            display_name: "Cheap Spot".into(),
+            icon: String::new(),
+            location: "test:Coast".into(),
+            subcategory: None,
+            base_experience: 10.0,
+            base_min_interval: 1_000.0,
+            base_max_interval: 1_000.0,
+            fish_chance: 1.0,
+            junk_item: None,
+            random_products: vec![WeightedItemDrop {
+                item_id: "test:CheapFish".into(),
+                min_quantity: 1,
+                max_quantity: 1,
+                weight: 1.0,
+            }],
+            special_products: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    let mut base_profile = PlayerProfile::default();
+    for s in [FISHING, WOODCUTTING, SMITHING] {
+        base_profile.set_skill_level(s, 50);
+    }
+    base_profile
+        .owned_pool
+        .set_bank_quantity("test:CostlyCharm", 100_000);
+    base_profile.owned_pool.mark_owned("test:CheapCharmA");
+    base_profile
+        .owned_pool
+        .set_bank_quantity("test:CheapCharmB", 50_000);
+    base_profile.owned_pool.mark_owned("test:WcDustCharm");
+
+    let opts = RankingSimOptions {
+        schedule_aware: false,
+        preview_locked: false,
+        use_bank_stock: true,
+        optimize_owned_gear: true,
+        include_craft_ups: false,
+        dynamic_leveling: false,
+        steady_state_hours: 1.0,
+        trials: 4,
+    };
+
+    // Keep ONE shared SimRunner so the incremental ranking cache is warm across all scans.
+    let runner = SimRunner::new(Arc::new(c), base_profile.clone());
+
+    let rank_cheap = |prof: &PlayerProfile| {
+        let rows = runner
+            .rank_skill_methods_with_config(
+                prof,
+                Some(FISHING),
+                ObjectiveMetric::TrueNetGpPerHr,
+                opts,
+                &SimJobToken::new(),
+                |_| {},
+            )
+            .expect("rankings");
+        let rich = rows.iter().find(|r| r.target_id == "test:AFishRich").unwrap();
+        assert!(
+            rich.auto_selected_badge
+                .as_deref()
+                .is_some_and(|b| b.contains("Best Owned")),
+            "expected Best Owned override on representative rich spot, got {:?}",
+            rich.auto_selected_badge
+        );
+        rows.into_iter()
+            .find(|r| r.target_id == "test:BFishCheap")
+            .unwrap()
+    };
+
+    // (a) Baseline loadout edit on the same slot that `owned_lo` overwrites (swaps stays 1):
+    // CheapCharmA (+10% doubling) -> CheapCharmB (+80% doubling, Deplete with 50k stock).
+    let mut p_a = base_profile.clone();
+    let mut lo_a = SkillLoadout::default();
+    lo_a.toolbelt
+        .insert("test:CharmSlot".into(), "test:CheapCharmA".into());
+    p_a.skill_loadouts.insert(FISHING.into(), lo_a);
+    let row_a = rank_cheap(&p_a);
+
+    let mut p_b = base_profile.clone();
+    let mut lo_b = SkillLoadout::default();
+    lo_b.toolbelt
+        .insert("test:CharmSlot".into(), "test:CheapCharmB".into());
+    lo_b.extra_consumables.insert(
+        "test:CharmSlot".into(),
+        ConsumableSlotConfig::new("test:CheapCharmB", DepletionMode::Deplete),
+    );
+    p_b.skill_loadouts.insert(FISHING.into(), lo_b);
+    let row_b = rank_cheap(&p_b);
+
+    assert!(
+        row_b.true_net_gp_per_hr > row_a.true_net_gp_per_hr + 3_000.0,
+        "Mutating baseline loadout on slot overwritten by owned_lo must miss cache and reflect +50% vs +10% doubling (A={:.1}, B={:.1})",
+        row_a.true_net_gp_per_hr,
+        row_b.true_net_gp_per_hr
+    );
+
+    // (b) Baseline-only consumable stock mutation: drain CheapCharmB from 50,000 -> 0 while
+    // `owned_items` still contains CheapCharmB and `owned_lo` still uses CostlyCharm.
+    let mut p_b_empty = p_b.clone();
+    p_b_empty
+        .owned_pool
+        .set_bank_quantity("test:CheapCharmB", 0);
+    p_b_empty.owned_pool.mark_owned("test:CheapCharmB");
+    let row_b_empty = rank_cheap(&p_b_empty);
+
+    assert!(
+        row_b_empty.true_net_gp_per_hr + 3_000.0 < row_b.true_net_gp_per_hr,
+        "Draining baseline-only consumable stock must miss DirectSkillDep cache (with_stock={:.1}, empty={:.1})",
+        row_b.true_net_gp_per_hr,
+        row_b_empty.true_net_gp_per_hr
+    );
+
+    // (c) Baseline closure guard (`non_combat_loadout_has_self_sustain`):
+    // With baseline CheapCharmB in SelfSustain mode and 0 CheapCharmB in bank, equipping an
+    // already-owned Woodcutting charm in `skill_loadouts[WOODCUTTING]` speeds up upstream
+    // CharmDust gathering. `DirectSkillDep` for Fishing does NOT track Woodcutting loadouts, so
+    // it must reject baseline SelfSustain and fall back to `EffectiveProfileState`.
+    let mut p_ss_slow = p_b_empty.clone();
+    p_ss_slow
+        .skill_loadouts
+        .get_mut(FISHING)
+        .unwrap()
+        .extra_consumables
+        .insert(
+            "test:CharmSlot".into(),
+            ConsumableSlotConfig::new("test:CheapCharmB", DepletionMode::SelfSustain),
+        );
+    let row_ss_slow = rank_cheap(&p_ss_slow);
+
+    let mut p_ss_fast = p_ss_slow.clone();
+    let mut wc_lo = SkillLoadout::default();
+    wc_lo
+        .toolbelt
+        .insert("test:CharmSlot".into(), "test:WcDustCharm".into());
+    p_ss_fast.skill_loadouts.insert(WOODCUTTING.into(), wc_lo);
+    let row_ss_fast = rank_cheap(&p_ss_fast);
+
+    assert!(
+        row_ss_fast.true_net_gp_per_hr > row_ss_slow.true_net_gp_per_hr + 800.0,
+        "Baseline SelfSustain must fall out of DirectSkillDep so upstream Woodcutting loadout change invalidates cache (slow={:.1}, fast={:.1})",
+        row_ss_slow.true_net_gp_per_hr,
+        row_ss_fast.true_net_gp_per_hr
+    );
+}
+
+// =========================================================================
+// Wave 6 Finding 2 [P2]: consumable_kind_label must gate rune/imbuement/ammo
+// checks on `is_combat` so non-combat skilling wearing Magic wand + spell /
+// imbuement labels an Infinite rune toolbelt item as "Consumable", not "Rune".
+// =========================================================================
+#[test]
+fn w6_finding2_consumable_kind_label_gated_on_combat() {
+    let mut c = GameCatalog::default();
+    add_gold(&mut c);
+    c.skills
+        .insert(WOODCUTTING.into(), mk_skill(WOODCUTTING, "Woodcutting", false));
+    c.skills.insert(
+        "MelvorBase:Hitpoints".into(),
+        mk_skill("MelvorBase:Hitpoints", "Hitpoints", true),
+    );
+    c.items
+        .insert("test:OakLog".into(), mk_item("test:OakLog", "Oak Log", 10));
+    c.woodcutting_recipes.insert(
+        "test:OakTree".into(),
+        WoodcuttingRecipe {
+            id: "test:OakTree".into(),
+            display_name: "Oak Tree".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 25.0,
+            base_interval: 2_000.0,
+            product: ItemQty {
+                item_id: "test:OakLog".into(),
+                quantity: 1,
+            },
+            base_max_health: 0,
+            random_products_per_hit: vec![],
+            random_products_per_cut: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    add_magic_wand_and_spell(&mut c, "test:AirStrike", "test:AirRune", 10.0);
+    c.imbuements.insert(
+        "test:AirImbue".into(),
+        Imbuement {
+            id: "test:AirImbue".into(),
+            display_name: "Air Imbuement".into(),
+            icon: String::new(),
+            element: "MelvorBase:Air".into(),
+            rune_costs: vec![ItemQty {
+                item_id: "test:AirRune".into(),
+                quantity: 1,
+            }],
+            unlock_requirements: vec![],
+            bonuses: None,
+        },
+    );
+    c.toolbelt_slots.insert(
+        "test:FocusSlot".into(),
+        ToolbeltSlot {
+            id: "test:FocusSlot".into(),
+            display_name: "Focus Slot".into(),
+            skill_id: None,
+            fits_type: "test:FocusType".into(),
+            unlock_requirements: vec![],
+        },
+    );
+    if let Some(rune) = c.items.get_mut("test:AirRune") {
+        rune.capabilities.toolbelt = Some(ToolbeltCapability {
+            fits_in_slot: "test:FocusType".into(),
+            can_equip_quantity: true,
+            bonuses: None,
+            requirements: vec![],
+            consumes_on: vec![TypedData {
+                kind: "MelvorBase:GainExperience".into(),
+                data: serde_json::json!({}),
+            }],
+        });
+    }
+    let mut enemy_stats = CombatStatsBlock::default();
+    enemy_stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), 3_000.0);
+    let mut enemy_levels = std::collections::BTreeMap::new();
+    enemy_levels.insert("MelvorBase:Hitpoints".into(), 20);
+    c.enemies.insert(
+        "test:Dummy".into(),
+        Enemy {
+            id: "test:Dummy".into(),
+            display_name: "Dummy".into(),
+            icon: String::new(),
+            levels: enemy_levels,
+            stats: enemy_stats,
+            damage_type: None,
+            element: None,
+            stances: vec![],
+            drops: DropPool::default(),
+            attacks: vec![],
+            passives: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+            ignore_completion: false,
+        },
+    );
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level(WOODCUTTING, 50);
+    profile.set_skill_level(MAGIC, 50);
+    profile.set_skill_level("MelvorBase:Hitpoints", 50);
+    profile.owned_pool.mark_owned("test:MagicWand");
+    profile.owned_pool.set_bank_quantity("test:AirRune", 10_000);
+
+    let mut wc_lo = SkillLoadout::default();
+    wc_lo
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:MagicWand".into());
+    wc_lo.attack_stance = Some("MelvorBase:Magic".into());
+    wc_lo.magic_spell = Some("test:AirStrike".into());
+    wc_lo.magic_imbuement = Some("test:AirImbue".into());
+    wc_lo.rune_depletion_mode = DepletionMode::Deplete;
+    wc_lo
+        .toolbelt
+        .insert("test:FocusSlot".into(), "test:AirRune".into());
+    wc_lo.extra_consumables.insert(
+        "test:FocusSlot".into(),
+        ConsumableSlotConfig::new("test:AirRune", DepletionMode::Infinite),
+    );
+    profile.skill_loadouts.insert(WOODCUTTING.into(), wc_lo);
+
+    let mut combat_lo = SkillLoadout::default();
+    combat_lo
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:MagicWand".into());
+    combat_lo.attack_stance = Some("MelvorBase:Magic".into());
+    combat_lo.magic_spell = Some("test:AirStrike".into());
+    combat_lo.rune_depletion_mode = DepletionMode::Deplete;
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), combat_lo);
+
+    let runner = SimRunner::new(Arc::new(c), profile.clone());
+    let sched = AfkSchedule::SingleWindow {
+        hours: 1.0,
+        offline_cap_hours: None,
+    };
+
+    // 1. Non-combat Woodcutting: AirRune is a toolbelt consumable, NOT a Combat Rune!
+    let mut wc_req = ChainRequest::new(
+        profile.clone(),
+        ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
+            recipe_id: "test:OakTree".into(),
+        }),
+    );
+    wc_req.mode = CalcMode::SteadyState;
+    wc_req.steady_state_hours = 1.0;
+    wc_req.stage1_trials = 4;
+    wc_req.stage2_trials = 4;
+    let wc_report = runner
+        .optimize_afk_schedule(&wc_req, &sched, &SimJobToken::new())
+        .expect("wc schedule report");
+    let wc_air_req = wc_report
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stock_requirements)
+        .find(|sr| sr.item_id == "test:AirRune")
+        .expect("expected AirRune toolbelt requirement on Woodcutting block");
+    assert_eq!(
+        wc_air_req.kind, "Consumable",
+        "Non-combat block must label Infinite AirRune toolbelt item as Consumable, not Rune: {:?}",
+        wc_air_req
+    );
+
+    // 2. Combat: AirRune IS cast by AirStrike and must remain labeled "Rune".
+    let mut cbt_req = ChainRequest::new(
+        profile,
+        ChainTarget::Combat(CombatTarget::Enemy("test:Dummy".into())),
+    );
+    cbt_req.mode = CalcMode::SteadyState;
+    cbt_req.steady_state_hours = 1.0;
+    cbt_req.stage1_trials = 4;
+    cbt_req.stage2_trials = 4;
+    let cbt_report = runner
+        .optimize_afk_schedule(&cbt_req, &sched, &SimJobToken::new())
+        .expect("combat schedule report");
+    let cbt_air_req = cbt_report
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stock_requirements)
+        .find(|sr| sr.item_id == "test:AirRune")
+        .expect("expected AirRune requirement on Combat block");
+    assert_eq!(
+        cbt_air_req.kind, "Rune",
+        "Combat block casting AirStrike must still label AirRune as Rune: {:?}",
+        cbt_air_req
+    );
+}
+
+// =========================================================================
+// Wave 6 Finding 3 [P2]: `rune_bounded` in `extract_schedule_candidates`
+// must require `!sp.rune_costs.is_empty()` so Combat spells with zero
+// `rune_costs` are not marked `is_input_bounded`.
+// =========================================================================
+#[test]
+fn w6_finding3_combat_zero_rune_cost_spell_not_rune_bounded() {
+    let mut c = GameCatalog::default();
+    add_gold(&mut c);
+    c.skills.insert(
+        "MelvorBase:Hitpoints".into(),
+        mk_skill("MelvorBase:Hitpoints", "Hitpoints", true),
+    );
+    add_magic_wand_and_spell(&mut c, "test:CostlySpell", "test:AirRune", 10.0);
+    // Add a zero-rune-cost spell alongside the paid spell.
+    let mut free_stats = CombatStatsBlock::default();
+    free_stats
+        .stats
+        .insert("MelvorBase:SpellMaxHit".into(), 10.0);
+    c.magic_spells.insert(
+        "test:FreeSpell".into(),
+        MagicSpell {
+            id: "test:FreeSpell".into(),
+            display_name: "Free Spell".into(),
+            icon: String::new(),
+            book: "test:Book".into(),
+            element: "MelvorBase:Air".into(),
+            stats: free_stats,
+            rune_costs: vec![],
+            unlock_requirements: vec![],
+            attack_override: None,
+        },
+    );
+    let mut enemy_stats = CombatStatsBlock::default();
+    enemy_stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), 3_000.0);
+    let mut enemy_levels = std::collections::BTreeMap::new();
+    enemy_levels.insert("MelvorBase:Hitpoints".into(), 20);
+    c.enemies.insert(
+        "test:Dummy".into(),
+        Enemy {
+            id: "test:Dummy".into(),
+            display_name: "Dummy".into(),
+            icon: String::new(),
+            levels: enemy_levels,
+            stats: enemy_stats,
+            damage_type: None,
+            element: None,
+            stances: vec![],
+            drops: DropPool::default(),
+            attacks: vec![],
+            passives: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+            ignore_completion: false,
+        },
+    );
+    c.acquisition_index = AcquisitionIndex::build(&c);
+
+    let run_with_spell = |spell_id: &str| {
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level(MAGIC, 50);
+        profile.set_skill_level("MelvorBase:Hitpoints", 50);
+        profile.owned_pool.mark_owned("test:MagicWand");
+        profile.owned_pool.set_bank_quantity("test:AirRune", 10_000);
+        let mut combat_lo = SkillLoadout::default();
+        combat_lo
+            .equipment
+            .insert("MelvorBase:Weapon".into(), "test:MagicWand".into());
+        combat_lo.attack_stance = Some("MelvorBase:Magic".into());
+        combat_lo.magic_spell = Some(spell_id.into());
+        combat_lo.rune_depletion_mode = DepletionMode::Deplete;
+        profile
+            .skill_loadouts
+            .insert("MelvorBase:Combat".into(), combat_lo);
+
+        let runner = SimRunner::new(Arc::new(c.clone()), profile.clone());
+        let mut req = ChainRequest::new(
+            profile,
+            ChainTarget::Combat(CombatTarget::Enemy("test:Dummy".into())),
+        );
+        req.mode = CalcMode::SteadyState;
+        req.steady_state_hours = 1.0;
+        req.stage1_trials = 4;
+        req.stage2_trials = 4;
+        let sched = AfkSchedule::SingleWindow {
+            hours: 1.0,
+            offline_cap_hours: None,
+        };
+        runner
+            .optimize_afk_schedule(&req, &sched, &SimJobToken::new())
+            .expect("combat schedule report")
+    };
+
+    let free_report = run_with_spell("test:FreeSpell");
+    assert!(
+        !free_report.blocks.is_empty(),
+        "expected at least one block for FreeSpell"
+    );
+    assert!(
+        !free_report.blocks[0].is_input_bounded,
+        "Combat spell with zero rune_costs must NOT be marked rune_bounded / is_input_bounded: {:?}",
+        free_report.blocks[0]
+    );
+
+    let costly_report = run_with_spell("test:CostlySpell");
+    assert!(
+        !costly_report.blocks.is_empty(),
+        "expected at least one block for CostlySpell"
+    );
+    assert!(
+        costly_report.blocks[0].is_input_bounded,
+        "Combat spell with non-empty rune_costs in Deplete mode must be marked is_input_bounded: {:?}",
+        costly_report.blocks[0]
     );
 }

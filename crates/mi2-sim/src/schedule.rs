@@ -408,6 +408,7 @@ fn consumable_kind_label(
     item_id: &str,
     known_rune: bool,
     ignore_unlock_requirements: bool,
+    is_combat: bool,
 ) -> &'static str {
     if item_id == PRAYER_POINTS_CURRENCY {
         return "Prayer";
@@ -422,7 +423,7 @@ fn consumable_kind_label(
     {
         return "Potion";
     }
-    if resolved_ammo_item_id(catalog, loadout).as_deref() == Some(item_id) {
+    if is_combat && resolved_ammo_item_id(catalog, loadout).as_deref() == Some(item_id) {
         return "Ammo";
     }
     if loadout.bait.as_ref().is_some_and(|c| c.item_id == item_id) {
@@ -431,22 +432,22 @@ fn consumable_kind_label(
     if loadout.trap.as_ref().is_some_and(|c| c.item_id == item_id) {
         return "Trap";
     }
-    let resolved_spell = crate::combat::resolved_loadout_spell_id(
-        catalog,
-        profile,
-        loadout,
-        ignore_unlock_requirements,
-    );
     let is_rune = known_rune
-        || resolved_spell
+        || (is_combat
+            && (crate::combat::resolved_loadout_spell_id(
+                catalog,
+                profile,
+                loadout,
+                ignore_unlock_requirements,
+            )
             .as_deref()
             .and_then(|sid| catalog.magic_spells.get(sid))
             .is_some_and(|sp| sp.rune_costs.iter().any(|rc| rc.item_id == item_id))
-        || loadout
-            .magic_imbuement
-            .as_deref()
-            .and_then(|iid| catalog.imbuements.get(iid))
-            .is_some_and(|im| im.rune_costs.iter().any(|rc| rc.item_id == item_id));
+                || loadout
+                    .magic_imbuement
+                    .as_deref()
+                    .and_then(|iid| catalog.imbuements.get(iid))
+                    .is_some_and(|im| im.rune_costs.iter().any(|rc| rc.item_id == item_id))));
     if is_rune {
         return "Rune";
     }
@@ -1869,7 +1870,9 @@ pub(crate) fn extract_schedule_candidates(
                 &norm_lo,
                 preview_locked,
             )
-            .is_some();
+            .as_deref()
+            .and_then(|sid| catalog.magic_spells.get(sid))
+            .is_some_and(|sp| !sp.rune_costs.is_empty());
         let trap_bounded = matches!(&target, ChainTarget::SkillAction(st) if st.skill_id() == "MelvorBase:Hunting")
             && norm_lo
                 .trap

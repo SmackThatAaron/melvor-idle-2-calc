@@ -751,6 +751,8 @@ pub(crate) struct DirectSkillDep {
     pub has_explicit_skill_loadout: bool,
     pub effective_loadout: SkillLoadout,
     pub loadout_stocks: BTreeMap<String, (u64, u64, u32)>,
+    pub baseline_loadout: Option<SkillLoadout>,
+    pub baseline_loadout_stocks: BTreeMap<String, (u64, u64, u32)>,
     pub woodcutting_overgrowth: Option<OvergrowthStacks>,
     pub agility_technique_xps: Option<BTreeMap<String, CanonF64>>,
     pub agility_current_hp: Option<CanonF64>,
@@ -977,46 +979,53 @@ pub(crate) fn try_build_direct_skill_dep(
         _ => return None,
     }
 
+    let baseline_loadout = scan_profile.loadout_for_skill(&cand.skill_id);
     let effective_loadout = owned
         .map(|(lo, _)| lo.clone())
-        .unwrap_or_else(|| scan_profile.loadout_for_skill(&cand.skill_id));
+        .unwrap_or_else(|| baseline_loadout.clone());
 
-    if non_combat_loadout_has_self_sustain(&effective_loadout) {
-        return None;
-    }
-    if catalog_has_external_shared_modifier_reqs(
-        catalog,
-        scan_profile,
-        &cand.skill_id,
-        &effective_loadout,
-    ) {
-        return None;
-    }
-    // Any required toolbelt access consumable can trigger supply-chain resolution or funding.
-    if !skill_required_access_consumables(
-        catalog,
-        scan_profile,
-        &effective_loadout,
-        action_target,
-        false,
-    )
-    .is_empty()
-    {
+    let validate_loadout = |lo: &SkillLoadout| -> bool {
+        if non_combat_loadout_has_self_sustain(lo) {
+            return false;
+        }
+        if catalog_has_external_shared_modifier_reqs(catalog, scan_profile, &cand.skill_id, lo) {
+            return false;
+        }
+        // Any required toolbelt access consumable can trigger supply-chain resolution or funding.
+        if !skill_required_access_consumables(catalog, scan_profile, lo, action_target, false)
+            .is_empty()
+        {
+            return false;
+        }
+        // Schedule-aware Agility with Deplete food sets `enforce_ingredient_stock: true` (enabling
+        // `BankCapacity`), so fall back to `EffectiveProfile` whenever bank free slots could be tight.
+        if use_schedule
+            && matches!(action_target, SkillActionTarget::Agility { .. })
+            && lo
+                .food
+                .as_ref()
+                .is_some_and(|f| f.enabled && f.depletion_mode == DepletionMode::Deplete)
+            && crate::stats::BankCapacity::new(catalog, scan_profile).free_slots() < 64
+        {
+            return false;
+        }
+        true
+    };
+
+    if !validate_loadout(&effective_loadout) {
         return None;
     }
 
-    // Schedule-aware Agility with Deplete food sets `enforce_ingredient_stock: true` (enabling
-    // `BankCapacity`), so fall back to `EffectiveProfile` whenever bank free slots could be tight.
-    if use_schedule
-        && matches!(action_target, SkillActionTarget::Agility { .. })
-        && effective_loadout
-            .food
-            .as_ref()
-            .is_some_and(|f| f.enabled && f.depletion_mode == DepletionMode::Deplete)
-        && crate::stats::BankCapacity::new(catalog, scan_profile).free_slots() < 64
-    {
-        return None;
-    }
+    let (baseline_loadout, baseline_loadout_stocks) =
+        if owned.is_some() && baseline_loadout != effective_loadout {
+            if !validate_loadout(&baseline_loadout) {
+                return None;
+            }
+            let stocks = collect_loadout_stocks(scan_profile, &baseline_loadout);
+            (Some(baseline_loadout), stocks)
+        } else {
+            (None, BTreeMap::new())
+        };
 
     let skill_xp = if options.dynamic_leveling {
         let xp = scan_profile
@@ -1078,6 +1087,8 @@ pub(crate) fn try_build_direct_skill_dep(
         has_explicit_skill_loadout: scan_profile.skill_loadouts.contains_key(&cand.skill_id),
         effective_loadout,
         loadout_stocks,
+        baseline_loadout,
+        baseline_loadout_stocks,
         woodcutting_overgrowth,
         agility_technique_xps,
         agility_current_hp,
