@@ -49,10 +49,15 @@ describe("desktop update lifecycle", () => {
       emit({ event: "Progress", data: { chunkLength: 35 } });
       emit({ event: "Finished" });
     });
-    await downloadAndInstallOtaUpdate("0.1.10", (s) => progress.push(s));
+    const finalState = await downloadAndInstallOtaUpdate("0.1.10", (s) => progress.push(s));
     expect(progress[2]).toMatchObject({ totalBytes: null, downloadedBytes: 20 });
     expect(progress[4]).toMatchObject({ percent: 35, totalBytes: 100 });
-    expect(progress.slice(-2).map((s) => s.status)).toEqual(["installing", "restarting"]);
+    expect(progress.slice(-3).map((s) => s.status)).toEqual(["installing", "restarting", "error"]);
+    expect(finalState).toMatchObject({
+      status: "error",
+      phase: "restart",
+      version: "0.1.10",
+    });
     expect(relaunch).toHaveBeenCalledTimes(1);
   });
 
@@ -138,15 +143,17 @@ describe("desktop update lifecycle", () => {
     expect(closeA).toHaveBeenCalledTimes(1);
     expect(closeB).not.toHaveBeenCalled();
 
-    // Installing B works cleanly and uses update.currentVersion consistently.
+    // Installing B works cleanly, uses update.currentVersion consistently, and falls back to manual restart if relaunch resolves.
     const progress: AppUpdateState[] = [];
     relaunch.mockResolvedValueOnce(undefined);
     const installed = await downloadAndInstallOtaUpdate("0.1.11", (s) => progress.push(s));
     expect(installed).toMatchObject({
-      status: "restarting",
+      status: "error",
+      phase: "restart",
       version: "0.1.11",
       currentVersion: "0.1.8-b",
     });
+    expect(progress.some((s) => s.status === "restarting")).toBe(true);
     expect(progress[0]).toMatchObject({ currentVersion: "0.1.8-b" });
     expect(installB).toHaveBeenCalledTimes(1);
     expect(installA).not.toHaveBeenCalled();
@@ -210,7 +217,11 @@ describe("desktop update lifecycle", () => {
     expect(close1).not.toHaveBeenCalled();
 
     finishInstall1();
-    expect(await installing).toMatchObject({ status: "restarting", version: "0.1.10" });
+    expect(await installing).toMatchObject({
+      status: "error",
+      phase: "restart",
+      version: "0.1.10",
+    });
     expect(close1).toHaveBeenCalledTimes(1);
   });
 });

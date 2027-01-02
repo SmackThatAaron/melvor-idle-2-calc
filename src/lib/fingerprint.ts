@@ -562,6 +562,7 @@ export function buildProfileCatalogFingerprintInternal(
   f = writeStatField(ph, f, '"itemStats":', profile.item_statistics, statProj);
   f = writeSortedStringsField(ph, f, '"keepItems":', profile.keep_items);
   f = writeField(ph, f, '"loadouts":', profile.skill_loadouts);
+  f = writeSortedStringsField(ph, f, '"locks":', profile.locked_bank_items);
   f = writeSortedStringsField(ph, f, '"mgBonuses":', profile.mastery_guild_bonuses);
 
   if (!f) ph.writeChar(0x2c);
@@ -742,6 +743,7 @@ export function createFingerprintPlan(
 ): FingerprintPlan {
   const catalogPayload = resolveCatalogPayload(catalog);
   const catalogJson = stableStringify(catalogPayload);
+  const locksJson = stableStringify(sortedStrings(profile.locked_bank_items));
   const mgRanksJson = serializeNormalizedMasteryRanks(profile.mastery_guild_ranks);
   const mgBonusesJson = stableStringify(sortedStrings(profile.mastery_guild_bonuses));
 
@@ -795,7 +797,7 @@ export function createFingerprintPlan(
   pushField(p6, '"farming":', profile.farming);
   pushField(p6, '"gamemode":', profile.gamemode);
   pushField(p6, '"health":', profile.current_hp ?? null);
-  const chunk6 = `${p6.length ? `,${p6.join(",")}` : ""},"huntAnimalStats":`;
+  const chunk6 = `,${p6.join(",")},"huntAnimalStats":`;
 
   const p7: string[] = [];
   pushField(p7, '"huntAutoSwap":', profile.hunting_auto_swap ?? false);
@@ -812,6 +814,7 @@ export function createFingerprintPlan(
   const p8: string[] = [];
   pushSortedStringsField(p8, '"keepItems":', profile.keep_items);
   pushField(p8, '"loadouts":', profile.skill_loadouts);
+  p8.push(`"locks":${locksJson}`);
   p8.push(`"mgBonuses":${mgBonusesJson}`);
   p8.push(`"mgRanks":${mgRanksJson}`);
   const chunk8 = `,${p8.join(",")},"mgTasks":`;
@@ -871,7 +874,7 @@ export function createFingerprintPlan(
   pushField(cPre, '"gamemode":', profile.gamemode);
   pushField(cPre, '"health":', profile.current_hp ?? null);
   pushField(cPre, '"loadouts":', profile.skill_loadouts);
-  pushSortedStringsField(cPre, '"locks":', profile.locked_bank_items);
+  cPre.push(`"locks":${locksJson}`);
   cPre.push(`"mgBonuses":${mgBonusesJson}`);
   cPre.push(`"mgRanks":${mgRanksJson}`);
   const compatPrefixHasher = new StableHasher();
@@ -1005,7 +1008,7 @@ export function createFingerprintPlan(
         if (!anyTaskMatch) {
           statsKey = "gates";
         } else {
-          statsKey = `m:${mastery!}`;
+          statsKey = mastery === null ? "all" : `m:${mastery}`;
           masteryTasks = statProj.tasks;
         }
       }

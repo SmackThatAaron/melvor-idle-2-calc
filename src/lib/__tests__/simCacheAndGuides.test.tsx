@@ -496,7 +496,7 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
       .toBe(buildAfkScheduleCacheKey(explicitBank, "Continuous", catalog));
   });
 
-  it("distinguishes exact thieving cutoffs, ordered seeds and AFK verification trials", () => {
+  it("distinguishes exact thieving cutoffs, normalized seed targets and AFK verification trials", () => {
     const catalog = buildCatalog();
     const profile = createDefaultProfile("hero", "Hero", catalog);
     const lower = 0.8501;
@@ -512,7 +512,8 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     const seedKey = (min_thieving_success_chance: number, order = targets) =>
       buildSeedFinderCacheKey({ profile, targets: order, min_thieving_success_chance }, catalog);
     expect(seedKey(lower)).not.toBe(seedKey(higher));
-    expect(seedKey(lower)).not.toBe(seedKey(lower, targets.slice().reverse()));
+    expect(seedKey(lower)).toBe(seedKey(lower, targets.slice().reverse()));
+    expect(seedKey(lower)).not.toBe(seedKey(lower, [{ item_id: "a", quantity: 2 }, { item_id: "b", quantity: 2 }]));
     const afkKey = (stage1_trials: number) => buildAfkScheduleCacheKey({
       profile,
       target: { Item: { item_id: "a" } },

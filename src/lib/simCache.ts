@@ -85,6 +85,10 @@ const ALL_BUCKETS: Array<[CacheBucketName, number]> = [
   ["planner", 48],
 ];
 
+const BUCKET_LIMITS: Record<CacheBucketName, number> = Object.fromEntries(
+  ALL_BUCKETS,
+) as Record<CacheBucketName, number>;
+
 export interface CachedEntry<T> {
   key: string;
   /** Logical slot key independent of profile/catalog fingerprint: `<prefix>:<profileId>:<reqSig>` */
@@ -521,7 +525,11 @@ export function buildSeedFinderCacheKey(
   catalog: CatalogIndexDto | null,
 ): string {
   const pf = buildProfileCatalogFingerprint(req.profile, catalog, null);
-  const normalizedTargets = req.targets.filter((t) => t.quantity > 0);
+  const normalizedTargets = req.targets
+    .filter((t) => t.quantity > 0)
+    .sort((a, b) =>
+      a.item_id < b.item_id ? -1 : a.item_id > b.item_id ? 1 : a.quantity - b.quantity,
+    );
   const reqSig = stableHash({
     targets: normalizedTargets,
     use_bank_stock: req.use_bank_stock ?? true,
@@ -764,14 +772,28 @@ function isValidBucketValue(bucket: CacheBucketName, value: unknown): boolean {
   }
 }
 
+function trimBucketMap(bucket: CacheBucketName, maxEntries: number): void {
+  const map = memoryBuckets[bucket];
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+/**
+ * Merges persisted JSON entries into `memoryBuckets[bucket]` while keeping current-session
+ * writes at the most-recent end and enforcing `BUCKET_LIMITS[bucket]`.
+ * Returns `false` when non-empty raw data could not be parsed as a valid array (corrupt/unreadable).
+ */
 function hydrateEntriesIntoMap(
   bucket: CacheBucketName,
   raw: string | null,
-) {
-  if (!raw) return;
+): boolean {
+  if (!raw) return true;
   try {
     const parsed = JSON.parse(raw) as Array<Partial<CachedEntry<unknown>>>;
-    if (!Array.isArray(parsed)) return;
+    if (!Array.isArray(parsed)) return false;
     const map = memoryBuckets[bucket];
     // These results were written in the current session. Preserve their
     // order at the recent end of the LRU after older disk entries merge.
@@ -806,8 +828,11 @@ function hydrateEntriesIntoMap(
       map.delete(entry.key);
       map.set(entry.key, entry);
     }
+    trimBucketMap(bucket, BUCKET_LIMITS[bucket]);
+    return true;
   } catch {
-    // Ignore corrupted storage entries cleanly.
+    // Ignore corrupted storage entries cleanly, but report unreadable state to callers.
+    return false;
   }
 }
 
@@ -847,6 +872,7 @@ export function initSimCachePersistence(): Promise<void> {
   if (diskInitPromise) return diskInitPromise;
 
   const currentGeneration = generation;
+  const unreadableBuckets = new Set<CacheBucketName>();
   diskInitPromise = loadIpcModule()
     .then(({ loadSimCacheBucket }) =>
       Promise.all(
@@ -855,9 +881,12 @@ export function initSimCachePersistence(): Promise<void> {
           hydratedBuckets.add(bucket);
           try {
             const raw = await loadSimCacheBucket(`${DISK_BUCKET_PREFIX}${bucket}`);
-            if (generation === currentGeneration) hydrateEntriesIntoMap(bucket, raw);
+            if (generation === currentGeneration && !hydrateEntriesIntoMap(bucket, raw)) {
+              unreadableBuckets.add(bucket);
+            }
           } catch {
-            // Missing/unreadable buckets can be rebuilt from new results.
+            // Track unreadable buckets so stale disk state can be rewritten if a profile was deleted during load.
+            if (generation === currentGeneration) unreadableBuckets.add(bucket);
           }
         }),
       ),
@@ -865,11 +894,20 @@ export function initSimCachePersistence(): Promise<void> {
     .catch(() => { /* Keep the in-memory cache when native IPC is unavailable. */ })
     .then(() => {
       if (generation !== currentGeneration) return;
+      if (deletedDuringLoad.size > 0) {
+        for (const bucket of unreadableBuckets) {
+          dirtyDuringLoad.add(bucket);
+        }
+      }
       diskHydrated = true;
       diskInitPromise = null;
       deletedDuringLoad.clear();
       for (const [bucket, limit] of ALL_BUCKETS) {
-        if (dirtyDuringLoad.delete(bucket)) persistBucket(bucket, limit);
+        if (dirtyDuringLoad.delete(bucket)) {
+          persistBucket(bucket, limit);
+        } else {
+          trimBucketMap(bucket, limit);
+        }
       }
     });
 
@@ -1035,12 +1073,8 @@ function scheduleDiskBucketWrite(bucket: CacheBucketName, op: "write" | "delete"
 }
 
 function persistBucket(bucket: CacheBucketName, maxEntries: number) {
+  trimBucketMap(bucket, maxEntries);
   const map = memoryBuckets[bucket];
-  while (map.size > maxEntries) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey === undefined) break;
-    map.delete(oldestKey);
-  }
 
   if (isTauriDesktop() && !diskHydrated) {
     // Never serialize an incomplete bucket over entries still in flight.
@@ -1498,12 +1532,18 @@ export function storePlanner(
   }
   hydrateBucketSync("planner");
   const bucket = memoryBuckets.planner;
-  const prior = [...bucket.values()].filter((v) => v.profileId === profile.id);
-  if (
-    prior.length >= 12 &&
-    !prior.some((v) => v.slotKey === buildSlotKeyFromCacheKey(key, profile.id))
-  )
-    bucket.delete(prior[0].key);
+  const slotKey = buildSlotKeyFromCacheKey(key, profile.id);
+  const otherPrior = [...bucket.values()].filter(
+    (v) => v.profileId === profile.id && v.key !== key && v.slotKey !== slotKey,
+  );
+  if (otherPrior.length >= 12) {
+    otherPrior.sort((a, b) => a.savedAtMs - b.savedAtMs);
+    let idx = 0;
+    while (otherPrior.length - idx >= 12) {
+      bucket.delete(otherPrior[idx].key);
+      idx += 1;
+    }
+  }
   return setInBucket<StoredRoute>(
     "planner",
     key,

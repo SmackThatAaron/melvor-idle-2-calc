@@ -271,6 +271,7 @@ function referenceFingerprint(
         currencies: profile.owned_pool?.currencies ?? {},
       },
       loadouts: profile.skill_loadouts,
+      locks: sortedStrings(profile.locked_bank_items),
       slayer: profile.slayer_preferences,
       slayerExtended: sortedStrings(profile.slayer_current_task_extended ?? []),
       farming: profile.farming,
@@ -293,6 +294,7 @@ function referenceFingerprint(
     mgRanks,
     mgTasks,
     mgBonuses,
+    locks,
   } = payload.profile;
   const compatible = fastHash(
     stableStringify({
@@ -310,7 +312,7 @@ function referenceFingerprint(
       mgBonuses,
       overgrowth: payload.profile.overgrowth,
       schedule: scheduleSensitive ? { afk, offlineCap } : undefined,
-      locks: sortedStrings(profile.locked_bank_items),
+      locks,
     }),
   );
   return `${fastHash(stableStringify(payload))}.${compatible}`;

@@ -304,7 +304,12 @@ export function App() {
   const prewarmPausedSeqRef = useRef<number | null>(null);
   const prewarmCancelPromiseRef = useRef<Promise<void> | null>(null);
   const prewarmForceNextRef = useRef(false);
-  const prewarmRefreshRef = useRef<{ profileId: string; keys: Set<string> } | null>(null);
+  const prewarmRefreshRef = useRef<{
+    profileId: string;
+    fingerprint: string;
+    previewLocked: boolean;
+    keys: Set<string>;
+  } | null>(null);
   const startupAutoReimportedRef = useRef(false);
   const startupAutoReimportInFlightRef = useRef(false);
   const createDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -808,6 +813,7 @@ export function App() {
             prewarmPausedSeqRef.current = null;
             if (nextFp === prevFp) {
               // Patch flag changed without altering fingerprint hash -> force refresh while keeping prior cache visible
+              prewarmRefreshRef.current = null;
               prewarmForceNextRef.current = true;
               setPrewarmTriggerTick((t) => t + 1);
             }
@@ -1190,14 +1196,25 @@ export function App() {
 
   const runBackgroundPrewarm = useCallback(
     (targetProfile: PlayerProfile, targetCatalog: CatalogIndexDto, forceRefresh = false) => {
+      const targetFingerprint = buildProfileCatalogFingerprint(targetProfile, targetCatalog);
       const interrupted = prewarmRefreshRef.current;
-      if (interrupted && interrupted.profileId !== targetProfile.id) {
+      if (
+        interrupted &&
+        (interrupted.profileId !== targetProfile.id ||
+          interrupted.fingerprint !== targetFingerprint ||
+          interrupted.previewLocked !== previewLocked)
+      ) {
         prewarmRefreshRef.current = null;
         prewarmForceNextRef.current = false;
         forceRefresh = false;
       }
       if (forceRefresh && !prewarmRefreshRef.current) {
-        prewarmRefreshRef.current = { profileId: targetProfile.id, keys: new Set() };
+        prewarmRefreshRef.current = {
+          profileId: targetProfile.id,
+          fingerprint: targetFingerprint,
+          previewLocked,
+          keys: new Set(),
+        };
       }
       const refresh = prewarmRefreshRef.current;
       forceRefresh = !!refresh;
@@ -1348,6 +1365,15 @@ export function App() {
     // Debounce rapid manual profile edits slightly so toggling several checkboxes/levels doesn't
     // thrash CPU; startup, save imports, and explicit refreshes run immediately.
     if (!force && isProfileDirtyRef.current) {
+      const interrupted = prewarmRefreshRef.current;
+      if (
+        interrupted &&
+        (interrupted.profileId !== activeProfileRef.current.id ||
+          interrupted.fingerprint !== profileFingerprint ||
+          interrupted.previewLocked !== previewLocked)
+      ) {
+        prewarmRefreshRef.current = null;
+      }
       const timer = window.setTimeout(() => {
         if (!isMountedRef.current) return;
         runBackgroundPrewarm(activeProfileRef.current, catalog, false);
@@ -1358,7 +1384,7 @@ export function App() {
     }
     runBackgroundPrewarm(activeProfileRef.current, catalog, force);
     return undefined;
-  }, [prewarmKey, catalog, runBackgroundPrewarm]);
+  }, [prewarmKey, catalog, profileFingerprint, previewLocked, runBackgroundPrewarm]);
 
   const handleRefreshAllSims = useCallback(() => {
     if (!catalog) return;

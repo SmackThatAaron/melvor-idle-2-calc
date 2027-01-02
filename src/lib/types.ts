@@ -589,6 +589,12 @@ export interface ChainNodeOverride {
   loadout?: SkillLoadout | null;
   use_bank_first?: boolean | null;
   passive_slots?: number | null;
+  /**
+   * 3-state compost override (maps to Rust `Option<Option<String>>` via double-option serde):
+   * - `undefined` (omitted): inherit the profile's default/configured compost setting (`None`).
+   * - `null`: force-disable compost for this node (`Some(None)`).
+   * - `string`: force-use the specified compost item ID (`Some(Some(itemId))`).
+   */
   compost_override?: string | null;
   water_override?: boolean | null;
   automated_override?: boolean | null;

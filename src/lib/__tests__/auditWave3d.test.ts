@@ -348,7 +348,7 @@ describe("IPC-16: updater isInstalling guard and handle close", () => {
 
     finishInstall();
     const res = await installPromise;
-    expect(res.status).toBe("restarting");
+    expect(res).toMatchObject({ status: "error", phase: "restart", version: "0.2.0" });
     expect(handle1Close).toHaveBeenCalledTimes(1);
     expect(relaunch).toHaveBeenCalledTimes(1);
   });

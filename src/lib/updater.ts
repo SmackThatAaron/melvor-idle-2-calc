@@ -244,11 +244,15 @@ export async function downloadAndInstallOtaUpdate(
       version: targetVersion,
     });
     await relaunch();
-    return {
-      status: "restarting",
-      currentVersion: resolvedCurrent,
+    const manualRestartFallback: AppUpdateState = {
+      status: "error",
+      phase: "restart",
       version: targetVersion,
+      currentVersion: resolvedCurrent,
+      message: `Update v${targetVersion} was installed, but automatic restart did not finish. Close and reopen the calculator to finish applying it.`,
     };
+    onProgress(manualRestartFallback);
+    return manualRestartFallback;
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
     const friendly =

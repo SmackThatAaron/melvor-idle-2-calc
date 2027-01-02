@@ -86,8 +86,15 @@ function publishBackgroundKey(key: string | null): void {
   notifyBackgroundListeners();
 }
 
-/** Only the current owner may clear a background key when its asynchronous step ends. */
+/**
+ * Only the current owner may clear a background key when its asynchronous step ends.
+ * No-ops safely when a foreground simulation already holds priority so background work
+ * never publishes a key over an active foreground run.
+ */
 export function beginBackgroundSim(key: string): () => void {
+  if (hasActiveForegroundSim()) {
+    return () => {};
+  }
   const owner = Symbol(key);
   activeBackgroundOwner = owner;
   publishBackgroundKey(key);
