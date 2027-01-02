@@ -280,22 +280,26 @@ fn sanitize_illegal_loadout_items(
             (!slot_ok || !item_ok).then(|| slot_id.clone())
         })
         .collect();
+    let mut removed_weapon: Option<String> = None;
+    let orig_loadout = loadout.clone();
     for slot_id in illegal_eq {
         if let Some(item_id) = loadout.equipment.remove(&slot_id) {
             removed = true;
-            if loadout
-                .extra_consumables
-                .get(&slot_id)
-                .is_some_and(|c| c.item_id == item_id)
-            {
-                loadout.extra_consumables.remove(&slot_id);
+            if slot_id == "MelvorBase:Weapon" {
+                removed_weapon = Some(item_id.clone());
             }
-            if slot_id == "MelvorBase:Ammo"
+            loadout
+                .extra_consumables
+                .retain(|k, c| k != &slot_id && c.item_id != item_id);
+            if (slot_id == "MelvorBase:Ammo" || slot_id == "MelvorBase:Weapon")
                 && loadout.ammo.as_ref().is_some_and(|a| a.item_id == item_id)
             {
                 loadout.ammo = None;
             }
         }
+    }
+    if let Some(rem_w) = removed_weapon.as_deref() {
+        reconcile_attack_stance(catalog, loadout, &orig_loadout, Some(rem_w));
     }
     if let Some(ammo) = &loadout.ammo {
         let ammo_ok = catalog
@@ -3843,6 +3847,7 @@ pub fn precompute_owned_combat_presets(
 #[derive(Clone)]
 pub(crate) struct CombatPresetInventory<'a> {
     base_loadout: SkillLoadout,
+    preset_base_loadout: SkillLoadout,
     owned_by_slot: BTreeMap<String, Vec<&'a Item>>,
     best_food: Option<String>,
     base_food_usable: bool,
@@ -3858,6 +3863,9 @@ impl<'a> CombatPresetInventory<'a> {
     ) -> Self {
         let lookup = catalog.acquisition_index.lookup();
         let base_loadout = profile.loadout_for_skill("MelvorBase:Combat");
+        let mut preset_base_loadout = base_loadout.clone();
+        strip_disabled_slots(&mut preset_base_loadout);
+        sanitize_illegal_loadout_items(catalog, profile, lookup, &mut preset_base_loadout);
 
         let mut eq_slots_by_type: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
         for (slot_id, slot_def) in &catalog.equipment_slots {
@@ -4011,6 +4019,7 @@ impl<'a> CombatPresetInventory<'a> {
 
         Self {
             base_loadout,
+            preset_base_loadout,
             owned_by_slot,
             best_food,
             base_food_usable,
@@ -4166,7 +4175,7 @@ impl<'a> CombatPresetInventory<'a> {
             }
 
             for tanky in [false, true] {
-                let mut lo = base_loadout.clone();
+                let mut lo = self.preset_base_loadout.clone();
                 for slot_id in &self.stale_consumable_slots {
                     if let Some(evicted) = lo.equipment.remove(slot_id) {
                         lo.extra_consumables

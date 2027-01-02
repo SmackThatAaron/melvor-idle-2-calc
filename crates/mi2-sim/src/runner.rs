@@ -3924,6 +3924,9 @@ impl SimRunner {
                     .collect::<Result<Vec<_>, SimError>>()?;
 
                 for (r, budget, replay_lethal) in chunk {
+                    if r.stop_reason == crate::combat::CombatStopReason::Cancelled {
+                        return Err(SimError::Cancelled);
+                    }
                     demand.extend(budget);
                     let h = r.elapsed_hours.max(1e-6);
                     kills_per_hr_sum += r.kills_per_hr;
@@ -4012,6 +4015,10 @@ impl SimRunner {
                     window.food_full_window_mean = Some(total / completed as f64);
                 }
             }
+        }
+
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled);
         }
 
         let n = trials as f64;

@@ -2447,7 +2447,7 @@ fn fast_evaluate_assignment(
     }
 }
 
-#[derive(Debug, PartialEq, PartialOrd)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct FastPlanRank {
     objective: scoring::Rank,
     fewer_stock_warnings: std::cmp::Reverse<usize>,

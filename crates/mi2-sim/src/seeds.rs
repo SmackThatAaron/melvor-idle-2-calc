@@ -21,10 +21,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::chain::ChainTarget;
-use crate::combat::tick::{
-    ActiveConsumableMask, build_fight_snapshot, find_enemy_area, summarize_snapshot,
+use crate::combat::tick::find_enemy_area;
+use crate::combat::{
+    CombatEncounterSummary, CombatSimConfig, CombatTarget, MicroBracketCache,
+    build_worst_snapshot_and_summary_with_cfg,
 };
-use crate::combat::{CombatEncounterSummary, CombatSimConfig, CombatTarget, MicroBracketCache};
 use crate::mastery::{compute_analytical_combat_drops, compute_analytical_skill_rates};
 use crate::runner::{SimError, SimJobToken};
 use crate::skills::{
@@ -490,28 +491,23 @@ fn build_seed_encounter_summary_if_can_attack(
     loadout: &SkillLoadout,
     enemy_id: &str,
     area_id: Option<&str>,
+    ignore_unlock_requirements: bool,
 ) -> Option<CombatEncounterSummary> {
-    let enemy = catalog.enemies.get(enemy_id)?;
     let resolved_area = area_id.or_else(|| find_enemy_area(catalog, enemy_id));
-    let is_dungeon = resolved_area.is_some_and(|aid| catalog.dungeons.contains_key(aid));
-    let stance_id = enemy
-        .stances
-        .first()
-        .map(|s| s.stance_id.as_str())
-        .unwrap_or("MelvorBase:Stab");
-    let cfg = CombatSimConfig::default();
-    let mask = ActiveConsumableMask::initial(catalog, profile, loadout, &cfg);
-    let snap = build_fight_snapshot(
+    let cfg = CombatSimConfig {
+        ignore_unlock_requirements,
+        time_weather: Some(profile.time_weather.clone()),
+        collect_stat_provenance: false,
+        ..CombatSimConfig::default()
+    };
+    let (snap, sum) = build_worst_snapshot_and_summary_with_cfg(
         catalog,
         profile,
         loadout,
-        &mask,
-        enemy,
-        stance_id,
+        enemy_id,
         resolved_area,
-        is_dungeon,
         &cfg,
-    );
+    )?;
     let shared = &snap.shared;
     if (shared.player_required_ammo_type.is_some() && shared.player_ammo_item_id.is_none())
         || (shared.player_uses_spells
@@ -524,7 +520,7 @@ fn build_seed_encounter_summary_if_can_attack(
     {
         return None;
     }
-    Some(summarize_snapshot(catalog, &snap))
+    Some(sum)
 }
 
 fn evaluate_skill_candidate(
@@ -911,6 +907,7 @@ pub fn plan_seed_finder(
     let lookup = catalog.acquisition_index.lookup();
     let min_thiev_thresh = req
         .min_thieving_success_chance
+        .filter(|v| v.is_finite())
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
 
@@ -1397,6 +1394,7 @@ pub fn plan_seed_finder(
                         &enemy_loadout,
                         enemy_id,
                         Some(area_id.as_str()),
+                        req.include_locked && !is_unlocked,
                     )?;
                     let est = crate::combat::analytical_encounter_estimate(&sum);
                     if est.raw_dps <= 1e-6 || !est.kill_seconds.is_finite() {
@@ -1466,6 +1464,9 @@ pub fn plan_seed_finder(
                     let mut worst_hit = 0_i64;
                     let mut worst_ae = 0.0_f64;
                     for wave in &dungeon.waves {
+                        if wave.count == 0 {
+                            continue;
+                        }
                         let total_weight: f64 = wave
                             .enemies
                             .iter()
@@ -1480,6 +1481,9 @@ pub fn plan_seed_finder(
                         let mut wave_avg_kill_s = 0.0_f64;
                         let mut any_valid = false;
                         for we in &wave.enemies {
+                            if !uniform && we.weight <= 0.0 {
+                                continue;
+                            }
                             if !catalog.enemies.contains_key(&we.enemy_id) {
                                 continue;
                             }
@@ -1489,6 +1493,7 @@ pub fn plan_seed_finder(
                                 &combat_loadout,
                                 &we.enemy_id,
                                 Some(dungeon_id.as_str()),
+                                req.include_locked && !is_unlocked,
                             )?;
                             let est = crate::combat::analytical_encounter_estimate(&sum);
                             if est.raw_dps <= 1e-6 || !est.kill_seconds.is_finite() {
@@ -1509,7 +1514,7 @@ pub fn plan_seed_finder(
                         if !any_valid {
                             return None;
                         }
-                        total_clear_s += wave_avg_kill_s * (wave.count.max(1) as f64);
+                        total_clear_s += wave_avg_kill_s * (wave.count as f64);
                     }
                     if total_clear_s <= 0.2 {
                         return None;

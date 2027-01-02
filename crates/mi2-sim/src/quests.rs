@@ -1711,6 +1711,7 @@ pub fn plan_quest_progression(
     let profile = &req.profile;
     let min_thiev = req
         .min_thieving_success_chance
+        .filter(|v| v.is_finite())
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
 

@@ -8,7 +8,23 @@ pub(crate) fn afk_utility(xp: f64, gp: f64, waste: f64, death: f64, lethal: bool
     xp + gp - waste * 1e6 - death * 1e9 - if lethal { 1e9 } else { 0. }
 }
 
-#[derive(Debug, PartialEq, PartialOrd)]
+#[inline]
+fn norm_f64_nan_low(v: f64) -> f64 {
+    if v.is_nan() {
+        f64::NEG_INFINITY
+    } else if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+fn cmp_f64_nan_low(a: f64, b: f64) -> std::cmp::Ordering {
+    norm_f64_nan_low(a).total_cmp(&norm_f64_nan_low(b))
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Rank {
     safe: bool,
     survival: f64,
@@ -20,6 +36,36 @@ pub(super) struct Rank {
     target_xp: f64,
     net_gp: f64,
     fewer_switches: std::cmp::Reverse<usize>,
+}
+
+impl PartialEq for Rank {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Rank {}
+
+impl PartialOrd for Rank {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Rank {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.safe
+            .cmp(&other.safe)
+            .then_with(|| cmp_f64_nan_low(self.survival, other.survival))
+            .then_with(|| self.avoids_lethal_hit.cmp(&other.avoids_lethal_hit))
+            .then_with(|| self.progresses.cmp(&other.progresses))
+            .then_with(|| self.avoids_stall.cmp(&other.avoids_stall))
+            .then_with(|| cmp_f64_nan_low(self.objective, other.objective))
+            .then_with(|| cmp_f64_nan_low(self.less_idle, other.less_idle))
+            .then_with(|| cmp_f64_nan_low(self.target_xp, other.target_xp))
+            .then_with(|| cmp_f64_nan_low(self.net_gp, other.net_gp))
+            .then_with(|| self.fewer_switches.cmp(&other.fewer_switches))
+    }
 }
 
 pub(super) fn is_meaningful(root_active: f64, root_cap: f64, cycle_hours: f64) -> bool {
@@ -357,5 +403,62 @@ mod tests {
                     Some("MelvorBase:Smithing")
                 )
         );
+    }
+
+    #[test]
+    fn rank_is_strict_total_order_and_finite_beats_nan() {
+        let c = GameCatalog::default();
+        let mut req = ChainRequest::new(PlayerProfile::default(), ChainTarget::default());
+        req.mode = CalcMode::AfkSchedule;
+        req.objective = ObjectiveMetric::EffectiveTargetXpPerHr;
+
+        let nan_eval = AfkScheduleEvaluation {
+            cycle_hours: 4.,
+            true_target_xp_per_day: f64::NAN,
+            true_total_xp_per_day: f64::NAN,
+            true_net_gp_per_day: f64::NAN,
+            max_death_probability: 0.,
+            ..Default::default()
+        };
+        let zero_eval = AfkScheduleEvaluation {
+            cycle_hours: 4.,
+            true_target_xp_per_day: -0.0,
+            true_total_xp_per_day: 0.0,
+            true_net_gp_per_day: -0.0,
+            max_death_probability: 0.,
+            ..Default::default()
+        };
+        let pos_zero_eval = AfkScheduleEvaluation {
+            cycle_hours: 4.,
+            true_target_xp_per_day: 0.0,
+            true_total_xp_per_day: 0.0,
+            true_net_gp_per_day: 0.0,
+            max_death_probability: 0.,
+            ..Default::default()
+        };
+        let good_eval = AfkScheduleEvaluation {
+            cycle_hours: 4.,
+            true_target_xp_per_day: 100.0,
+            true_total_xp_per_day: 100.0,
+            true_net_gp_per_day: 10.0,
+            max_death_probability: 0.,
+            ..Default::default()
+        };
+        let r_nan = rank(&nan_eval, &req, None, &c, None);
+        let r_neg0 = rank(&zero_eval, &req, None, &c, None);
+        let r_pos0 = rank(&pos_zero_eval, &req, None, &c, None);
+        let r_good = rank(&good_eval, &req, None, &c, None);
+
+        assert_eq!(r_neg0, r_pos0);
+        assert!(r_good > r_pos0);
+        assert!(r_pos0 > r_nan);
+        assert!(r_good > r_nan);
+
+        let mut list = vec![r_good, r_nan, r_neg0, r_pos0, r_nan];
+        list.sort();
+        for w in list.windows(2) {
+            assert!(w[0] <= w[1]);
+        }
+        assert_eq!(*list.last().unwrap(), r_good);
     }
 }

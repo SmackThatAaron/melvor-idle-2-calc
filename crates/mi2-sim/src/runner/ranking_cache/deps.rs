@@ -14,7 +14,8 @@ use mi2_data::{
         AstrologyConstellationState, DepletionMode, FarmingPlotAssignment, FarmingProfileState,
         HuntingAnimalConfig, OvergrowthStacks, PlayerProfile, QuestGoalProgress, QuestTaskProgress,
         RanchingAnimalSnapshot, RanchingEnclosureAssignment, RanchingLandSnapshot,
-        RanchingProfileState, RanchingSnapshot, SkillLoadout, SlayerPreferences, TimeWeatherConfig,
+        RanchingProfileState, RanchingSnapshot, SavedGrainMill, SkillLoadout, SlayerPreferences,
+        TimeWeatherConfig,
     },
     requirements::{Requirement, RequirementKind, evaluate_requirements},
     statistic_inputs::Targets as StatTargets,
@@ -178,6 +179,8 @@ impl From<&AstrologyConstellationState> for CanonAstrologyState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CanonFarmingState {
+    pub bonus_ticks_left: BTreeMap<String, u32>,
+    pub grain_mill: Option<SavedGrainMill>,
     pub unlocked_plots: BTreeSet<String>,
     pub plot_assignments: BTreeMap<String, FarmingPlotAssignment>,
     pub manual_checkin_lag_hours: CanonF64,
@@ -189,6 +192,8 @@ pub(crate) struct CanonFarmingState {
 impl From<&FarmingProfileState> for CanonFarmingState {
     fn from(f: &FarmingProfileState) -> Self {
         Self {
+            bonus_ticks_left: f.bonus_ticks_left.clone(),
+            grain_mill: f.grain_mill.clone(),
             unlocked_plots: f.unlocked_plots.clone(),
             plot_assignments: f.plot_assignments.clone(),
             manual_checkin_lag_hours: CanonF64::from_f64(f.manual_checkin_lag_hours),
@@ -650,6 +655,10 @@ impl GlobalGameplayEnv {
 /// `use_bank_stock == false`), so No Bank rows automatically ignore irrelevant raw bank churn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EffectiveProfileState {
+    pub current_hp: Option<CanonF64>,
+    pub bank_placeholders: BTreeSet<String>,
+    pub hunting_survey_blocked: bool,
+    pub hunting_auto_swap: bool,
     pub skill_xps: BTreeMap<String, CanonF64>,
     pub owned_items: BTreeSet<String>,
     /// Complete currency map including explicit zero entries (GP alias resolution uses key presence!).
@@ -710,6 +719,10 @@ impl EffectiveProfileState {
             .collect();
 
         Self {
+            current_hp: scan_profile.current_hp.map(CanonF64::from_f64),
+            bank_placeholders: (*scan_profile.bank_placeholders).clone(),
+            hunting_survey_blocked: scan_profile.hunting_survey_blocked,
+            hunting_auto_swap: scan_profile.hunting_auto_swap,
             skill_xps,
             owned_items: (*scan_profile.owned_pool.owned_items).clone(),
             currencies,
@@ -740,6 +753,7 @@ pub(crate) struct DirectSkillDep {
     pub loadout_stocks: BTreeMap<String, (u64, u64, u32)>,
     pub woodcutting_overgrowth: Option<OvergrowthStacks>,
     pub agility_technique_xps: Option<BTreeMap<String, CanonF64>>,
+    pub agility_current_hp: Option<CanonF64>,
     pub fishing_priority_unlocked: Option<bool>,
     pub schedule: Option<(CanonAfkSchedule, Option<CanonF64>)>,
 }
@@ -991,6 +1005,19 @@ pub(crate) fn try_build_direct_skill_dep(
         return None;
     }
 
+    // Schedule-aware Agility with Deplete food sets `enforce_ingredient_stock: true` (enabling
+    // `BankCapacity`), so fall back to `EffectiveProfile` whenever bank free slots could be tight.
+    if use_schedule
+        && matches!(action_target, SkillActionTarget::Agility { .. })
+        && effective_loadout
+            .food
+            .as_ref()
+            .is_some_and(|f| f.enabled && f.depletion_mode == DepletionMode::Deplete)
+        && crate::stats::BankCapacity::new(catalog, scan_profile).free_slots() < 64
+    {
+        return None;
+    }
+
     let skill_xp = if options.dynamic_leveling {
         let xp = scan_profile
             .skills
@@ -1015,6 +1042,10 @@ pub(crate) fn try_build_direct_skill_dep(
                 .filter_map(|(k, v)| (v.xp != 0.0).then_some((k.clone(), CanonF64::from_f64(v.xp))))
                 .collect()
         });
+
+    let agility_current_hp = matches!(action_target, SkillActionTarget::Agility { .. })
+        .then(|| scan_profile.current_hp.map(CanonF64::from_f64))
+        .flatten();
 
     let fishing_priority_unlocked = match action_target {
         SkillActionTarget::Fishing {
@@ -1049,6 +1080,7 @@ pub(crate) fn try_build_direct_skill_dep(
         loadout_stocks,
         woodcutting_overgrowth,
         agility_technique_xps,
+        agility_current_hp,
         fishing_priority_unlocked,
         schedule,
     })
@@ -1074,17 +1106,33 @@ impl From<&OwnedCombatPreset> for CanonOwnedCombatPreset {
     }
 }
 
+fn collect_drop_pool_item_ids<'a>(pool: &'a mi2_data::DropPool, out: &mut BTreeSet<&'a str>) {
+    for fi in &pool.fixed_items {
+        out.insert(fi.item_id.as_str());
+    }
+    for dt in &pool.item_tables {
+        for row in &dt.table {
+            out.insert(row.item_id.as_str());
+        }
+    }
+}
+
 /// Dependency scope for Stage-1 Combat screening (`screen_combat_candidate`, FrozenSnapshot).
 ///
 /// Independent of all skill XP (Stage-1 runs `FrozenSnapshot`), AFK schedule, and unrelated
 /// non-combat bank items, while capturing:
-/// - exact combat presets, all skill loadouts & slayer preferences (required by
+/// - exact combat presets, `current_hp`, all skill loadouts & slayer preferences (required by
 ///   `ReachableSourceCache` renewable-supply traversal across Thieving/Farming/Combat/etc.),
-/// - woodcutting overgrowth & hunting animal configs (readable by `source_can_produce_item`),
-/// - complete currencies map (preserving explicit zeros), owned items, and resolved stocks for
-///   every item referenced in any loadout plus every catalog spell & imbuement rune.
+/// - woodcutting overgrowth & hunting state (`hunting_survey_blocked`, `hunting_auto_swap`,
+///   `hunting_selected_animal`, `hunting_animal_configs`),
+/// - complete currencies map (preserving explicit zeros), owned items, resolved stocks for
+///   every item referenced in any loadout plus every catalog spell & imbuement rune, and
+///   bank slot/placeholder state whenever bank free slots could constrain combat drops.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CombatScreenDep {
+    pub current_hp: Option<CanonF64>,
+    pub hunting_survey_blocked: bool,
+    pub hunting_auto_swap: bool,
     pub presets: Vec<CanonOwnedCombatPreset>,
     pub skill_loadouts: BTreeMap<String, SkillLoadout>,
     pub slayer_preferences: SlayerPreferences,
@@ -1096,6 +1144,7 @@ pub(crate) struct CombatScreenDep {
     pub owned_items: BTreeSet<String>,
     pub tracked_item_stocks: BTreeMap<String, (u64, u64)>,
     pub skill_toolbelts_resolved: BTreeMap<String, BTreeMap<String, (String, u32)>>,
+    pub crowded_bank_state: Option<(usize, BTreeSet<String>, BTreeSet<String>)>,
 }
 
 impl CombatScreenDep {
@@ -1126,19 +1175,67 @@ impl CombatScreenDep {
         }
 
         let mut tracked_item_stocks = BTreeMap::new();
-        for id in referenced_items {
-            let b = scan_profile.owned_pool.bank_quantity(&id);
-            let c = scan_profile.owned_pool.consumable_quantity(&id);
+        for id in &referenced_items {
+            let b = scan_profile.owned_pool.bank_quantity(id);
+            let c = scan_profile.owned_pool.consumable_quantity(id);
             if b > 0
                 || c > 0
                 || scan_profile
                     .owned_pool
                     .consumable_quantities
-                    .contains_key(&id)
+                    .contains_key(id)
             {
-                tracked_item_stocks.insert(id, (b, c));
+                tracked_item_stocks.insert(id.clone(), (b, c));
             }
         }
+
+        let mut max_target_drops = 1usize;
+        let mut all_combat_drops: BTreeSet<&str> = BTreeSet::new();
+        for enemy in catalog.enemies.values() {
+            let mut per_enemy = BTreeSet::new();
+            collect_drop_pool_item_ids(&enemy.drops, &mut per_enemy);
+            max_target_drops = max_target_drops.max(per_enemy.len());
+            all_combat_drops.extend(per_enemy);
+        }
+        for dungeon in catalog.dungeons.values() {
+            let mut per_dungeon = BTreeSet::new();
+            collect_drop_pool_item_ids(&dungeon.rewards, &mut per_dungeon);
+            max_target_drops = max_target_drops.max(per_dungeon.len());
+            all_combat_drops.extend(per_dungeon);
+        }
+        for master in catalog.slayer_masters.values() {
+            let mut per_master = BTreeSet::new();
+            for aid in &master.areas {
+                if let Some(area) = catalog.combat_areas.get(aid) {
+                    for eid in &area.enemies {
+                        if let Some(enemy) = catalog.enemies.get(eid) {
+                            collect_drop_pool_item_ids(&enemy.drops, &mut per_master);
+                        }
+                    }
+                }
+            }
+            max_target_drops = max_target_drops.max(per_master.len());
+        }
+        let free_slots = crate::stats::BankCapacity::new(catalog, scan_profile).free_slots();
+        let crowded_bank_state = if free_slots < max_target_drops {
+            let occupied: BTreeSet<String> = all_combat_drops
+                .into_iter()
+                .chain(referenced_items.iter().map(String::as_str))
+                .filter(|&id| {
+                    scan_profile.owned_pool.bank_quantity(id) > 0
+                        || scan_profile.bank_placeholders.contains(id)
+                })
+                .map(str::to_owned)
+                .collect();
+            let tracked_placeholders: BTreeSet<String> = referenced_items
+                .iter()
+                .filter(|id| scan_profile.bank_placeholders.contains(id.as_str()))
+                .cloned()
+                .collect();
+            Some((free_slots, occupied, tracked_placeholders))
+        } else {
+            None
+        };
 
         let mut skill_toolbelts_resolved = BTreeMap::new();
         for (skill_id, lo) in &scan_profile.skill_loadouts {
@@ -1165,6 +1262,9 @@ impl CombatScreenDep {
             .collect();
 
         Self {
+            current_hp: scan_profile.current_hp.map(CanonF64::from_f64),
+            hunting_survey_blocked: scan_profile.hunting_survey_blocked,
+            hunting_auto_swap: scan_profile.hunting_auto_swap,
             presets: presets.iter().map(CanonOwnedCombatPreset::from).collect(),
             skill_loadouts: scan_profile.skill_loadouts.clone(),
             slayer_preferences: scan_profile.slayer_preferences.clone(),
@@ -1176,6 +1276,7 @@ impl CombatScreenDep {
             owned_items: (*scan_profile.owned_pool.owned_items).clone(),
             tracked_item_stocks,
             skill_toolbelts_resolved,
+            crowded_bank_state,
         }
     }
 }
