@@ -1,6 +1,9 @@
 //! Compact display lines keep the raw attack and modifier trees out of the IPC response.
+use std::collections::BTreeMap;
+
 use mi2_data::{
-    AttackChance, ComponentModifier, GameCatalog, GlobalModifier, ModifierBundle, TypedData,
+    AttackChance, CombatEffectDef, ComponentModifier, GameCatalog, GlobalModifier, ModifierBundle,
+    TypedData,
 };
 use serde_json::Value;
 
@@ -112,55 +115,59 @@ fn global_modifier(m: &GlobalModifier) -> String {
 fn modifier(c: &GameCatalog, m: &ComponentModifier) -> String {
     let name = m.stat.name.as_str();
     let local = m.local_context.as_ref().unwrap_or(&Value::Null);
-    let stat = local["CombatStat"]
-        .as_str()
-        .and_then(|id| c.combat_stats.get(id));
-    let title = match name {
-        "MinHitBasedOnMaxHit" => "of max hit added to minimum hit".into(),
-        "PercentXPGained" => "XP gained".into(),
-        "JunkToGP" => "of junk sale price in GP".into(),
-        "FlatCombatStatValue" | "PercentCombatStatValue" => local["CombatStat"]
-            .as_str()
-            .map(label)
-            .unwrap_or_else(|| "Combat stat".into()),
-        "FlatCombatLevel" => local["CombatLevel"]
-            .as_str()
-            .map(|id| format!("{} level", label(id)))
-            .unwrap_or_else(|| "Combat level".into()),
-        _ => label(
-            name.trim_start_matches("Percent")
-                .trim_start_matches("Flat"),
-        ),
-    };
-    let sign = if m.value > 0. { "+" } else { "" };
-    let amount = if name.starts_with("Percent")
-        || name.starts_with("Increased")
-        || matches!(
-            name,
-            "MinHitBasedOnMaxHit"
-                | "EffectLifesteal"
-                | "FlatAutoEatThreshold"
-                | "FlatAutoEatLimit"
-                | "FlatAutoEatEfficiency"
-                | "FlatCriticalHitMultiplier"
-                | "FlatHappiness"
-                | "FlatMinimumProspecting"
-                | "JunkToGP"
-        )
-        || stat.is_some_and(|s| s.is_percent)
-    {
-        percent(m.value)
-    } else if name.ends_with("Chance") {
-        format!(
-            "{} percentage points to",
-            percent(m.value).trim_end_matches('%')
-        )
-    } else if name.ends_with("Interval") {
-        format!("{}s", m.value / 1000.)
+    let mut line = if name == "DisableLifesteal" && m.value > 0. {
+        format!("Lifesteal Disabled{}", context(local))
     } else {
-        m.value.to_string()
+        let stat = local["CombatStat"]
+            .as_str()
+            .and_then(|id| c.combat_stats.get(id));
+        let title = match name {
+            "MinHitBasedOnMaxHit" => "of max hit added to minimum hit".into(),
+            "PercentXPGained" => "XP gained".into(),
+            "JunkToGP" => "of junk sale price in GP".into(),
+            "FlatCombatStatValue" | "PercentCombatStatValue" => local["CombatStat"]
+                .as_str()
+                .map(label)
+                .unwrap_or_else(|| "Combat stat".into()),
+            "FlatCombatLevel" => local["CombatLevel"]
+                .as_str()
+                .map(|id| format!("{} level", label(id)))
+                .unwrap_or_else(|| "Combat level".into()),
+            _ => label(
+                name.trim_start_matches("Percent")
+                    .trim_start_matches("Flat"),
+            ),
+        };
+        let sign = if m.value > 0. { "+" } else { "" };
+        let amount = if name.starts_with("Percent")
+            || name.starts_with("Increased")
+            || matches!(
+                name,
+                "MinHitBasedOnMaxHit"
+                    | "EffectLifesteal"
+                    | "FlatAutoEatThreshold"
+                    | "FlatAutoEatLimit"
+                    | "FlatAutoEatEfficiency"
+                    | "FlatCriticalHitMultiplier"
+                    | "FlatHappiness"
+                    | "FlatMinimumProspecting"
+                    | "JunkToGP"
+            )
+            || stat.is_some_and(|s| s.is_percent)
+        {
+            percent(m.value)
+        } else if name.ends_with("Chance") {
+            format!(
+                "{} percentage points to",
+                percent(m.value).trim_end_matches('%')
+            )
+        } else if name.ends_with("Interval") {
+            format!("{}s", m.value / 1000.)
+        } else {
+            m.value.to_string()
+        };
+        format!("{sign}{amount} {title}{}", context(local))
     };
-    let mut line = format!("{sign}{amount} {title}{}", context(local));
     if let Some(scaling) = &m.scaling {
         line.push_str(&scaling_suffix(scaling));
     }
@@ -183,37 +190,71 @@ fn formula(v: &Value) -> Option<String> {
     ))
 }
 
+fn effect_table<'a>(
+    c: &'a GameCatalog,
+    effect_type: &str,
+) -> Option<&'a BTreeMap<String, CombatEffectDef>> {
+    match effect_type.rsplit(':').next().unwrap_or_default() {
+        "Stun" => Some(&c.stun_effects),
+        "DamageOverTime" => Some(&c.damage_over_time_effects),
+        "Bleed" => Some(&c.bleed_effects),
+        "EndOfTurnDamage" => Some(&c.end_of_turn_damage_effects),
+        "EndOfTurnHealing" => Some(&c.end_of_turn_healing_effects),
+        "TurnCounting" => Some(&c.turn_counting_effects),
+        "AttackCharging" => Some(&c.attack_charging_effects),
+        "AttackCounting" => Some(&c.attack_counting_effects),
+        "Stacking" => Some(&c.stacking_effects),
+        "RandomMagnitude" => Some(&c.random_magnitude_effects),
+        _ => None,
+    }
+}
+
+fn removal_effect_summary(c: &GameCatalog, rem: &Value) -> Option<String> {
+    let data = &rem["Data"];
+    let id = data["Effect"].as_str().filter(|s| !s.is_empty())?;
+    let def = rem["Type"]
+        .as_str()
+        .and_then(|t| effect_table(c, t))
+        .and_then(|table| table.get(id));
+    let name = def.map_or_else(|| label(id), |d| d.display_name.clone());
+    let config = &data["Configuration"];
+    if let Some(turns) = config["Turns"]
+        .as_i64()
+        .or_else(|| def.and_then(|d| d.default_turns))
+    {
+        Some(format!(
+            "{name} ({turns} turn{})",
+            if turns == 1 { "" } else { "s" }
+        ))
+    } else if let Some(attacks) = config["Attacks"]
+        .as_i64()
+        .or_else(|| def.and_then(|d| d.default_attacks))
+    {
+        Some(format!(
+            "{name} ({attacks} attack{})",
+            if attacks == 1 { "" } else { "s" }
+        ))
+    } else {
+        Some(name)
+    }
+}
+
 fn proc_line(c: &GameCatalog, v: &Value, when: &str, chance: f64) -> String {
     let data = &v["Effect"]["Data"];
     let id = data["Effect"].as_str().unwrap_or_default();
     // IDs can be shared between effect families (e.g. Bleed).
-    let def = match v["Effect"]["Type"]
+    let Some(table) = v["Effect"]["Type"]
         .as_str()
-        .unwrap_or_default()
-        .rsplit(':')
-        .next()
-        .unwrap_or_default()
-    {
-        "Stun" => &c.stun_effects,
-        "DamageOverTime" => &c.damage_over_time_effects,
-        "Bleed" => &c.bleed_effects,
-        "EndOfTurnDamage" => &c.end_of_turn_damage_effects,
-        "EndOfTurnHealing" => &c.end_of_turn_healing_effects,
-        "TurnCounting" => &c.turn_counting_effects,
-        "AttackCharging" => &c.attack_charging_effects,
-        "AttackCounting" => &c.attack_counting_effects,
-        "Stacking" => &c.stacking_effects,
-        "RandomMagnitude" => &c.random_magnitude_effects,
-        _ => {
-            return format!(
-                "{when} · {} {} → {}",
-                percent(chance),
-                label(id),
-                v["AppliesTo"].as_str().unwrap_or("Target")
-            );
-        }
-    }
-    .get(id);
+        .and_then(|t| effect_table(c, t))
+    else {
+        return format!(
+            "{when} · {} {} → {}",
+            percent(chance),
+            label(id),
+            v["AppliesTo"].as_str().unwrap_or("Target")
+        );
+    };
+    let def = table.get(id);
     let name = def.map_or_else(|| label(id), |d| d.display_name.clone());
     let target = v["AppliesTo"].as_str().unwrap_or("Target");
     let mut details = vec![format!("{when} · {} {name} → {target}", percent(chance))];
@@ -266,6 +307,11 @@ fn proc_line(c: &GameCatalog, v: &Value, when: &str, chance: f64) -> String {
             if let Some(value) = f.as_ref().and_then(formula) {
                 details.push(format!("{kind} {value} per turn"));
             }
+        }
+        if let Some(rem) = &d.removal_effect
+            && let Some(rem_summary) = removal_effect_summary(c, rem)
+        {
+            details.push(format!("then {rem_summary}"));
         }
     }
     details.join(", ")
@@ -550,6 +596,118 @@ mod tests {
             [
                 "25% chance to spend 1 charge on defending (Was Hit) if Character Using Combat Style (Combat, Enemy, Style: Magic) or Prayer Active"
             ]
+        );
+    }
+
+    #[test]
+    fn formats_disable_lifesteal_boolean_and_removal_effect() {
+        let mut catalog = GameCatalog::default();
+        let disable_line = modifier(
+            &catalog,
+            &ComponentModifier {
+                stat: mi2_data::StatKey {
+                    stats_type: "MelvorBase:Character".into(),
+                    name: "DisableLifesteal".into(),
+                },
+                value: 1.0,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            },
+        );
+        assert_eq!(disable_line, "Lifesteal Disabled");
+
+        let disable_scoped = modifier(
+            &catalog,
+            &ComponentModifier {
+                stat: mi2_data::StatKey {
+                    stats_type: "MelvorBase:Character".into(),
+                    name: "DisableLifesteal".into(),
+                },
+                value: 1.0,
+                local_context: Some(
+                    json!({"Component":{"Entity":"MelvorBase:Combat","Component":"Player"}}),
+                ),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            },
+        );
+        assert_eq!(disable_scoped, "Lifesteal Disabled (Combat, Player)");
+
+        catalog.turn_counting_effects.insert(
+            "MelvorBase:StunImmunity".to_string(),
+            CombatEffectDef {
+                id: "MelvorBase:StunImmunity".to_string(),
+                display_name: "Stun Immunity".to_string(),
+                icon: String::new(),
+                is_positive: true,
+                modifiers: Default::default(),
+                default_turns: Some(2),
+                default_attacks: None,
+                removal_effect: None,
+                proc_interval: None,
+                proc_count: None,
+                damage_per_proc: None,
+                percent_damage_dealt_per_proc: None,
+                damage_per_turn: None,
+                healing_per_turn: None,
+                max_stacks: None,
+                default_stacks_to_add: None,
+                stacks_required: None,
+                remove_on_miss: None,
+                should_interrupt_turn: None,
+                default_min_stacks: None,
+                default_max_stacks: None,
+            },
+        );
+        catalog.stun_effects.insert(
+            "MelvorBase:Stun".to_string(),
+            CombatEffectDef {
+                id: "MelvorBase:Stun".to_string(),
+                display_name: "Stun".to_string(),
+                icon: String::new(),
+                is_positive: false,
+                modifiers: Default::default(),
+                default_turns: Some(1),
+                default_attacks: None,
+                removal_effect: Some(json!({
+                    "Type": "MelvorBase:TurnCounting",
+                    "Data": {
+                        "Effect": "MelvorBase:StunImmunity",
+                        "Configuration": { "Turns": 2 }
+                    }
+                })),
+                proc_interval: None,
+                proc_count: None,
+                damage_per_proc: None,
+                percent_damage_dealt_per_proc: None,
+                damage_per_turn: None,
+                healing_per_turn: None,
+                max_stacks: None,
+                default_stacks_to_add: None,
+                stacks_required: None,
+                remove_on_miss: None,
+                should_interrupt_turn: None,
+                default_min_stacks: None,
+                default_max_stacks: None,
+            },
+        );
+
+        let proc = json!({
+            "Effect": {
+                "Type": "MelvorBase:Stun",
+                "Data": {
+                    "Effect": "MelvorBase:Stun",
+                    "Configuration": { "Turns": 1 }
+                }
+            },
+            "AppliesTo": "Target"
+        });
+        assert_eq!(
+            proc_line(&catalog, &proc, "On hit", 0.25),
+            "On hit · 25% Stun → Target, 1 turn, then Stun Immunity (2 turns)"
         );
     }
 

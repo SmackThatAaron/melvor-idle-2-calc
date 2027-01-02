@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use mi2_data::availability::{
     DISABLED_EQUIPMENT_SLOTS, DISABLED_FARMING_CATEGORIES, DISABLED_PRAYER_SLOTS,
@@ -666,6 +666,17 @@ fn dedup_sorted(items: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
+fn dedup_preserve_order(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 fn planner_output_only(c: &GameCatalog) -> BTreeSet<String> {
     // Keep a negative dependency on every possible input, including sources
     // that are currently locked. A newly owned item must still invalidate.
@@ -943,7 +954,7 @@ pub fn build_catalog_index(
             target: ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
                 recipe_id: r.id.clone(),
             }),
-            product_item_ids: dedup_sorted(products),
+            product_item_ids: dedup_preserve_order(products),
             ingredient_item_ids: Vec::new(),
             ingredients: Vec::new(),
             base_experience: r.base_experience,
@@ -974,7 +985,7 @@ pub fn build_catalog_index(
             target: ChainTarget::SkillAction(SkillActionTarget::Mining {
                 recipe_id: r.id.clone(),
             }),
-            product_item_ids: dedup_sorted(products),
+            product_item_ids: dedup_preserve_order(products),
             ingredient_item_ids: Vec::new(),
             ingredients: Vec::new(),
             base_experience: r.base_experience,
@@ -1008,7 +1019,7 @@ pub fn build_catalog_index(
                 recipe_id: r.id.clone(),
                 priority_product_id: None,
             }),
-            product_item_ids: dedup_sorted(products),
+            product_item_ids: dedup_preserve_order(products),
             ingredient_item_ids: Vec::new(),
             ingredients: Vec::new(),
             base_experience: r.base_experience,
@@ -1030,7 +1041,7 @@ pub fn build_catalog_index(
                 recipe_id: r.id.clone(),
                 alternative_reward_mode_id: None,
             }),
-            product_item_ids: dedup_sorted(
+            product_item_ids: dedup_preserve_order(
                 r.possible_products()
                     .filter(|p| p.quantity > 0)
                     .map(|p| p.item_id.clone()),
@@ -1056,7 +1067,7 @@ pub fn build_catalog_index(
             target: ChainTarget::SkillAction(SkillActionTarget::Cooking {
                 recipe_id: r.id.clone(),
             }),
-            product_item_ids: dedup_sorted(r.products.iter().map(|p| p.item_id.clone())),
+            product_item_ids: dedup_preserve_order(r.products.iter().map(|p| p.item_id.clone())),
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
@@ -1078,7 +1089,7 @@ pub fn build_catalog_index(
             target: ChainTarget::SkillAction(SkillActionTarget::Herblore {
                 recipe_id: r.id.clone(),
             }),
-            product_item_ids: dedup_sorted(r.products.iter().map(|p| p.item_id.clone())),
+            product_item_ids: dedup_preserve_order(r.products.iter().map(|p| p.item_id.clone())),
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
@@ -1104,7 +1115,7 @@ pub fn build_catalog_index(
             target: ChainTarget::SkillAction(SkillActionTarget::Firemaking {
                 recipe_id: r.id.clone(),
             }),
-            product_item_ids: dedup_sorted(r.products.iter().map(|p| p.item_id.clone())),
+            product_item_ids: dedup_preserve_order(r.products.iter().map(|p| p.item_id.clone())),
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
@@ -1134,7 +1145,7 @@ pub fn build_catalog_index(
             target: ChainTarget::SkillAction(SkillActionTarget::Hunting {
                 animal_id: a.id.clone(),
             }),
-            product_item_ids: dedup_sorted(products),
+            product_item_ids: dedup_preserve_order(products),
             ingredient_item_ids: Vec::new(),
             ingredients: Vec::new(),
             base_experience: a.base_experience,
@@ -1198,7 +1209,7 @@ pub fn build_catalog_index(
                     course_id: c.id.clone(),
                     path_id: path_id.clone(),
                 }),
-                product_item_ids: dedup_sorted(products),
+                product_item_ids: dedup_preserve_order(products),
                 ingredient_item_ids: ingredients.clone(),
                 ingredients: ingredient_qtys.clone(),
                 base_experience,
@@ -1225,7 +1236,7 @@ pub fn build_catalog_index(
             target: ChainTarget::SkillAction(SkillActionTarget::Thieving {
                 recipe_id: r.id.clone(),
             }),
-            product_item_ids: dedup_sorted(products),
+            product_item_ids: dedup_preserve_order(products),
             ingredient_item_ids: Vec::new(),
             ingredients: Vec::new(),
             base_experience: r.base_experience,
@@ -1325,7 +1336,7 @@ pub fn build_catalog_index(
                 animal_id: a.id.clone(),
                 target_item_id: None,
             }),
-            product_item_ids: dedup_sorted(a.products.iter().map(|p| p.item_id.clone())),
+            product_item_ids: dedup_preserve_order(a.products.iter().map(|p| p.item_id.clone())),
             ingredient_item_ids: dedup_sorted(a.eats.iter().map(|e| e.item_id.clone())),
             ingredients: a.eats.clone(),
             base_experience: a.base_experience,
@@ -1429,7 +1440,7 @@ pub fn build_catalog_index(
                     .collect(),
                 block_cost: m.block_cost.clone(),
                 reward_currency: m.reward_currency.clone(),
-                unlock_requirements: m.unlock_requirements.clone(),
+                unlock_requirements: catalog.effective_slayer_master_requirements(m),
             }
         })
         .collect();
@@ -1739,7 +1750,7 @@ pub fn build_catalog_index(
             display_name: l.display_name.clone(),
             icon_url: icon(&l.icon),
             costs: l.costs.clone(),
-            requirements: l.requirements.clone(),
+            requirements: catalog.effective_ranching_land_requirements(l),
         })
         .collect();
 
@@ -1754,7 +1765,7 @@ pub fn build_catalog_index(
             animal_limit: e.animal_limit,
             costs: e.costs.clone(),
             upgrades_to: e.upgrades_to.clone(),
-            requirements: e.requirements.clone(),
+            requirements: catalog.effective_ranching_enclosure_requirements(e),
         })
         .collect();
 
@@ -1766,7 +1777,7 @@ pub fn build_catalog_index(
             display_name: u.display_name.clone(),
             icon_url: icon(&u.icon),
             costs: u.costs.clone(),
-            requirements: u.requirements.clone(),
+            requirements: catalog.effective_ranching_enclosure_upgrade_requirements(u),
         })
         .collect();
 
@@ -1955,8 +1966,11 @@ pub fn build_catalog_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mi2_data::requirements::RequirementKind;
     use mi2_data::{
-        FarmingPlot, ItemCapabilities, RanchingEnclosure, RanchingEnclosureUpgrade, RanchingLand,
+        ArtisanRecipe, ChanceItemQty, FarmingPlot, ItemCapabilities, MiningRecipe,
+        RanchingEnclosure, RanchingEnclosureUpgrade, RanchingLand, RecipeCategory, Skill,
+        SlayerMaster, WoodcuttingRecipe,
     };
 
     fn plain_item(id: &str) -> Item {
@@ -2069,6 +2083,372 @@ mod tests {
         assert!(
             dto.planner_output_only.contains("MelvorBase:PureOutput"),
             "True output-only item should remain in planner_output_only"
+        );
+    }
+
+    #[test]
+    fn recipe_product_item_ids_preserve_primary_product_before_side_drops() {
+        let mut catalog = GameCatalog::default();
+        catalog.woodcutting_recipes.insert(
+            "MelvorBase:OakTree".to_string(),
+            WoodcuttingRecipe {
+                id: "MelvorBase:OakTree".to_string(),
+                display_name: "Oak Tree".to_string(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 15.0,
+                base_interval: 3000.0,
+                product: ItemQty {
+                    item_id: "MelvorBase:OakLog".to_string(),
+                    quantity: 1,
+                },
+                base_max_health: 10,
+                random_products_per_hit: vec![
+                    ChanceItemQty {
+                        item_id: "MelvorBase:BirdNest".to_string(),
+                        quantity: 1,
+                        chance: 0.05,
+                        is_collectable: false,
+                    },
+                    ChanceItemQty {
+                        item_id: "MelvorBase:OakLog".to_string(),
+                        quantity: 1,
+                        chance: 0.1,
+                        is_collectable: false,
+                    },
+                ],
+                random_products_per_cut: vec![ChanceItemQty {
+                    item_id: "MelvorBase:AmberSap".to_string(),
+                    quantity: 1,
+                    chance: 0.02,
+                    is_collectable: false,
+                }],
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.mining_recipes.insert(
+            "MelvorBase:TinVein".to_string(),
+            MiningRecipe {
+                id: "MelvorBase:TinVein".to_string(),
+                display_name: "Tin Vein".to_string(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 2000.0,
+                base_product_chance: 1.0,
+                product: ItemQty {
+                    item_id: "MelvorBase:TinOre".to_string(),
+                    quantity: 1,
+                },
+                random_products_per_hit: vec![ChanceItemQty {
+                    item_id: "MelvorBase:Geode".to_string(),
+                    quantity: 1,
+                    chance: 0.05,
+                    is_collectable: false,
+                }],
+                bar_item: Some("MelvorBase:BronzeBar".to_string()),
+                stone_item: Some("MelvorBase:Cobblestone".to_string()),
+                essence_item: Some("MelvorBase:AirEssence".to_string()),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.artisan_recipes.insert(
+            "MelvorBase:ForgeSteelSword".to_string(),
+            ArtisanRecipe {
+                id: "MelvorBase:ForgeSteelSword".to_string(),
+                skill_id: "MelvorBase:Smithing".to_string(),
+                display_name: "Steel Sword".to_string(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 25.0,
+                base_interval: 2000.0,
+                steps: 1,
+                ingredients: CostBundle::default(),
+                products: vec![
+                    ChanceItemQty {
+                        item_id: "MelvorBase:SteelSword".to_string(),
+                        quantity: 1,
+                        chance: 1.0,
+                        is_collectable: false,
+                    },
+                    ChanceItemQty {
+                        item_id: "MelvorBase:AshByproduct".to_string(),
+                        quantity: 1,
+                        chance: 0.25,
+                        is_collectable: false,
+                    },
+                    ChanceItemQty {
+                        item_id: "MelvorBase:SteelSword".to_string(),
+                        quantity: 1,
+                        chance: 0.1,
+                        is_collectable: false,
+                    },
+                ],
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+                goal_categories: Vec::new(),
+            },
+        );
+
+        let dto = build_catalog_index(&catalog, None);
+        let products_of = |id: &str| {
+            dto.recipes
+                .iter()
+                .find(|r| r.id == id)
+                .expect("recipe present")
+                .product_item_ids
+                .clone()
+        };
+
+        assert_eq!(
+            products_of("MelvorBase:OakTree"),
+            vec![
+                "MelvorBase:OakLog",
+                "MelvorBase:BirdNest",
+                "MelvorBase:AmberSap",
+            ],
+            "Woodcutting primary log must stay at index 0 ahead of alphabetically earlier side drops"
+        );
+        assert_eq!(
+            products_of("MelvorBase:TinVein"),
+            vec![
+                "MelvorBase:TinOre",
+                "MelvorBase:Geode",
+                "MelvorBase:BronzeBar",
+                "MelvorBase:Cobblestone",
+                "MelvorBase:AirEssence",
+            ],
+            "Mining primary ore must stay at index 0 ahead of Geode/Bar/Stone/Essence side drops"
+        );
+        assert_eq!(
+            products_of("MelvorBase:ForgeSteelSword"),
+            vec!["MelvorBase:SteelSword", "MelvorBase:AshByproduct"],
+            "Artisan primary product must stay at index 0 ahead of alphabetically earlier byproducts"
+        );
+    }
+
+    #[test]
+    fn slayer_master_and_ranching_dtos_export_effective_requirements() {
+        let mut catalog = GameCatalog::default();
+        let slayer_skill_req = Requirement {
+            is_or: false,
+            kind: RequirementKind::QuestComplete {
+                quest_id: "MelvorBase:UnlockSlayer".to_string(),
+            },
+        };
+        let ranching_skill_req = Requirement {
+            is_or: false,
+            kind: RequirementKind::QuestComplete {
+                quest_id: "MelvorBase:UnlockRanching".to_string(),
+            },
+        };
+        catalog.skills.insert(
+            "MelvorBase:Slayer".to_string(),
+            Skill {
+                id: "MelvorBase:Slayer".to_string(),
+                display_name: "Slayer".to_string(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![slayer_skill_req.clone()],
+            },
+        );
+        catalog.skills.insert(
+            "MelvorBase:Ranching".to_string(),
+            Skill {
+                id: "MelvorBase:Ranching".to_string(),
+                display_name: "Ranching".to_string(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![ranching_skill_req.clone()],
+            },
+        );
+
+        let master_req = Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Slayer".to_string(),
+                level: 25,
+            },
+        };
+        catalog.slayer_masters.insert(
+            "MelvorBase:TestMaster".to_string(),
+            SlayerMaster {
+                id: "MelvorBase:TestMaster".to_string(),
+                display_name: "Test Master".to_string(),
+                icon: String::new(),
+                areas: Vec::new(),
+                unlock_requirements: vec![master_req.clone()],
+                base_task_length: 10,
+                reroll_cost: CurrencyQty {
+                    currency_id: "MelvorBase:GP".to_string(),
+                    quantity: 100,
+                },
+                block_slots: Vec::new(),
+                block_cost: CurrencyQty {
+                    currency_id: "MelvorBase:GP".to_string(),
+                    quantity: 500,
+                },
+                reward_currency: "MelvorBase:SlayerCoins".to_string(),
+            },
+        );
+
+        let cat_req = Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Ranching".to_string(),
+                level: 15,
+            },
+        };
+        let cat_disp_req = Requirement {
+            is_or: false,
+            kind: RequirementKind::QuestComplete {
+                quest_id: "MelvorBase:LargePenUnlock".to_string(),
+            },
+        };
+        catalog.ranching_categories.insert(
+            "MelvorBase:LargePen".to_string(),
+            RecipeCategory {
+                id: "MelvorBase:LargePen".to_string(),
+                display_name: "Large Pen".to_string(),
+                icon: String::new(),
+                requirements: vec![cat_req.clone()],
+                display_requirements: vec![cat_disp_req.clone()],
+            },
+        );
+
+        let land_req = Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Ranching".to_string(),
+                level: 10,
+            },
+        };
+        let land_disp = Requirement {
+            is_or: false,
+            kind: RequirementKind::QuestComplete {
+                quest_id: "MelvorBase:LandDisplayGate".to_string(),
+            },
+        };
+        catalog.ranching_lands.insert(
+            "MelvorBase:Meadow".to_string(),
+            RanchingLand {
+                id: "MelvorBase:Meadow".to_string(),
+                display_name: "Meadow".to_string(),
+                icon: String::new(),
+                costs: CostBundle::default(),
+                requirements: vec![land_req.clone()],
+                display_requirements: vec![land_disp.clone()],
+            },
+        );
+
+        let enc_req = Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Ranching".to_string(),
+                level: 20,
+            },
+        };
+        let enc_disp = Requirement {
+            is_or: false,
+            kind: RequirementKind::QuestComplete {
+                quest_id: "MelvorBase:EncDisplayGate".to_string(),
+            },
+        };
+        catalog.ranching_enclosures.insert(
+            "MelvorBase:Barn".to_string(),
+            RanchingEnclosure {
+                id: "MelvorBase:Barn".to_string(),
+                display_name: "Barn".to_string(),
+                icon: String::new(),
+                category: Some("MelvorBase:LargePen".to_string()),
+                animals: Vec::new(),
+                animal_limit: 4,
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: vec![enc_req.clone()],
+                display_requirements: vec![enc_disp.clone()],
+            },
+        );
+
+        let upg_req = Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Ranching".to_string(),
+                level: 30,
+            },
+        };
+        let upg_disp = Requirement {
+            is_or: false,
+            kind: RequirementKind::QuestComplete {
+                quest_id: "MelvorBase:UpgDisplayGate".to_string(),
+            },
+        };
+        catalog.ranching_enclosure_upgrades.insert(
+            "MelvorBase:AutoFeeder".to_string(),
+            RanchingEnclosureUpgrade {
+                id: "MelvorBase:AutoFeeder".to_string(),
+                display_name: "Auto Feeder".to_string(),
+                icon: String::new(),
+                bonuses: Vec::new(),
+                costs: CostBundle::default(),
+                requirements: vec![upg_req.clone()],
+                display_requirements: vec![upg_disp.clone()],
+            },
+        );
+
+        let dto = build_catalog_index(&catalog, None);
+
+        let master = dto
+            .slayer_masters
+            .iter()
+            .find(|m| m.id == "MelvorBase:TestMaster")
+            .expect("slayer master present");
+        assert_eq!(
+            master.unlock_requirements,
+            vec![slayer_skill_req, master_req]
+        );
+
+        let land = dto
+            .ranching_lands
+            .iter()
+            .find(|l| l.id == "MelvorBase:Meadow")
+            .expect("ranching land present");
+        assert_eq!(
+            land.requirements,
+            vec![ranching_skill_req.clone(), land_req, land_disp]
+        );
+
+        let enclosure = dto
+            .ranching_enclosures
+            .iter()
+            .find(|e| e.id == "MelvorBase:Barn")
+            .expect("ranching enclosure present");
+        assert_eq!(
+            enclosure.requirements,
+            vec![
+                ranching_skill_req.clone(),
+                enc_req,
+                enc_disp,
+                cat_req,
+                cat_disp_req,
+            ]
+        );
+
+        let upgrade = dto
+            .ranching_enclosure_upgrades
+            .iter()
+            .find(|u| u.id == "MelvorBase:AutoFeeder")
+            .expect("ranching upgrade present");
+        assert_eq!(
+            upgrade.requirements,
+            vec![ranching_skill_req, upg_req, upg_disp]
         );
     }
 }

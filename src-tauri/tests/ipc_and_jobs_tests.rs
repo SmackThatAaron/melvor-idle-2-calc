@@ -2826,7 +2826,7 @@ fn c3_catalog_dto_filters_impossible_fishing_junk_and_zero_qty_farming_products(
     );
     assert_eq!(
         products_of("test:JunkFish"),
-        vec!["MelvorBase:Boot", "MelvorBase:Shrimp"]
+        vec!["MelvorBase:Shrimp", "MelvorBase:Boot"]
     );
     assert_eq!(
         products_of("test:StrippedJunkFish"),

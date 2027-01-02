@@ -2176,6 +2176,39 @@ impl GameCatalog {
         reqs
     }
 
+    pub fn effective_ranching_land_requirements(&self, l: &RanchingLand) -> Vec<Requirement> {
+        let mut reqs = self.skill_requirements("MelvorBase:Ranching");
+        append_condition_group(&mut reqs, &l.requirements);
+        append_condition_group(&mut reqs, &l.display_requirements);
+        reqs
+    }
+
+    pub fn effective_ranching_enclosure_requirements(
+        &self,
+        e: &RanchingEnclosure,
+    ) -> Vec<Requirement> {
+        let mut reqs = self.skill_requirements("MelvorBase:Ranching");
+        append_condition_group(&mut reqs, &e.requirements);
+        append_condition_group(&mut reqs, &e.display_requirements);
+        if let Some(cat_id) = &e.category
+            && let Some(cat) = self.ranching_categories.get(cat_id)
+        {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_ranching_enclosure_upgrade_requirements(
+        &self,
+        u: &RanchingEnclosureUpgrade,
+    ) -> Vec<Requirement> {
+        let mut reqs = self.skill_requirements("MelvorBase:Ranching");
+        append_condition_group(&mut reqs, &u.requirements);
+        append_condition_group(&mut reqs, &u.display_requirements);
+        reqs
+    }
+
     pub fn effective_ranching_animal_requirements(&self, a: &RanchingAnimal) -> Vec<Requirement> {
         let mut reqs = self.skill_requirements("MelvorBase:Ranching");
         append_condition_group(&mut reqs, &a.requirements);
@@ -6515,4 +6548,152 @@ fn build_all_entity_owner_map(
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::requirements::RequirementKind;
+
+    fn req_level(skill_id: &str, level: u32, is_or: bool) -> Requirement {
+        Requirement {
+            is_or,
+            kind: RequirementKind::Level {
+                skill_id: skill_id.to_string(),
+                level,
+            },
+        }
+    }
+
+    fn req_quest(quest_id: &str, is_or: bool) -> Requirement {
+        Requirement {
+            is_or,
+            kind: RequirementKind::QuestComplete {
+                quest_id: quest_id.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn effective_ranching_land_enclosure_and_upgrade_requirements_include_skill_category_and_display_gates()
+     {
+        let mut catalog = GameCatalog::default();
+        let skill_gate = req_quest("MelvorBase:UnlockRanching", false);
+        catalog.skills.insert(
+            "MelvorBase:Ranching".to_string(),
+            Skill {
+                id: "MelvorBase:Ranching".to_string(),
+                display_name: "Ranching".to_string(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![skill_gate.clone()],
+            },
+        );
+
+        let cat_req = req_level("MelvorBase:Ranching", 15, true);
+        let cat_disp_req = req_quest("MelvorBase:RanchingTier2", true);
+        catalog.ranching_categories.insert(
+            "MelvorBase:LargePenCategory".to_string(),
+            RecipeCategory {
+                id: "MelvorBase:LargePenCategory".to_string(),
+                display_name: "Large Pens".to_string(),
+                icon: String::new(),
+                requirements: vec![cat_req.clone()],
+                display_requirements: vec![cat_disp_req.clone()],
+            },
+        );
+
+        let land_req = req_level("MelvorBase:Ranching", 10, true);
+        let land_disp = req_quest("MelvorBase:MeadowQuest", true);
+        let land = RanchingLand {
+            id: "MelvorBase:Meadow".to_string(),
+            display_name: "Meadow".to_string(),
+            icon: String::new(),
+            costs: CostBundle::default(),
+            requirements: vec![land_req],
+            display_requirements: vec![land_disp],
+        };
+
+        let enc_req = req_level("MelvorBase:Ranching", 20, true);
+        let enc_disp = req_quest("MelvorBase:BarnQuest", true);
+        let enclosure = RanchingEnclosure {
+            id: "MelvorBase:Barn".to_string(),
+            display_name: "Barn".to_string(),
+            icon: String::new(),
+            category: Some("MelvorBase:LargePenCategory".to_string()),
+            animals: Vec::new(),
+            animal_limit: 4,
+            costs: CostBundle::default(),
+            upgrades_to: None,
+            requirements: vec![enc_req],
+            display_requirements: vec![enc_disp],
+        };
+
+        let upg_req = req_level("MelvorBase:Ranching", 30, true);
+        let upg_disp = req_quest("MelvorBase:FeederQuest", true);
+        let upgrade = RanchingEnclosureUpgrade {
+            id: "MelvorBase:AutoFeeder".to_string(),
+            display_name: "Auto Feeder".to_string(),
+            icon: String::new(),
+            bonuses: Vec::new(),
+            costs: CostBundle::default(),
+            requirements: vec![upg_req],
+            display_requirements: vec![upg_disp],
+        };
+
+        assert_eq!(
+            catalog.effective_ranching_land_requirements(&land),
+            vec![
+                skill_gate.clone(),
+                req_level("MelvorBase:Ranching", 10, false),
+                req_quest("MelvorBase:MeadowQuest", false),
+            ],
+            "effective_ranching_land_requirements must merge skill, own, and display gates as separate AND groups"
+        );
+
+        assert_eq!(
+            catalog.effective_ranching_enclosure_requirements(&enclosure),
+            vec![
+                skill_gate.clone(),
+                req_level("MelvorBase:Ranching", 20, false),
+                req_quest("MelvorBase:BarnQuest", false),
+                req_level("MelvorBase:Ranching", 15, false),
+                req_quest("MelvorBase:RanchingTier2", false),
+            ],
+            "effective_ranching_enclosure_requirements must merge skill, own, display, and category gates"
+        );
+
+        assert_eq!(
+            catalog.effective_ranching_enclosure_upgrade_requirements(&upgrade),
+            vec![
+                skill_gate,
+                req_level("MelvorBase:Ranching", 30, false),
+                req_quest("MelvorBase:FeederQuest", false),
+            ],
+            "effective_ranching_enclosure_upgrade_requirements must merge skill, own, and display gates"
+        );
+    }
+
+    #[test]
+    fn effective_ranching_enclosure_requirements_without_category_or_skill_gate() {
+        let catalog = GameCatalog::default();
+        let enclosure = RanchingEnclosure {
+            id: "MelvorBase:StarterPen".to_string(),
+            display_name: "Starter Pen".to_string(),
+            icon: String::new(),
+            category: None,
+            animals: Vec::new(),
+            animal_limit: 2,
+            costs: CostBundle::default(),
+            upgrades_to: None,
+            requirements: vec![req_level("MelvorBase:Ranching", 1, false)],
+            display_requirements: Vec::new(),
+        };
+
+        assert_eq!(
+            catalog.effective_ranching_enclosure_requirements(&enclosure),
+            vec![req_level("MelvorBase:Ranching", 1, false)]
+        );
+    }
 }
