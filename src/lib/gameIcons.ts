@@ -143,6 +143,9 @@ export function getSourceIconUrl(
     if ("AgilityReward" in sourceKind) {
       return getGameUiIcon(catalog, "agility");
     }
+    if ("QuestReward" in sourceKind) {
+      return getGameUiIcon(catalog, "quests");
+    }
     if ("Gathering" in sourceKind) {
       return getSkillIconUrl(catalog, sourceKind.Gathering.skill_id);
     }

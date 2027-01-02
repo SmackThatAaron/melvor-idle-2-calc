@@ -135,9 +135,10 @@ export function TrainingMethods({
     let maxXp = 0;
     let maxGp = 0;
     for (const r of items) {
-      if (r.xp > maxXp) maxXp = r.xp;
+      if (r.row.blocked_reason) continue;
+      if (Number.isFinite(r.xp) && r.xp > maxXp) maxXp = r.xp;
       const absGp = Math.abs(r.gp);
-      if (absGp > maxGp) maxGp = absGp;
+      if (Number.isFinite(absGp) && absGp > maxGp) maxGp = absGp;
     }
     return { group: items, bestXp: maxXp, maxGold: maxGp };
   }, [rows, catalog, lookup, skillId, remaining, sort, descending]);

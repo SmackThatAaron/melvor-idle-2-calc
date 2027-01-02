@@ -185,7 +185,8 @@ export function App() {
     createDefaultProfile("default", "Main Profile"),
   );
   const [isProfileDirty, setIsProfileDirty] = useState(false);
-  const [savingProfile, setSavingProfile] = useState(false);
+  const [savingProfileCount, setSavingProfileCount] = useState(0);
+  const savingProfile = savingProfileCount > 0;
 
   const [denominator, setDenominator] = useState<RateDenominator>("WallClockMax");
   const [previewLocked, setPreviewLocked] = useState(false);
@@ -867,10 +868,16 @@ export function App() {
     async (overrideProfile?: PlayerProfile) => {
       const target = overrideProfile ?? activeProfileRef.current;
       const saveRev = profileRevisionRef.current;
-      setSavingProfile(true);
+      setSavingProfileCount((c) => c + 1);
       setStatusNotice(null);
       try {
-        await saveProfile(target);
+        try {
+          await saveProfile(target);
+        } finally {
+          if (isMountedRef.current) {
+            setSavingProfileCount((c) => Math.max(0, c - 1));
+          }
+        }
         if (!isMountedRef.current) return;
         if (profileRevisionRef.current === saveRev) {
           if (overrideProfile && activeProfileRef.current !== overrideProfile) {
@@ -889,13 +896,11 @@ export function App() {
               : prev,
           );
         }
-        setSavingProfile(false);
         await refreshProfileList();
         if (!isMountedRef.current) return;
         setStatusNotice({ kind: "info", text: `Saved profile "${target.name}".` });
       } catch (err) {
         if (!isMountedRef.current) return;
-        setSavingProfile(false);
         const msg = err instanceof Error ? err.message : String(err);
         setStatusNotice({ kind: "error", text: `Failed to save profile: ${msg}` });
         throw err;
@@ -943,8 +948,6 @@ export function App() {
         /* Storage is optional. */
       }
       if (!isMountedRef.current) return;
-      if (deletingActive && preDeleteSeq !== profileLoadSeqRef.current) return;
-      const loadSeq = deletingActive ? preDeleteSeq : ++profileLoadSeqRef.current;
 
       let remaining: ProfileSummary[] | null = null;
       let listError: string | null = null;
@@ -953,13 +956,27 @@ export function App() {
       } catch (err) {
         listError = err instanceof Error ? err.message : String(err);
       }
-      if (!isMountedRef.current || loadSeq !== profileLoadSeqRef.current) return;
+      if (!isMountedRef.current) return;
 
       if (remaining !== null) {
         setProfiles(remaining);
       } else {
         setProfiles((prev) => prev.filter((p) => p.id !== profileId));
       }
+
+      if (!deletingActive) {
+        if (listError) {
+          setStatusNotice({
+            kind: "error",
+            text: `Deleted profile "${profileId}", but failed to refresh profile list: ${listError}`,
+          });
+        } else {
+          setStatusNotice({ kind: "info", text: `Deleted profile "${profileId}".` });
+        }
+        return;
+      }
+
+      if (preDeleteSeq !== profileLoadSeqRef.current) return;
 
       const candidates =
         remaining ?? profilesRef.current.filter((p) => p.id !== profileId);
@@ -969,11 +986,11 @@ export function App() {
       for (const candidate of candidates) {
         try {
           const loaded = await loadProfile(candidate.id);
-          if (!isMountedRef.current || loadSeq !== profileLoadSeqRef.current) return;
+          if (!isMountedRef.current || preDeleteSeq !== profileLoadSeqRef.current) return;
           nextProfile = loaded;
           break;
         } catch (err) {
-          if (!isMountedRef.current || loadSeq !== profileLoadSeqRef.current) return;
+          if (!isMountedRef.current || preDeleteSeq !== profileLoadSeqRef.current) return;
           loadError = err instanceof Error ? err.message : String(err);
         }
       }

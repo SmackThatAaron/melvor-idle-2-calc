@@ -128,7 +128,7 @@ function DistributionChart({
             className="h-32 w-full"
           >
             {bins.map((bin, idx) => {
-              if (bin.count === 0 || bin.fraction <= 0) {
+              if (bin.count === 0 || !Number.isFinite(bin.fraction) || bin.fraction <= 0) {
                 return null;
               }
               const barWidth = Math.max(8, Math.floor(Math.max(240, bins.length * 16) / bins.length) - 3);

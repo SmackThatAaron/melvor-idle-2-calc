@@ -226,6 +226,7 @@ export function GlobalHeader({
   const steamDialogRef = useRef<HTMLDialogElement | null>(null);
   const deleteDialogRef = useRef<HTMLDialogElement | null>(null);
   const settingsContainerRef = useRef<HTMLDivElement | null>(null);
+  const settingsButtonRef = useRef<HTMLButtonElement | null>(null);
   const tabButtonRefs = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement | null>>>({});
   const isMountedRef = useRef(true);
   const steamSeqRef = useRef(0);
@@ -257,6 +258,7 @@ export function GlobalHeader({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setSettingsOpen(false);
+        settingsButtonRef.current?.focus();
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
@@ -430,6 +432,7 @@ export function GlobalHeader({
   const renderSettingsPopover = () => (
     <div ref={settingsContainerRef} className="relative">
       <button
+        ref={settingsButtonRef}
         type="button"
         aria-expanded={settingsOpen}
         aria-haspopup="dialog"

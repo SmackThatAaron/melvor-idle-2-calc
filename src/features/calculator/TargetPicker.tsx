@@ -470,7 +470,13 @@ export function TargetPicker({
   const [levelInput, setLevelInput] = useState("60");
   const [xpInput, setXpInput] = useState("50000");
   const [durationInput, setDurationInput] = useState("4");
-  const [modeSkillId, setModeSkillId] = useState<string>("");
+  const activeModeSkillId =
+    typeof mode === "object" && "TargetLevel" in mode
+      ? mode.TargetLevel.skill_id ?? null
+      : typeof mode === "object" && "TargetXp" in mode
+        ? mode.TargetXp.skill_id ?? null
+        : null;
+  const modeSkillId = activeModeSkillId ?? "";
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -489,10 +495,8 @@ export function TargetPicker({
             ? prev
             : String(mode.TargetLevel.target_level),
         );
-        setModeSkillId(mode.TargetLevel.skill_id ?? "");
       } else if ("TargetXp" in mode) {
         setXpInput((prev) => (Number(prev) === mode.TargetXp.xp_gain ? prev : String(mode.TargetXp.xp_gain)));
-        setModeSkillId(mode.TargetXp.skill_id ?? "");
       } else if ("TargetDuration" in mode) {
         setDurationInput((prev) =>
           Number(prev) === mode.TargetDuration ? prev : String(mode.TargetDuration),
@@ -769,12 +773,6 @@ export function TargetPicker({
     }
   };
 
-  const activeModeSkillId =
-    typeof mode === "object" && "TargetLevel" in mode
-      ? mode.TargetLevel.skill_id
-      : typeof mode === "object" && "TargetXp" in mode
-        ? mode.TargetXp.skill_id
-        : null;
   const activeModeSkillName = activeModeSkillId
     ? (skillNameMap.get(activeModeSkillId) ?? shortEntityId(activeModeSkillId))
     : null;
@@ -1172,7 +1170,6 @@ export function TargetPicker({
               id="calc-target-level-skill"
               value={modeSkillId}
               onChange={(e) => {
-                setModeSkillId(e.target.value);
                 const lvl = Math.min(MAX_LIVE_SKILL_LEVEL, Math.max(2, Math.round(Number(levelInput) || 60)));
                 onChangeMode({
                   TargetLevel: { skill_id: e.target.value || null, target_level: lvl },
@@ -1231,7 +1228,6 @@ export function TargetPicker({
               id="calc-target-xp-skill"
               value={modeSkillId}
               onChange={(e) => {
-                setModeSkillId(e.target.value);
                 const xp = Math.max(1, Number(xpInput) || 50000);
                 onChangeMode({ TargetXp: { skill_id: e.target.value || null, xp_gain: xp } });
               }}
