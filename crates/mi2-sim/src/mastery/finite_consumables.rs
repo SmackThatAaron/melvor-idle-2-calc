@@ -1577,6 +1577,7 @@ fn slot_available_stock(profile: &PlayerProfile, loadout: &SkillLoadout, item_id
         .iter()
         .chain(&loadout.bait)
         .chain(&loadout.trap)
+        .chain(&loadout.food)
         .chain(loadout.extra_consumables.values())
         .filter(|s| s.enabled && s.item_id == item_id && s.depletion_mode == DepletionMode::Deplete)
         .filter_map(|s| s.quantity_override)
@@ -3721,6 +3722,15 @@ fn blended_with_spent_opt(
             return Query::Unreachable;
         }
         deduct_segment_burn(seg, take_h, &mut rem_stock, Some(spent));
+        for (id, &min_q) in &seg.inputs.minimum {
+            let prev_spent = consumed_total.get(id).copied().unwrap_or(0.0);
+            consumed_total.entry(id.clone()).or_default();
+            let peak = peak_needed.entry(id.clone()).or_default();
+            *peak = (*peak).max(prev_spent + min_q as f64);
+            let start_min = ((prev_spent - 1e-8).ceil().max(0.0) as u64).saturating_add(min_q);
+            let e = minimum.entry(id.clone()).or_default();
+            *e = (*e).max(start_min);
+        }
         for (id, &rate) in &seg.inputs.per_hour {
             let cum = consumed_total.entry(id.clone()).or_default();
             *cum += rate * take_h;
@@ -3731,13 +3741,10 @@ fn blended_with_spent_opt(
         for (id, &res_q) in &seg.inputs.reserve {
             if !seg.inputs.per_hour.contains_key(id) {
                 let cum = consumed_total.get(id).copied().unwrap_or(0.0);
+                consumed_total.entry(id.clone()).or_default();
                 let peak = peak_needed.entry(id.clone()).or_default();
                 *peak = (*peak).max(cum + res_q);
             }
-        }
-        for (id, &min_q) in &seg.inputs.minimum {
-            let e = minimum.entry(id.clone()).or_default();
-            *e = (*e).max(min_q);
         }
         xp_sum += seg.xp_per_hr * take_h;
         journal_sum += seg.journal_xp_per_hr * take_h;
@@ -4330,7 +4337,7 @@ fn advance_with_spent_opt(
             let entry = debits.entry(id.clone()).or_default();
             *entry = entry.saturating_add(pool_debit);
         }
-        if let Some(lo) = profile.skill_loadouts.get_mut(skill_id) {
+        for lo in profile.skill_loadouts.values_mut() {
             let mut dec = |slot: &mut Option<mi2_data::profile::ConsumableSlotConfig>| {
                 if let Some(s) = slot
                     && s.enabled
@@ -4346,6 +4353,7 @@ fn advance_with_spent_opt(
             dec(&mut lo.bait);
             dec(&mut lo.trap);
             dec(&mut lo.food);
+            dec(&mut lo.ammo);
             for slot in lo.extra_consumables.values_mut() {
                 if slot.enabled
                     && slot.item_id == id
@@ -4919,6 +4927,113 @@ mod tests {
             replay.cache_hits.load(std::sync::atomic::Ordering::Relaxed),
             1,
             "second identical remaining-stock replay must hit AstrologyReplay.cache"
+        );
+    }
+
+    #[test]
+    fn w6_p2_1_slot_available_stock_includes_food_override() {
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity("test:BonusPie", 100);
+        let mut slot =
+            mi2_data::profile::ConsumableSlotConfig::new("test:BonusPie", DepletionMode::Deplete);
+        slot.quantity_override = Some(3);
+        let loadout = SkillLoadout {
+            food: Some(slot),
+            ..Default::default()
+        };
+        assert_eq!(
+            slot_available_stock(&profile, &loadout, "test:BonusPie"),
+            3,
+            "slot_available_stock must honor food slot quantity_override"
+        );
+    }
+
+    #[test]
+    fn w6_p2_2_blended_minimum_accounts_for_prior_segment_spend() {
+        let mut seg0 = mk_seg(0.5, true, 20.0, 0.0, 1000.0);
+        seg0.inputs.minimum.clear();
+        let mut seg1 = mk_seg(0.5, true, 0.0, 0.0, 1000.0);
+        seg1.inputs.per_hour.clear();
+        seg1.inputs.reserve.clear();
+        seg1.inputs.minimum.insert("ore".into(), 2);
+
+        let mut act = ActivityRate::default();
+        act.payouts.finite_consumables = Some(Box::new(Projection {
+            initial_stock: BTreeMap::new(),
+            agility_course_table: None,
+            agility_bonus_replay: None,
+            astrology_replay: None,
+            segments: vec![seg0, seg1],
+        }));
+
+        let Query::Value(bl) = blended(&act, 1.0) else {
+            panic!("expected blended value");
+        };
+        let spent = bl.inputs.per_hour["ore"] * 1.0;
+        let res = bl.inputs.reserve.get("ore").copied().unwrap_or(0.0);
+        let min = bl.inputs.minimum.get("ore").copied().unwrap_or(0);
+        assert!(
+            (spent - 10.0).abs() < 1e-9,
+            "expected 10 spent, got {spent}"
+        );
+        assert!(
+            (spent + res - 12.0).abs() < 1e-9,
+            "expected startup stock 12 (10 prior spend + 2 gate), got spent={spent}, res={res}"
+        );
+        assert_eq!(min, 12, "expected combined minimum 12, got {min}");
+    }
+
+    #[test]
+    fn w6_p2_4_advance_decrements_quantity_override_across_all_skill_loadouts() {
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity("test:SharedPot", 20);
+        let mut pot =
+            mi2_data::profile::ConsumableSlotConfig::new("test:SharedPot", DepletionMode::Deplete);
+        pot.quantity_override = Some(5);
+        profile.skill_loadouts.insert(
+            "MelvorBase:Smithing".into(),
+            SkillLoadout {
+                potion: Some(pot.clone()),
+                ..Default::default()
+            },
+        );
+        profile.skill_loadouts.insert(
+            "MelvorBase:Woodcutting".into(),
+            SkillLoadout {
+                potion: Some(pot),
+                ..Default::default()
+            },
+        );
+
+        let mut seg = mk_seg(1.0, true, 0.0, 0.0, 1000.0);
+        seg.burn_per_hour.push(("test:SharedPot".into(), 3.0));
+        let mut act = ActivityRate::default();
+        act.payouts.finite_consumables = Some(Box::new(Projection {
+            initial_stock: BTreeMap::from([("test:SharedPot".into(), 5.0)]),
+            agility_course_table: None,
+            agility_bonus_replay: None,
+            astrology_replay: None,
+            segments: vec![seg],
+        }));
+
+        let (changed, debits) = advance(&mut profile, "MelvorBase:Smithing", &act, 1.0);
+        assert!(changed);
+        assert_eq!(debits.get("test:SharedPot").copied(), Some(3));
+        assert_eq!(
+            profile.skill_loadouts["MelvorBase:Smithing"]
+                .potion
+                .as_ref()
+                .and_then(|p| p.quantity_override),
+            Some(2),
+            "active skill loadout quantity_override must decrement"
+        );
+        assert_eq!(
+            profile.skill_loadouts["MelvorBase:Woodcutting"]
+                .potion
+                .as_ref()
+                .and_then(|p| p.quantity_override),
+            Some(2),
+            "other skill loadouts sharing the same Deplete item must also decrement quantity_override"
         );
     }
 }

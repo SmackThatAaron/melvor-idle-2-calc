@@ -1365,57 +1365,76 @@ impl<'a> QuestPlanCache<'a> {
         if qty == 0 || depth >= 6 {
             return Some(total_h);
         }
-        let ChainTarget::SkillAction(sa) = target else {
-            return Some(total_h);
-        };
-        let (ingredients, prod_per_action): (&[mi2_data::ItemQty], f64) = match sa {
-            SkillActionTarget::Artisan { recipe_id, .. } => {
-                let Some(r) = catalog.artisan_recipes.get(recipe_id) else {
+        let (ingredients, currencies, prod_per_action): (
+            &[mi2_data::ItemQty],
+            &[mi2_data::CurrencyQty],
+            f64,
+        ) = match target {
+            ChainTarget::Passive(PassiveTarget::Farming { recipe_id }) => {
+                let Some(r) = catalog.farming_recipes.get(recipe_id) else {
                     return Some(total_h);
                 };
-                let per = item_filter
-                    .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
-                    .map_or(1.0, |p| {
-                        (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
-                    });
-                (&r.ingredients.items, per)
-            }
-            SkillActionTarget::Cooking { recipe_id } => {
-                let Some(r) = catalog.cooking_recipes.get(recipe_id) else {
-                    return Some(total_h);
+                let per = if let Some(fid) = item_filter {
+                    if fid == r.product.item_id {
+                        r.product.quantity.max(1) as f64
+                    } else {
+                        return Some(total_h);
+                    }
+                } else {
+                    1.0
                 };
-                let per = item_filter
-                    .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
-                    .map_or(1.0, |p| {
-                        (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
-                    });
-                (&r.ingredients.items, per)
+                (&r.ingredients.items, &r.ingredients.currencies, per)
             }
-            SkillActionTarget::Herblore { recipe_id } => {
-                let Some(r) = catalog.herblore_recipes.get(recipe_id) else {
-                    return Some(total_h);
-                };
-                let per = item_filter
-                    .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
-                    .map_or(1.0, |p| {
-                        (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
-                    });
-                (&r.ingredients.items, per)
-            }
-            SkillActionTarget::Firemaking { recipe_id } => {
-                let Some(r) = catalog.firemaking_recipes.get(recipe_id) else {
-                    return Some(total_h);
-                };
-                let per = item_filter
-                    .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
-                    .map_or(1.0, |p| {
-                        (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
-                    });
-                (&r.ingredients.items, per)
-            }
+            ChainTarget::SkillAction(sa) => match sa {
+                SkillActionTarget::Artisan { recipe_id, .. } => {
+                    let Some(r) = catalog.artisan_recipes.get(recipe_id) else {
+                        return Some(total_h);
+                    };
+                    let per = item_filter
+                        .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
+                        .map_or(1.0, |p| {
+                            (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
+                        });
+                    (&r.ingredients.items, &r.ingredients.currencies, per)
+                }
+                SkillActionTarget::Cooking { recipe_id } => {
+                    let Some(r) = catalog.cooking_recipes.get(recipe_id) else {
+                        return Some(total_h);
+                    };
+                    let per = item_filter
+                        .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
+                        .map_or(1.0, |p| {
+                            (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
+                        });
+                    (&r.ingredients.items, &r.ingredients.currencies, per)
+                }
+                SkillActionTarget::Herblore { recipe_id } => {
+                    let Some(r) = catalog.herblore_recipes.get(recipe_id) else {
+                        return Some(total_h);
+                    };
+                    let per = item_filter
+                        .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
+                        .map_or(1.0, |p| {
+                            (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
+                        });
+                    (&r.ingredients.items, &r.ingredients.currencies, per)
+                }
+                SkillActionTarget::Firemaking { recipe_id } => {
+                    let Some(r) = catalog.firemaking_recipes.get(recipe_id) else {
+                        return Some(total_h);
+                    };
+                    let per = item_filter
+                        .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
+                        .map_or(1.0, |p| {
+                            (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
+                        });
+                    (&r.ingredients.items, &r.ingredients.currencies, per)
+                }
+                _ => return Some(total_h),
+            },
             _ => return Some(total_h),
         };
-        if ingredients.is_empty() {
+        if ingredients.is_empty() && currencies.is_empty() {
             return Some(total_h);
         }
         let actions_needed = if item_filter.is_some() {
@@ -1428,6 +1447,34 @@ impl<'a> QuestPlanCache<'a> {
         };
         let (qid, step_u32) = step_scope.unwrap_or(("", 0));
         let bank_snapshot = remaining_bank.clone();
+        for cur in currencies {
+            if cur.quantity <= 0 {
+                continue;
+            }
+            let need = actions_needed.saturating_mul(cur.quantity as u64);
+            if need == 0 {
+                continue;
+            }
+            let key = format!("currency:{}", cur.currency_id);
+            let avail = remaining_bank
+                .entry(key)
+                .or_insert_with(|| profile.owned_pool.currency(&cur.currency_id).max(0) as u64);
+            let shortfall = if use_bank_stock {
+                let used = need.min(*avail);
+                *avail = avail.saturating_sub(used);
+                need.saturating_sub(used)
+            } else {
+                need
+            };
+            if shortfall == 0 {
+                continue;
+            }
+            if cur.currency_id == "MelvorBase:GoldPieces" && !use_bank_stock {
+                continue;
+            }
+            *remaining_bank = bank_snapshot;
+            return None;
+        }
         for ing in ingredients {
             if ing.quantity <= 0 {
                 continue;

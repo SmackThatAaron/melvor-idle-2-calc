@@ -252,6 +252,7 @@ fn finish(
                         (std::borrow::Cow::Borrowed(&a.inputs), a.xp_per_hr)
                     }
                 };
+            let prev_spent = inputs.per_hour.clone();
             for (id, rate) in &leg_inputs.per_hour {
                 let spent = rate * leg.hours;
                 *inputs.per_hour.entry(id.clone()).or_default() += spent;
@@ -264,10 +265,14 @@ fn finish(
                 }
             }
             for (id, &n) in &leg_inputs.minimum {
+                let prior = prev_spent.get(id).copied().unwrap_or(0.);
+                inputs.per_hour.entry(id.clone()).or_default();
+                let start_min = ((prior - 1e-8).ceil().max(0.) as u64).saturating_add(n);
                 let min = inputs.minimum.entry(id.clone()).or_default();
-                *min = (*min).max(n);
+                *min = (*min).max(start_min);
             }
             for (id, &n) in &leg_inputs.reserve {
+                inputs.per_hour.entry(id.clone()).or_default();
                 let reserve = inputs.reserve.entry(id.clone()).or_default();
                 *reserve = (*reserve).max(n);
             }
@@ -1390,4 +1395,78 @@ fn hunting(
         }
     }
     Err(locked())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w6_p2_2_finish_combines_minimum_with_prior_leg_spend() {
+        let mut catalog = GameCatalog::default();
+        catalog.items.insert(
+            "test:Snare".into(),
+            mi2_data::Item {
+                id: "test:Snare".into(),
+                display_name: "Snare".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                capabilities: Default::default(),
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity("test:Snare", 20);
+        let token = SimJobToken::new();
+        let mut prices = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+
+        let mut act1 = ActivityRate::default();
+        act1.inputs.per_hour.insert("test:Snare".into(), 10.0);
+        act1.xp_per_hr = 100.0;
+
+        let mut act2 = ActivityRate::default();
+        act2.inputs.per_hour.insert("test:Snare".into(), 0.0);
+        act2.inputs.minimum.insert("test:Snare".into(), 2);
+        act2.xp_per_hr = 100.0;
+
+        let mk_leg = |label: &str| Leg {
+            target: SkillActionTarget::Hunting {
+                animal_id: "test:Animal".into(),
+            },
+            stop: StopCondition::DurationHours(1.0),
+            setup: None,
+            journal_xp: 0.0,
+            label: label.into(),
+            hours: 1.0,
+            gains: BTreeMap::new(),
+            knowledge: 0.0,
+            laps: 10,
+            minor: vec![],
+            major: vec![],
+        };
+
+        let q = finish(
+            &catalog,
+            vec![(mk_leg("leg1"), &act1), (mk_leg("leg2"), &act2)],
+            &mut prices,
+        )
+        .expect("quote must succeed with 20 banked snares");
+
+        assert_eq!(
+            q.bill.needs.get("test:Snare").copied(),
+            Some(12),
+            "startup stock must cover 10 spent on leg 1 + 2 minimum gate on leg 2"
+        );
+        assert_eq!(
+            q.bill.returned.get("test:Snare").copied(),
+            Some(2),
+            "2 unconsumed gate snares must be returned after leg 2"
+        );
+    }
 }

@@ -739,7 +739,7 @@ pub(crate) fn equip_toolbelt_safely(
     if let Some(item) = catalog.items.get(item_id)
         && is_consumable_toolbelt(item, slot_id)
     {
-        let prev_mode = loadout
+        let prev_cfg = loadout
             .extra_consumables
             .get(slot_id)
             .filter(|c| c.item_id == item_id)
@@ -754,12 +754,13 @@ pub(crate) fn equip_toolbelt_safely(
                     .extra_consumables
                     .values()
                     .find(|c| c.item_id == item_id)
-            })
-            .map_or(DepletionMode::Deplete, |c| c.depletion_mode);
-        loadout.extra_consumables.insert(
-            slot_id.to_string(),
-            ConsumableSlotConfig::new(item_id.to_string(), prev_mode),
+            });
+        let mut cfg = ConsumableSlotConfig::new(
+            item_id.to_string(),
+            prev_cfg.map_or(DepletionMode::Deplete, |c| c.depletion_mode),
         );
+        cfg.quantity_override = prev_cfg.and_then(|c| c.quantity_override);
+        loadout.extra_consumables.insert(slot_id.to_string(), cfg);
     } else {
         loadout.extra_consumables.remove(slot_id);
     }
@@ -2276,7 +2277,7 @@ pub fn optimize_owned_thieving_loadout(
                     }
                     strip_toolbelt_potion_slots(catalog, &mut trial);
                     trial.extra_consumables.remove(slot_id);
-                    let prev_mode = base
+                    let prev_cfg = base
                         .potion
                         .as_ref()
                         .filter(|p| p.item_id == *item_id)
@@ -2289,9 +2290,13 @@ pub fn optimize_owned_thieving_loadout(
                             base.extra_consumables
                                 .values()
                                 .find(|c| c.item_id == *item_id)
-                        })
-                        .map_or(DepletionMode::Deplete, |p| p.depletion_mode);
-                    trial.potion = Some(ConsumableSlotConfig::new(item_id.clone(), prev_mode));
+                        });
+                    let mut cfg = ConsumableSlotConfig::new(
+                        item_id.clone(),
+                        prev_cfg.map_or(DepletionMode::Deplete, |p| p.depletion_mode),
+                    );
+                    cfg.quantity_override = prev_cfg.and_then(|p| p.quantity_override);
+                    trial.potion = Some(cfg);
                 } else {
                     equip_toolbelt_safely(catalog, &mut trial, slot_id, item_id, &base);
                 }
@@ -2332,12 +2337,13 @@ pub fn optimize_owned_thieving_loadout(
                     continue;
                 }
                 let mut trial = cur.clone();
-                let prev_mode = base
-                    .food
-                    .as_ref()
-                    .filter(|f| f.item_id == *food_id)
-                    .map_or(DepletionMode::Deplete, |f| f.depletion_mode);
-                trial.food = Some(ConsumableSlotConfig::new(food_id.clone(), prev_mode));
+                let prev_cfg = base.food.as_ref().filter(|f| f.item_id == *food_id);
+                let mut cfg = ConsumableSlotConfig::new(
+                    food_id.clone(),
+                    prev_cfg.map_or(DepletionMode::Deplete, |f| f.depletion_mode),
+                );
+                cfg.quantity_override = prev_cfg.and_then(|f| f.quantity_override);
+                trial.food = Some(cfg);
                 let sc = score_loadout(&trial);
                 if better(sc, best_sc) {
                     best_sc = sc;
@@ -3388,13 +3394,13 @@ pub fn auto_equip_best_owned_with_token(
                         {
                             continue;
                         }
-                        let food_mode = base_loadout
-                            .food
-                            .as_ref()
-                            .filter(|f| &f.item_id == fid)
-                            .map_or(DepletionMode::Deplete, |f| f.depletion_mode);
+                        let base_food = base_loadout.food.as_ref().filter(|f| &f.item_id == fid);
+                        let food_mode =
+                            base_food.map_or(DepletionMode::Deplete, |f| f.depletion_mode);
+                        let mut cfg = ConsumableSlotConfig::new(fid.clone(), food_mode);
+                        cfg.quantity_override = base_food.and_then(|f| f.quantity_override);
                         let mut trial_lo = cur_lo.clone();
-                        trial_lo.food = Some(ConsumableSlotConfig::new(fid.clone(), food_mode));
+                        trial_lo.food = Some(cfg);
                         moves.push(trial_lo);
                     }
                     let move_metrics = eval_cache.evaluate_batch(
@@ -3454,14 +3460,23 @@ pub fn auto_equip_best_owned_with_token(
                         {
                             continue;
                         }
-                        let pot_mode = base_loadout
+                        let base_pot = base_loadout
                             .potion
                             .as_ref()
                             .filter(|p| &p.item_id == pid)
-                            .map_or(DepletionMode::Deplete, |p| p.depletion_mode);
+                            .or_else(|| {
+                                base_loadout
+                                    .extra_consumables
+                                    .values()
+                                    .find(|c| &c.item_id == pid)
+                            });
+                        let pot_mode =
+                            base_pot.map_or(DepletionMode::Deplete, |p| p.depletion_mode);
+                        let mut cfg = ConsumableSlotConfig::new(pid.clone(), pot_mode);
+                        cfg.quantity_override = base_pot.and_then(|p| p.quantity_override);
                         let mut trial_lo = cur_lo.clone();
                         strip_toolbelt_potion_slots(catalog, &mut trial_lo);
-                        trial_lo.potion = Some(ConsumableSlotConfig::new(pid.clone(), pot_mode));
+                        trial_lo.potion = Some(cfg);
                         moves.push(trial_lo);
                     }
                     let move_metrics = eval_cache.evaluate_batch(
@@ -4857,38 +4872,14 @@ fn analytical_combat_loadout_metrics<'a>(
                 }
                 let wave_count = f64::from(wave.count);
                 let wave_total_w: f64 = wave.enemies.iter().map(|we| we.weight.max(0.0)).sum();
-                if wave_total_w <= 0.0 {
-                    let we = &wave.enemies[0];
-                    let Some(EnemyMetrics {
-                        total_s: s,
-                        xp_per_kill: xp,
-                        cost_per_kill: cost,
-                        death_risk: dr,
-                        no_food_dmg_per_kill: nf_dmg,
-                        player_max_hp: p_hp,
-                        loot_mults: mults,
-                    }) = eval_one_enemy(&we.enemy_id, Some(did))
-                    else {
-                        return LoadoutMetrics {
-                            xp_per_hr: 0.0,
-                            net_gp_per_hr: 0.0,
-                            actions_per_hr: 0.0,
-                            death_probability: 1.0,
-                            lethal_oneshot_warning: analytical_lethal,
-                            safety_margin_hp: worst_safety_margin,
-                        };
-                    };
-                    total_s += s * wave_count;
-                    total_xp += xp * wave_count;
-                    total_cost += cost * wave_count;
-                    total_no_food_dmg += nf_dmg * wave_count;
-                    min_player_max_hp = min_player_max_hp.min(p_hp);
-                    max_death = max_death.max(dr);
-                    reward_mults = mults;
-                    continue;
-                }
+                let uniform = wave_total_w <= 0.0;
+                let denom = if uniform {
+                    wave.enemies.len() as f64
+                } else {
+                    wave_total_w
+                };
                 for we in &wave.enemies {
-                    if we.weight <= 0.0 {
+                    if !uniform && we.weight <= 0.0 {
                         continue;
                     }
                     let Some(EnemyMetrics {
@@ -4910,7 +4901,7 @@ fn analytical_combat_loadout_metrics<'a>(
                             safety_margin_hp: worst_safety_margin,
                         };
                     };
-                    let prob = we.weight / wave_total_w;
+                    let prob = if uniform { 1.0 } else { we.weight } / denom;
                     total_s += s * prob * wave_count;
                     total_xp += xp * prob * wave_count;
                     total_cost += cost * prob * wave_count;
@@ -5951,6 +5942,131 @@ mod tests {
             "WardBreaker must burn GP against warded enemy (base={}, wb={})",
             warded_base.net_gp_per_hr,
             warded_wb.net_gp_per_hr
+        );
+    }
+
+    #[test]
+    fn w6_p2_9_analytical_dungeon_zero_weight_wave_uses_uniform_weights() {
+        use mi2_data::{
+            CombatStatsBlock, Dungeon, DungeonWave, DungeonWaveEnemy, Enemy, EnemyStanceWeight,
+        };
+
+        let mut c = GameCatalog::default();
+        for sid in [
+            "MelvorBase:Attack",
+            "MelvorBase:Strength",
+            "MelvorBase:Defence",
+            "MelvorBase:Hitpoints",
+        ] {
+            c.skills.insert(
+                sid.into(),
+                mi2_data::Skill {
+                    id: sid.into(),
+                    display_name: sid.into(),
+                    icon: String::new(),
+                    category: None,
+                    is_combat: true,
+                    requirements: vec![],
+                },
+            );
+        }
+        let mk_enemy = |id: &str, hp_lvl: u32| Enemy {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            levels: [("MelvorBase:Hitpoints".into(), hp_lvl)].into(),
+            stats: CombatStatsBlock::default(),
+            damage_type: None,
+            element: None,
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".into(),
+                weight: 1.0,
+            }],
+            drops: Default::default(),
+            attacks: Vec::new(),
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        };
+        c.enemies.insert("e:Weak".into(), mk_enemy("e:Weak", 10));
+        c.enemies.insert("e:Tank".into(), mk_enemy("e:Tank", 100));
+
+        let mk_dungeon = |id: &str, w0: f64, w1: f64| Dungeon {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            category: "MelvorBase:StandardDungeons".into(),
+            difficulty: None,
+            darkness: 0,
+            waves: vec![DungeonWave {
+                count: 2,
+                enemies: vec![
+                    DungeonWaveEnemy {
+                        enemy_id: "e:Weak".into(),
+                        weight: w0,
+                    },
+                    DungeonWaveEnemy {
+                        enemy_id: "e:Tank".into(),
+                        weight: w1,
+                    },
+                ],
+            }],
+            rewards: Default::default(),
+            passives: Vec::new(),
+            effect: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        };
+        c.dungeons
+            .insert("d:ZeroW".into(), mk_dungeon("d:ZeroW", 0.0, 0.0));
+        c.dungeons
+            .insert("d:EqualW".into(), mk_dungeon("d:EqualW", 1.0, 1.0));
+        c.dungeons
+            .insert("d:OnlyFirst".into(), mk_dungeon("d:OnlyFirst", 1.0, 0.0));
+
+        let mut profile = PlayerProfile::default();
+        for sid in [
+            "MelvorBase:Attack",
+            "MelvorBase:Strength",
+            "MelvorBase:Defence",
+            "MelvorBase:Hitpoints",
+        ] {
+            profile.set_skill_level(sid, 40);
+        }
+        let lo = SkillLoadout::default();
+        let cfg = CombatSimConfig::default();
+
+        let m_zero = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &lo,
+            &CombatTarget::Dungeon("d:ZeroW".into()),
+            &cfg,
+        );
+        let m_equal = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &lo,
+            &CombatTarget::Dungeon("d:EqualW".into()),
+            &cfg,
+        );
+        let m_first = analytical_combat_loadout_metrics(
+            &c,
+            &profile,
+            &lo,
+            &CombatTarget::Dungeon("d:OnlyFirst".into()),
+            &cfg,
+        );
+
+        assert!(
+            (m_zero.actions_per_hr - m_equal.actions_per_hr).abs() < 1e-6
+                && (m_zero.xp_per_hr - m_equal.xp_per_hr).abs() < 1e-6,
+            "zero-weight wave must match uniform (1,1) weighting: zero={m_zero:?}, equal={m_equal:?}"
+        );
+        assert!(
+            (m_zero.actions_per_hr - m_first.actions_per_hr).abs() > 1.0,
+            "zero-weight wave must NOT degenerate to enemies[0] only: zero={m_zero:?}, first={m_first:?}"
         );
     }
 }

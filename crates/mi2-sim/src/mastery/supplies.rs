@@ -623,7 +623,10 @@ impl Bill {
             }
         }
         self.prep_steps.retain(|entry| {
-            entry.qty_to_produce > 0 || entry.qty_from_bank > 0 || entry.hours > 1e-9
+            entry.qty_to_produce > 0
+                || entry.qty_from_bank > 0
+                || entry.hours > 1e-9
+                || entry.gp_cost > 1e-9
         });
     }
     /// Captures finite equipment costs on the activities used to make
@@ -4594,5 +4597,37 @@ pub(super) mod batch_tests {
             start["item_plain"].saturating_sub(final_snap["item_plain"]),
             2
         );
+    }
+
+    #[test]
+    fn w6_p2_3_subtract_breakdown_retains_gp_only_prep_steps() {
+        let mut cur = Bill::default();
+        cur.prep_steps.push(MasteryPrepStep {
+            item_id: "test:ShopFee".into(),
+            item_name: "Shop Fee".into(),
+            icon: String::new(),
+            source_label: "Shop".into(),
+            skill_id: None,
+            skill_name: None,
+            kind: "shop".into(),
+            qty_needed: 0,
+            qty_from_bank: 0,
+            qty_to_produce: 0,
+            hours: 0.0,
+            is_passive: false,
+            gp_cost: 250.0,
+            depth: 0,
+            parent_item_id: None,
+            parent_item_name: None,
+            target: None,
+        });
+        let prev = Bill::default();
+        cur.subtract_breakdown(&prev);
+        assert_eq!(
+            cur.prep_steps.len(),
+            1,
+            "prep step with gp_cost > 1e-9 must be retained by subtract_breakdown"
+        );
+        assert!((cur.prep_steps[0].gp_cost - 250.0).abs() < 1e-9);
     }
 }

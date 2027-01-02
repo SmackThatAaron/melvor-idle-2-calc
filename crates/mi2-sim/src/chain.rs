@@ -4478,6 +4478,7 @@ pub(crate) fn source_would_cycle(
         catalog,
         req,
         item_id,
+        None,
         src,
         ancestor_items,
         ancestor_sources,
@@ -4539,10 +4540,12 @@ fn self_sustain_passive_foods_for_source(
     foods
 }
 
+#[allow(clippy::too_many_arguments)]
 fn source_cycle_checked(
     catalog: &GameCatalog,
     req: &ChainRequest,
     item_id: &str,
+    path_key: Option<&str>,
     src: &CandidateSource,
     ancestor_items: &[String],
     ancestor_sources: &[String],
@@ -4592,7 +4595,7 @@ fn source_cycle_checked(
     if (access::is_goal_procurement_mode(&req.mode) || req.no_bank_consumables)
         && let Some(skill_target) = source_kind_to_skill_target(catalog, &src.kind, None, None)
     {
-        let ov = find_override(req, item_id, item_id);
+        let ov = find_override(req, path_key.unwrap_or(item_id), item_id);
         let loadout = effective_loadout_for_source(
             catalog,
             &req.profile,
@@ -4619,7 +4622,7 @@ fn source_cycle_checked(
         }
     }
     if can_take_damage(&src.kind) {
-        let ov = find_override(req, item_id, item_id);
+        let ov = find_override(req, path_key.unwrap_or(item_id), item_id);
         for fid in self_sustain_passive_foods_for_source(
             catalog,
             req,
@@ -6781,13 +6784,15 @@ impl<'a> DagOptimizer<'a> {
                 .as_ref()
                 .is_some_and(|scope| scope.avoids(&c.source_id))
                 && is_repeatable_source(self.catalog, c)
-                && !source_would_cycle(
+                && !source_cycle_checked(
                     self.catalog,
                     self.req,
                     item_id,
+                    path_key,
                     c,
                     ancestor_items,
                     ancestor_sources,
+                    None,
                 )
         })
     }
@@ -8964,6 +8969,7 @@ impl<'a> DagOptimizer<'a> {
                 self.catalog,
                 self.req,
                 item_id,
+                path_key,
                 &cand,
                 ancestor_items,
                 ancestor_sources,
@@ -9019,6 +9025,7 @@ impl<'a> DagOptimizer<'a> {
                 self.catalog,
                 self.req,
                 item_id,
+                path_key,
                 &cand,
                 &ancestor_items[..proper_anc_len],
                 ancestor_sources,
@@ -9036,6 +9043,7 @@ impl<'a> DagOptimizer<'a> {
                 self.catalog,
                 self.req,
                 item_id,
+                path_key,
                 &cand,
                 ancestor_items,
                 ancestor_sources,
@@ -9091,6 +9099,7 @@ impl<'a> DagOptimizer<'a> {
                 self.catalog,
                 self.req,
                 item_id,
+                path_key,
                 &cand,
                 &ancestor_items[..proper_anc_len],
                 ancestor_sources,
@@ -9121,6 +9130,7 @@ impl<'a> DagOptimizer<'a> {
                 self.catalog,
                 self.req,
                 item_id,
+                path_key,
                 c,
                 ancestor_items,
                 ancestor_sources,
@@ -9130,6 +9140,7 @@ impl<'a> DagOptimizer<'a> {
                     self.catalog,
                     self.req,
                     item_id,
+                    path_key,
                     c,
                     &ancestor_items[..proper_anc_len],
                     ancestor_sources,
@@ -10310,13 +10321,15 @@ fn select_source_for_node(
     if let Some(ov_sid) = override_cfg.and_then(|o| o.source_id.as_deref())
         && let Some(cand) = explicit_source(catalog, req, item_id, is_currency, candidates, ov_sid)
     {
-        if !source_would_cycle(
+        if !source_cycle_checked(
             catalog,
             req,
             item_id,
+            path_key,
             &cand,
             ancestor_items,
             ancestor_sources,
+            None,
         ) {
             return (
                 (cand, SourceSelectionReason::ExplicitOverride, false, None),
@@ -10338,13 +10351,15 @@ fn select_source_for_node(
             || !matches!(req.mode, CalcMode::MaxFromStock)
             || stock::compatible_preference(catalog, &cand.kind))
     {
-        if !source_would_cycle(
+        if !source_cycle_checked(
             catalog,
             req,
             item_id,
+            path_key,
             &cand,
             ancestor_items,
             ancestor_sources,
+            None,
         ) {
             return (
                 (cand, SourceSelectionReason::PreferredSource, false, None),
@@ -10452,7 +10467,16 @@ fn select_source_for_node(
         && matches!(chosen.kind, SourceKind::UseBankStock)
         && candidates.iter().any(|c| {
             optimizer.can_supply(c, finite_demand)
-                && source_would_cycle(catalog, req, item_id, c, ancestor_items, ancestor_sources)
+                && source_cycle_checked(
+                    catalog,
+                    req,
+                    item_id,
+                    path_key,
+                    c,
+                    ancestor_items,
+                    ancestor_sources,
+                    None,
+                )
         })
     {
         cycle_detected = true;
@@ -11004,19 +11028,21 @@ fn expand_dag_node(
                                 c.skill_id.as_deref(),
                                 ov.as_ref(),
                                 None,
-                                req.preview_locked,
+                                access::is_goal_procurement_mode(&req.mode),
                                 req.no_bank_consumables,
                                 req.preview_locked,
                             );
                             source_can_produce_item(catalog, &req.profile, &lo, &c.kind, &item_id)
                         })
-                        && !source_would_cycle(
+                        && !source_cycle_checked(
                             catalog,
                             req,
                             &item_id,
+                            Some(&path_key),
                             c,
                             ancestor_items,
                             ancestor_sources,
+                            None,
                         )
                 })
                 .cloned()
@@ -14117,6 +14143,7 @@ fn execute_dag_node_demand(
     // 6. Execute remaining child ingredient, funded currency & SelfSustain consumable nodes
     //    in side-drop-producer-first order (accounting for any pre-executed ingredient qty above)!
     if !node.children.is_empty() {
+        let mut preserved_byproducts: Vec<(usize, &str, u64)> = Vec::new();
         for &child_idx in plan.suppliers(node_idx) {
             let child = &plan.nodes[child_idx];
             let actual = if child.is_self_sustain_consumable {
@@ -14188,8 +14215,12 @@ fn execute_dag_node_demand(
                     }
                 }
                 // A newly gathered input or side drop stays available for later
-                // branches only after this parent's use of it has completed.
-                ledger.deposit_byproduct(node_idx, &child.item_id, unused - from_bank);
+                // branches only after this parent's use of it has completed, and
+                // is owned by `child_idx` so discarding an unfunded parent does
+                // not wipe genuinely gathered child stock.
+                if unused > from_bank {
+                    preserved_byproducts.push((child_idx, &child.item_id, unused - from_bank));
+                }
                 let target_avail = required.max(already);
                 if available < target_avail
                     && pending_passive.iter().any(|&(idx, _)| idx == child_idx)
@@ -14205,6 +14236,9 @@ fn execute_dag_node_demand(
                         });
                 }
             }
+        }
+        for (cid, item_id, qty) in preserved_byproducts {
+            ledger.deposit_byproduct(cid, item_id, qty);
         }
     }
 }
@@ -16948,18 +16982,20 @@ fn run_stock_trial(
             } else {
                 ledger.draw_item(&id, need)
             };
-            samples[idx].banked_gp_cost +=
-                bank.min(paid) as f64 * item_opportunity_value_gp(catalog, &id);
+            let banked_gp = bank.min(paid) as f64 * item_opportunity_value_gp(catalog, &id);
             if let Some(child) = child {
                 samples[idx].input_demands.insert(child, need);
                 samples[child].qty_demanded += need as f64;
                 samples[child].qty_from_bank += bank as f64;
+                samples[child].banked_gp_cost += banked_gp;
                 if bank < need {
                     gaps.insert(child, need - bank);
                 }
                 samples[child].qty_returned_to_bank += bank.saturating_sub(paid);
             } else if bank < need {
                 return false;
+            } else {
+                samples[idx].banked_gp_cost += banked_gp;
             }
             if need > paid && currency {
                 currency_refunds.push((id, need - paid));
