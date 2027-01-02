@@ -1078,6 +1078,11 @@ pub(crate) fn simulate_agility(
             }
 
             if rt.is_stats_dirty() {
+                if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                    rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                    rt.flush_deferred_rare_tick();
+                    break 'course;
+                }
                 cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
                 check_timing = true;
                 rt.clear_stats_dirty();

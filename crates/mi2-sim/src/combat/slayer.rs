@@ -666,7 +666,7 @@ pub(crate) fn run_slayer_with_debits(
     let has_non_skipped = available_pool.iter().any(|(e, _)| !skip_set.contains(e));
 
     // Shared mutable session state across tasks (carries HP, skill levels/XP, inventory stocks)
-    let default_combat_loadout = fallback_loadout
+    let mut default_combat_loadout = fallback_loadout
         .cloned()
         .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Combat"));
     let init_hp = i64::from(profile.skill_level("MelvorBase:Hitpoints")) * 10;
@@ -763,7 +763,7 @@ pub(crate) fn run_slayer_with_debits(
     };
     // Probe overrides without seeding their inventory in the live trial.
     let resumed = saved.clone();
-    let can_train = |profile: &PlayerProfile, skill: &str| {
+    let can_train = |profile: &PlayerProfile, default_loadout: &SkillLoadout, skill: &str| {
         skill == "MelvorBase:Slayer"
             || resumed.iter().chain(&available_pool).any(|(id, area)| {
                 let loadout = profile
@@ -771,7 +771,7 @@ pub(crate) fn run_slayer_with_debits(
                     .enemy_loadouts
                     .get(id)
                     .cloned()
-                    .unwrap_or_else(|| default_combat_loadout.clone());
+                    .unwrap_or_else(|| default_loadout.clone());
                 let mut probe =
                     CombatSessionState::new(catalog, profile, &loadout, init_hp.max(10), &task_cfg);
                 probe.can_train(
@@ -786,7 +786,8 @@ pub(crate) fn run_slayer_with_debits(
     };
     if let Some((skill, level)) = level_goal
         && (!session.set_level_goal(skill, level, cfg)
-            || (!session.level_goal_reached && !can_train(&session.profile, skill)))
+            || (!session.level_goal_reached
+                && !can_train(&session.profile, &default_combat_loadout, skill)))
     {
         out.stop_reason = CombatStopReason::InvalidTarget;
         return out;
@@ -1008,6 +1009,11 @@ pub(crate) fn run_slayer_with_debits(
             break;
         }
 
+        let using_enemy_override = session
+            .profile
+            .slayer_preferences
+            .enemy_loadouts
+            .contains_key(&assigned_enemy_id);
         let enemy_loadout = session
             .profile
             .slayer_preferences
@@ -1083,6 +1089,8 @@ pub(crate) fn run_slayer_with_debits(
             );
             stats
         };
+        let mut last_sl_loadout = session.base_loadout.clone();
+        let mut sl_stats_dirty_from_loss = false;
         let mut last_sl_mask = session.mask.clone();
         let mut last_sl_astro = session.active_astrology_bonus_event.clone();
         let mut last_sl_rare = session.active_rare_bonus_event.clone();
@@ -1125,7 +1133,11 @@ pub(crate) fn run_slayer_with_debits(
                 && session.mask.active_prayer_slots.is_empty()
             {
                 checked_prayer_points = session.prayer_points_remaining;
-                if !can_train(&session.profile, "MelvorBase:Prayer") {
+                if !can_train(
+                    &session.profile,
+                    &default_combat_loadout,
+                    "MelvorBase:Prayer",
+                ) {
                     out.stop_reason = CombatStopReason::CannotAttackDepleted;
                     aborted_trial = true;
                     break;
@@ -1413,6 +1425,19 @@ pub(crate) fn run_slayer_with_debits(
                         &mut session,
                         loot_items,
                     );
+                    if !drawn.items_lost_on_death.is_empty() {
+                        propagate_slayer_death_equipment_loss(
+                            catalog,
+                            &mut session,
+                            &mut default_combat_loadout,
+                            &assigned_enemy_id,
+                            using_enemy_override,
+                            &drawn.items_lost_on_death,
+                        );
+                        sl_stats_dirty_from_loss = true;
+                        cached_master_stats = None;
+                        kill_stats_cache.clear();
+                    }
                     out.deaths += 1;
                     if drawn.food_exhaustion_death {
                         out.food_exhaustion_deaths += 1;
@@ -1469,7 +1494,9 @@ pub(crate) fn run_slayer_with_debits(
                     active_snap.player_style.clone(),
                     active_snap.player_stance.clone(),
                 );
-                if session.mask != last_sl_mask
+                if session.base_loadout != last_sl_loadout
+                    || sl_stats_dirty_from_loss
+                    || session.mask != last_sl_mask
                     || session.active_astrology_bonus_event != last_sl_astro
                     || session.active_rare_bonus_event != last_sl_rare
                     || cur_sl_levels != last_sl_levels
@@ -1488,6 +1515,8 @@ pub(crate) fn run_slayer_with_debits(
                         &active_snap.player_stance,
                         &task_cfg,
                     );
+                    last_sl_loadout = session.base_loadout.clone();
+                    sl_stats_dirty_from_loss = false;
                     last_sl_mask = session.mask.clone();
                     last_sl_astro = session.active_astrology_bonus_event.clone();
                     last_sl_rare = session.active_rare_bonus_event.clone();
@@ -1575,6 +1604,19 @@ pub(crate) fn run_slayer_with_debits(
 
             if !sample.survived {
                 super::food::deposit_loot(catalog, &reusable_runes, &mut session, &sample);
+                if !sample.items_lost_on_death.is_empty() {
+                    propagate_slayer_death_equipment_loss(
+                        catalog,
+                        &mut session,
+                        &mut default_combat_loadout,
+                        &assigned_enemy_id,
+                        using_enemy_override,
+                        &sample.items_lost_on_death,
+                    );
+                    sl_stats_dirty_from_loss = true;
+                    cached_master_stats = None;
+                    kill_stats_cache.clear();
+                }
                 out.deaths += 1;
                 if sample.food_exhaustion_death {
                     out.food_exhaustion_deaths += 1;
@@ -1623,7 +1665,9 @@ pub(crate) fn run_slayer_with_debits(
                 active_snap.player_style.clone(),
                 active_snap.player_stance.clone(),
             );
-            if session.mask != last_sl_mask
+            if session.base_loadout != last_sl_loadout
+                || sl_stats_dirty_from_loss
+                || session.mask != last_sl_mask
                 || session.active_astrology_bonus_event != last_sl_astro
                 || session.active_rare_bonus_event != last_sl_rare
                 || cur_sl_levels != last_sl_levels
@@ -1642,6 +1686,8 @@ pub(crate) fn run_slayer_with_debits(
                     &active_snap.player_stance,
                     &task_cfg,
                 );
+                last_sl_loadout = session.base_loadout.clone();
+                sl_stats_dirty_from_loss = false;
                 last_sl_mask = session.mask.clone();
                 last_sl_astro = session.active_astrology_bonus_event.clone();
                 last_sl_rare = session.active_rare_bonus_event.clone();
@@ -1893,6 +1939,67 @@ pub(crate) fn run_slayer_with_debits(
     }
 
     out
+}
+
+fn propagate_slayer_death_equipment_loss(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    default_combat_loadout: &mut SkillLoadout,
+    assigned_enemy_id: &str,
+    using_enemy_override: bool,
+    items_lost_on_death: &BTreeMap<String, u64>,
+) {
+    if items_lost_on_death.is_empty() {
+        return;
+    }
+    if using_enemy_override {
+        if let Some(ov) = session
+            .profile
+            .slayer_preferences
+            .enemy_loadouts
+            .get_mut(assigned_enemy_id)
+        {
+            ov.equipment = session.base_loadout.equipment.clone();
+        }
+    } else {
+        default_combat_loadout.equipment = session.base_loadout.equipment.clone();
+    }
+    let lost_non_qty: Vec<&str> = items_lost_on_death
+        .keys()
+        .filter(|item_id| {
+            catalog
+                .items
+                .get(item_id.as_str())
+                .and_then(|it| it.capabilities.equipment.as_ref())
+                .is_none_or(|eq| !eq.can_equip_quantity)
+                && !session
+                    .base_loadout
+                    .equipment
+                    .values()
+                    .any(|eq_id| eq_id == *item_id)
+        })
+        .map(String::as_str)
+        .collect();
+    if !lost_non_qty.is_empty() {
+        if using_enemy_override {
+            default_combat_loadout
+                .equipment
+                .retain(|_, id| !lost_non_qty.contains(&id.as_str()));
+        }
+        for (eid, ov) in &mut session.profile.slayer_preferences.enemy_loadouts {
+            if using_enemy_override && eid == assigned_enemy_id {
+                continue;
+            }
+            ov.equipment
+                .retain(|_, id| !lost_non_qty.contains(&id.as_str()));
+        }
+    }
+    if !using_enemy_override {
+        session.profile.skill_loadouts.insert(
+            "MelvorBase:Combat".to_string(),
+            default_combat_loadout.clone(),
+        );
+    }
 }
 
 fn switch_session_loadout(

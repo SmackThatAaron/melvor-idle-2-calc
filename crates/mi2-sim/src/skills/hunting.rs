@@ -1341,6 +1341,15 @@ pub(super) fn simulate_hunting(
                     }
                     // Failure bonuses apply to the immediate reattempt roll
                     // and the extra tracking steps if the roll fails.
+                    if !access.is_empty()
+                        && rt.is_stats_dirty()
+                        && !rt.entry_unlocked_slice(&effective_reqs)
+                    {
+                        if !rt.should_stop_now() {
+                            rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                        }
+                        break;
+                    }
                     let cache = attempts.get(&mut rt, bonus_failures);
                     if !roll_chance(rng, cache.trapping_reattempt_chance) {
                         required_steps += cache.min_steps;

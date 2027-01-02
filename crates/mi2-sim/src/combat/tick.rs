@@ -2655,11 +2655,14 @@ pub fn build_fight_snapshot(
         if active_potion_id == Some(item_id.as_str()) {
             continue;
         }
-        if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id)
-            && !cfg.ignore_unlock_requirements
-            && !slot_def.unlock_requirements.is_empty()
-            && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog).is_unlocked()
-        {
+        if !crate::stats::toolbelt_entry_is_eligible(
+            catalog,
+            profile,
+            slot_id,
+            item_id,
+            Some("MelvorBase:Combat"),
+            cfg.ignore_unlock_requirements,
+        ) {
             continue;
         }
         if seen_tb.insert(item_id.clone()) {
@@ -2692,6 +2695,13 @@ pub fn build_fight_snapshot(
         }
     }
     if let Some(pot) = &loadout.potion
+        && crate::stats::toolbelt_potion_is_eligible(
+            catalog,
+            profile,
+            &pot.item_id,
+            Some("MelvorBase:Combat"),
+            cfg.ignore_unlock_requirements,
+        )
         && seen_tb.insert(pot.item_id.clone())
     {
         active_toolbelt_items.push(pot.item_id.clone());
@@ -2713,11 +2723,14 @@ pub fn build_fight_snapshot(
         if !extra_cfg.enabled || extra_cfg.quantity_override == Some(0) {
             continue;
         }
-        if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id)
-            && !cfg.ignore_unlock_requirements
-            && !slot_def.unlock_requirements.is_empty()
-            && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog).is_unlocked()
-        {
+        if !crate::stats::toolbelt_entry_is_eligible(
+            catalog,
+            profile,
+            slot_id,
+            &extra_cfg.item_id,
+            Some("MelvorBase:Combat"),
+            cfg.ignore_unlock_requirements,
+        ) {
             continue;
         }
         if seen_tb.insert(extra_cfg.item_id.clone())
@@ -3534,11 +3547,14 @@ fn build_configured_supplies(
         {
             continue;
         }
-        if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id)
-            && !cfg.ignore_unlock_requirements
-            && !slot_def.unlock_requirements.is_empty()
-            && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog).is_unlocked()
-        {
+        if !crate::stats::toolbelt_entry_is_eligible(
+            catalog,
+            profile,
+            slot_id,
+            item_id,
+            Some("MelvorBase:Combat"),
+            cfg.ignore_unlock_requirements,
+        ) {
             continue;
         }
         if let Some(item) = catalog.items.get(item_id)
@@ -3550,6 +3566,13 @@ fn build_configured_supplies(
     }
     if let Some(pot) = &base_loadout.potion
         && slot_is_configured(pot)
+        && crate::stats::toolbelt_potion_is_eligible(
+            catalog,
+            profile,
+            &pot.item_id,
+            Some("MelvorBase:Combat"),
+            cfg.ignore_unlock_requirements,
+        )
         && let Some(item) = catalog.items.get(&pot.item_id)
     {
         if let Some(tb) = &item.capabilities.toolbelt {
@@ -3562,11 +3585,14 @@ fn build_configured_supplies(
         if !slot_is_configured(extra_cfg) {
             continue;
         }
-        if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id)
-            && !cfg.ignore_unlock_requirements
-            && !slot_def.unlock_requirements.is_empty()
-            && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog).is_unlocked()
-        {
+        if !crate::stats::toolbelt_entry_is_eligible(
+            catalog,
+            profile,
+            slot_id,
+            &extra_cfg.item_id,
+            Some("MelvorBase:Combat"),
+            cfg.ignore_unlock_requirements,
+        ) {
             continue;
         }
         if let Some(item) = catalog.items.get(&extra_cfg.item_id)
@@ -5237,6 +5263,7 @@ pub struct CombatSessionState {
     /// crossing a `quantity > 1` `EquipmentItemEquipped`/`ToolbeltItemEquipped` threshold cannot
     /// be hidden by an intermediate flush before cache lookup.
     pub(super) pending_qty_gate_deltas: rustc_hash::FxHashMap<String, (u64, u64)>,
+    qty_gates: SessionQtyGateCache,
 }
 
 impl CombatSessionState {
@@ -5387,6 +5414,7 @@ impl CombatSessionState {
             cached_loadout_hash: std::cell::Cell::new(None),
             cached_bracket_handle: std::cell::RefCell::new(None),
             pending_qty_gate_deltas: rustc_hash::FxHashMap::default(),
+            qty_gates: None,
         }
     }
 
@@ -5558,10 +5586,9 @@ impl CombatSessionState {
         }
         if crossed_zero_boundary {
             // Crossing 0 <-> >0 can change `is_farming_consumable_active` in `hash_env`
-            // (for shared `MelvorBase:Farming` Deplete consumables), so invalidate cached env state.
-            self.cached_env_hash.set(None);
-            self.cached_bracket_handle.borrow_mut().take();
-            self.pending_qty_gate_deltas.clear();
+            // (for shared `MelvorBase:Farming` Deplete consumables) and `quantity >= 1`
+            // item-equipped gates, so invalidate all cached snapshots and env/bracket state.
+            self.invalidate_snapshots();
         }
     }
 
@@ -5579,10 +5606,9 @@ impl CombatSessionState {
             .unwrap_or_else(|| self.profile.owned_pool.consumable_quantity(item_id));
         if (prev > 0) != (rem > 0) {
             // Crossing 0 <-> >0 can flip `is_farming_consumable_active` in `hash_env`
-            // (for shared `MelvorBase:Farming` Deplete consumables), so invalidate immediately
-            // without forcing hot-path `flush_profile_stocks()` on non-boundary decrements.
-            self.cached_env_hash.set(None);
-            self.cached_bracket_handle.borrow_mut().take();
+            // and `quantity >= 1` item-equipped gates, so invalidate cached snapshots and
+            // env/bracket state immediately without forcing hot-path flushes on other decrements.
+            self.invalidate_snapshots();
         }
         if let Some(slot) = self.item_stocks.get_mut(item_id) {
             if *slot != rem {
@@ -5761,6 +5787,22 @@ impl CombatSessionState {
         false
     }
 
+    fn qty_gates_for(
+        &mut self,
+        catalog: &GameCatalog,
+    ) -> Arc<rustc_hash::FxHashMap<String, Vec<u64>>> {
+        let id = catalog.identity.downgrade();
+        if let Some((weak, map)) = &self.qty_gates
+            && weak.upgrade().is_some()
+            && std::sync::Weak::ptr_eq(weak, &id)
+        {
+            return Arc::clone(map);
+        }
+        let built = session_qty_gates_for(catalog);
+        self.qty_gates = Some((id, Arc::clone(&built)));
+        built
+    }
+
     pub fn get_or_build_snapshot(
         &mut self,
         catalog: &GameCatalog,
@@ -5770,6 +5812,31 @@ impl CombatSessionState {
         is_dungeon: bool,
         cfg: &CombatSimConfig,
     ) -> FightStaticSnapshot {
+        if !self.snapshot_cache.is_empty()
+            && (self.profile_stocks_dirty || !self.pending_qty_gate_deltas.is_empty())
+        {
+            let qty_gates = self.qty_gates_for(catalog);
+            let crossed = !qty_gates.is_empty()
+                && (self
+                    .pending_qty_gate_deltas
+                    .iter()
+                    .any(|(item_id, &(old, latest))| {
+                        qty_gates.get(item_id).is_some_and(|thresholds| {
+                            let cur = self.item_stocks.get(item_id).copied().unwrap_or(latest);
+                            thresholds.iter().any(|&q| (old >= q) != (cur >= q))
+                        })
+                    })
+                    || (self.profile_stocks_dirty
+                        && self.item_stocks.iter().any(|(item_id, &rem)| {
+                            qty_gates.get(item_id).is_some_and(|thresholds| {
+                                let old = self.profile.owned_pool.consumable_quantity(item_id);
+                                thresholds.iter().any(|&q| (old >= q) != (rem >= q))
+                            })
+                        })));
+            if crossed {
+                self.invalidate_snapshots();
+            }
+        }
         let eff_slayer = cfg.fighting_slayer_task;
         let eff_master = eff_slayer
             .then_some(cfg.slayer_master_id.as_deref())
@@ -6355,6 +6422,13 @@ pub(crate) fn record_slayer_master_stat_requirements(
         .potion
         .as_ref()
         .filter(|p| slot_is_configured(p))
+        && crate::stats::toolbelt_potion_is_eligible(
+            catalog,
+            profile,
+            &pot.item_id,
+            Some("MelvorBase:Combat"),
+            cfg.ignore_unlock_requirements,
+        )
         && let Some(bonuses) = catalog
             .items
             .get(&pot.item_id)
@@ -6365,11 +6439,14 @@ pub(crate) fn record_slayer_master_stat_requirements(
         bump_item(required_items, consumed_by_item, &pot.item_id, 1);
     }
     for (slot_id, item_id) in &default_loadout.toolbelt {
-        if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id)
-            && !cfg.ignore_unlock_requirements
-            && !slot_def.unlock_requirements.is_empty()
-            && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog).is_unlocked()
-        {
+        if !crate::stats::toolbelt_entry_is_eligible(
+            catalog,
+            profile,
+            slot_id,
+            item_id,
+            Some("MelvorBase:Combat"),
+            cfg.ignore_unlock_requirements,
+        ) {
             continue;
         }
         if let Some(tb) = catalog
@@ -6385,11 +6462,21 @@ pub(crate) fn record_slayer_master_stat_requirements(
             bump_item(required_items, consumed_by_item, item_id, 1);
         }
     }
-    for extra in default_loadout
+    for (slot_id, extra) in default_loadout
         .extra_consumables
-        .values()
-        .filter(|c| slot_is_configured(c))
+        .iter()
+        .filter(|(_, c)| slot_is_configured(c))
     {
+        if !crate::stats::toolbelt_entry_is_eligible(
+            catalog,
+            profile,
+            slot_id,
+            &extra.item_id,
+            Some("MelvorBase:Combat"),
+            cfg.ignore_unlock_requirements,
+        ) {
+            continue;
+        }
         if let Some(bonuses) = catalog
             .items
             .get(&extra.item_id)
@@ -6786,11 +6873,17 @@ fn run_enemy_encounter_inner(
             if player_is_dying {
                 apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
                 session.player_effects.clear_all();
-                session.auto_eat.current_hp = if sample.items_lost_on_death.is_empty() {
-                    snap.base_player_live.max_hitpoints as f64
-                } else {
-                    0.0
-                };
+                if !sample.items_lost_on_death.is_empty() {
+                    snap = session.get_or_build_snapshot(
+                        catalog,
+                        enemy,
+                        enemy_stance,
+                        area_id,
+                        is_dungeon,
+                        cfg,
+                    );
+                }
+                session.auto_eat.current_hp = snap.base_player_live.max_hitpoints as f64;
                 sample.elapsed_ticks = ticks_spent;
                 sample.survived = false;
                 if let Some(tracker) = &mut session.guild {
@@ -7386,11 +7479,17 @@ fn run_enemy_encounter_inner(
             unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
             apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
             session.player_effects.clear_all();
-            session.auto_eat.current_hp = if sample.items_lost_on_death.is_empty() {
-                snap.base_player_live.max_hitpoints as f64
-            } else {
-                0.0
-            };
+            if !sample.items_lost_on_death.is_empty() {
+                snap = session.get_or_build_snapshot(
+                    catalog,
+                    enemy,
+                    enemy_stance,
+                    area_id,
+                    is_dungeon,
+                    cfg,
+                );
+            }
+            session.auto_eat.current_hp = snap.base_player_live.max_hitpoints as f64;
             sample.elapsed_ticks = ticks_spent;
             sample.survived = false;
             if let Some(tracker) = &mut session.guild {
@@ -7467,11 +7566,17 @@ fn run_enemy_encounter_inner(
                 unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
                 apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
                 session.player_effects.clear_all();
-                session.auto_eat.current_hp = if sample.items_lost_on_death.is_empty() {
-                    snap.base_player_live.max_hitpoints as f64
-                } else {
-                    0.0
-                };
+                if !sample.items_lost_on_death.is_empty() {
+                    snap = session.get_or_build_snapshot(
+                        catalog,
+                        enemy,
+                        enemy_stance,
+                        area_id,
+                        is_dungeon,
+                        cfg,
+                    );
+                }
+                session.auto_eat.current_hp = snap.base_player_live.max_hitpoints as f64;
                 sample.elapsed_ticks = ticks_spent;
                 sample.survived = false;
                 if let Some(tracker) = &mut session.guild {
@@ -11641,8 +11746,8 @@ fn apply_unprotected_death_penalty(
                 session.mask.ammo_active = false;
             }
             session.mask.depleted_items.insert(item_id.clone());
-            session.invalidate_loadout_snapshots();
         }
+        session.invalidate_snapshots();
         *sample.items_lost_on_death.entry(item_id).or_default() += lost;
     } else {
         *sample
@@ -11657,8 +11762,64 @@ fn apply_unprotected_death_penalty(
                 }
             }
         }
-        session.invalidate_loadout_snapshots();
+        session.profile.skill_loadouts.insert(
+            "MelvorBase:Combat".to_string(),
+            session.base_loadout.clone(),
+        );
+        session.invalidate_snapshots();
     }
+}
+
+type SessionQtyGateCache = Option<(
+    std::sync::Weak<()>,
+    Arc<rustc_hash::FxHashMap<String, Vec<u64>>>,
+)>;
+
+fn session_qty_gates_for(catalog: &GameCatalog) -> Arc<rustc_hash::FxHashMap<String, Vec<u64>>> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<SessionQtyGateCache>> =
+        std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    let id = catalog.identity.downgrade();
+    if let Ok(guard) = lock.read()
+        && let Some((weak, map)) = guard.as_ref()
+        && weak.upgrade().is_some()
+        && std::sync::Weak::ptr_eq(weak, &id)
+    {
+        return Arc::clone(map);
+    }
+    let built = Arc::new(collect_session_qty_gate_thresholds(catalog));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((id, Arc::clone(&built)));
+    }
+    built
+}
+
+fn collect_session_qty_gate_thresholds(
+    catalog: &GameCatalog,
+) -> rustc_hash::FxHashMap<String, Vec<u64>> {
+    use mi2_data::requirements::RequirementKind;
+
+    let mut map: rustc_hash::FxHashMap<String, Vec<u64>> = rustc_hash::FxHashMap::default();
+    catalog.visit_requirements(|group| {
+        for req in group {
+            match &req.kind {
+                RequirementKind::EquipmentItemEquipped { item_id, quantity }
+                | RequirementKind::ToolbeltItemEquipped {
+                    item_id, quantity, ..
+                } if *quantity >= 1 => {
+                    map.entry(item_id.clone())
+                        .or_default()
+                        .push(u64::from(*quantity));
+                }
+                _ => {}
+            }
+        }
+    });
+    for thresholds in map.values_mut() {
+        thresholds.sort_unstable();
+        thresholds.dedup();
+    }
+    map
 }
 
 /// Helper to build a default empty `CombatTrialOutcome` for an invalid target.

@@ -1534,6 +1534,7 @@ fn simulate_from_start(
     // snapshot raise a false lethal_oneshot_warning.
     if let Some(snap) = last_snap.as_mut()
         && (last_snap_mask.as_ref() != Some(&session.mask)
+            || !out.items_lost_on_death.is_empty()
             || (cfg.collect_stat_provenance && !snap.shared.has_stat_provenance)
             || snap_levels_differ(&session.profile, &snap.player_base_levels))
         && let Some(enemy) = catalog.enemies.get(&snap.enemy_id)

@@ -719,7 +719,24 @@ pub(crate) fn simulate_mining(
     };
     rt.clear_stats_dirty();
     let mut progress = cache.min_prospecting;
-    rt.check_output_bound(2 + recipe.random_products_per_hit.len());
+    rt.check_output_bound(
+        1 + usize::from(recipe.bar_item.is_some())
+            + recipe.random_products_per_hit.len()
+            + catalog.mining_stone_items.len()
+            + usize::from(
+                recipe
+                    .stone_item
+                    .as_ref()
+                    .is_some_and(|id| !catalog.mining_stone_items.contains(id)),
+            )
+            + catalog.mining_essence_items.len()
+            + usize::from(
+                recipe
+                    .essence_item
+                    .as_ref()
+                    .is_some_and(|id| !catalog.mining_essence_items.contains(id)),
+            ),
+    );
     let primary = &recipe.product.item_id;
     // Use a scalar goal check when this item can only come from rock breaks.
     // Check the potential sources even if their current chance is zero, since

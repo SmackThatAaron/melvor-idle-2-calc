@@ -1024,6 +1024,110 @@ fn is_slot_unlocked(
     ignore_unlocks || requirements_met(reqs, profile, catalog)
 }
 
+/// Returns the best unlocked toolbelt slot for a toolbelt capability, or `Err(())` if matching
+/// slot(s) exist in `catalog.toolbelt_slots` and none are unlocked.
+/// Returns `Ok(None)` when `catalog.toolbelt_slots` has no matching slot definitions (e.g.
+/// minimal test catalogs) and `Ok(Some(slot))` when an unlocked matching slot exists.
+fn resolve_unlocked_toolbelt_slot<'a>(
+    catalog: &'a GameCatalog,
+    profile: &PlayerProfile,
+    tb: &mi2_data::ToolbeltCapability,
+    preferred_skill_id: Option<&str>,
+    ignore_unlocks: bool,
+) -> Result<Option<&'a mi2_data::ToolbeltSlot>, ()> {
+    let mut found_matching = false;
+    let mut best_unlocked: Option<&'a mi2_data::ToolbeltSlot> = None;
+    for (slot_id, slot_def) in &catalog.toolbelt_slots {
+        if slot_id != &tb.fits_in_slot && slot_def.fits_type != tb.fits_in_slot {
+            continue;
+        }
+        found_matching = true;
+        if !is_slot_unlocked(
+            &slot_def.unlock_requirements,
+            profile,
+            catalog,
+            ignore_unlocks,
+        ) {
+            continue;
+        }
+        let better = match best_unlocked {
+            None => true,
+            Some(cur) => {
+                let cur_pref = cur.skill_id.as_deref() == preferred_skill_id;
+                let new_pref = slot_def.skill_id.as_deref() == preferred_skill_id;
+                new_pref && !cur_pref
+            }
+        };
+        if better {
+            best_unlocked = Some(slot_def);
+        }
+    }
+    if !found_matching || best_unlocked.is_some() {
+        Ok(best_unlocked)
+    } else {
+        Err(())
+    }
+}
+
+/// Shared eligibility check for `loadout.potion` (toolbelt slot unlock + `tb.requirements`)
+/// so `stats.rs` and `combat/tick.rs` agree on whether a potion is active.
+pub(crate) fn toolbelt_potion_is_eligible(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    item_id: &str,
+    preferred_skill_id: Option<&str>,
+    ignore_unlocks: bool,
+) -> bool {
+    let Some(tb) = catalog
+        .items
+        .get(item_id)
+        .and_then(|item| item.capabilities.toolbelt.as_ref())
+    else {
+        return true;
+    };
+    if !is_slot_unlocked(&tb.requirements, profile, catalog, ignore_unlocks) {
+        return false;
+    }
+    resolve_unlocked_toolbelt_slot(catalog, profile, tb, preferred_skill_id, ignore_unlocks).is_ok()
+}
+
+/// Shared eligibility check for an explicit toolbelt slot + item (`loadout.toolbelt` or
+/// `loadout.extra_consumables`), enforcing both slot unlock requirements and `tb.requirements`.
+pub(crate) fn toolbelt_entry_is_eligible(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    slot_id: &str,
+    item_id: &str,
+    preferred_skill_id: Option<&str>,
+    ignore_unlocks: bool,
+) -> bool {
+    let tb_opt = catalog
+        .items
+        .get(item_id)
+        .and_then(|item| item.capabilities.toolbelt.as_ref());
+    if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id) {
+        if !is_slot_unlocked(
+            &slot_def.unlock_requirements,
+            profile,
+            catalog,
+            ignore_unlocks,
+        ) {
+            return false;
+        }
+    } else if let Some(tb) = tb_opt
+        && resolve_unlocked_toolbelt_slot(catalog, profile, tb, preferred_skill_id, ignore_unlocks)
+            .is_err()
+    {
+        return false;
+    }
+    if let Some(tb) = tb_opt
+        && !is_slot_unlocked(&tb.requirements, profile, catalog, ignore_unlocks)
+    {
+        return false;
+    }
+    true
+}
+
 /// Keep combat costs, effects and stat grants on the same set of prayers.
 pub(crate) fn prayer_is_eligible(
     catalog: &GameCatalog,
@@ -3016,6 +3120,20 @@ fn aggregate_selected<'a>(
             }
         }
         applied_extra_slots.insert(slot_id.as_str());
+        let tb_opt = catalog
+            .items
+            .get(item_id)
+            .and_then(|item| item.capabilities.toolbelt.as_ref());
+        if let Some(tb) = tb_opt
+            && !is_slot_unlocked(
+                &tb.requirements,
+                profile,
+                catalog,
+                ctx.ignore_unlock_requirements,
+            )
+        {
+            continue;
+        }
         if !applied_toolbelt_items.insert(item_id.as_str()) {
             continue;
         }
@@ -3049,53 +3167,37 @@ fn aggregate_selected<'a>(
         && is_consumable_active(potion_cfg, profile, ctx.require_consumable_stock)
         && let Some(item) = catalog.items.get(&potion_cfg.item_id)
         && let Some(tb) = &item.capabilities.toolbelt
+        && is_slot_unlocked(
+            &tb.requirements,
+            profile,
+            catalog,
+            ctx.ignore_unlock_requirements,
+        )
+        && let Ok(unlocked_slot) = resolve_unlocked_toolbelt_slot(
+            catalog,
+            profile,
+            tb,
+            ctx.skill_id.as_deref(),
+            ctx.ignore_unlock_requirements,
+        )
     {
-        let matching_slots: Vec<&mi2_data::ToolbeltSlot> = catalog
-            .toolbelt_slots
-            .iter()
-            .filter(|(slot_id, slot_def)| {
-                *slot_id == &tb.fits_in_slot || slot_def.fits_type == tb.fits_in_slot
-            })
-            .map(|(_, slot_def)| slot_def)
-            .collect();
-        let unlocked_slot = matching_slots
-            .iter()
-            .copied()
-            .filter(|slot_def| {
-                is_slot_unlocked(
-                    &slot_def.unlock_requirements,
-                    profile,
-                    catalog,
-                    ctx.ignore_unlock_requirements,
-                )
-            })
-            .min_by_key(|slot_def| {
-                if slot_def.skill_id.as_deref() == ctx.skill_id.as_deref() {
-                    0
-                } else {
-                    1
-                }
-            });
-        let slot_ok = matching_slots.is_empty() || unlocked_slot.is_some();
-        if slot_ok {
-            let skill_key = unlocked_slot
-                .and_then(|s| s.skill_id.as_deref())
-                .or(ctx.skill_id.as_deref());
-            applied_toolbelt_items.insert(item.id.as_str());
-            toolbelt_items_by_skill
-                .entry(skill_key)
-                .or_default()
-                .insert(item.id.as_str());
-            if let Some(bonuses) = &tb.bonuses {
-                collector.apply_bundle(
-                    ModifierSourceKind::Potion,
-                    &item.id,
-                    &item.display_name,
-                    bonuses,
-                    1.0,
-                    &default_binding,
-                );
-            }
+        let skill_key = unlocked_slot
+            .and_then(|s| s.skill_id.as_deref())
+            .or(ctx.skill_id.as_deref());
+        applied_toolbelt_items.insert(item.id.as_str());
+        toolbelt_items_by_skill
+            .entry(skill_key)
+            .or_default()
+            .insert(item.id.as_str());
+        if let Some(bonuses) = &tb.bonuses {
+            collector.apply_bundle(
+                ModifierSourceKind::Potion,
+                &item.id,
+                &item.display_name,
+                bonuses,
+                1.0,
+                &default_binding,
+            );
         }
     }
 
@@ -3109,22 +3211,41 @@ fn aggregate_selected<'a>(
         if !is_consumable_active(extra_cfg, profile, ctx.require_consumable_stock) {
             continue;
         }
-        let slot_skill_id = if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id) {
+        if let Some(item) = catalog.items.get(&extra_cfg.item_id)
+            && let Some(tb) = &item.capabilities.toolbelt
+        {
             if !is_slot_unlocked(
-                &slot_def.unlock_requirements,
+                &tb.requirements,
                 profile,
                 catalog,
                 ctx.ignore_unlock_requirements,
             ) {
                 continue;
             }
-            slot_def.skill_id.as_deref().or(ctx.skill_id.as_deref())
-        } else {
-            ctx.skill_id.as_deref()
-        };
-        if let Some(item) = catalog.items.get(&extra_cfg.item_id)
-            && let Some(tb) = &item.capabilities.toolbelt
-        {
+            let slot_skill_id = if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id) {
+                if !is_slot_unlocked(
+                    &slot_def.unlock_requirements,
+                    profile,
+                    catalog,
+                    ctx.ignore_unlock_requirements,
+                ) {
+                    continue;
+                }
+                slot_def.skill_id.as_deref().or(ctx.skill_id.as_deref())
+            } else {
+                let Ok(unlocked_slot) = resolve_unlocked_toolbelt_slot(
+                    catalog,
+                    profile,
+                    tb,
+                    ctx.skill_id.as_deref(),
+                    ctx.ignore_unlock_requirements,
+                ) else {
+                    continue;
+                };
+                unlocked_slot
+                    .and_then(|s| s.skill_id.as_deref())
+                    .or(ctx.skill_id.as_deref())
+            };
             applied_toolbelt_items.insert(item.id.as_str());
             toolbelt_items_by_skill
                 .entry(slot_skill_id)
