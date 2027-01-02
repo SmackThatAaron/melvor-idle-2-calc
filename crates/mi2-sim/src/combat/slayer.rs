@@ -1682,10 +1682,11 @@ pub(crate) fn run_slayer_with_debits(
                 session.flush_profile_stocks();
                 let next_task = next_assignment(catalog, &session, master, &task_cfg, rng);
                 let same_enemy = next_task.enemy_id.as_deref() == Some(assigned_enemy_id.as_str());
+                let next_len = u64::from(next_task.length.max(1));
                 if !cfg.fresh_slayer_tasks {
                     // Persist the sampled next assignment immediately (including pending status)
                     // so stopping at the exact completion boundary never discards and rerolls it.
-                    out.slayer_task_update = Some(next_task.clone());
+                    out.slayer_task_update = Some(next_task);
                 }
                 if same_enemy {
                     // Carry the exact rolled assignment (enemy + length) forward so the outer
@@ -1693,10 +1694,9 @@ pub(crate) fn run_slayer_with_debits(
                     carried_task = Some((
                         assigned_enemy_id.clone(),
                         assigned_area_id.clone(),
-                        u64::from(next_task.length.max(1)),
+                        next_len,
                     ));
                 } else {
-                    out.slayer_task_update = Some(next_task);
                     let mut off_task_cfg = task_cfg.clone();
                     off_task_cfg.fighting_slayer_task = false;
                     off_task_cfg.slayer_master_id = None;

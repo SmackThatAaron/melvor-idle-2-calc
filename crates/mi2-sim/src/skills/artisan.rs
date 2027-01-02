@@ -721,6 +721,38 @@ pub(crate) fn simulate_artisan(
         if !rt.advance_ticks_for_action(cache.interval_ticks) {
             break;
         }
+        // Flush buffered costs/products and rebuild stats immediately if a timed rare bonus
+        // event expired during this step's interval, before rolling skip-step or rewards.
+        if rt.is_stats_dirty() {
+            settle_yields(&cache, rt.actions_completed);
+            cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+            if !buffered_products.is_empty() {
+                flush_buffered_products(
+                    &mut buffered_products,
+                    &cache.products,
+                    &mut rt.items_produced,
+                );
+            }
+            let old_steps = cache.steps;
+            cache = std::sync::Arc::new(build_artisan_cache(&rt, recipe));
+            rt.clear_stats_dirty();
+            stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
+            fast_products = rt.capacity.is_none()
+                && !rt.has_triggers()
+                && !rt.needs_live_totals()
+                && stop_mask.is_some();
+            buffered_products.resize(
+                if fast_products {
+                    cache.products.len()
+                } else {
+                    0
+                },
+                0,
+            );
+            if cache.steps != old_steps {
+                health = health.min(cache.steps).max(1);
+            }
+        }
         rt.sub_actions_performed += 1;
 
         let skipped_step = health > 1 && roll_chance(rng, cache.skip_step_chance);
@@ -1172,10 +1204,32 @@ pub(crate) fn simulate_cooking(
         if !rt.advance_ticks_for_action(cache.interval_ticks) {
             break;
         }
-        // Aurora changes interval, XP and doubling, never product IDs or costs.
+        // Flush buffered costs/products before replacing cache in case a rare bonus event
+        // modified ingredient costs or products before expiring mid-action.
         if rt.is_stats_dirty() {
+            cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+            if !buffered_products.is_empty() {
+                flush_buffered_products(
+                    &mut buffered_products,
+                    &cache.products,
+                    &mut rt.items_produced,
+                );
+            }
             cache = rates(&rt);
             rt.clear_stats_dirty();
+            stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
+            fast_products = rt.capacity.is_none()
+                && !rt.has_triggers()
+                && !rt.needs_live_totals()
+                && stop_mask.is_some();
+            buffered_products.resize(
+                if fast_products {
+                    cache.products.len()
+                } else {
+                    0
+                },
+                0,
+            );
         }
         rt.sub_actions_performed += 1;
         rt.actions_completed += 1;
@@ -1497,10 +1551,32 @@ pub(crate) fn simulate_herblore(
         if !rt.advance_ticks_for_action(step_ticks) {
             break;
         }
-        // Aurora changes interval, XP and doubling, never product IDs or costs.
+        // Flush buffered costs/products before replacing cache in case a rare bonus event
+        // modified ingredient costs or products before expiring mid-action.
         if rt.is_stats_dirty() {
+            cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+            if !buffered_products.is_empty() {
+                flush_buffered_products(
+                    &mut buffered_products,
+                    &cache.products,
+                    &mut rt.items_produced,
+                );
+            }
             cache = std::sync::Arc::new(build_herblore_cache(&rt, recipe));
             rt.clear_stats_dirty();
+            stop_mask = compute_stop_mask(&cache.products, rt.stop_target_item.as_deref());
+            fast_products = rt.capacity.is_none()
+                && !rt.has_triggers()
+                && !rt.needs_live_totals()
+                && stop_mask.is_some();
+            buffered_products.resize(
+                if fast_products {
+                    cache.products.len()
+                } else {
+                    0
+                },
+                0,
+            );
         }
         rt.sub_actions_performed += 1;
 
@@ -1885,10 +1961,32 @@ pub(crate) fn simulate_firemaking(
         if !rt.advance_ticks_for_action(cache.interval_ticks) {
             break;
         }
-        // Aurora changes interval, XP and doubling, never product IDs or costs.
+        // Flush buffered costs/products before replacing cache in case a rare bonus event
+        // modified ingredient costs or products before expiring mid-action.
         if rt.is_stats_dirty() {
+            cost_buf.flush(&mut rt, &cache.item_costs, &cache.currency_costs);
+            if !buffered_products.is_empty() {
+                flush_buffered_products(
+                    &mut buffered_products,
+                    &cache.product_chances,
+                    &mut rt.byproducts_produced,
+                );
+            }
             cache = std::sync::Arc::new(build_firemaking_cache(&rt, recipe));
             rt.clear_stats_dirty();
+            stop_mask = compute_stop_mask(&cache.product_chances, rt.stop_target_item.as_deref());
+            fast_products = rt.capacity.is_none()
+                && !rt.has_triggers()
+                && !rt.needs_live_totals()
+                && stop_mask.is_some();
+            buffered_products.resize(
+                if fast_products {
+                    cache.product_chances.len()
+                } else {
+                    0
+                },
+                0,
+            );
         }
         rt.sub_actions_performed += 1;
         rt.actions_completed += 1;

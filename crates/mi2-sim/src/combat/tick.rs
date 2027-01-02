@@ -3846,34 +3846,89 @@ fn compute_enemy_worst_case_bounds_shared(
     e_stats: &LiveCombatantStats,
 ) -> (i64, i64) {
     // Scan all attack & triggered combat effects for worst-case enemy offense buffs and
-    // player defense/damage-taken/immunity/HP debuffs up to max stacks.
+    // player defense/damage-taken/immunity/HP debuffs (plus damaging DoT/Bleed/EndOfTurnDamage
+    // and chained `removal_effect`s) up to max stacks.
     let mut enemy_effect_stacks: BTreeMap<(EffectKind, String), f64> = BTreeMap::new();
-    let mut player_effect_stacks: BTreeMap<(EffectKind, String), f64> = BTreeMap::new();
-    let record_effect = |map: &mut BTreeMap<(EffectKind, String), f64>,
-                         effect: &ConfiguredEffectSpec| {
-        let Some(def) = lookup_combat_effect(catalog, effect.kind, &effect.effect_id) else {
-            return;
-        };
-        let max_stacks = match effect.kind {
-            EffectKind::RandomMagnitude => {
-                let lo = effect.min_stacks.or(def.default_min_stacks).unwrap_or(1);
-                effect
-                    .max_stacks
-                    .or(def.default_max_stacks)
-                    .unwrap_or(lo)
-                    .max(lo)
-                    .max(1) as f64
+    // Tracks `(max_stacks, applied_by_enemy, applied_by_player)` for player-targeted effects.
+    let mut player_effect_stacks: BTreeMap<(EffectKind, String), (f64, bool, bool)> =
+        BTreeMap::new();
+    let record_enemy_effect = |map: &mut BTreeMap<(EffectKind, String), f64>,
+                               effect: &ConfiguredEffectSpec| {
+        let mut stack = vec![effect.clone()];
+        let mut visited: BTreeSet<(EffectKind, String)> = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert((cur.kind, cur.effect_id.clone())) {
+                continue;
             }
-            EffectKind::Stacking | EffectKind::DamageOverTime | EffectKind::Bleed => {
-                def.max_stacks.unwrap_or(1).max(1) as f64
+            let Some(def) = lookup_combat_effect(catalog, cur.kind, &cur.effect_id) else {
+                continue;
+            };
+            let max_stacks = match cur.kind {
+                EffectKind::RandomMagnitude => {
+                    let lo = cur.min_stacks.or(def.default_min_stacks).unwrap_or(1);
+                    cur.max_stacks
+                        .or(def.default_max_stacks)
+                        .unwrap_or(lo)
+                        .max(lo)
+                        .max(1) as f64
+                }
+                EffectKind::Stacking | EffectKind::DamageOverTime | EffectKind::Bleed => {
+                    def.max_stacks.unwrap_or(1).max(1) as f64
+                }
+                _ => 1.0,
+            };
+            let entry = map.entry((cur.kind, cur.effect_id.clone())).or_insert(0.0);
+            if max_stacks > *entry {
+                *entry = max_stacks;
             }
-            _ => 1.0,
-        };
-        let entry = map
-            .entry((effect.kind, effect.effect_id.clone()))
-            .or_insert(0.0);
-        if max_stacks > *entry {
-            *entry = max_stacks;
+            if let Some(rem_json) = &def.removal_effect
+                && let Some(rem_spec) = ConfiguredEffectSpec::from_json(rem_json, catalog)
+            {
+                stack.push(rem_spec);
+            }
+        }
+    };
+    let record_player_effect = |map: &mut BTreeMap<(EffectKind, String), (f64, bool, bool)>,
+                                effect: &ConfiguredEffectSpec,
+                                source: CombatSide| {
+        let mut stack = vec![effect.clone()];
+        let mut visited: BTreeSet<(EffectKind, String)> = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert((cur.kind, cur.effect_id.clone())) {
+                continue;
+            }
+            let Some(def) = lookup_combat_effect(catalog, cur.kind, &cur.effect_id) else {
+                continue;
+            };
+            let max_stacks = match cur.kind {
+                EffectKind::RandomMagnitude => {
+                    let lo = cur.min_stacks.or(def.default_min_stacks).unwrap_or(1);
+                    cur.max_stacks
+                        .or(def.default_max_stacks)
+                        .unwrap_or(lo)
+                        .max(lo)
+                        .max(1) as f64
+                }
+                EffectKind::Stacking | EffectKind::DamageOverTime | EffectKind::Bleed => {
+                    def.max_stacks.unwrap_or(1).max(1) as f64
+                }
+                _ => 1.0,
+            };
+            let entry = map
+                .entry((cur.kind, cur.effect_id.clone()))
+                .or_insert((0.0, false, false));
+            if max_stacks > entry.0 {
+                entry.0 = max_stacks;
+            }
+            match source {
+                CombatSide::Enemy => entry.1 = true,
+                CombatSide::Player => entry.2 = true,
+            }
+            if let Some(rem_json) = &def.removal_effect
+                && let Some(rem_spec) = ConfiguredEffectSpec::from_json(rem_json, catalog)
+            {
+                stack.push(rem_spec);
+            }
         }
     };
 
@@ -3888,8 +3943,12 @@ fn compute_enemy_worst_case_bounds_shared(
                 continue;
             }
             match eff.applies_to {
-                RelativeTarget::TargetChar => record_effect(&mut player_effect_stacks, &eff.effect),
-                RelativeTarget::SelfChar => record_effect(&mut enemy_effect_stacks, &eff.effect),
+                RelativeTarget::TargetChar => {
+                    record_player_effect(&mut player_effect_stacks, &eff.effect, CombatSide::Enemy)
+                }
+                RelativeTarget::SelfChar => {
+                    record_enemy_effect(&mut enemy_effect_stacks, &eff.effect)
+                }
             }
         }
     }
@@ -3904,8 +3963,12 @@ fn compute_enemy_worst_case_bounds_shared(
                 continue;
             }
             match eff.applies_to {
-                RelativeTarget::SelfChar => record_effect(&mut player_effect_stacks, &eff.effect),
-                RelativeTarget::TargetChar => record_effect(&mut enemy_effect_stacks, &eff.effect),
+                RelativeTarget::SelfChar => {
+                    record_player_effect(&mut player_effect_stacks, &eff.effect, CombatSide::Player)
+                }
+                RelativeTarget::TargetChar => {
+                    record_enemy_effect(&mut enemy_effect_stacks, &eff.effect)
+                }
             }
         }
     }
@@ -3922,13 +3985,15 @@ fn compute_enemy_worst_case_bounds_shared(
             continue;
         }
         match (b.owner, b.applies_to) {
-            (CombatSide::Enemy, RelativeTarget::TargetChar)
-            | (CombatSide::Player, RelativeTarget::SelfChar) => {
-                record_effect(&mut player_effect_stacks, &b.effect);
+            (CombatSide::Enemy, RelativeTarget::TargetChar) => {
+                record_player_effect(&mut player_effect_stacks, &b.effect, CombatSide::Enemy);
+            }
+            (CombatSide::Player, RelativeTarget::SelfChar) => {
+                record_player_effect(&mut player_effect_stacks, &b.effect, CombatSide::Player);
             }
             (CombatSide::Enemy, RelativeTarget::SelfChar)
             | (CombatSide::Player, RelativeTarget::TargetChar) => {
-                record_effect(&mut enemy_effect_stacks, &b.effect);
+                record_enemy_effect(&mut enemy_effect_stacks, &b.effect);
             }
         }
     }
@@ -4028,12 +4093,12 @@ fn compute_enemy_worst_case_bounds_shared(
     }
 
     let mut p_worst_dyn = DynamicCharMods::default();
-    for ((kind, eid), max_stacks) in &player_effect_stacks {
+    for ((kind, eid), &(max_stacks, _, _)) in &player_effect_stacks {
         let Some(def) = lookup_combat_effect(catalog, *kind, eid) else {
             continue;
         };
         for m in &def.modifiers {
-            let val = m.value * *max_stacks;
+            let val = m.value * max_stacks;
             match m.stat.stats_type.as_str() {
                 "MelvorBase:Character" => match m.stat.name.as_str() {
                     "FlatProtectionRating" if val < 0.0 => {
@@ -4317,6 +4382,92 @@ fn compute_enemy_worst_case_bounds_shared(
                     worst = final_dmg;
                 }
             }
+        }
+    }
+
+    // Worst-case `DamageOverTime`, `Bleed`, and `EndOfTurnDamage` ticks on the player
+    // (at max stacks, Ward 0, Armour broken) so Auto-Eat safety accounts for lethal effect procs.
+    let e_effect_roll = FormulaRollInput {
+        last_attack_damage_dealt: worst.min(p_stats.max_hitpoints),
+        ..e_roll
+    };
+    for ((kind, eid), &(max_stacks, from_enemy, from_player)) in &player_effect_stacks {
+        if !matches!(
+            kind,
+            EffectKind::DamageOverTime | EffectKind::Bleed | EffectKind::EndOfTurnDamage
+        ) {
+            continue;
+        }
+        let Some(def) = lookup_combat_effect(catalog, *kind, eid) else {
+            continue;
+        };
+        let mut dyn_eff_taken = 0.0_f64;
+        for ((k2, e2), &(stacks2, _, _)) in &player_effect_stacks {
+            let Some(def2) = lookup_combat_effect(catalog, *k2, e2) else {
+                continue;
+            };
+            for m in &def2.modifiers {
+                if m.stat.stats_type == "MelvorBase:CombatEffect"
+                    && m.stat.name == "PercentDamageTaken"
+                    && local_ctx_str(m, "Effect").is_none_or(|target| target == eid)
+                {
+                    let val = m.value * stacks2;
+                    if val > 0.0 {
+                        dyn_eff_taken += val;
+                    }
+                }
+            }
+        }
+        let eff_taken = snap.player_static_mods.static_effect_damage_taken(eid) + dyn_eff_taken;
+        let max_s = (max_stacks as i64).max(1);
+
+        let mut eval_source = |src_roll: FormulaRollInput,
+                               src_stats: &LiveCombatantStats,
+                               src_dt: &str| {
+            let raw = match kind {
+                EffectKind::DamageOverTime | EffectKind::Bleed => {
+                    let per_stack = if let Some(entry) = def
+                        .damage_per_proc
+                        .as_ref()
+                        .and_then(ParsedDamageEntry::from_json)
+                    {
+                        max_damage_entry(&entry, src_roll, p_roll).max(1)
+                    } else if let Some(pct) = def.percent_damage_dealt_per_proc {
+                        (((src_roll.last_attack_damage_dealt as f64) * pct) as i64).max(1)
+                    } else {
+                        1
+                    };
+                    per_stack.saturating_mul(max_s)
+                }
+                EffectKind::EndOfTurnDamage => {
+                    let Some(entry) = def
+                        .damage_per_turn
+                        .as_ref()
+                        .and_then(ParsedDamageEntry::from_json)
+                    else {
+                        return;
+                    };
+                    max_damage_entry(&entry, src_roll, p_roll)
+                }
+                _ => return,
+            };
+            if raw > 0 {
+                let eff_res = p_eff.resistance_against(src_stats, src_dt);
+                let mut d = (raw as f64) * (1.0 + src_stats.percent_damage_dealt);
+                d *= 1.0 + p_eff.percent_damage_taken + eff_taken + p_eff.percent_damage_taken_from;
+                d *= 1.0 - eff_res;
+                let final_dmg = (d.max(1.0)) as i64;
+                if final_dmg > worst {
+                    worst = final_dmg;
+                }
+            }
+        };
+
+        if from_enemy {
+            eval_source(e_effect_roll, &e_eff, &snap.enemy_damage_type);
+        }
+        if from_player {
+            eval_source(p_roll, p_stats, &snap.player_damage_type);
         }
     }
     (worst, worst_player_max_hp)
@@ -6519,6 +6670,32 @@ fn run_enemy_encounter_inner(
                             * (1.0 - res);
                         d -= p_stats.armour as f64;
                         let final_dmg = (d.max(1.0)) as i64;
+                        let effect_damage_kind = PlayerDamageKind::Effect {
+                            source: CombatSide::Enemy,
+                            effect_id: &effect_id,
+                            raw_damage,
+                            damage_type: &damage_type,
+                            player_armour_broken: false,
+                            include_source_dealt: false,
+                        };
+                        if !sample.inherent_lethal_oneshot_warning {
+                            let live_auto_eat =
+                                snap.auto_eat_cfg.with_max_hp(p_stats.max_hitpoints as f64);
+                            if hit_exceeds_health_guard(
+                                final_dmg,
+                                live_auto_eat.safe_max_hit(),
+                                p_stats.max_hitpoints,
+                            ) {
+                                sample.lethal_oneshot_warning = true;
+                                sample.inherent_lethal_oneshot_warning = session.mask.food_active
+                                    || !food_restored_prevents_lethal_hit(
+                                        catalog,
+                                        session,
+                                        &snap,
+                                        effect_damage_kind,
+                                    );
+                            }
+                        }
                         let mut spawn_enemy_hp = e_stats.max_hitpoints;
                         let mut spawn_enemy_dying = false;
                         apply_player_damage_with_side_effects(
@@ -6526,14 +6703,7 @@ fn run_enemy_encounter_inner(
                             session,
                             &mut snap,
                             final_dmg,
-                            PlayerDamageKind::Effect {
-                                source: CombatSide::Enemy,
-                                effect_id: &effect_id,
-                                raw_damage,
-                                damage_type: &damage_type,
-                                player_armour_broken: false,
-                                include_source_dealt: false,
-                            },
+                            effect_damage_kind,
                             &p_stats,
                             &e_stats,
                             &mut spawn_enemy_hp,
@@ -7197,6 +7367,7 @@ fn run_enemy_encounter_inner(
                     0,
                 );
                 unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
+                apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
                 session.player_effects.clear_all();
                 session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
                 sample.elapsed_ticks = ticks_spent;
@@ -8473,9 +8644,16 @@ fn perform_single_attack_hit(
         }
     }
 
-    // Skip dispatch only when both active and configured-but-depleted slots
-    // are empty. Missing deterministic charges still contribute to peak stock.
-    if snap.has_compiled_player_triggers || snap.has_compiled_configured_triggers {
+    // Skip dispatch only when active triggers, configured-but-depleted slots, and
+    // charge-draining Astrology bonus events are all absent.
+    let has_active_astrology_bonus = session
+        .active_astrology_bonus_event
+        .as_ref()
+        .is_some_and(|a| a.is_activated && a.charges_left > 0);
+    if snap.has_compiled_player_triggers
+        || snap.has_compiled_configured_triggers
+        || has_active_astrology_bonus
+    {
         let event = if attacker == CombatSide::Player {
             "MelvorBase:CharacterAttacked"
         } else {
@@ -9250,6 +9428,32 @@ fn process_effect_events_with_depth(
                         a
                     }
                     CombatSide::Player => {
+                        let effect_damage_kind = PlayerDamageKind::Effect {
+                            source,
+                            effect_id: &effect_id,
+                            raw_damage,
+                            damage_type: &damage_type,
+                            player_armour_broken,
+                            include_source_dealt: true,
+                        };
+                        if !sample.inherent_lethal_oneshot_warning {
+                            let live_auto_eat =
+                                snap.auto_eat_cfg.with_max_hp(p_stats.max_hitpoints as f64);
+                            if hit_exceeds_health_guard(
+                                final_dmg,
+                                live_auto_eat.safe_max_hit(),
+                                p_stats.max_hitpoints,
+                            ) {
+                                sample.lethal_oneshot_warning = true;
+                                sample.inherent_lethal_oneshot_warning = session.mask.food_active
+                                    || !food_restored_prevents_lethal_hit(
+                                        catalog,
+                                        session,
+                                        snap,
+                                        effect_damage_kind,
+                                    );
+                            }
+                        }
                         let old_hp = session.auto_eat.current_hp as i64;
                         let a = final_dmg.min(old_hp.max(0));
                         apply_player_damage_with_side_effects(
@@ -9257,14 +9461,7 @@ fn process_effect_events_with_depth(
                             session,
                             snap,
                             final_dmg,
-                            PlayerDamageKind::Effect {
-                                source,
-                                effect_id: &effect_id,
-                                raw_damage,
-                                damage_type: &damage_type,
-                                player_armour_broken,
-                                include_source_dealt: true,
-                            },
+                            effect_damage_kind,
                             p_stats,
                             e_stats,
                             enemy_hp,
@@ -10420,7 +10617,7 @@ fn combat_trigger_component_matches_xp(co_data: &serde_json::Value) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn consume_triggers_for_event(
-    _catalog: &GameCatalog,
+    catalog: &GameCatalog,
     session: &mut CombatSessionState,
     snap: &FightStaticSnapshot,
     event_type: &str,
@@ -10429,7 +10626,14 @@ fn consume_triggers_for_event(
     sample: &mut EncounterSample,
     rng: &mut Xoshiro256PlusPlus,
 ) -> bool {
-    if !snap.has_compiled_player_triggers && !snap.has_compiled_configured_triggers {
+    let has_active_astrology_bonus = session
+        .active_astrology_bonus_event
+        .as_ref()
+        .is_some_and(|a| a.is_activated && a.charges_left > 0);
+    if !snap.has_compiled_player_triggers
+        && !snap.has_compiled_configured_triggers
+        && !has_active_astrology_bonus
+    {
         return false;
     }
     let mut dirty = false;
@@ -10541,6 +10745,68 @@ fn consume_triggers_for_event(
                     session.invalidate_snapshots();
                     dirty = true;
                 }
+            }
+        }
+    }
+
+    // Drain active AstrologyBonusesEvent for non-attack combat triggers (e.g. `EnemyKilled`,
+    // `GainExperience`) even when no consumable triggers are equipped.
+    if let Some(active_id) = session
+        .active_astrology_bonus_event
+        .as_ref()
+        .filter(|a| a.is_activated && a.charges_left > 0)
+        .map(|a| a.event_id.clone())
+        && let Some(ev_def) = catalog.astrology_bonuses_events.get(&active_id)
+    {
+        let mut hits = 0i64;
+        for co in &ev_def.consumes_on {
+            if co.kind != event_type {
+                continue;
+            }
+            if event_type == "MelvorBase:EnemyKilled"
+                && let Some(req_enemy) = co.data.get("Enemy").and_then(serde_json::Value::as_str)
+                && req_enemy != snap.enemy_id
+            {
+                continue;
+            }
+            if event_type == "MelvorBase:GainExperience"
+                && !combat_trigger_component_matches_xp(&co.data)
+            {
+                continue;
+            }
+            if !combat_trigger_conditions_met(
+                co.data.get("Conditions"),
+                snap,
+                player_base_max_ward,
+                enemy_base_max_ward,
+            ) {
+                continue;
+            }
+            let chance = co
+                .data
+                .get("Chance")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1.0);
+            if roll_chance(rng, chance) {
+                hits += 1;
+            }
+        }
+        if hits > 0 {
+            let mut depleted = false;
+            if let Some(active) = session.active_astrology_bonus_event.as_mut() {
+                active.charges_left = (active.charges_left - hits).max(0);
+                if active.charges_left == 0 {
+                    depleted = true;
+                }
+            }
+            if depleted {
+                session.active_astrology_bonus_event = None;
+                session.profile.active_astrology_bonus_event = None;
+                session.invalidate_snapshots();
+                dirty = true;
+            } else {
+                session.profile.active_astrology_bonus_event =
+                    session.active_astrology_bonus_event.clone();
             }
         }
     }

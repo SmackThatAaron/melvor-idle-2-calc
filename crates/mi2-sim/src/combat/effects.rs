@@ -1065,7 +1065,8 @@ impl CombatEffectsStore {
                             } else {
                                 1
                             };
-                            *damage_per_proc += per_stack * add;
+                            *damage_per_proc =
+                                damage_per_proc.saturating_add(per_stack.saturating_mul(add));
                             true
                         } else {
                             false
@@ -1176,7 +1177,7 @@ impl CombatEffectsStore {
                     ticks_left: proc_interval_ticks,
                     proc_count,
                     procs_done: 0,
-                    damage_per_proc: per_stack * stacks,
+                    damage_per_proc: per_stack.saturating_mul(stacks),
                     stacks,
                     max_stacks,
                     default_stacks_to_add: default_add,

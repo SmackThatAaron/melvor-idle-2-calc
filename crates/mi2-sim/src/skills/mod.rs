@@ -513,7 +513,11 @@ impl ExperienceCurve {
         let last = (cap as usize).min(TABLE_LEN - 1);
         let mut level = 1 + self.thresholds[2..=last].partition_point(|&value| value <= xp) as u32;
         if level as usize == TABLE_LEN - 1 {
-            while level < cap && (self.threshold)(level + 1) <= xp {
+            while level < cap {
+                let next = (self.threshold)(level + 1);
+                if !next.is_finite() || next > xp {
+                    break;
+                }
                 level += 1;
             }
         }
@@ -529,8 +533,14 @@ fn standard_threshold(level: u32) -> f64 {
     let mut xp_sum = 0.0_f64;
     let mut threshold = 0.0_f64;
     for i in 1..level {
-        xp_sum += (f64::from(i) + 300.0 * base.powi(i as i32)).floor();
+        let Ok(exp) = i32::try_from(i) else {
+            return f64::INFINITY;
+        };
+        xp_sum += (f64::from(i) + 300.0 * base.powi(exp)).floor();
         threshold = (0.25 * xp_sum).floor();
+        if !threshold.is_finite() {
+            return f64::INFINITY;
+        }
     }
     threshold
 }
@@ -2525,7 +2535,9 @@ impl<'a> SimRuntime<'a> {
             .auto_eat_state
             .as_mut()
             .expect("auto_eat_state initialized above");
+        let prev_consumed = ae.total_food_consumed;
         let outcome = ae.apply_damage_with_roll(actual_dmg, &ae_cfg, |p| roll_chance(rng, p));
+        let newly_consumed = ae.total_food_consumed.saturating_sub(prev_consumed);
         if outcome.lethal_oneshot {
             self.lethal_oneshot_warning = true;
         }
@@ -2533,6 +2545,20 @@ impl<'a> SimRuntime<'a> {
         if died {
             // Reset HP to Max on death matching `PlayerComponent.OnDeath` / `AgilityActionComponent`
             ae.current_hp = ae_cfg.max_hp;
+        }
+
+        // Debit consumed finite food from live BankCapacity BEFORE disabling the exhausted slot,
+        // so freeing the last food stack immediately opens a bank slot for subsequent drops.
+        if newly_consumed > 0
+            && let Some(food_id) = self
+                .working_loadout
+                .food
+                .as_ref()
+                .filter(|f| f.enabled && f.depletion_mode == DepletionMode::Deplete)
+                .map(|f| f.item_id.as_str())
+            && let Some(bank) = &mut self.capacity
+        {
+            bank.consume(food_id, newly_consumed);
         }
 
         // Remove food passive bonuses immediately if finite food stock hits 0 (`docs/formula-spec.md` §4.2).
