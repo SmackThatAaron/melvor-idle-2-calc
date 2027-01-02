@@ -387,10 +387,11 @@ export function AfkTimelineTab({
     releaseForegroundSlot,
   ]);
 
-  // Auto-optimize on tab mount / request update if ChainSimulationReport did not already include it
+  // Auto-optimize on tab mount / request update if ChainSimulationReport did not already include it.
+  // In AfkSchedule mode the parent chain simulation owns AFK schedule optimization, so never
+  // auto-launch optimizeAfkSchedule here (including during settleTimer debounce or after cancel).
   useEffect(() => {
-    if (report?.afk_schedule_report || !chainRequest ||
-        (chainRequest.mode === "AfkSchedule" && isChainRunning)) {
+    if (report?.afk_schedule_report || !chainRequest || chainRequest.mode === "AfkSchedule") {
       setCachedFromAtMs(null);
       reqSeqRef.current += 1;
       loadingRef.current = false;
@@ -406,7 +407,6 @@ export function AfkTimelineTab({
   }, [
     report?.afk_schedule_report,
     chainRequest,
-    isChainRunning,
     runOptimize,
     releaseForegroundSlot,
     detachActiveRun,

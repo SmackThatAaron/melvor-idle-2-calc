@@ -73,6 +73,12 @@ function lockDescriptions(alt: AlternativePreview): string[] {
   return alt.requirement_status.Locked.map((u) => u.description).filter(Boolean);
 }
 
+// Track which SourceDropdown fetch currently owns SimChannel::Alternatives so
+// closing, resetting, or unmounting one dropdown never cancels another
+// dropdown's newer previewAlternatives request.
+let nextAlternativesOwnerToken = 0;
+let activeAlternativesOwner: number | null = null;
+
 export function SourceDropdown({
   compactLabel,
   disabled,
@@ -99,6 +105,7 @@ export function SourceDropdown({
   const isMountedRef = useRef(true);
   const loadingRef = useRef(false);
   const previewSeqRef = useRef(0);
+  const activeOwnerRef = useRef<number | null>(null);
   const foregroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const panelId = useId();
 
@@ -107,22 +114,31 @@ export function SourceDropdown({
     foregroundReleaseRef.current = null;
   }, []);
 
+  const cancelOwnedAlternatives = useCallback(() => {
+    const token = activeOwnerRef.current;
+    activeOwnerRef.current = null;
+    if (token !== null && activeAlternativesOwner === token) {
+      activeAlternativesOwner = null;
+      void cancelSim("alternatives").catch(() => {});
+    }
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
-      const wasLoading = loadingRef.current;
       isMountedRef.current = false;
       loadingRef.current = false;
       previewSeqRef.current += 1;
       releaseForegroundSlot();
-      if (wasLoading) {
-        void cancelSim("alternatives").catch(() => {});
-      }
+      cancelOwnedAlternatives();
     };
-  }, [releaseForegroundSlot]);
+  }, [releaseForegroundSlot, cancelOwnedAlternatives]);
 
   const loadAlternatives = useCallback(async () => {
     const seq = ++previewSeqRef.current;
+    const ownerToken = ++nextAlternativesOwnerToken;
+    activeAlternativesOwner = ownerToken;
+    activeOwnerRef.current = ownerToken;
     loadingRef.current = true;
     const prevRelease = foregroundReleaseRef.current;
     const releaseFg = acquireForegroundSim();
@@ -144,6 +160,12 @@ export function SourceDropdown({
       if (/cancel/i.test(msg)) return;
       setError(msg);
     } finally {
+      if (activeAlternativesOwner === ownerToken) {
+        activeAlternativesOwner = null;
+      }
+      if (activeOwnerRef.current === ownerToken) {
+        activeOwnerRef.current = null;
+      }
       releaseFg();
       if (foregroundReleaseRef.current === releaseFg) {
         foregroundReleaseRef.current = null;
@@ -153,33 +175,34 @@ export function SourceDropdown({
 
   // Clear cached/in-flight alternatives whenever node path or chainRequest changes
   useEffect(() => {
-    const wasLoading = loadingRef.current;
     previewSeqRef.current += 1;
     loadingRef.current = false;
     releaseForegroundSlot();
+    cancelOwnedAlternatives();
     setAlternatives(null);
     setLoading(false);
     setError(null);
     setOpen(false);
-    if (wasLoading) {
-      void cancelSim("alternatives").catch(() => {});
-    }
-  }, [node.node_path_key, node.source_id, chainRequest, catalog, releaseForegroundSlot]);
+  }, [
+    node.node_path_key,
+    node.source_id,
+    chainRequest,
+    catalog,
+    releaseForegroundSlot,
+    cancelOwnedAlternatives,
+  ]);
 
   // Reset transient state cleanly when closed & keep portaled panel viewport-aware
   useEffect(() => {
     if (!open) {
-      const wasLoading = loadingRef.current;
       previewSeqRef.current += 1;
       loadingRef.current = false;
       releaseForegroundSlot();
+      cancelOwnedAlternatives();
       setLoading(false);
       setError(null);
       setFilterText("");
       setFixedStyle(null);
-      if (wasLoading) {
-        void cancelSim("alternatives").catch(() => {});
-      }
       return;
     }
 
@@ -281,7 +304,7 @@ export function SourceDropdown({
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, { capture: true });
     };
-  }, [open, releaseForegroundSlot]);
+  }, [open, releaseForegroundSlot, cancelOwnedAlternatives]);
 
   const handleToggle = () => {
     if (open) {
@@ -409,7 +432,24 @@ export function SourceDropdown({
           </div>
         )}
 
-        {!loading && !error && visibleAlternatives.length === 0 && (
+        {!loading && !error && alternatives === null && (
+          <div
+            data-testid="source-dropdown-cancelled"
+            className="flex flex-col items-center justify-center gap-2 py-5 text-center text-xs text-slate-400"
+          >
+            <span>Alternative preview was cancelled or has not loaded yet.</span>
+            <button
+              type="button"
+              onClick={() => void loadAlternatives()}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+              Reload alternatives
+            </button>
+          </div>
+        )}
+
+        {!loading && !error && alternatives !== null && visibleAlternatives.length === 0 && (
           <div className="py-5 text-center text-xs text-slate-400">
             No matching alternative sources found.
           </div>

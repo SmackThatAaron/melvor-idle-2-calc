@@ -249,7 +249,7 @@ export function AppSidebar({
     <aside
       aria-label="Skill directory and character sidebar"
       style={{ width: `${displayedWidth}px` }}
-      className="relative sticky top-0 flex h-screen shrink-0 flex-col border-r border-[var(--mi2-border)] bg-[var(--mi2-rail)]"
+      className="sticky top-0 flex h-[calc(100dvh-var(--foot))] shrink-0 flex-col border-r border-[var(--mi2-border)] bg-[var(--mi2-rail)]"
     >
       {/* Brand Crest */}
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--mi2-border)] px-3.5">

@@ -581,7 +581,7 @@ export function syncGuideWithProfile(
     // Later XP or an unrelated purchase cannot prove a timed gather. For
     // checkpoint-free preparation, confirm the required output is available.
     let prepReady = false;
-    if (isCheckpointFree && ph.kind === "Prepare") {
+    if (!strategy.is_preview && isCheckpointFree && ph.kind === "Prepare") {
       const netOutputs: Record<string, number> = {};
       for (const step of strategy.route.steps.slice(ph.active_step_start, ph.active_step_end)) {
         for (const [id, qty] of Object.entries(step.inputs)) {

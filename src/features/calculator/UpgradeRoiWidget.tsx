@@ -33,6 +33,18 @@ type RoiSourceFilter = "all" | "shop" | "astrology" | "agility_thieving" | "gear
 // Match prewarmCache.ts and simCache.ts default so Calculator & Rankings reuse prewarmed ROI entries.
 const ROI_MAX_RESULTS = 12;
 
+interface InFlightRoiRun {
+  cacheKey: string;
+  profileId: string;
+  promise: Promise<UpgradeRoiReport>;
+  subscribers: number;
+}
+
+// Coordinate concurrent UpgradeRoiWidget instances so they share one in-flight
+// evaluateUpgradeRoi request on SimChannel::UpgradeRoi and only cancel the
+// backend channel when the last active subscriber detaches.
+let activeRoiRun: InFlightRoiRun | null = null;
+
 function formatUpgradeKindLabel(kind: UpgradeKind): string {
   switch (kind) {
     case "ShopPurchase":
@@ -102,8 +114,10 @@ export function UpgradeRoiWidget({
 
   const isMountedRef = useRef(true);
   const loadingRef = useRef(false);
+  const forceRefreshingRef = useRef(false);
   const reqSeqRef = useRef(0);
   const attachedBgKeyRef = useRef<string | null>(null);
+  const subscribedRunRef = useRef<InFlightRoiRun | null>(null);
   const foregroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const targetKey = target ? chainTargetKey(target) : null;
 
@@ -115,20 +129,29 @@ export function UpgradeRoiWidget({
     }
   }, []);
 
+  const detachActiveRun = useCallback((allowCancel = true) => {
+    const run = subscribedRunRef.current;
+    if (!run) return;
+    subscribedRunRef.current = null;
+    run.subscribers = Math.max(0, run.subscribers - 1);
+    if (allowCancel && run.subscribers === 0 && activeRoiRun === run) {
+      activeRoiRun = null;
+      void cancelSim("upgrade_roi").catch(() => {});
+    }
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
-      const wasLoading = loadingRef.current;
       isMountedRef.current = false;
       loadingRef.current = false;
+      forceRefreshingRef.current = false;
       reqSeqRef.current += 1;
       attachedBgKeyRef.current = null;
       releaseForegroundSlot();
-      if (wasLoading) {
-        void cancelSim("upgrade_roi").catch(() => {});
-      }
+      detachActiveRun(true);
     };
-  }, [releaseForegroundSlot]);
+  }, [releaseForegroundSlot, detachActiveRun]);
 
   const currentCacheKey = useMemo(() => {
     if (!target || !catalog) return null;
@@ -158,13 +181,11 @@ export function UpgradeRoiWidget({
   const runEval = useCallback(
     async (forceRefresh = false) => {
       if (!target || !catalog || !currentCacheKey) {
-        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
         loadingRef.current = false;
-        if (wasLoading) {
-          void cancelSim("upgrade_roi").catch(() => {});
-        }
+        forceRefreshingRef.current = false;
+        detachActiveRun(true);
         releaseForegroundSlot();
         setReportBundle(null);
         setError(null);
@@ -181,13 +202,11 @@ export function UpgradeRoiWidget({
       };
       const exact = getCachedUpgradeRoi(currentCacheKey);
       if (!forceRefresh && exact && exact.profileId === profile.id) {
-        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
         loadingRef.current = false;
-        if (wasLoading) {
-          void cancelSim("upgrade_roi").catch(() => {});
-        }
+        forceRefreshingRef.current = false;
+        detachActiveRun(true);
         releaseForegroundSlot();
         setReportBundle({
           cacheKey: currentCacheKey,
@@ -212,13 +231,11 @@ export function UpgradeRoiWidget({
       }
 
       if (!forceRefresh && isKeyComputingInBackground(currentCacheKey)) {
-        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = currentCacheKey;
         loadingRef.current = false;
-        if (wasLoading) {
-          void cancelSim("upgrade_roi").catch(() => {});
-        }
+        forceRefreshingRef.current = false;
+        detachActiveRun(true);
         releaseForegroundSlot();
         setLoading(true);
         setError(null);
@@ -232,12 +249,53 @@ export function UpgradeRoiWidget({
       foregroundReleaseRef.current = release;
       prevRelease?.();
       loadingRef.current = true;
+      forceRefreshingRef.current = forceRefresh;
       setLoading(true);
       setError(null);
+
+      let run: InFlightRoiRun;
+      if (
+        !forceRefresh &&
+        activeRoiRun &&
+        activeRoiRun.cacheKey === currentCacheKey &&
+        activeRoiRun.profileId === profile.id
+      ) {
+        if (subscribedRunRef.current !== activeRoiRun) {
+          detachActiveRun(true);
+          activeRoiRun.subscribers += 1;
+          subscribedRunRef.current = activeRoiRun;
+        }
+        run = activeRoiRun;
+      } else {
+        detachActiveRun(false);
+        const created: InFlightRoiRun = {
+          cacheKey: currentCacheKey,
+          profileId: profile.id,
+          promise: evaluateUpgradeRoi(req),
+          subscribers: 1,
+        };
+        activeRoiRun = created;
+        subscribedRunRef.current = created;
+        void created.promise.then(
+          () => {
+            if (activeRoiRun === created) activeRoiRun = null;
+          },
+          () => {
+            if (activeRoiRun === created) activeRoiRun = null;
+          },
+        );
+        run = created;
+      }
+
       try {
-        const res = await evaluateUpgradeRoi(req);
+        const res = await run.promise;
+        if (subscribedRunRef.current === run) {
+          subscribedRunRef.current = null;
+          run.subscribers = Math.max(0, run.subscribers - 1);
+        }
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
         loadingRef.current = false;
+        forceRefreshingRef.current = false;
         const stored = setCachedUpgradeRoi(currentCacheKey, profile.id, res);
         setReportBundle({
           cacheKey: currentCacheKey,
@@ -247,7 +305,13 @@ export function UpgradeRoiWidget({
         });
         setLoading(false);
       } catch (err) {
+        if (subscribedRunRef.current === run) {
+          subscribedRunRef.current = null;
+          run.subscribers = Math.max(0, run.subscribers - 1);
+        }
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        loadingRef.current = false;
+        forceRefreshingRef.current = false;
         const msg = err instanceof Error ? err.message : String(err);
         if (!/cancel/i.test(msg)) {
           setError(msg);
@@ -262,29 +326,36 @@ export function UpgradeRoiWidget({
         release();
         if (isMountedRef.current && seq === reqSeqRef.current) {
           loadingRef.current = false;
+          forceRefreshingRef.current = false;
           setLoading(false);
         }
       }
     },
-    [catalog, currentCacheKey, profile, target, objective, useBankStock, releaseForegroundSlot],
+    [
+      catalog,
+      currentCacheKey,
+      profile,
+      target,
+      objective,
+      useBankStock,
+      detachActiveRun,
+      releaseForegroundSlot,
+    ],
   );
 
-  // Live-hydrate if background prewarm populates this ROI key while mounted
+  // Live-hydrate if another UpgradeRoiWidget instance or background prewarm populates this ROI key while mounted
   useEffect(() => {
     if (!currentCacheKey) return;
     return subscribeSimCache((bucket, key) => {
       if (bucket !== "roi" || key !== currentCacheKey) return;
-      // An active foreground refresh must not be cancelled/overwritten by background prewarm.
-      if (loadingRef.current && attachedBgKeyRef.current !== currentCacheKey) return;
+      // An active explicit foreground refresh must not be cancelled/overwritten by background prewarm or another instance.
+      if (forceRefreshingRef.current) return;
       const hit = getCachedUpgradeRoi(currentCacheKey);
       if (hit && hit.profileId === profile.id && isMountedRef.current) {
-        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
         loadingRef.current = false;
-        if (wasLoading) {
-          void cancelSim("upgrade_roi").catch(() => {});
-        }
+        detachActiveRun(false);
         releaseForegroundSlot();
         setReportBundle({
           cacheKey: currentCacheKey,
@@ -296,7 +367,7 @@ export function UpgradeRoiWidget({
         setError(null);
       }
     });
-  }, [currentCacheKey, profile.id, releaseForegroundSlot]);
+  }, [currentCacheKey, profile.id, detachActiveRun, releaseForegroundSlot]);
 
   // Recover if an attached background prewarm job ends/cancels/is preempted without populating cache.
   useEffect(() => {
