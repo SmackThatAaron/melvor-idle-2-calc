@@ -584,7 +584,10 @@ fn passive_active_hours_at(
     schedule: &AfkSchedule,
     offline_cap: Option<f64>,
 ) -> f64 {
-    let Some(cap) = offline_cap else {
+    if !wall_hours.is_finite() {
+        return wall_hours;
+    }
+    let Some(cap) = offline_cap.filter(|c| c.is_finite() && *c > 0.0) else {
         return wall_hours;
     };
     match schedule {
@@ -1814,9 +1817,13 @@ fn estimate_grain_mill_demand_hours(
                 .unwrap_or(f64::INFINITY);
             let limit_t = next_checkin.min(cap_t);
             let time_k = if limit_t.is_finite() {
-                ((limit_t - TIME_EPS - t) / gm.interval_hours)
-                    .floor()
-                    .max(1.0) as u64
+                if next_t <= limit_t - TIME_EPS {
+                    1 + (((limit_t - TIME_EPS - next_t) / gm.interval_hours)
+                        .floor()
+                        .max(0.0) as u64)
+                } else {
+                    1
+                }
             } else {
                 rem
             };
@@ -1826,7 +1833,8 @@ fn estimate_grain_mill_demand_hours(
                 .min((MAX_PASSIVE_EVENTS - steps + 1) as u64);
             if k > 1 {
                 let bulk = k - 1;
-                for _ in 0..bulk {
+                t = next_t;
+                for _ in 1..bulk {
                     t += gm.interval_hours;
                 }
                 hopper_crafts -= bulk;
@@ -2162,7 +2170,8 @@ fn estimate_ranching_enclosure_rate_per_hour(
         .iter()
         .filter_map(|vr| {
             let v = catalog.ranching_animal_variants.get(&vr.variant_id)?;
-            if vr.weight > 0.0
+            if vr.weight.is_finite()
+                && vr.weight > 0.0
                 && (v.requirements.is_empty()
                     || evaluate_requirements(&v.requirements, profile, catalog).is_unlocked())
             {
@@ -2202,23 +2211,27 @@ fn estimate_ranching_enclosure_rate_per_hour(
         child_rate
     } else {
         let total_w: f64 = eligible_variants.iter().map(|(_, w)| *w).sum();
-        eligible_variants
-            .iter()
-            .map(|(vid, w)| {
-                let vs = compute_ranching_variant_stats(
-                    catalog,
-                    profile,
-                    &loadout,
-                    animal,
-                    land_id,
-                    Some(vid),
-                    count,
-                    displaced_farming_plots,
-                    displaced_ranching_lands,
-                );
-                per_animal_rate(&vs) * (*w / total_w)
-            })
-            .sum()
+        if !total_w.is_finite() || total_w <= 0.0 {
+            child_rate
+        } else {
+            eligible_variants
+                .iter()
+                .map(|(vid, w)| {
+                    let vs = compute_ranching_variant_stats(
+                        catalog,
+                        profile,
+                        &loadout,
+                        animal,
+                        land_id,
+                        Some(vid),
+                        count,
+                        displaced_farming_plots,
+                        displaced_ranching_lands,
+                    );
+                    per_animal_rate(&vs) * (*w / total_w)
+                })
+                .sum()
+        }
     };
 
     let life_h = base_stats.lifespan_hours;
@@ -6628,7 +6641,11 @@ pub(crate) fn age_farming_bonuses(
     start: f64,
     end: f64,
 ) {
-    if profile.farming.plot_assignments.is_empty() || end <= start {
+    if profile.farming.plot_assignments.is_empty()
+        || !start.is_finite()
+        || !end.is_finite()
+        || end <= start
+    {
         return;
     }
     let schedule = &profile.afk_schedule;
@@ -8453,30 +8470,31 @@ fn simulate_grain_mill_allocation(
             }
         }
     }
-    if let Some(mut saved) = imported {
-        saved.hopper.retain(|_, qty| *qty > 0);
-        saved.recipe_id = Some(recipe_id.to_owned());
-        saved.ticks_left = next_grain_tick
-            .filter(|tick| *tick > horizon_end && hopper_can_mill(&saved.hopper))
-            .map(|tick| {
-                let active = |h| passive_active_hours_at(h, &plan.schedule, offline_cap);
-                ((active(tick) - active(horizon_end)) * crate::stats::TICKS_PER_SECOND * 3600.)
-                    .round()
-                    .max(1.) as u32
-            });
-        outcome.successor_mill = Some(saved);
-    }
-
     add_u64(&mut outcome.harvests_completed, &demand.demand_id, crafts);
     let reached_goal = stop.reached(catalog, outcome, crafts, 0);
-    if !reached_goal
+    let end = if !reached_goal
+        && !outcome.aborted_by_budget
         && demand.duration_hours_cap.is_some()
         && (target_qty == 0 || produced < target_qty)
     {
         horizon_end
     } else {
         t
+    };
+    if let Some(mut saved) = imported {
+        saved.hopper.retain(|_, qty| *qty > 0);
+        saved.recipe_id = Some(recipe_id.to_owned());
+        saved.ticks_left = next_grain_tick
+            .filter(|tick| *tick > end + TIME_EPS && hopper_can_mill(&saved.hopper))
+            .map(|tick| {
+                let active = |h| passive_active_hours_at(h, &plan.schedule, offline_cap);
+                ((active(tick) - active(end)) * crate::stats::TICKS_PER_SECOND * 3600.)
+                    .round()
+                    .max(1.) as u32
+            });
+        outcome.successor_mill = Some(saved);
     }
+    end
 }
 
 // ==================== Ranching Discrete-Event Simulation ====================
@@ -8953,25 +8971,80 @@ struct EnclosureSimState {
     started_from_saved: bool,
 }
 
+/// Advances a periodic passive timer by multiples of `interval` until it passes `limit`
+/// (or reaches `limit` when `!inclusive`), using O(1) active-time fast-forward and strict-progress
+/// guards so huge horizons or non-finite inputs can never loop indefinitely.
+fn catch_up_periodic_timer(
+    mut cur: f64,
+    interval: f64,
+    limit: f64,
+    inclusive: bool,
+    schedule: &AfkSchedule,
+    offline_cap: Option<f64>,
+) -> f64 {
+    if !cur.is_finite() || !limit.is_finite() || !interval.is_finite() || interval <= TIME_EPS {
+        return cur;
+    }
+    let needs_step = |t: f64| {
+        if inclusive {
+            t <= limit + TIME_EPS
+        } else {
+            t < limit - TIME_EPS
+        }
+    };
+    if !needs_step(cur) {
+        return cur;
+    }
+    let active_cur = passive_active_hours_at(cur, schedule, offline_cap);
+    let active_limit = passive_active_hours_at(limit, schedule, offline_cap);
+    let active_gap = active_limit - active_cur;
+    if active_gap.is_finite() && active_gap > 4.0 * interval {
+        let bulk = ((active_gap / interval).floor() - 2.0).max(0.0);
+        if bulk >= 1.0 {
+            let jumped = advance_passive_timer(cur, bulk * interval, schedule, offline_cap);
+            if jumped.is_finite() && jumped > cur + TIME_EPS {
+                cur = jumped;
+            }
+        }
+    }
+    let mut steps = 0usize;
+    while needs_step(cur) && steps < MAX_PASSIVE_EVENTS {
+        let nxt = advance_passive_timer(cur, interval, schedule, offline_cap);
+        if !nxt.is_finite() || nxt <= cur + TIME_EPS {
+            break;
+        }
+        cur = nxt;
+        steps += 1;
+    }
+    cur
+}
+
 /// Single authoritative policy for whether a treat is provided infinitely vs bank-only:
-/// an explicit `Some(set)` override permits ONLY treats in `set` even when `assume_infinite_inputs`
-/// is true; `None` falls back to `assume_infinite_inputs`.
+/// requires `assume_infinite_inputs == true`, and when an explicit `Some(set)` override is present,
+/// permits ONLY treats in `set` (matching [`PassiveDemand::provides_treat`]).
 #[inline]
 fn treat_is_provided(
     assume_infinite_inputs: bool,
     supplied_treats: Option<&BTreeSet<String>>,
     treat_id: &str,
 ) -> bool {
-    supplied_treats.map_or(assume_infinite_inputs, |s| s.contains(treat_id))
+    assume_infinite_inputs && supplied_treats.is_none_or(|s| s.contains(treat_id))
 }
 
 /// Accumulate `minutes` individual 1-minute increments matching DLL
 /// `TimeSpan.FromMilliseconds(60000).TotalHours` (`1.0 / 60.0` added per animal-minute).
 pub(crate) fn add_ranching_animal_minutes_hours(mut cur: f64, minutes: u64) -> f64 {
     const ONE_MINUTE_HOURS: f64 = 1.0 / 60.0;
+    if !cur.is_finite() {
+        return cur;
+    }
     if minutes <= 100_000_000 {
         for _ in 0..minutes {
-            cur += ONE_MINUTE_HOURS;
+            let next = cur + ONE_MINUTE_HOURS;
+            if next == cur {
+                break;
+            }
+            cur = next;
         }
         cur
     } else {
@@ -8982,7 +9055,7 @@ pub(crate) fn add_ranching_animal_minutes_hours(mut cur: f64, minutes: u64) -> f
 /// Exact minimum whole animal-minutes required so that adding `1.0 / 60.0` individually
 /// reaches `>= target` (matching DLL `GetValue(Key) >= StatValue` without tolerance).
 pub(crate) fn ranching_animal_minutes_needed(cur: f64, target: f64) -> u64 {
-    if cur >= target || !target.is_finite() {
+    if !cur.is_finite() || !target.is_finite() || cur >= target {
         return 0;
     }
     let approx = ((target - cur).max(0.0) * 60.0).floor().max(0.0) as u64;
@@ -8992,7 +9065,11 @@ pub(crate) fn ranching_animal_minutes_needed(cur: f64, target: f64) -> u64 {
     let mut mins = approx.saturating_sub(2);
     let mut acc = add_ranching_animal_minutes_hours(cur, mins);
     while acc < target {
-        acc += 1.0 / 60.0;
+        let next = acc + 1.0 / 60.0;
+        if next <= acc {
+            return ((target - cur).max(0.0) * 60.0).ceil() as u64;
+        }
+        acc = next;
         mins += 1;
     }
     mins
@@ -9217,6 +9294,14 @@ impl std::fmt::Debug for InlineStepKey {
     }
 }
 
+const MIN_RANCH_QUEUE_TICK: i64 = -(i64::MAX / 4);
+const MAX_RANCH_QUEUE_TICK: i64 = i64::MAX / 4;
+
+#[inline]
+fn clamp_ranch_queue_tick(tick: i64) -> i64 {
+    tick.clamp(MIN_RANCH_QUEUE_TICK, MAX_RANCH_QUEUE_TICK)
+}
+
 impl RanchLandTimerQueue {
     fn intern_land(&mut self, land_id: &str) -> u32 {
         if let Some(idx) = self.land_ids.iter().position(|id| id == land_id) {
@@ -9229,7 +9314,7 @@ impl RanchLandTimerQueue {
 
     fn enqueue(&mut self, key: LandTimerKey, priority: i64) {
         let mut idx = self.nodes.len();
-        let node = (key, priority);
+        let node = (key, clamp_ranch_queue_tick(priority));
         self.nodes.push(node);
         while idx > 0 {
             let parent = (idx - 1) >> 2;
@@ -9278,19 +9363,38 @@ impl RanchLandTimerQueue {
         if self.nodes.is_empty() {
             return;
         }
+        let limit_tick = clamp_ranch_queue_tick(limit_tick);
         let mut seen: Option<rustc_hash::FxHashMap<Vec<(LandTimerKey, i64)>, i64>> = None;
         let mut last_cycle_check_hour = i64::MIN;
         while let Some(&(_, min_p)) = self.nodes.first() {
             if min_p >= limit_tick {
                 break;
             }
-            let remaining = limit_tick - min_p;
+            let active_ceil = self
+                .nodes
+                .iter()
+                .map(|&(_, p)| p)
+                .filter(|&p| p > min_p + RANCHING_TICKS_PER_HOUR_I64 && p < limit_tick)
+                .min()
+                .unwrap_or(limit_tick);
+            let max_active_p = self
+                .nodes
+                .iter()
+                .map(|&(_, p)| p)
+                .filter(|&p| p < active_ceil)
+                .max()
+                .unwrap_or(min_p);
+            let remaining = active_ceil - max_active_p;
             if remaining > RANCHING_TICKS_PER_HOUR_I64 * 4 {
                 let hour_bucket = min_p.div_euclid(RANCHING_TICKS_PER_HOUR_I64);
                 if hour_bucket != last_cycle_check_hour {
                     last_cycle_check_hour = hour_bucket;
-                    let norm: Vec<(LandTimerKey, i64)> =
-                        self.nodes.iter().map(|&(k, p)| (k, p - min_p)).collect();
+                    let norm: Vec<(LandTimerKey, i64)> = self
+                        .nodes
+                        .iter()
+                        .filter(|&&(_, p)| p < active_ceil)
+                        .map(|&(k, p)| (k, p - min_p))
+                        .collect();
                     let map = seen.get_or_insert_with(rustc_hash::FxHashMap::default);
                     if let Some(&prev_tick) = map.get(&norm) {
                         let period = min_p - prev_tick;
@@ -9299,9 +9403,13 @@ impl RanchLandTimerQueue {
                             if jumps > 0 {
                                 let shift = jumps * period;
                                 for (_, p) in &mut self.nodes {
-                                    *p += shift;
+                                    if *p < active_ceil {
+                                        *p = clamp_ranch_queue_tick(p.saturating_add(shift));
+                                    }
                                 }
-                                self.current_tick += shift;
+                                self.current_tick = self
+                                    .current_tick
+                                    .max(clamp_ranch_queue_tick(min_p.saturating_add(shift)));
                                 map.clear();
                                 continue;
                             }
@@ -9358,6 +9466,7 @@ impl RanchLandTimerQueue {
     }
 
     fn advance_and_fire(&mut self, target_tick: i64) -> Vec<(String, bool)> {
+        let target_tick = clamp_ranch_queue_tick(target_tick);
         if let Some(&(_, base)) = self.nodes.first()
             && target_tick >= base
             && self.nodes.len() <= INLINE_STEP_CACHE_MAX_NODES
@@ -9376,7 +9485,8 @@ impl RanchLandTimerQueue {
                     let len = usize::from(hit.next_len);
                     self.nodes.clear();
                     for &(k, rel_p) in &hit.next_rel_nodes[..len] {
-                        self.nodes.push((k, target_tick + rel_p));
+                        self.nodes
+                            .push((k, clamp_ranch_queue_tick(target_tick.saturating_add(rel_p))));
                     }
                     self.current_tick = self.current_tick.max(target_tick);
                     return hit
@@ -9397,8 +9507,12 @@ impl RanchLandTimerQueue {
                     } else {
                         RANCHING_TICKS_PER_MINUTE_I64
                     };
-                    self.enqueue(k, target_tick + iv);
+                    let next_p = target_tick.saturating_add(iv);
+                    self.enqueue(k, next_p);
                     fired_idx.push((k.land_idx, k.is_breed));
+                    if clamp_ranch_queue_tick(next_p) <= target_tick {
+                        break;
+                    }
                 }
                 self.current_tick = self.current_tick.max(target_tick);
                 if self.nodes.len() <= INLINE_STEP_CACHE_MAX_NODES {
@@ -9439,21 +9553,26 @@ impl RanchLandTimerQueue {
             } else {
                 RANCHING_TICKS_PER_MINUTE_I64
             };
-            self.enqueue(key, target_tick + iv);
+            let next_p = target_tick.saturating_add(iv);
+            self.enqueue(key, next_p);
             fired.push((self.land_ids[key.land_idx as usize].clone(), key.is_breed));
+            if clamp_ranch_queue_tick(next_p) <= target_tick {
+                break;
+            }
         }
         self.current_tick = self.current_tick.max(target_tick);
         fired
     }
 
     fn normalize_to_origin(&mut self, origin_tick: i64, inclusive_fire: bool) {
+        let origin_tick = clamp_ranch_queue_tick(origin_tick);
         if inclusive_fire {
             let _ = self.advance_and_fire(origin_tick);
         } else {
             self.advance_strictly_before(origin_tick);
         }
         for (_, p) in &mut self.nodes {
-            *p -= origin_tick;
+            *p = clamp_ranch_queue_tick(p.saturating_sub(origin_tick));
         }
         self.current_tick = 0;
     }
@@ -9734,7 +9853,8 @@ fn simulate_ranching_group(
             .iter()
             .filter_map(|vr| {
                 let v = catalog.ranching_animal_variants.get(&vr.variant_id)?;
-                if vr.weight > 0.0
+                if vr.weight.is_finite()
+                    && vr.weight > 0.0
                     && (v.requirements.is_empty()
                         || evaluate_requirements(&v.requirements, profile, catalog).is_unlocked())
                 {
@@ -10293,7 +10413,7 @@ fn simulate_ranching_group(
         } else {
             (false, 0, f64::INFINITY)
         };
-        let life_h = other.adult_stats.lifespan_hours;
+        let life_h = other.base_stats.lifespan_hours;
         let base_var_h = other.base_stats.base_variant_hours;
         let is_child = other.has_base_variant && base_var_h > 0.0;
         let new_dt = custom_deadline(life_h);
@@ -10846,7 +10966,8 @@ fn simulate_ranching_group(
                                 .iter()
                                 .filter_map(|vr| {
                                     let v = catalog.ranching_animal_variants.get(&vr.variant_id)?;
-                                    if vr.weight > 0.0
+                                    if vr.weight.is_finite()
+                                        && vr.weight > 0.0
                                         && (v.requirements.is_empty()
                                             || evaluate_requirements(
                                                 &v.requirements,
@@ -10975,7 +11096,6 @@ fn simulate_ranching_group(
                                         .get(land_id)
                                         .filter(|a| a.enclosure_id == *enclosure_id)
                                 {
-                                    let life_t = resume(lifespan_hours);
                                     let mut slot_cursor = 0usize;
                                     for slot in &assignment.animals {
                                         if slot.animal_id != *other_id {
@@ -10986,6 +11106,11 @@ fn simulate_ranching_group(
                                             || slot.variant_id == other_animal.base_variant)
                                             && has_base_variant
                                             && base_variant_hours > 0.0;
+                                        let life_t = resume(if is_child {
+                                            base_stats.lifespan_hours
+                                        } else {
+                                            lifespan_hours
+                                        });
                                         let grow_t = if is_child {
                                             resume(base_variant_hours)
                                         } else {
@@ -11199,37 +11324,39 @@ fn simulate_ranching_group(
             // component-wide timers that start only when stopped. A staggered land joining while
             // a global timer is already running inherits that live deadline instead of starting a
             // separate offset cycle.
-            let align_global = |slot: &mut Option<f64>,
-                                candidate: f64,
-                                interval: f64,
-                                has_saved: bool|
-             -> f64 {
-                if has_saved && candidate <= start_hours + TIME_EPS {
-                    let next_future = if interval.is_finite() && interval > 0.0 {
-                        advance_passive_timer(candidate, interval, &plan.schedule, offline_cap)
-                    } else {
-                        candidate
-                    };
-                    if slot.is_none() {
-                        *slot = Some(next_future);
+            let align_global =
+                |slot: &mut Option<f64>, candidate: f64, interval: f64, has_saved: bool| -> f64 {
+                    if has_saved && candidate <= start_hours + TIME_EPS {
+                        let next_future = if interval.is_finite() && interval > 0.0 {
+                            advance_passive_timer(candidate, interval, &plan.schedule, offline_cap)
+                        } else {
+                            candidate
+                        };
+                        if slot.is_none() {
+                            *slot = Some(next_future);
+                        }
+                        return candidate;
                     }
-                    return candidate;
-                }
-                if let Some(mut live) = *slot
-                    && live.is_finite()
-                {
-                    // Preserve an exact-boundary (`live == start_hours`) timer that has not
-                    // fired yet (e.g. a preceding group yielded at `start_hours` before processing
-                    // that tick); only advance strictly past deadlines.
-                    while live < start_hours - TIME_EPS && interval.is_finite() && interval > 0.0 {
-                        live = advance_passive_timer(live, interval, &plan.schedule, offline_cap);
+                    if let Some(live) = *slot
+                        && live.is_finite()
+                    {
+                        // Preserve an exact-boundary (`live == start_hours`) timer that has not
+                        // fired yet (e.g. a preceding group yielded at `start_hours` before processing
+                        // that tick); only advance strictly past deadlines.
+                        let live = catch_up_periodic_timer(
+                            live,
+                            interval,
+                            start_hours,
+                            false,
+                            &plan.schedule,
+                            offline_cap,
+                        );
+                        *slot = Some(live);
+                        return live;
                     }
-                    *slot = Some(live);
-                    return live;
-                }
-                *slot = Some(candidate);
-                candidate
-            };
+                    *slot = Some(candidate);
+                    candidate
+                };
             enc.next_treat_time = align_global(
                 &mut global_timers.treat,
                 enc.next_treat_time,
@@ -11592,7 +11719,7 @@ fn simulate_ranching_group(
                                 species_id: a.animal_id.clone(),
                                 variant_id: a.variant_id.clone(),
                                 is_child,
-                                hunger: a.hunger,
+                                hunger: a.hunger.max(0.0),
                                 // Per DLL `ActiveRanchingAnimal.OnSaveLoaded -> UpdateSafety`:
                                 // loaded safety is immediately overwritten with enclosure maintenance.
                                 safety: None,
@@ -11707,7 +11834,8 @@ fn simulate_ranching_group(
                     let mut eligible_variants = Vec::new();
                     for vr in &sp_def.variants {
                         if let Some(v) = catalog.ranching_animal_variants.get(&vr.variant_id) {
-                            if vr.weight > 0.0
+                            if vr.weight.is_finite()
+                                && vr.weight > 0.0
                                 && (v.requirements.is_empty()
                                     || evaluate_requirements(&v.requirements, profile, catalog)
                                         .is_unlocked())
@@ -11792,14 +11920,17 @@ fn simulate_ranching_group(
                         }
                         return candidate;
                     }
-                    if let Some(mut live) = *slot
+                    if let Some(live) = *slot
                         && live.is_finite()
                     {
-                        while live < pen_origin - TIME_EPS && interval.is_finite() && interval > 0.0
-                        {
-                            live =
-                                advance_passive_timer(live, interval, &plan.schedule, offline_cap);
-                        }
+                        let live = catch_up_periodic_timer(
+                            live,
+                            interval,
+                            pen_origin,
+                            false,
+                            &plan.schedule,
+                            offline_cap,
+                        );
                         *slot = Some(live);
                         return live;
                     }
@@ -13080,21 +13211,14 @@ fn simulate_ranching_group(
     };
 
     let catch_up_breed = |enc: &mut EnclosureSimState, limit: f64, inclusive: bool| {
-        if !enc.next_breed_time.is_finite() || !limit.is_finite() {
-            return;
-        }
-        while if inclusive {
-            enc.next_breed_time <= limit + TIME_EPS
-        } else {
-            enc.next_breed_time < limit - TIME_EPS
-        } {
-            enc.next_breed_time = advance_passive_timer(
-                enc.next_breed_time,
-                RANCHING_BREED_INTERVAL_HOURS,
-                &plan.schedule,
-                offline_cap,
-            );
-        }
+        enc.next_breed_time = catch_up_periodic_timer(
+            enc.next_breed_time,
+            RANCHING_BREED_INTERVAL_HOURS,
+            limit,
+            inclusive,
+            &plan.schedule,
+            offline_cap,
+        );
     };
 
     // Continuous-mode pending manual check-in timestamps per enclosure (rebuy, repair, petting)
@@ -13204,7 +13328,8 @@ fn simulate_ranching_group(
                         .filter(|e| !e.animals.is_empty())
                         .map(|e| {
                             (
-                                e.first_minute + (minutes_at(e, now) + cycles) as f64 / 60.,
+                                e.first_minute
+                                    + minutes_at(e, now).saturating_add(cycles) as f64 / 60.,
                                 e.animals.len() as u64,
                             )
                         }),
@@ -16322,21 +16447,14 @@ fn simulate_ranching_group(
             let mut unassigned_done = vec![false; unassigned_lands.len()];
             let mut unassigned_breed_done = vec![false; unassigned_lands.len()];
             let catch_up_breed_bg = |u: &mut UnassignedLandSim, limit: f64, inclusive: bool| {
-                if !u.next_breed_time.is_finite() || !limit.is_finite() {
-                    return;
-                }
-                while if inclusive {
-                    u.next_breed_time <= limit + TIME_EPS
-                } else {
-                    u.next_breed_time < limit - TIME_EPS
-                } {
-                    u.next_breed_time = advance_passive_timer(
-                        u.next_breed_time,
-                        RANCHING_BREED_INTERVAL_HOURS,
-                        &plan.schedule,
-                        offline_cap,
-                    );
-                }
+                u.next_breed_time = catch_up_periodic_timer(
+                    u.next_breed_time,
+                    RANCHING_BREED_INTERVAL_HOURS,
+                    limit,
+                    inclusive,
+                    &plan.schedule,
+                    offline_cap,
+                );
             };
             macro_rules! run_unassigned_custom_tick {
                 ($u_idx_expr:expr) => {{
@@ -17206,7 +17324,11 @@ fn simulate_ranching_group(
                         let steps = (span / interval_hours).floor().max(0.0);
                         let mut t = first_tick + steps * interval_hours;
                         while strict && t >= limit - TIME_EPS && t > first_tick {
-                            t -= interval_hours;
+                            let prev = t - interval_hours;
+                            if prev >= t {
+                                break;
+                            }
+                            t = prev;
                         }
                         return ok(t).then_some(t);
                     }
@@ -18970,20 +19092,14 @@ fn simulate_ranching_group(
             if !should_save_u(&u) {
                 continue;
             }
-            if u.next_breed_time.is_finite() {
-                while if preserve_boundary_events {
-                    u.next_breed_time < u_save_end - TIME_EPS
-                } else {
-                    u.next_breed_time <= u_save_end + TIME_EPS
-                } {
-                    u.next_breed_time = advance_passive_timer(
-                        u.next_breed_time,
-                        RANCHING_BREED_INTERVAL_HOURS,
-                        &plan.schedule,
-                        offline_cap,
-                    );
-                }
-            }
+            u.next_breed_time = catch_up_periodic_timer(
+                u.next_breed_time,
+                RANCHING_BREED_INTERVAL_HOURS,
+                u_save_end,
+                !preserve_boundary_events,
+                &plan.schedule,
+                offline_cap,
+            );
             let u_duration = (u_end_active - u.origin_active_hours).max(0.0);
             let u_mins = (((u_duration - u.first_minute + TIME_EPS) * 60.0).floor() + 1.0) as u64;
             let saved_first_minute = u.first_minute + (u_mins as f64 / 60.0 - u_duration);
@@ -30090,6 +30206,193 @@ mod phase_and_terminal_tests {
         assert!(
             !dry_mill.warnings.is_empty(),
             "Dry Grain Mill should record insufficient input warning"
+        );
+    }
+
+    #[test]
+    fn swarm_p1_ranching_animal_minutes_needed_terminates_on_ulp_saturation_and_nonfinite() {
+        // At cur = 1e15, ulp(1e15) > 2/60 so cur + 1/60 == cur; previously infinite-looped!
+        let mins = ranching_animal_minutes_needed(1e15, 1e15 + 1.0);
+        assert_eq!(mins, 60);
+        assert_eq!(ranching_animal_minutes_needed(f64::NAN, 10.0), 0);
+        assert_eq!(ranching_animal_minutes_needed(f64::NEG_INFINITY, 10.0), 0);
+        assert_eq!(ranching_animal_minutes_needed(0.0, f64::INFINITY), 0);
+        assert!(add_ranching_animal_minutes_hours(f64::NAN, 100).is_nan());
+        assert_eq!(add_ranching_animal_minutes_hours(1e15, 50_000_000), 1e15);
+    }
+
+    #[test]
+    fn swarm_p1_ranch_land_timer_queue_and_periodic_catchup_no_overflow_or_hang() {
+        let mut q = RanchLandTimerQueue::default();
+        q.register_land("Land1", 0, 216_000, 3_600);
+        q.register_land("Land2", -100, i64::MAX, i64::MIN);
+        q.advance_strictly_before(i64::MAX);
+        let _ = q.advance_and_fire(i64::MAX);
+        q.normalize_to_origin(i64::MAX, true);
+        q.normalize_to_origin(i64::MIN, false);
+
+        // Huge finite and non-finite periodic catch-ups terminate promptly in O(1).
+        let sched = AfkSchedule::SingleWindow {
+            hours: 12.0,
+            offline_cap_hours: Some(6.0),
+        };
+        let t_huge = catch_up_periodic_timer(0.0, 1.0, 1e12, true, &sched, Some(6.0));
+        assert!(t_huge.is_finite() && t_huge > 1e12);
+        assert_eq!(
+            catch_up_periodic_timer(0.0, 1.0, f64::INFINITY, true, &sched, Some(6.0)),
+            0.0
+        );
+        assert_eq!(
+            catch_up_periodic_timer(1e18, 1.0, 1e18 + 10.0, true, &AfkSchedule::Continuous, None),
+            1e18
+        );
+    }
+
+    #[test]
+    fn swarm_p1_passive_active_hours_at_and_snapshot_remaining_nonfinite_and_zero_guards() {
+        let sched = AfkSchedule::SingleWindow {
+            hours: 12.0,
+            offline_cap_hours: Some(6.0),
+        };
+        assert_eq!(
+            passive_active_hours_at(f64::INFINITY, &sched, Some(6.0)),
+            f64::INFINITY
+        );
+        assert_eq!(passive_active_hours_at(10.0, &sched, Some(f64::NAN)), 10.0);
+        assert_eq!(passive_active_hours_at(10.0, &sched, Some(0.0)), 10.0);
+        assert_eq!(passive_active_hours_at(10.0, &sched, Some(-5.0)), 10.0);
+
+        // snapshot::remaining / remaining_due never produce NaN on zero or non-finite interval.
+        assert_eq!(snapshot::remaining(Some(60), 1.0, 0.0), 0.0);
+        assert_eq!(snapshot::remaining_due(Some(60), 1.0, 0.0), 0.0);
+
+        // age_farming_bonuses ignores non-finite start/end without corrupting ticks.
+        let mut catalog = GameCatalog::default();
+        let mut profile = PlayerProfile::default();
+        profile.farming.plot_assignments.insert(
+            "Plot1".into(),
+            mi2_data::profile::FarmingPlotAssignment {
+                recipe_id: Some("Flower".into()),
+                providing_bonuses: true,
+                ..Default::default()
+            },
+        );
+        profile.farming.bonus_ticks_left.insert("Plot1".into(), 100);
+        catalog.farming_recipes.insert(
+            "Flower".into(),
+            mi2_data::FarmingRecipe {
+                id: "Flower".into(),
+                display_name: "Flower".into(),
+                icon: String::new(),
+                category: "Flowers".into(),
+                base_experience: 10.0,
+                base_interval: 3_600_000.0,
+                product: ItemQty {
+                    item_id: "FlowerItem".into(),
+                    quantity: 0,
+                },
+                ingredients: mi2_data::CostBundle::default(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: mi2_data::CostBundle::default(),
+                automation_requirements: Vec::new(),
+                free_auto_watering_requirements: Vec::new(),
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 3_600_000.0,
+                bonuses_when_grown: Some(mi2_data::ModifierBundle::default()),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+                can_water: None,
+                can_compost: None,
+                attracts_disease: None,
+                attracts_pests: None,
+            },
+        );
+        age_farming_bonuses(&catalog, &mut profile, 0.0, f64::INFINITY);
+        age_farming_bonuses(&catalog, &mut profile, f64::NAN, 1.0);
+        assert_eq!(profile.farming.bonus_ticks_left.get("Plot1"), Some(&100));
+    }
+
+    #[test]
+    fn swarm_p1_grain_mill_continuation_preserves_ticks_left_on_early_stop() {
+        let mut catalog = GameCatalog::default();
+        catalog.grain_mills.insert(
+            "MelvorBase:GrainMill".into(),
+            mi2_data::GrainMill {
+                id: "MelvorBase:GrainMill".into(),
+                display_name: "Grain Mill".into(),
+                icon: String::new(),
+                storage_items: vec!["WheatItem".into()],
+                requirements: Vec::new(),
+            },
+        );
+        catalog.grain_mill_recipes.insert(
+            "FlourRecipe".into(),
+            mi2_data::GrainMillRecipe {
+                id: "FlourRecipe".into(),
+                display_name: "Flour".into(),
+                icon: String::new(),
+                category: None,
+                base_experience: 10.0,
+                ingredients: mi2_data::CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "WheatItem".into(),
+                        quantity: 1,
+                    }],
+                    currencies: Vec::new(),
+                },
+                product: ItemQty {
+                    item_id: "FlourItem".into(),
+                    quantity: 1,
+                },
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Farming", 50);
+        let mut hopper = BTreeMap::new();
+        hopper.insert("WheatItem".into(), 10);
+        profile.farming.grain_mill = Some(mi2_data::profile::SavedGrainMill {
+            recipe_id: Some("FlourRecipe".into()),
+            // 2.5 minutes (9,000 ticks at 60 TPS = 1/24 h) remaining on in-flight craft #1
+            ticks_left: Some(9_000),
+            hopper,
+            ready: None,
+        });
+
+        // Uncapped target-quantity order that aborts on wall-clock budget at 0.02h before craft #1
+        // finishes at 0.04167h: `end = t = 0.0`, while `horizon_end = 100_000.0`.
+        // Saved `ticks_left` must preserve remaining 9,000 ticks against `end` instead of wiping to `None`.
+        let demand = PassiveDemand::grain_mill("FlourRecipe", 5);
+        let plan = partition_passive_slots(
+            &catalog,
+            &profile,
+            &[demand],
+            &AfkSchedule::Continuous,
+            false,
+        );
+        let out = simulate_passive_order_at_with_budget(
+            &catalog,
+            &profile,
+            &plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(5),
+            false,
+            None,
+            0.0,
+            None,
+            Some(0.02),
+        );
+        assert!(out.aborted_by_budget);
+        let saved = out
+            .successor_mill
+            .as_ref()
+            .expect("successor_mill should be exported");
+        assert_eq!(
+            saved.ticks_left,
+            Some(9_000),
+            "Early-stopped Grain Mill must compute saved.ticks_left against actual end time, not 100,000h horizon_end"
         );
     }
 }

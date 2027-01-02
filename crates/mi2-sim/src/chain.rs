@@ -78,6 +78,14 @@ fn default_steady_state_hours() -> f64 {
     DEFAULT_STEADY_STATE_HOURS
 }
 
+fn sanitized_steady_state_hours(hours: f64) -> f64 {
+    if hours.is_finite() {
+        hours.clamp(0.05, RATE_TRIAL_HOURS)
+    } else {
+        DEFAULT_STEADY_STATE_HOURS
+    }
+}
+
 /// Computes `ItemBuryingStats.RewardPerBury` matching `GamesByMalcs.Melvor2.dll`:
 /// `Math.Max(0L, (long)(CurrencyGain.Quantity * (1.0 + PercentReward) + FlatReward))`
 /// using `LocalContext: { Component: (MelvorBase:Bank, ItemBurying), Item }`.
@@ -4410,20 +4418,32 @@ fn expected_reward_mode_qty(
         let total_weight: f64 = mode
             .collectables
             .iter()
-            .map(|drop| drop.weight.max(0.0))
+            .filter(|drop| drop.weight.is_finite() && drop.weight > 0.0)
+            .map(|drop| drop.weight)
             .sum();
+        let mode_total_weight = mode.bonus_xp_weight.max(0.0)
+            + mode.bonus_sale_value_weight.max(0.0)
+            + mode.collectable_weight.max(0.0);
+        if !total_weight.is_finite()
+            || total_weight <= 0.0
+            || !mode_total_weight.is_finite()
+            || mode_total_weight <= 0.0
+            || !mode.collectable_weight.is_finite()
+            || mode.collectable_weight <= 0.0
+        {
+            return Some(0.0);
+        }
         let target_weighted_qty: f64 = mode
             .collectables
             .iter()
-            .filter(|drop| drop.item_id == item_id)
+            .filter(|drop| drop.item_id == item_id && drop.weight.is_finite() && drop.weight > 0.0)
             .map(|drop| {
-                drop.weight.max(0.0)
+                drop.weight
                     * 0.5
                     * (drop.min_quantity.max(1) as f64 + drop.max_quantity.max(1) as f64)
             })
             .sum();
-        let collectable_chance = mode.collectable_weight
-            / (mode.bonus_xp_weight + mode.bonus_sale_value_weight + mode.collectable_weight);
+        let collectable_chance = mode.collectable_weight / mode_total_weight;
         return Some(
             recipe.steps.max(1) as f64 * collectable_chance * target_weighted_qty / total_weight,
         );
@@ -5446,7 +5466,7 @@ fn estimate_source_unit_standalone(
         let denom_qty = if let Some(expected) = timed_qty {
             expected * out.actions_completed as f64
         } else if let Some(expected) = expected_reward_qty.or(expected_rare_qty) {
-            if expected <= 1e-9 {
+            if !expected.is_finite() || expected <= 1e-9 {
                 est.active_hours = f64::INFINITY;
                 return (est, item_deps, curr_deps);
             }
@@ -10454,10 +10474,8 @@ fn price_order(
     let lifecycle_h = root_passive_target
         .as_ref()
         .and_then(|pt| passive_lifecycle_probe_hours(catalog, pt));
-    let steady_h = req
-        .steady_state_hours
-        .max(0.05)
-        .max(lifecycle_h.unwrap_or(0.0));
+    let steady_h =
+        sanitized_steady_state_hours(req.steady_state_hours).max(lifecycle_h.unwrap_or(0.0));
     let qty_cap = if lifecycle_h.is_some() {
         20_000.0
     } else {
@@ -11960,7 +11978,7 @@ fn simulate_chain_trial_at_presanitized(
                     catalog,
                     req,
                     plan,
-                    req.steady_state_hours.max(0.05),
+                    sanitized_steady_state_hours(req.steady_state_hours),
                     cache,
                     trial_seed,
                     capture_stats,
@@ -12024,7 +12042,11 @@ fn simulate_chain_trial_at_presanitized(
                 .skills
                 .get(&resolved_sid)
                 .map_or(0.0, |p| p.xp.max(standard_xp_for_level(p.level.max(1))));
-            let xp_needed = (standard_xp_for_level(*target_level) - cur_xp).max(0.0);
+            let xp_needed = if cur_xp.is_finite() {
+                (standard_xp_for_level(*target_level) - cur_xp).max(0.0)
+            } else {
+                0.0
+            };
             run_target_xp_trial(
                 catalog,
                 req,
@@ -12043,12 +12065,17 @@ fn simulate_chain_trial_at_presanitized(
                 .as_deref()
                 .or(plan.target_skill_id.as_deref())
                 .unwrap_or_default();
+            let xp_needed = if xp_gain.is_finite() {
+                xp_gain.max(0.0)
+            } else {
+                *xp_gain
+            };
             run_target_xp_trial(
                 catalog,
                 req,
                 plan,
                 sid,
-                xp_gain.max(0.0),
+                xp_needed,
                 cache,
                 trial_seed,
                 capture_stats,
@@ -12056,17 +12083,24 @@ fn simulate_chain_trial_at_presanitized(
                 eval_mastery_hints,
             )
         }
-        CalcMode::TargetDuration(hours) => run_target_duration_trial(
-            catalog,
-            req,
-            plan,
-            hours.max(0.0),
-            cache,
-            trial_seed,
-            capture_stats,
-            passive_starts,
-            eval_mastery_hints,
-        ),
+        CalcMode::TargetDuration(hours) => {
+            let target_hours = if hours.is_finite() {
+                hours.max(0.0)
+            } else {
+                *hours
+            };
+            run_target_duration_trial(
+                catalog,
+                req,
+                plan,
+                target_hours,
+                cache,
+                trial_seed,
+                capture_stats,
+                passive_starts,
+                eval_mastery_hints,
+            )
+        }
         CalcMode::MaxFromStock => displacement::replay(req, plan, |working| {
             run_stock_trial(
                 catalog,
@@ -13102,7 +13136,9 @@ fn execute_dag_node_demand(
                             plan.probe_units(catalog, node, need)
                         };
                         let stop = if by_duration {
-                            StopCondition::DurationHours(req.steady_state_hours.max(0.05))
+                            StopCondition::DurationHours(sanitized_steady_state_hours(
+                                req.steady_state_hours,
+                            ))
                         } else if by_traps {
                             if let Some(trap) = &mut sim_loadout.trap {
                                 trap.depletion_mode = DepletionMode::Deplete;
@@ -15896,7 +15932,7 @@ fn run_target_duration_trial(
     passive_starts: PassiveStartSchedule<'_>,
     eval_mastery_hints: bool,
 ) -> ChainTrialSample {
-    if target_hours <= 0.0 {
+    if !target_hours.is_finite() || target_hours <= 0.0 {
         return run_target_qty_trial(
             catalog,
             req,
@@ -16252,6 +16288,21 @@ fn run_target_xp_trial(
     passive_starts: PassiveStartSchedule<'_>,
     eval_mastery_hints: bool,
 ) -> ChainTrialSample {
+    if !xp_needed.is_finite() {
+        let mut sample = run_target_qty_trial(
+            catalog,
+            req,
+            plan,
+            0,
+            cache,
+            trial_seed,
+            capture_stats,
+            passive_starts,
+            eval_mastery_hints,
+        );
+        sample.xp_goal_unmet = xp_needed.is_nan() || xp_needed.is_sign_positive();
+        return sample;
+    }
     if xp_needed <= 0.0 {
         return run_target_qty_trial(
             catalog,
@@ -16661,7 +16712,7 @@ fn run_stock_trial(
                     ) {
                         return false;
                     }
-                    let surplus = samples[child].qty_farmed as u64 - missing;
+                    let surplus = (samples[child].qty_farmed as u64).saturating_sub(missing);
                     if surplus > 0 {
                         ledger.release_surplus(source, &mut samples[child], surplus);
                     }
@@ -17281,7 +17332,7 @@ fn run_stock_trial(
         _ => None,
     };
     let mut limit = fixed.unwrap_or(if search {
-        plan.stock_probe.unwrap_or(64)
+        plan.stock_probe.filter(|&n| n > 0).unwrap_or(64)
     } else {
         u64::MAX
     });

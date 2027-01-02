@@ -31,6 +31,9 @@ pub(super) fn matching_land<'a>(
 // A newly stocked pen joins the running global timer. Missed events before
 // stocking don't pay out. A stopped timer starts with a full interval.
 pub(super) fn remaining(ticks: Option<u32>, elapsed: f64, interval: f64) -> f64 {
+    if !interval.is_finite() || interval <= 0.0 {
+        return interval;
+    }
     let Some(ticks) = ticks.filter(|&t| t > 0) else {
         return interval;
     };
@@ -49,6 +52,9 @@ pub(super) fn remaining(ticks: Option<u32>, elapsed: f64, interval: f64) -> f64 
 /// Like [`remaining`], except a periodic timer whose deadline falls exactly on `elapsed`
 /// returns `0.0` so the boundary event fires at `start_hours` instead of skipping a full interval.
 pub(super) fn remaining_due(ticks: Option<u32>, elapsed: f64, interval: f64) -> f64 {
+    if !interval.is_finite() || interval <= 0.0 {
+        return interval;
+    }
     let Some(ticks) = ticks.filter(|&t| t > 0) else {
         return interval;
     };

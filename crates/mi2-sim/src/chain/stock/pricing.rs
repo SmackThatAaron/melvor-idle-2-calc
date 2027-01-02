@@ -62,7 +62,10 @@ impl Charge {
     }
 
     fn spans_conversion(&self, orders: u64, profile: &PlayerProfile) -> bool {
-        if self.inputs.is_empty() || self.yield_per_action <= 0. {
+        if self.inputs.is_empty()
+            || !self.yield_per_action.is_finite()
+            || self.yield_per_action <= 0.
+        {
             return false;
         }
         let bank = available_stock(profile, &self.id, self.currency);
@@ -99,7 +102,10 @@ impl Charge {
         if missing == 0 {
             return true;
         }
-        if self.inputs.is_empty() || self.yield_per_action <= 0. {
+        if self.inputs.is_empty()
+            || !self.yield_per_action.is_finite()
+            || self.yield_per_action <= 0.
+        {
             return false;
         }
         let batches = (missing as f64 / self.yield_per_action).ceil() as u64;
