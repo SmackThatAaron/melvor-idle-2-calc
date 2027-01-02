@@ -432,7 +432,7 @@ pub struct RawMelvorPackage {
     pub global_modifier_descriptions: Vec<RawGlobalModifierDescription>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub component_modifier_descriptions: Vec<RawComponentModifierDescription>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub objects: RawObjects,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub entity_config: HashMap<String, HashMap<String, serde_json::Value>>,
@@ -590,7 +590,7 @@ pub struct RawModifierBundle {
 pub struct RawFoodBonuses {
     #[serde(default)]
     pub component: Option<RawComponentRef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub modifiers: RawModifierBundle,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -946,7 +946,7 @@ pub struct RawEquipmentSlot {
 #[serde(rename_all = "PascalCase")]
 pub struct RawEquipmentSetBonusTier {
     pub item_count: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub modifiers: RawModifierBundle,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -1013,9 +1013,12 @@ pub struct RawLoadoutSlot {
 pub struct RawItemUpgrade {
     pub id: String,
     pub upgraded_item: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub costs: RawCosts,
-    #[serde(default = "default_one_i64")]
+    #[serde(
+        default = "default_one_i64",
+        deserialize_with = "deserialize_null_default_one_i64"
+    )]
     pub quantity_per_upgrade: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub root_items: Vec<String>,
@@ -1029,6 +1032,13 @@ pub struct RawItemUpgrade {
 
 fn default_one_i64() -> i64 {
     1
+}
+
+fn deserialize_null_default_one_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or(1))
 }
 
 // ==================== Gathering & Artisan Recipes ====================
@@ -1295,7 +1305,7 @@ pub struct RawArtisanRecipe {
     pub base_experience: f64,
     pub base_interval: f64,
     pub steps: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ingredients: RawCosts,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub products: Vec<RawChanceItemQty>,
@@ -1327,7 +1337,7 @@ pub struct RawCookingRecipe {
     pub difficulty: f64,
     #[serde(default)]
     pub steps: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ingredients: RawCosts,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub products: Vec<RawChanceItemQty>,
@@ -1367,7 +1377,7 @@ pub struct RawHerbloreRecipe {
     pub base_bottling_interval: f64,
     #[serde(default)]
     pub steps: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ingredients: RawCosts,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub products: Vec<RawChanceItemQty>,
@@ -1423,7 +1433,7 @@ pub struct RawFiremakingRecipe {
     pub subcategory: Option<String>,
     pub base_experience: f64,
     pub base_interval: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ingredients: RawCosts,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub products: Vec<RawChanceItemQty>,
@@ -2127,7 +2137,7 @@ pub struct RawFarmingPlot {
     pub id: String,
     pub display_name: RawDisplayName,
     pub category: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub costs: RawCosts,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub requirements: Vec<RawTypedData>,
@@ -2150,13 +2160,13 @@ pub struct RawFarmingRecipe {
     pub base_experience: f64,
     pub base_interval: f64,
     pub product: RawItemQty,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ingredients: RawCosts,
     #[serde(default)]
     pub disease_value_adjuster: f64,
     #[serde(default)]
     pub pest_value_adjuster: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub automation_costs: RawCosts,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub automation_requirements: Vec<RawTypedData>,
@@ -2220,7 +2230,7 @@ pub struct RawGrainMillRecipe {
     pub subcategory: Option<String>,
     pub base_experience: f64,
     pub product: RawItemQty,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ingredients: RawCosts,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub requirements: Vec<RawTypedData>,
@@ -2241,7 +2251,7 @@ pub struct RawRanchingLand {
     pub display_name: RawDisplayName,
     #[serde(default)]
     pub icon: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub costs: RawCosts,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub requirements: Vec<RawTypedData>,
@@ -2263,7 +2273,7 @@ pub struct RawRanchingEnclosure {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub animals: Vec<String>,
     pub animal_limit: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub costs: RawCosts,
     #[serde(default)]
     pub upgrades_to: Option<String>,
@@ -2286,7 +2296,7 @@ pub struct RawRanchingEnclosureUpgrade {
     pub icon: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub bonuses: Vec<RawComponentModifier>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub costs: RawCosts,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub requirements: Vec<RawTypedData>,
@@ -2337,7 +2347,7 @@ pub struct RawRanchingAnimal {
     #[serde(default)]
     pub subcategory: Option<String>,
     pub base_experience: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub purchase_costs: RawCosts,
     pub base_variant_interval: f64,
     pub lifespan_interval: f64,
@@ -2446,7 +2456,7 @@ pub struct RawShopPurchase {
     pub icon: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub provides: RawShopProvides,
     pub subcategory: String,
     #[serde(default)]
@@ -2459,7 +2469,7 @@ pub struct RawShopPurchase {
     pub requirements: Vec<RawTypedData>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub display_requirements: Vec<RawTypedData>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub costs: RawCosts,
     #[serde(default)]
     pub show_purchased_indicator: bool,
@@ -2493,7 +2503,7 @@ pub struct RawQuest {
     pub category: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub steps: Vec<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub rewards: RawQuestRewards,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub requirements: Vec<RawTypedData>,
@@ -2635,7 +2645,7 @@ pub struct RawMasteryGuildBonus {
     pub requirements: Vec<RawTypedData>,
     #[serde(default)]
     pub custom_description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub rewards: RawMasteryGuildBonusRewards,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -2832,7 +2842,7 @@ pub struct RawEnemy {
     pub is_scary_spider: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub levels: Vec<RawEnemyLevelEntry>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stats: RawCombatStatsBlock,
     #[serde(default)]
     pub damage_type: Option<String>,
@@ -2840,7 +2850,7 @@ pub struct RawEnemy {
     pub element: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stances: Vec<RawEnemyStanceEntry>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub drops: RawDropPool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub attacks: Vec<RawAttackChance>,
@@ -2965,7 +2975,7 @@ pub struct RawDungeon {
     pub darkness: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub enemies: Vec<RawDungeonWave>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub rewards: RawDropPool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub passives: Vec<String>,
@@ -3030,7 +3040,7 @@ pub struct RawAttack {
 pub struct RawCombatPassive {
     pub id: String,
     pub display_name: RawDisplayName,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub modifiers: RawModifierBundle,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -3075,7 +3085,7 @@ pub struct RawMagicSpell {
     pub icon: Option<String>,
     pub book: String,
     pub element: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stats: RawCombatStatsBlock,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub rune_costs: Vec<RawItemQty>,

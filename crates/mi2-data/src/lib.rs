@@ -2702,7 +2702,14 @@ pub fn load_catalog_from_str(
                                     .consumes_on
                                     .unwrap_or_default()
                                     .iter()
-                                    .map(normalize_typed_data)
+                                    .enumerate()
+                                    .map(|(i, c)| {
+                                        normalize_typed_data(
+                                            c,
+                                            &format!("{cp}.ConsumesOn[{i}]"),
+                                            &mut warnings,
+                                        )
+                                    })
                                     .collect(),
                             });
                         }
@@ -2743,7 +2750,14 @@ pub fn load_catalog_from_str(
                                     .consumes_on
                                     .unwrap_or_default()
                                     .iter()
-                                    .map(normalize_typed_data)
+                                    .enumerate()
+                                    .map(|(i, c)| {
+                                        normalize_typed_data(
+                                            c,
+                                            &format!("{cp}.ConsumesOn[{i}]"),
+                                            &mut warnings,
+                                        )
+                                    })
                                     .collect(),
                             });
                         }
@@ -4423,7 +4437,14 @@ pub fn load_catalog_from_str(
                     .as_ref()
                     .map(|b| normalize_modifier_bundle(b, &format!("{p}.Bonuses"), &mut warnings)),
                 charges: e.charges,
-                consumes_on: e.consumes_on.iter().map(normalize_typed_data).collect(),
+                consumes_on: e
+                    .consumes_on
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        normalize_typed_data(c, &format!("{p}.ConsumesOn[{i}]"), &mut warnings)
+                    })
+                    .collect(),
                 requirements: parse_requirements(
                     &e.requirements,
                     &format!("{p}.Requirements"),
@@ -4904,14 +4925,18 @@ pub fn load_catalog_from_str(
         let p = format!("Quest.{id}");
         record_extra_fields(&q.extra, &p, &mut warnings);
         record_extra_fields(&q.rewards.extra, &format!("{p}.Rewards"), &mut warnings);
-        let mut currencies: Vec<CurrencyQty> = q
-            .rewards
-            .currencies
-            .iter()
-            .chain(q.rewards.currency.iter())
-            .map(|c| normalize_currency_qty(c, &format!("{p}.Rewards"), &mut warnings))
-            .collect();
-        currencies.dedup();
+        let mut currencies: Vec<CurrencyQty> = Vec::new();
+        for raw_c in q.rewards.currencies.iter().chain(q.rewards.currency.iter()) {
+            let norm = normalize_currency_qty(raw_c, &format!("{p}.Rewards"), &mut warnings);
+            if let Some(existing) = currencies
+                .iter_mut()
+                .find(|c| c.currency_id == norm.currency_id)
+            {
+                existing.quantity = existing.quantity.saturating_add(norm.quantity);
+            } else {
+                currencies.push(norm);
+            }
+        }
         let parse_visual_reqs =
             |val: &Option<serde_json::Value>, label: &str, warnings: &mut Vec<SchemaWarning>| {
                 let Some(raw_val) = val.as_ref().filter(|v| !v.is_null()) else {
@@ -5108,6 +5133,8 @@ pub fn load_catalog_from_str(
         record_extra_fields(&pet.extra, &p, &mut warnings);
         if let Some(trigger) = PetXpTrigger::from_raw(pet, &ns, &catalog.skills) {
             catalog.pet_xp_triggers.insert(id.clone(), trigger);
+        } else {
+            catalog.pet_xp_triggers.remove(&id);
         }
         catalog.pets.insert(
             id.clone(),
@@ -5268,26 +5295,53 @@ pub fn load_catalog_from_str(
                 accuracy_rating_levels: cs
                     .accuracy_rating_levels
                     .iter()
-                    .map(|r| LevelRatio {
-                        level_id: r.level.clone(),
-                        ratio: r.ratio,
+                    .enumerate()
+                    .map(|(i, r)| {
+                        record_extra_fields(
+                            &r.extra,
+                            &format!("{p}.AccuracyRatingLevels[{i}]"),
+                            &mut warnings,
+                        );
+                        LevelRatio {
+                            level_id: r.level.clone(),
+                            ratio: r.ratio,
+                        }
                     })
                     .collect(),
                 evasion_levels: cs
                     .evasion_levels
                     .iter()
-                    .map(|r| LevelRatio {
-                        level_id: r.level.clone(),
-                        ratio: r.ratio,
+                    .enumerate()
+                    .map(|(i, r)| {
+                        record_extra_fields(
+                            &r.extra,
+                            &format!("{p}.EvasionLevels[{i}]"),
+                            &mut warnings,
+                        );
+                        LevelRatio {
+                            level_id: r.level.clone(),
+                            ratio: r.ratio,
+                        }
                     })
                     .collect(),
-                max_hit_formula: cs.max_hit_formula.as_ref().map(normalize_typed_data),
+                max_hit_formula: cs
+                    .max_hit_formula
+                    .as_ref()
+                    .map(|f| normalize_typed_data(f, &format!("{p}.MaxHitFormula"), &mut warnings)),
                 combat_level_ratios: cs
                     .combat_level_ratios
                     .iter()
-                    .map(|r| LevelRatio {
-                        level_id: r.level.clone(),
-                        ratio: r.ratio,
+                    .enumerate()
+                    .map(|(i, r)| {
+                        record_extra_fields(
+                            &r.extra,
+                            &format!("{p}.CombatLevelRatios[{i}]"),
+                            &mut warnings,
+                        );
+                        LevelRatio {
+                            level_id: r.level.clone(),
+                            ratio: r.ratio,
+                        }
                     })
                     .collect(),
                 uses_spells: cs.uses_spells,
@@ -5310,9 +5364,19 @@ pub fn load_catalog_from_str(
                 experience_gain: st
                     .experience_gain
                     .iter()
-                    .map(|g| DamageExperienceGain {
-                        skill_id: g.component.entity.clone(),
-                        experience_per_damage: g.experience_per_damage,
+                    .enumerate()
+                    .map(|(i, g)| {
+                        let gp = format!("{p}.ExperienceGain[{i}]");
+                        record_extra_fields(&g.extra, &gp, &mut warnings);
+                        record_extra_fields(
+                            &g.component.extra,
+                            &format!("{gp}.Component"),
+                            &mut warnings,
+                        );
+                        DamageExperienceGain {
+                            skill_id: g.component.entity.clone(),
+                            experience_per_damage: g.experience_per_damage,
+                        }
                     })
                     .collect(),
                 bonuses: st
@@ -5657,7 +5721,10 @@ pub fn load_catalog_from_str(
                     .as_ref()
                     .map(|b| normalize_modifier_bundle(b, &format!("{p}.Bonuses"), &mut warnings)),
                 cost: normalize_currency_qty(&pr.cost, &p, &mut warnings),
-                consumes_on: pr.consumes_on.as_ref().map(normalize_typed_data),
+                consumes_on: pr
+                    .consumes_on
+                    .as_ref()
+                    .map(|c| normalize_typed_data(c, &format!("{p}.ConsumesOn"), &mut warnings)),
                 unlock_requirements: parse_requirements(
                     &pr.unlock_requirements,
                     &format!("{p}.UnlockRequirements"),
@@ -5893,10 +5960,8 @@ pub fn load_catalog_from_str(
         let consumes_on: Vec<TypedData> = re
             .consumes_on
             .iter()
-            .map(|c| TypedData {
-                kind: c.kind.clone(),
-                data: c.data.clone(),
-            })
+            .enumerate()
+            .map(|(i, c)| normalize_typed_data(c, &format!("{p}.ConsumesOn[{i}]"), &mut warnings))
             .collect();
         let skill_id = rare_event_skill_map.get(&id).cloned().or_else(|| {
             consumes_on.iter().find_map(|c| {
@@ -6034,7 +6099,12 @@ fn record_extra_fields(
     }
 }
 
-fn normalize_typed_data(raw: &RawTypedData) -> TypedData {
+fn normalize_typed_data(
+    raw: &RawTypedData,
+    path: &str,
+    warnings: &mut Vec<SchemaWarning>,
+) -> TypedData {
+    record_extra_fields(&raw.extra, path, warnings);
     TypedData {
         kind: raw.kind.clone(),
         data: raw.data.clone(),
@@ -6047,7 +6117,6 @@ fn normalize_condition(
     warnings: &mut Vec<SchemaWarning>,
 ) -> Option<TypedData> {
     let raw = cond.as_ref()?;
-    record_extra_fields(&raw.extra, path, warnings);
     if !KNOWN_CONDITION_TYPES.contains(&raw.kind.as_str()) {
         warnings.push(SchemaWarning {
             kind: SchemaWarningKind::UnknownCondition,
@@ -6056,7 +6125,7 @@ fn normalize_condition(
             detail: format!("Unmodeled modifier condition `{}`", raw.kind),
         });
     }
-    Some(normalize_typed_data(raw))
+    Some(normalize_typed_data(raw, path, warnings))
 }
 
 fn normalize_scaling(
@@ -6065,7 +6134,6 @@ fn normalize_scaling(
     warnings: &mut Vec<SchemaWarning>,
 ) -> Option<TypedData> {
     let raw = scaling.as_ref()?;
-    record_extra_fields(&raw.extra, path, warnings);
     if !KNOWN_SCALING_TYPES.contains(&raw.kind.as_str()) {
         warnings.push(SchemaWarning {
             kind: SchemaWarningKind::UnknownScaling,
@@ -6074,7 +6142,7 @@ fn normalize_scaling(
             detail: format!("Unmodeled modifier scaling `{}`", raw.kind),
         });
     }
-    Some(normalize_typed_data(raw))
+    Some(normalize_typed_data(raw, path, warnings))
 }
 
 fn normalize_global_modifiers(

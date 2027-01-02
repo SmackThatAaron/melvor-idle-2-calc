@@ -312,19 +312,23 @@ impl PartialEq for OwnedPool {
     }
 }
 
-/// Some older profiles store gold under GP. Resolve the key against the
-/// actual wallet so queries, payments and refunds all use the same balance.
-pub fn currency_balance_key<'a, V>(wallet: &BTreeMap<String, V>, id: &'a str) -> &'a str {
+fn resolve_currency_key(contains: impl Fn(&str) -> bool, id: &str) -> &str {
     let alias = match id {
         "MelvorBase:GoldPieces" => "MelvorBase:GP",
         "MelvorBase:GP" => "MelvorBase:GoldPieces",
         _ => return id,
     };
-    if !wallet.contains_key(id) && wallet.contains_key(alias) {
+    if !contains(id) && contains(alias) {
         alias
     } else {
         id
     }
+}
+
+/// Some older profiles store gold under GP. Resolve the key against the
+/// actual wallet so queries, payments and refunds all use the same balance.
+pub fn currency_balance_key<'a, V>(wallet: &BTreeMap<String, V>, id: &'a str) -> &'a str {
+    resolve_currency_key(|k| wallet.contains_key(k), id)
 }
 
 impl OwnedPool {
@@ -798,6 +802,11 @@ impl AfkSchedule {
                             "AFK schedule block {i} must be positive and finite, got {h}"
                         )));
                     }
+                }
+                if !self.cycle_hours().is_finite() {
+                    return Err(ProfileError::InvalidSchedule(
+                        "repeating AFK schedule total cycle hours must be finite".to_string(),
+                    ));
                 }
                 Ok(())
             }
@@ -1575,7 +1584,7 @@ impl PlayerProfile {
     pub fn currency_statistic(&self, stat_id: &str, currency_id: &str) -> f64 {
         self.currency_statistics
             .get(stat_id)
-            .and_then(|m| m.get(currency_id))
+            .and_then(|m| m.get(resolve_currency_key(|k| m.contains_key(k), currency_id)))
             .copied()
             .unwrap_or(0.0)
     }
@@ -1757,6 +1766,7 @@ pub fn load_profile(dir: &Path, profile_id: &str) -> Result<PlayerProfile, Profi
     };
     let mut profile: PlayerProfile = serde_json::from_slice(&bytes)?;
     profile.id = profile_id.to_string();
+    validate_profile_timings(&profile)?;
     Ok(profile)
 }
 

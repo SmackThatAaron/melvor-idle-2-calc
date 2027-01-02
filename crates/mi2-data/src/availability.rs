@@ -2,9 +2,73 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::GameCatalog;
 use crate::raw::extract_entity_config_ids;
-use crate::requirements::has_impossible_level;
+use crate::requirements::{RequirementKind, has_impossible_level};
+use crate::{ArtisanRecipe, ChanceItemQty, DropPool, GameCatalog, ItemQty, WeightedItemDrop};
+
+fn positive_f64(v: f64) -> bool {
+    v.is_finite() && v > 0.0
+}
+
+fn chance_item_reachable(p: &ChanceItemQty) -> bool {
+    positive_f64(p.chance) && p.quantity > 0
+}
+
+fn weighted_drop_reachable(d: &WeightedItemDrop) -> bool {
+    positive_f64(d.weight) && d.min_quantity.max(d.max_quantity) > 0
+}
+
+fn item_qty_reachable(i: &ItemQty) -> bool {
+    i.quantity > 0
+}
+
+fn reachable_drop_pool_items(pool: &DropPool) -> Vec<String> {
+    let mut out: Vec<String> = pool
+        .fixed_items
+        .iter()
+        .filter(|i| i.min_quantity.max(i.max_quantity) > 0)
+        .map(|i| i.item_id.clone())
+        .collect();
+    for tb in &pool.item_tables {
+        if !positive_f64(tb.chance) {
+            continue;
+        }
+        out.extend(
+            tb.table
+                .iter()
+                .filter(|d| weighted_drop_reachable(d))
+                .map(|d| d.item_id.clone()),
+        );
+    }
+    out
+}
+
+fn reward_mode_category_allowed(
+    category: Option<&str>,
+    allowed: &[String],
+    disallowed: &[String],
+) -> bool {
+    if !allowed.is_empty() && !category.is_some_and(|c| allowed.iter().any(|a| a == c)) {
+        return false;
+    }
+    if !disallowed.is_empty() && category.is_some_and(|c| disallowed.iter().any(|d| d == c)) {
+        return false;
+    }
+    true
+}
+
+fn artisan_recipe_skill_level(recipe: &ArtisanRecipe) -> u32 {
+    recipe
+        .requirements
+        .iter()
+        .find_map(|req| match &req.kind {
+            RequirementKind::Level { skill_id, level } if skill_id == &recipe.skill_id => {
+                Some(*level)
+            }
+            _ => None,
+        })
+        .unwrap_or(1)
+}
 
 /// Explicitly hard-disabled IDs verified from `GamesByMalcs.Melvor2.dll` (`docs/formula-spec.md` §8).
 pub const DISABLED_SHOP_PURCHASES: &[&str] = &["MelvorBase:UnlockBonfire"];
@@ -1183,14 +1247,37 @@ pub fn apply_tier1_availability_gate(
 
     // Unconditional gathering roots
     for r in catalog.woodcutting_recipes.values() {
-        let mut prods = vec![r.product.item_id.clone()];
-        prods.extend(r.random_products_per_hit.iter().map(|p| p.item_id.clone()));
-        prods.extend(r.random_products_per_cut.iter().map(|p| p.item_id.clone()));
-        rules.push((Vec::new(), prods));
+        let mut prods = Vec::new();
+        if item_qty_reachable(&r.product) {
+            prods.push(r.product.item_id.clone());
+        }
+        prods.extend(
+            r.random_products_per_hit
+                .iter()
+                .filter(|p| chance_item_reachable(p))
+                .map(|p| p.item_id.clone()),
+        );
+        prods.extend(
+            r.random_products_per_cut
+                .iter()
+                .filter(|p| chance_item_reachable(p))
+                .map(|p| p.item_id.clone()),
+        );
+        if !prods.is_empty() {
+            rules.push((Vec::new(), prods));
+        }
     }
     for r in catalog.mining_recipes.values() {
-        let mut prods = vec![r.product.item_id.clone()];
-        prods.extend(r.random_products_per_hit.iter().map(|p| p.item_id.clone()));
+        let mut prods = Vec::new();
+        if item_qty_reachable(&r.product) {
+            prods.push(r.product.item_id.clone());
+        }
+        prods.extend(
+            r.random_products_per_hit
+                .iter()
+                .filter(|p| chance_item_reachable(p))
+                .map(|p| p.item_id.clone()),
+        );
         if let Some(bar) = &r.bar_item {
             prods.push(bar.clone());
         }
@@ -1200,75 +1287,238 @@ pub fn apply_tier1_availability_gate(
         if let Some(ess) = &r.essence_item {
             prods.push(ess.clone());
         }
-        rules.push((Vec::new(), prods));
+        if !prods.is_empty() {
+            rules.push((Vec::new(), prods));
+        }
     }
-    if !catalog.mining_stone_items.is_empty() || !catalog.mining_essence_items.is_empty() {
+    if !catalog.mining_recipes.is_empty()
+        && (!catalog.mining_stone_items.is_empty() || !catalog.mining_essence_items.is_empty())
+    {
         let mut prods = catalog.mining_stone_items.clone();
         prods.extend(catalog.mining_essence_items.iter().cloned());
         rules.push((Vec::new(), prods));
     }
     for r in catalog.fishing_recipes.values() {
         let mut prods = Vec::new();
+        let fish_chance = if r.fish_chance.is_finite() {
+            r.fish_chance.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if let Some(junk) = &r.junk_item
-            && r.fish_chance < 1.0
+            && fish_chance < 1.0
         {
             prods.push(junk.clone());
         }
-        prods.extend(r.random_products.iter().map(|p| p.item_id.clone()));
-        prods.extend(r.special_products.iter().map(|p| p.item_id.clone()));
-        rules.push((Vec::new(), prods));
+        if fish_chance > 0.0 {
+            prods.extend(
+                r.random_products
+                    .iter()
+                    .filter(|p| weighted_drop_reachable(p))
+                    .map(|p| p.item_id.clone()),
+            );
+        }
+        prods.extend(
+            r.special_products
+                .iter()
+                .filter(|p| chance_item_reachable(p))
+                .map(|p| p.item_id.clone()),
+        );
+        if !prods.is_empty() {
+            rules.push((Vec::new(), prods));
+        }
     }
     for a in catalog.hunting_animals.values() {
-        let mut prods: Vec<String> = a.products.iter().map(|p| p.item_id.clone()).collect();
-        prods.extend(a.surveying_products.iter().map(|p| p.item_id.clone()));
-        for sp_ref in &a.rare_species {
-            if let Some(sp) = catalog.hunting_animal_species.get(&sp_ref.species_id) {
-                prods.extend(sp.extra_products.iter().map(|p| p.item_id.clone()));
+        let mut prods: Vec<String> = a
+            .products
+            .iter()
+            .filter(|p| chance_item_reachable(p))
+            .map(|p| p.item_id.clone())
+            .collect();
+        prods.extend(
+            a.surveying_products
+                .iter()
+                .filter(|p| chance_item_reachable(p))
+                .map(|p| p.item_id.clone()),
+        );
+        if positive_f64(a.base_rare_species_chance) {
+            for sp_ref in &a.rare_species {
+                if !positive_f64(sp_ref.weight) {
+                    continue;
+                }
+                if let Some(sp) = catalog.hunting_animal_species.get(&sp_ref.species_id) {
+                    prods.extend(
+                        sp.extra_products
+                            .iter()
+                            .filter(|p| chance_item_reachable(p))
+                            .map(|p| p.item_id.clone()),
+                    );
+                }
             }
         }
-        rules.push((Vec::new(), prods));
+        if !prods.is_empty() {
+            rules.push((Vec::new(), prods));
+        }
     }
     for r in catalog.thieving_recipes.values() {
         let mut prods = Vec::new();
-        prods.extend(r.common_drop_table.iter().map(|d| d.item_id.clone()));
-        prods.extend(r.rare_drop_table.iter().map(|d| d.item_id.clone()));
-        prods.extend(r.completion_drop_table.iter().map(|d| d.item_id.clone()));
-        rules.push((Vec::new(), prods));
+        if positive_f64(r.base_common_loot_chance) {
+            prods.extend(
+                r.common_drop_table
+                    .iter()
+                    .filter(|d| weighted_drop_reachable(d))
+                    .map(|d| d.item_id.clone()),
+            );
+        }
+        if positive_f64(r.base_rare_loot_chance) {
+            prods.extend(
+                r.rare_drop_table
+                    .iter()
+                    .filter(|d| weighted_drop_reachable(d))
+                    .map(|d| d.item_id.clone()),
+            );
+        }
+        prods.extend(
+            r.completion_drop_table
+                .iter()
+                .filter(|d| weighted_drop_reachable(d))
+                .map(|d| d.item_id.clone()),
+        );
+        if !prods.is_empty() {
+            rules.push((Vec::new(), prods));
+        }
     }
     for e in catalog.astrology_item_events.values() {
         rules.push((Vec::new(), vec![e.item_id.clone()]));
     }
     for e in catalog.firemaking_events.values() {
-        if let Some(reward) = &e.reward {
-            rules.push((Vec::new(), vec![reward.item_id.clone()]));
+        if !positive_f64(e.chance) {
+            continue;
+        }
+        let Some(reward) = &e.reward else {
+            continue;
+        };
+        if !item_qty_reachable(reward) {
+            continue;
+        }
+        for r in catalog.firemaking_recipes.values() {
+            if e.category.is_some() && e.category != r.category {
+                continue;
+            }
+            let reqs = r
+                .ingredients
+                .items
+                .iter()
+                .map(|i| i.item_id.clone())
+                .collect();
+            rules.push((reqs, vec![reward.item_id.clone()]));
         }
     }
     for rm in catalog.sacrificial_anvil_reward_modes.values() {
-        let prods = rm.collectables.iter().map(|c| c.item_id.clone()).collect();
-        rules.push((Vec::new(), prods));
+        if !positive_f64(rm.collectable_weight) {
+            continue;
+        }
+        let prods: Vec<String> = rm
+            .collectables
+            .iter()
+            .filter(|c| weighted_drop_reachable(c))
+            .map(|c| c.item_id.clone())
+            .collect();
+        if prods.is_empty() {
+            continue;
+        }
+        for r in catalog.artisan_recipes.values() {
+            if r.skill_id != "MelvorBase:Smithing"
+                || !reward_mode_category_allowed(
+                    r.category.as_deref(),
+                    &rm.allowed_categories,
+                    &rm.disallowed_categories,
+                )
+            {
+                continue;
+            }
+            let reqs = r
+                .ingredients
+                .items
+                .iter()
+                .map(|i| i.item_id.clone())
+                .collect();
+            rules.push((reqs, prods.clone()));
+        }
     }
     for rm in catalog.astral_offerings_reward_modes.values() {
-        let prods = rm.rewards.iter().map(|r| r.item_id.clone()).collect();
-        rules.push((Vec::new(), prods));
+        for r in catalog.artisan_recipes.values() {
+            if r.skill_id != "MelvorBase:Beastcrafting"
+                || !reward_mode_category_allowed(
+                    r.category.as_deref(),
+                    &rm.allowed_categories,
+                    &rm.disallowed_categories,
+                )
+            {
+                continue;
+            }
+            let lvl = artisan_recipe_skill_level(r);
+            let prods: Vec<String> = rm
+                .rewards
+                .iter()
+                .filter(|rew| rew.quantity > 0 && (rew.min_level..=rew.max_level).contains(&lvl))
+                .map(|rew| rew.item_id.clone())
+                .collect();
+            if prods.is_empty() {
+                continue;
+            }
+            let reqs = r
+                .ingredients
+                .items
+                .iter()
+                .map(|i| i.item_id.clone())
+                .collect();
+            rules.push((reqs, prods));
+        }
     }
     for e in catalog.enemies.values() {
-        rules.push((Vec::new(), e.drops.all_item_ids()));
+        let prods = reachable_drop_pool_items(&e.drops);
+        if !prods.is_empty() {
+            rules.push((Vec::new(), prods));
+        }
     }
     for a in catalog.combat_areas.values() {
         if let Some(rewards) = &a.rewards {
-            rules.push((Vec::new(), rewards.all_item_ids()));
+            let prods = reachable_drop_pool_items(rewards);
+            if !prods.is_empty() {
+                rules.push((Vec::new(), prods));
+            }
         }
     }
     for d in catalog.dungeons.values() {
-        rules.push((Vec::new(), d.rewards.all_item_ids()));
+        let prods = reachable_drop_pool_items(&d.rewards);
+        if !prods.is_empty() {
+            rules.push((Vec::new(), prods));
+        }
     }
     for q in catalog.quests.values() {
-        let prods = q.rewards.items.iter().map(|i| i.item_id.clone()).collect();
-        rules.push((Vec::new(), prods));
+        let prods: Vec<String> = q
+            .rewards
+            .items
+            .iter()
+            .filter(|i| item_qty_reachable(i))
+            .map(|i| i.item_id.clone())
+            .collect();
+        if !prods.is_empty() {
+            rules.push((Vec::new(), prods));
+        }
     }
     for b in catalog.mastery_guild_bonuses.values() {
-        let prods = b.rewards.items.iter().map(|i| i.item_id.clone()).collect();
-        rules.push((Vec::new(), prods));
+        let prods: Vec<String> = b
+            .rewards
+            .items
+            .iter()
+            .filter(|i| item_qty_reachable(i))
+            .map(|i| i.item_id.clone())
+            .collect();
+        if !prods.is_empty() {
+            rules.push((Vec::new(), prods));
+        }
     }
 
     // Input-dependent producers
@@ -1279,8 +1529,14 @@ pub fn apply_tier1_availability_gate(
             .iter()
             .map(|i| i.item_id.clone())
             .collect();
-        let prods = r.possible_products().map(|p| p.item_id.clone()).collect();
-        rules.push((reqs, prods));
+        let prods: Vec<String> = r
+            .possible_products()
+            .filter(|p| chance_item_reachable(p))
+            .map(|p| p.item_id.clone())
+            .collect();
+        if !prods.is_empty() {
+            rules.push((reqs, prods));
+        }
     }
     for r in catalog.cooking_recipes.values() {
         let reqs = r
@@ -1289,8 +1545,15 @@ pub fn apply_tier1_availability_gate(
             .iter()
             .map(|i| i.item_id.clone())
             .collect();
-        let prods = r.products.iter().map(|p| p.item_id.clone()).collect();
-        rules.push((reqs, prods));
+        let prods: Vec<String> = r
+            .products
+            .iter()
+            .filter(|p| chance_item_reachable(p))
+            .map(|p| p.item_id.clone())
+            .collect();
+        if !prods.is_empty() {
+            rules.push((reqs, prods));
+        }
     }
     for r in catalog.herblore_recipes.values() {
         let reqs = r
@@ -1299,8 +1562,15 @@ pub fn apply_tier1_availability_gate(
             .iter()
             .map(|i| i.item_id.clone())
             .collect();
-        let prods = r.products.iter().map(|p| p.item_id.clone()).collect();
-        rules.push((reqs, prods));
+        let prods: Vec<String> = r
+            .products
+            .iter()
+            .filter(|p| chance_item_reachable(p))
+            .map(|p| p.item_id.clone())
+            .collect();
+        if !prods.is_empty() {
+            rules.push((reqs, prods));
+        }
     }
     for r in catalog.firemaking_recipes.values() {
         let reqs = r
@@ -1309,8 +1579,15 @@ pub fn apply_tier1_availability_gate(
             .iter()
             .map(|i| i.item_id.clone())
             .collect();
-        let prods = r.products.iter().map(|p| p.item_id.clone()).collect();
-        rules.push((reqs, prods));
+        let prods: Vec<String> = r
+            .products
+            .iter()
+            .filter(|p| chance_item_reachable(p))
+            .map(|p| p.item_id.clone())
+            .collect();
+        if !prods.is_empty() {
+            rules.push((reqs, prods));
+        }
     }
     for r in catalog.farming_recipes.values() {
         if r.product.quantity <= 0 {
@@ -1325,6 +1602,9 @@ pub fn apply_tier1_availability_gate(
         rules.push((reqs, vec![r.product.item_id.clone()]));
     }
     for r in catalog.grain_mill_recipes.values() {
+        if r.product.quantity <= 0 {
+            continue;
+        }
         let reqs = r
             .ingredients
             .items
@@ -1340,8 +1620,15 @@ pub fn apply_tier1_availability_gate(
             .iter()
             .map(|i| i.item_id.clone())
             .collect();
-        let prods = a.products.iter().map(|p| p.item_id.clone()).collect();
-        rules.push((reqs, prods));
+        let prods: Vec<String> = a
+            .products
+            .iter()
+            .filter(|p| item_qty_reachable(p))
+            .map(|p| p.item_id.clone())
+            .collect();
+        if !prods.is_empty() {
+            rules.push((reqs, prods));
+        }
     }
     for c in catalog.agility_courses.values() {
         let reqs = c
@@ -1351,31 +1638,58 @@ pub fn apply_tier1_availability_gate(
             .unwrap_or_default();
         let mut prods = Vec::new();
         if let Some(rewards) = &c.completion_rewards {
-            prods.extend(rewards.items.iter().map(|i| i.item_id.clone()));
+            prods.extend(
+                rewards
+                    .items
+                    .iter()
+                    .filter(|i| item_qty_reachable(i))
+                    .map(|i| i.item_id.clone()),
+            );
         }
         for timed in &c.timed_completion_rewards {
-            prods.extend(timed.items.iter().map(|i| i.item_id.clone()));
+            if !positive_f64(timed.chance) {
+                continue;
+            }
+            prods.extend(
+                timed
+                    .items
+                    .iter()
+                    .filter(|i| item_qty_reachable(i))
+                    .map(|i| i.item_id.clone()),
+            );
         }
         for path_id in &c.paths {
             if let Some(path) = catalog.agility_course_paths.get(path_id) {
                 prods.extend(
                     path.random_obstacle_products
                         .iter()
+                        .filter(|p| chance_item_reachable(p))
                         .map(|p| p.item_id.clone()),
                 );
             }
         }
-        rules.push((reqs, prods));
+        if !prods.is_empty() {
+            rules.push((reqs, prods));
+        }
     }
     for s in catalog.shop_purchases.values() {
-        if !s.provides.items.is_empty() {
+        let prods: Vec<String> = s
+            .provides
+            .items
+            .iter()
+            .filter(|i| item_qty_reachable(i))
+            .map(|i| i.item_id.clone())
+            .collect();
+        if !prods.is_empty() {
             let reqs = s.costs.items.iter().map(|i| i.item_id.clone()).collect();
-            let prods = s.provides.items.iter().map(|i| i.item_id.clone()).collect();
             rules.push((reqs, prods));
         }
     }
     for u in catalog.item_upgrades.values() {
-        if has_impossible_level(&u.requirements) || has_impossible_level(&u.display_requirements) {
+        if has_impossible_level(&u.requirements)
+            || has_impossible_level(&u.display_requirements)
+            || u.quantity_per_upgrade <= 0
+        {
             continue;
         }
         let reqs = u.costs.items.iter().map(|i| i.item_id.clone()).collect();
@@ -1389,10 +1703,19 @@ pub fn apply_tier1_availability_gate(
             let mut prods: Vec<String> = openable
                 .always_drops
                 .iter()
+                .filter(|d| item_qty_reachable(d))
                 .map(|d| d.item_id.clone())
                 .collect();
-            prods.extend(openable.drop_table.iter().map(|d| d.item_id.clone()));
-            rules.push((vec![item_id.clone()], prods));
+            prods.extend(
+                openable
+                    .drop_table
+                    .iter()
+                    .filter(|d| weighted_drop_reachable(d))
+                    .map(|d| d.item_id.clone()),
+            );
+            if !prods.is_empty() {
+                rules.push((vec![item_id.clone()], prods));
+            }
         }
     }
 
@@ -1517,6 +1840,48 @@ pub fn apply_tier1_availability_gate(
     catalog
         .equipment_set_bonuses
         .retain(|_, sb| !sb.items.is_empty());
+
+    // Prune stripped item IDs from optional cost/feed/treat lists so no unreachable
+    // Tier-1 item lingers in live obstacles, plots, lands, enclosures, crops, or animals.
+    for obstacle in catalog.agility_obstacles.values_mut() {
+        if let Some(sc) = &mut obstacle.shortcut_costs {
+            sc.items.retain(|i| catalog.items.contains_key(&i.item_id));
+        }
+    }
+    for plot in catalog.farming_plots.values_mut() {
+        plot.costs
+            .items
+            .retain(|i| catalog.items.contains_key(&i.item_id));
+    }
+    for land in catalog.ranching_lands.values_mut() {
+        land.costs
+            .items
+            .retain(|i| catalog.items.contains_key(&i.item_id));
+    }
+    for enc in catalog.ranching_enclosures.values_mut() {
+        enc.costs
+            .items
+            .retain(|i| catalog.items.contains_key(&i.item_id));
+    }
+    for up in catalog.ranching_enclosure_upgrades.values_mut() {
+        up.costs
+            .items
+            .retain(|i| catalog.items.contains_key(&i.item_id));
+    }
+    for recipe in catalog.farming_recipes.values_mut() {
+        recipe
+            .automation_costs
+            .items
+            .retain(|i| catalog.items.contains_key(&i.item_id));
+    }
+    for animal in catalog.ranching_animals.values_mut() {
+        animal
+            .eats
+            .retain(|i| catalog.items.contains_key(&i.item_id));
+        animal
+            .treats
+            .retain(|t| catalog.items.contains_key(&t.item_id));
+    }
 
     // Prune and deduplicate ordered ID vectors against post-Tier-1 live registries.
     // Preserve last-definition order on duplicate `hunting_trap_order` entries (matching

@@ -140,6 +140,28 @@ fn avg_item_qty(min_qty: i64, max_qty: i64) -> f64 {
     0.5 * (min_qty.max(0) as f64 + max_qty.max(0) as f64)
 }
 
+/// Expected quantity rolled by `AstrologyActionComponent.GrantRandomItems`:
+/// `qty = (base_quantity + Uniform(0..=trunc(astro_lvl * level_scaling_quantity).max(0))).max(1)`.
+fn expected_astrology_event_qty(
+    base_quantity: i64,
+    level_scaling_quantity: f64,
+    astrology_level: u32,
+) -> f64 {
+    let astro_lvl = f64::from(astrology_level.max(1));
+    let max_bonus = if level_scaling_quantity.is_finite() {
+        (astro_lvl * level_scaling_quantity).trunc().max(0.0)
+    } else {
+        0.0
+    };
+    let max_bonus_i64 = max_bonus.min(i64::MAX as f64) as i64;
+    let min_q = base_quantity;
+    let hi = base_quantity.saturating_add(max_bonus_i64).max(min_q);
+    let count = (hi as i128 - min_q as i128 + 1) as f64;
+    let first = min_q.max(2);
+    let n = (hi as i128 - first as i128 + 1).max(0) as f64;
+    1.0 + n * (first as f64 + hi as f64 - 2.0) / (2.0 * count)
+}
+
 fn merge_expected_qty(existing: Option<f64>, incoming: Option<f64>) -> Option<f64> {
     match (existing, incoming) {
         (Some(a), Some(b)) => Some(a + b),
@@ -263,6 +285,13 @@ struct IndexedSource {
     buy_limit: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AstrologyYieldScaling {
+    base_quantity: i64,
+    level_scaling_quantity: f64,
+    effective_chance: f64,
+}
+
 /// Pre-computed acquisition DAG index built strictly from a Tier-1-filtered [`GameCatalog`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AcquisitionIndex {
@@ -270,6 +299,9 @@ pub struct AcquisitionIndex {
     live_currencies: BTreeSet<String>,
     item_sources: BTreeMap<String, Vec<IndexedSource>>,
     currency_sources: BTreeMap<String, Vec<IndexedSource>>,
+    /// Profile-dependent yield scaling parameters for `AstrologyItemEvent` sources, keyed by `source_id`.
+    #[serde(default)]
+    astrology_yields: BTreeMap<String, AstrologyYieldScaling>,
     lookup: RequirementLookup,
     /// Shared by the encounter sampler and desktop prewarm keys.
     #[serde(default)]
@@ -285,6 +317,7 @@ impl AcquisitionIndex {
 
         let mut item_sources: BTreeMap<String, Vec<IndexedSource>> = BTreeMap::new();
         let mut currency_sources: BTreeMap<String, Vec<IndexedSource>> = BTreeMap::new();
+        let mut astrology_yields: BTreeMap<String, AstrologyYieldScaling> = BTreeMap::new();
 
         let mut push_item = |item_id: &str, src: IndexedSource| {
             if !live_items.contains(item_id) {
@@ -1166,8 +1199,10 @@ impl AcquisitionIndex {
         }
         for (ev_id, ev) in &catalog.astrology_item_events {
             let mut any_of = Vec::new();
-            let mut direct_reqs = ev.requirements.clone();
+            let mut folded_table_reqs = Vec::new();
             let mut best_chance: Option<f64> = None;
+            let mut has_constellation_group = false;
+            let mut has_unconditional_route = false;
 
             if let Some(routes) = astro_routes.get(ev_id) {
                 // Aggregate total trigger chance per constellation across routes, and collect
@@ -1184,14 +1219,23 @@ impl AcquisitionIndex {
                                 catalog.effective_astrology_constellation_requirements(c);
                             append_condition_group(&mut group_reqs, &route.table_reqs);
                             any_of.push((c.display_name.clone(), group_reqs));
+                            has_constellation_group = true;
                         }
-                    } else if !route.table_reqs.is_empty() {
+                    } else if route.table_reqs.is_empty() {
+                        has_unconditional_route = true;
+                    } else {
                         any_of.push((ev.display_name.clone(), route.table_reqs.clone()));
                     }
                 }
-                if any_of.len() == 1 && routes.len() == 1 && routes[0].constellation_id.is_none() {
+                if has_unconditional_route {
+                    any_of.clear();
+                    has_constellation_group = false;
+                } else if any_of.len() == 1
+                    && routes.len() == 1
+                    && routes[0].constellation_id.is_none()
+                {
                     let (_, tbl_reqs) = any_of.remove(0);
-                    append_condition_group(&mut direct_reqs, &tbl_reqs);
+                    append_condition_group(&mut folded_table_reqs, &tbl_reqs);
                 }
                 best_chance = per_constellation_chance
                     .values()
@@ -1200,18 +1244,37 @@ impl AcquisitionIndex {
                     .reduce(f64::max);
             }
 
+            let mut direct_reqs = if has_constellation_group {
+                Vec::new()
+            } else {
+                catalog.skill_requirements("MelvorBase:Astrology")
+            };
+            append_condition_group(&mut direct_reqs, &ev.requirements);
+            append_condition_group(&mut direct_reqs, &folded_table_reqs);
+
             let effective_chance = best_chance.unwrap_or_else(|| sanitize_chance(ev.chance));
+            let baseline_qty =
+                expected_astrology_event_qty(ev.base_quantity, ev.level_scaling_quantity, 1);
+            let source_id = format!("gather:MelvorBase:Astrology:{ev_id}");
+            astrology_yields.insert(
+                source_id.clone(),
+                AstrologyYieldScaling {
+                    base_quantity: ev.base_quantity,
+                    level_scaling_quantity: ev.level_scaling_quantity,
+                    effective_chance,
+                },
+            );
             push_item(
                 &ev.item_id,
                 IndexedSource {
-                    source_id: format!("gather:MelvorBase:Astrology:{ev_id}"),
+                    source_id,
                     kind: SourceKind::Gathering {
                         skill_id: "MelvorBase:Astrology".to_string(),
                         recipe_id: ev_id.clone(),
                     },
                     label: format!("Astrology Event: {}", ev.display_name),
                     skill_id: Some("MelvorBase:Astrology".to_string()),
-                    expected_quantity_per_action: Some(ev.base_quantity as f64 * effective_chance),
+                    expected_quantity_per_action: Some(baseline_qty * effective_chance),
                     requirements: direct_reqs,
                     any_of_requirement_groups: any_of,
                     buy_limit: None,
@@ -1735,6 +1798,7 @@ impl AcquisitionIndex {
             live_currencies,
             item_sources,
             currency_sources,
+            astrology_yields,
             lookup,
             statistic_inputs: crate::statistic_inputs::collect(catalog),
         }
@@ -1868,12 +1932,26 @@ impl AcquisitionIndex {
         preview_locked: bool,
     ) -> Option<CandidateSource> {
         let status = self.evaluate_source(src, profile, preview_locked)?;
+        let expected_quantity_per_action = if src.skill_id.as_deref()
+            == Some("MelvorBase:Astrology")
+            && let Some(scaling) = self.astrology_yields.get(&src.source_id)
+        {
+            Some(
+                expected_astrology_event_qty(
+                    scaling.base_quantity,
+                    scaling.level_scaling_quantity,
+                    profile.skill_level("MelvorBase:Astrology"),
+                ) * scaling.effective_chance,
+            )
+        } else {
+            src.expected_quantity_per_action
+        };
         Some(CandidateSource {
             source_id: src.source_id.clone(),
             kind: src.kind.clone(),
             label: src.label.clone(),
             skill_id: src.skill_id.clone(),
-            expected_quantity_per_action: src.expected_quantity_per_action,
+            expected_quantity_per_action,
             status,
         })
     }

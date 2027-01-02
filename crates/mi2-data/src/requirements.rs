@@ -2087,14 +2087,17 @@ fn is_mastery_rank_met(
     skill_id: &str,
     required_rank_id: &str,
 ) -> bool {
+    let threshold = lookup.mastery_rank_thresholds.get(required_rank_id);
+    if let Some((req_skill, _)) = threshold
+        && req_skill != skill_id
+    {
+        return false;
+    }
     let unlocked_ranks = profile.mastery_guild_ranks.get(skill_id);
     if unlocked_ranks.is_some_and(|ranks| ranks.contains(required_rank_id)) {
         return true;
     }
-    if unlocked_ranks.is_none() && !lookup.zero_pct_mastery_rank_ids.contains(required_rank_id) {
-        return false;
-    }
-    let Some((req_skill, req_pct)) = lookup.mastery_rank_thresholds.get(required_rank_id) else {
+    let Some((req_skill, req_pct)) = threshold else {
         return false;
     };
     if !req_pct.is_finite() || *req_pct < 0.0 {
@@ -2219,5 +2222,48 @@ mod availability_tests {
             },
             false,
         );
+    }
+
+    #[test]
+    fn mastery_rank_enforces_skill_and_none_vs_some_empty_symmetry() {
+        let mut lookup = RequirementLookup::default();
+        lookup
+            .mastery_rank_thresholds
+            .insert("wc0".into(), ("wc".into(), 0.0));
+        lookup
+            .mastery_rank_thresholds
+            .insert("mine0".into(), ("mine".into(), 0.0));
+        lookup
+            .mastery_rank_thresholds
+            .insert("mine25".into(), ("mine".into(), 25.0));
+
+        let p_none = PlayerProfile::default();
+        let mut p_empty = PlayerProfile::default();
+        p_empty
+            .mastery_guild_ranks
+            .insert("wc".into(), std::collections::BTreeSet::new());
+
+        let wc0_req = [Requirement {
+            is_or: false,
+            kind: RequirementKind::MasteryGuildRank {
+                skill_id: "wc".into(),
+                rank_id: "wc0".into(),
+            },
+        }];
+        assert!(requirements_met_with_lookup(&wc0_req, &p_none, &lookup));
+        assert!(requirements_met_with_lookup(&wc0_req, &p_empty, &lookup));
+        assert!(evaluate_requirements_with_lookup(&wc0_req, &p_none, &lookup).is_unlocked());
+        assert!(evaluate_requirements_with_lookup(&wc0_req, &p_empty, &lookup).is_unlocked());
+
+        let cross_req = [Requirement {
+            is_or: false,
+            kind: RequirementKind::MasteryGuildRank {
+                skill_id: "wc".into(),
+                rank_id: "mine0".into(),
+            },
+        }];
+        assert!(!requirements_met_with_lookup(&cross_req, &p_none, &lookup));
+        assert!(!requirements_met_with_lookup(&cross_req, &p_empty, &lookup));
+        assert!(!evaluate_requirements_with_lookup(&cross_req, &p_none, &lookup).is_unlocked());
     }
 }

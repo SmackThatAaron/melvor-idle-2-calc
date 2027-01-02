@@ -1876,8 +1876,14 @@ pub fn standard_xp_for_level(level: u32) -> f64 {
     let mut xp_sum = 0.0_f64;
     let mut threshold = 0.0_f64;
     for i in 1..level {
-        xp_sum += (f64::from(i) + 300.0 * base.powi(i as i32)).floor();
+        let Ok(exp) = i32::try_from(i) else {
+            return f64::INFINITY;
+        };
+        xp_sum += (f64::from(i) + 300.0 * base.powi(exp)).floor();
         threshold = (0.25 * xp_sum).floor();
+        if !threshold.is_finite() {
+            return f64::INFINITY;
+        }
     }
     threshold
 }
@@ -1891,8 +1897,14 @@ pub fn standard_level_from_xp(xp: f64, level_cap: u32) -> u32 {
     let mut xp_sum = 0.0_f64;
     let mut level = 1u32;
     for i in 1..level_cap {
-        xp_sum += (f64::from(i) + 300.0 * base.powi(i as i32)).floor();
+        let Ok(exp) = i32::try_from(i) else {
+            break;
+        };
+        xp_sum += (f64::from(i) + 300.0 * base.powi(exp)).floor();
         let next_threshold = (0.25 * xp_sum).floor();
+        if !next_threshold.is_finite() {
+            break;
+        }
         if xp >= next_threshold {
             level = i + 1;
         } else {
