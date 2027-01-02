@@ -357,7 +357,10 @@ pub(crate) fn save_profile_snapshot(
     else {
         return false;
     };
-    if tmp.write_all(&bytes).is_err() || tmp.flush().is_err() {
+    if tmp.write_all(&bytes).is_err()
+        || tmp.flush().is_err()
+        || tmp.as_file().sync_all().is_err()
+    {
         return false;
     }
     if let Ok(meta) = fs::symlink_metadata(&path)

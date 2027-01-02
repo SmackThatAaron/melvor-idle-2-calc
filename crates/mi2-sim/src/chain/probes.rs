@@ -26,6 +26,8 @@ const PASSIVE_ROWS_LIMIT: usize = 512;
 fn canon_f64_bits(v: f64) -> u64 {
     if v == 0.0 {
         0.0f64.to_bits()
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
     } else {
         v.to_bits()
     }
@@ -66,7 +68,7 @@ pub(crate) fn hash_profile_bucket(p: &PlayerProfile, h: &mut FxHasher) {
         bal_acc = bal_acc.wrapping_add(kh.finish().rotate_left(19));
     }
     bal_acc.hash(h);
-    p.current_hp.map(f64::to_bits).hash(h);
+    p.current_hp.map(canon_f64_bits).hash(h);
     p.bank_placeholders.hash(h);
     p.hunting_survey_blocked.hash(h);
     p.hunting_auto_swap.hash(h);
@@ -3282,6 +3284,29 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&p1, &p3),
             "Changing Farming level must invalidate passive probe"
+        );
+    }
+
+    #[test]
+    fn hash_profile_bucket_canonicalizes_signed_zero_and_nan_current_hp() {
+        let hash_of = |hp: Option<f64>| {
+            let p = PlayerProfile {
+                current_hp: hp,
+                ..Default::default()
+            };
+            let mut h = FxHasher::default();
+            hash_profile_bucket(&p, &mut h);
+            h.finish()
+        };
+        assert_eq!(
+            hash_of(Some(0.0)),
+            hash_of(Some(-0.0)),
+            "hash_profile_bucket must canonicalize -0.0 and +0.0 via canon_f64_bits"
+        );
+        assert_eq!(
+            hash_of(Some(f64::NAN)),
+            hash_of(Some(-f64::NAN)),
+            "hash_profile_bucket must canonicalize NaN payloads via canon_f64_bits"
         );
     }
 }

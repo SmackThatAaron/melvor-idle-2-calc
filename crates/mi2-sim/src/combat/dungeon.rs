@@ -18,18 +18,33 @@ pub fn roll_wave_enemy<'a>(wave: &'a DungeonWave, rng: &mut Xoshiro256PlusPlus) 
     if wave.enemies.len() == 1 {
         return Some(wave.enemies[0].enemy_id.as_str());
     }
-    let total: f64 = wave.enemies.iter().map(|e| e.weight.max(0.0)).sum();
-    if total <= 0.0 {
+    let mut total = 0.0;
+    let mut last_positive: Option<&'a str> = None;
+    for we in &wave.enemies {
+        let w = we.weight;
+        if w.is_finite() && w > 0.0 {
+            total += w;
+            last_positive = Some(we.enemy_id.as_str());
+        }
+    }
+    let Some(fallback) = last_positive else {
         return Some(wave.enemies[0].enemy_id.as_str());
+    };
+    if !total.is_finite() || total <= 0.0 {
+        return Some(fallback);
     }
     let mut r = next_double(rng) * total;
     for we in &wave.enemies {
-        r -= we.weight.max(0.0);
-        if r <= 0.0 {
+        let w = we.weight;
+        if !(w.is_finite() && w > 0.0) {
+            continue;
+        }
+        if r < w {
             return Some(we.enemy_id.as_str());
         }
+        r -= w;
     }
-    Some(wave.enemies[0].enemy_id.as_str())
+    Some(fallback)
 }
 
 /// Runs a complete sequential Dungeon clear (`dungeon.waves` in fight order), enforcing

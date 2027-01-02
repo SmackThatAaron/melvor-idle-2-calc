@@ -5231,6 +5231,11 @@ pub struct CombatSessionState {
     pub(super) cached_env_hash: std::cell::Cell<Option<(u64, u64)>>,
     pub(super) cached_loadout_hash: std::cell::Cell<Option<u64>>,
     pub(super) cached_bracket_handle: std::cell::RefCell<Option<CachedBracketHandle>>,
+    /// Tracks `(oldest_qty, latest_qty)` for items whose `owned_pool` quantities were updated
+    /// by `flush_profile_stocks()` since the last `qty_gates` check in `MicroBracketCache`, so
+    /// crossing a `quantity > 1` `EquipmentItemEquipped`/`ToolbeltItemEquipped` threshold cannot
+    /// be hidden by an intermediate flush before cache lookup.
+    pub(super) pending_qty_gate_deltas: rustc_hash::FxHashMap<String, (u64, u64)>,
 }
 
 impl CombatSessionState {
@@ -5380,6 +5385,7 @@ impl CombatSessionState {
             cached_env_hash: std::cell::Cell::new(None),
             cached_loadout_hash: std::cell::Cell::new(None),
             cached_bracket_handle: std::cell::RefCell::new(None),
+            pending_qty_gate_deltas: rustc_hash::FxHashMap::default(),
         }
     }
 
@@ -5424,6 +5430,7 @@ impl CombatSessionState {
         self.cached_env_hash.set(None);
         self.cached_loadout_hash.set(None);
         self.cached_bracket_handle.borrow_mut().take();
+        self.pending_qty_gate_deltas.clear();
     }
 
     /// Invalidates loadout/mask-dependent snapshots and bracket keys while preserving `cached_env_hash`.
@@ -5531,8 +5538,15 @@ impl CombatSessionState {
         self.profile_stocks_dirty = false;
         let mut crossed_zero_boundary = false;
         for (item_id, &rem) in &self.item_stocks {
-            if (self.profile.owned_pool.consumable_quantity(item_id) > 0) != (rem > 0) {
-                crossed_zero_boundary = true;
+            let old = self.profile.owned_pool.consumable_quantity(item_id);
+            if old != rem {
+                if (old > 0) != (rem > 0) {
+                    crossed_zero_boundary = true;
+                }
+                self.pending_qty_gate_deltas
+                    .entry(item_id.clone())
+                    .and_modify(|(_, latest)| *latest = rem)
+                    .or_insert((old, rem));
             }
             self.profile
                 .owned_pool
@@ -5546,6 +5560,7 @@ impl CombatSessionState {
             // (for shared `MelvorBase:Farming` Deplete consumables), so invalidate cached env state.
             self.cached_env_hash.set(None);
             self.cached_bracket_handle.borrow_mut().take();
+            self.pending_qty_gate_deltas.clear();
         }
     }
 
@@ -6770,7 +6785,11 @@ fn run_enemy_encounter_inner(
             if player_is_dying {
                 apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
                 session.player_effects.clear_all();
-                session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
+                session.auto_eat.current_hp = if sample.items_lost_on_death.is_empty() {
+                    snap.base_player_live.max_hitpoints as f64
+                } else {
+                    0.0
+                };
                 sample.elapsed_ticks = ticks_spent;
                 sample.survived = false;
                 if let Some(tracker) = &mut session.guild {
@@ -7142,6 +7161,7 @@ fn run_enemy_encounter_inner(
                     player_turn.is_started_attack(),
                     &mut buff_req_memo,
                 );
+                let dmg_before = sample.total_damage_dealt_to_enemy;
                 let turn_result = step_character_turn(
                     catalog,
                     session,
@@ -7176,7 +7196,13 @@ fn run_enemy_encounter_inner(
                     cfg,
                     rng,
                 );
-                if turn_result == TurnStepStatus::CannotAttack {
+                let immune_zero_dmg = turn_result == TurnStepStatus::Attacked
+                    && !player_is_dying
+                    && e_stats.immunity_from > 0.0
+                    && sample.total_damage_dealt_to_enemy == dmg_before;
+                if turn_result == TurnStepStatus::CannotAttack
+                    || (p_turn_fired && immune_zero_dmg)
+                {
                     stalled_turns += 1;
                     let has_player_dot =
                         has_player_damaging_effects_on_enemy(&session.player_effects);
@@ -7199,7 +7225,7 @@ fn run_enemy_encounter_inner(
                         stall_ref_enemy_hp = Some(enemy_hp);
                         stalled_turns = MAX_STALLED_TURNS;
                     }
-                } else if turn_result == TurnStepStatus::Attacked {
+                } else if turn_result == TurnStepStatus::Attacked && !immune_zero_dmg {
                     stalled_turns = 0;
                     stall_ref_enemy_hp = None;
                 }
@@ -7331,7 +7357,11 @@ fn run_enemy_encounter_inner(
             unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
             apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
             session.player_effects.clear_all();
-            session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
+            session.auto_eat.current_hp = if sample.items_lost_on_death.is_empty() {
+                snap.base_player_live.max_hitpoints as f64
+            } else {
+                0.0
+            };
             sample.elapsed_ticks = ticks_spent;
             sample.survived = false;
             if let Some(tracker) = &mut session.guild {
@@ -7408,7 +7438,11 @@ fn run_enemy_encounter_inner(
                 unbuffer_all_prayers_on_fight_end(session, &mut snap, &mut snapshot_dirty);
                 apply_unprotected_death_penalty(catalog, session, &snap, &mut sample, rng);
                 session.player_effects.clear_all();
-                session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
+                session.auto_eat.current_hp = if sample.items_lost_on_death.is_empty() {
+                    snap.base_player_live.max_hitpoints as f64
+                } else {
+                    0.0
+                };
                 sample.elapsed_ticks = ticks_spent;
                 sample.survived = false;
                 if let Some(tracker) = &mut session.guild {

@@ -467,12 +467,27 @@ impl MicroBracketCache {
         is_dungeon: bool,
         cfg: &CombatSimConfig,
     ) -> Option<Arc<MicroBracketEntry>> {
-        // Callers of the public API can edit the profile between lookups.
-        // An ongoing trial changes levels only through award_skill_xp,
-        // which already invalidates the session handle on every level-up.
-        if let Some(handle) = session.cached_bracket_handle.get_mut()
-            && handle.levels != levels_tuple(CombatLevelBracket::from_profile(&session.profile))
-        {
+        // Callers of the public API can edit the profile, loadout, or mask between lookups
+        // (not just skill levels). Re-verify levels, env_hash, and effective loadout hash
+        // against cached session state before consulting the fast bracket handle.
+        let cfg_key = hash_cfg_env(cfg);
+        let env_hash = hash_env(&session.profile, cfg, Some(catalog));
+        let loadout_hash = hash_effective_loadout(&session.base_loadout, &session.mask);
+        let levels = levels_tuple(CombatLevelBracket::from_profile(&session.profile));
+        let handle_stale = session.cached_bracket_handle.get_mut().as_ref().is_some_and(|h| {
+            h.levels != levels
+                || session.cached_env_hash.get() != Some((cfg_key, env_hash))
+                || session.cached_loadout_hash.get() != Some(loadout_hash)
+        });
+        let env_stale = session
+            .cached_env_hash
+            .get()
+            .is_some_and(|(cached_cfg, cached_env)| cached_cfg == cfg_key && cached_env != env_hash);
+        let loadout_stale = session
+            .cached_loadout_hash
+            .get()
+            .is_some_and(|cached_lo| cached_lo != loadout_hash);
+        if handle_stale || env_stale || loadout_stale {
             session.invalidate_snapshots();
         }
         self.get_for_trial(catalog, session, target_id, area_id, is_dungeon, cfg)
@@ -505,20 +520,31 @@ impl MicroBracketCache {
         let epoch = self.clear_epoch.load(Ordering::Acquire);
         let cfg_key = hash_cfg_env(cfg);
 
-        // If dirty item stock crossed any `quantity > 1` EquipmentItemEquipped/ToolbeltItemEquipped
-        // gate threshold, invalidate cached env & bracket handle before consulting them.
-        if session.profile_stocks_dirty {
+        // If dirty or recently-flushed item stock crossed any `quantity > 1`
+        // EquipmentItemEquipped/ToolbeltItemEquipped gate threshold, invalidate cached
+        // snapshots, env hash, and bracket handle before consulting them.
+        if session.profile_stocks_dirty || !session.pending_qty_gate_deltas.is_empty() {
             let qty_gates = self.qty_gates_for(catalog);
-            if !qty_gates.is_empty()
-                && session.item_stocks.iter().any(|(item_id, &rem)| {
-                    qty_gates.get(item_id).is_some_and(|thresholds| {
-                        let old = session.profile.owned_pool.consumable_quantity(item_id);
-                        thresholds.iter().any(|&q| (old >= q) != (rem >= q))
+            let crossed = !qty_gates.is_empty()
+                && (session
+                    .pending_qty_gate_deltas
+                    .iter()
+                    .any(|(item_id, &(old, latest))| {
+                        qty_gates.get(item_id).is_some_and(|thresholds| {
+                            let cur = session.item_stocks.get(item_id).copied().unwrap_or(latest);
+                            thresholds.iter().any(|&q| (old >= q) != (cur >= q))
+                        })
                     })
-                })
-            {
-                session.cached_env_hash.set(None);
-                session.cached_bracket_handle.borrow_mut().take();
+                    || (session.profile_stocks_dirty
+                        && session.item_stocks.iter().any(|(item_id, &rem)| {
+                            qty_gates.get(item_id).is_some_and(|thresholds| {
+                                let old = session.profile.owned_pool.consumable_quantity(item_id);
+                                thresholds.iter().any(|&q| (old >= q) != (rem >= q))
+                            })
+                        })));
+            session.pending_qty_gate_deltas.clear();
+            if crossed {
+                session.invalidate_snapshots();
             }
         }
 
@@ -690,6 +716,7 @@ impl MicroBracketCache {
             slot: Arc::clone(&slot),
         };
 
+        let qty_gates = self.qty_gates_for(catalog);
         let entry = populate_bracket(
             catalog,
             &session.profile,
@@ -701,6 +728,7 @@ impl MicroBracketCache {
             cfg,
             self.sample_count,
             key_seed(&key),
+            &qty_gates,
         )
         .map(Arc::new);
 
@@ -1143,6 +1171,7 @@ fn populate_bracket(
     cfg: &CombatSimConfig,
     sample_count: usize,
     seed: u64,
+    qty_gates: &FxHashMap<String, Vec<u64>>,
 ) -> Option<MicroBracketEntry> {
     // Build a stationary loadout where every active consumable in `mask` runs in Infinite mode
     // so the stationary sample distribution reflects the exact active-buff bracket without
@@ -1324,7 +1353,7 @@ fn populate_bracket(
         }
         let mut entry = MicroBracketEntry::from_samples(samples, last_snap, worst_hit, min_safe);
         entry.stationary_hp = stationary_hp;
-        entry.qty_gate_thresholds = filter_entry_qty_gates(catalog, &entry);
+        entry.qty_gate_thresholds = filter_entry_qty_gates(qty_gates, &entry);
         Some(entry)
     } else {
         let enemy = catalog.enemies.get(target_id)?;
@@ -1356,7 +1385,7 @@ fn populate_bracket(
         }
         let mut entry = MicroBracketEntry::from_samples(samples, last_snap, worst_hit, min_safe);
         entry.stationary_hp = stationary_hp;
-        entry.qty_gate_thresholds = filter_entry_qty_gates(catalog, &entry);
+        entry.qty_gate_thresholds = filter_entry_qty_gates(qty_gates, &entry);
         Some(entry)
     }
 }
@@ -1388,10 +1417,9 @@ fn collect_qty_gate_thresholds(catalog: &GameCatalog) -> FxHashMap<String, Vec<u
 }
 
 fn filter_entry_qty_gates(
-    catalog: &GameCatalog,
+    all: &FxHashMap<String, Vec<u64>>,
     entry: &MicroBracketEntry,
 ) -> Vec<(String, Vec<u64>)> {
-    let all = collect_qty_gate_thresholds(catalog);
     if all.is_empty() {
         return Vec::new();
     }
@@ -3285,5 +3313,268 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wave4_p1_5_get_for_trial_invalidates_after_flush_profile_stocks_crosses_qty_gate() {
+        let mut catalog = GameCatalog::default();
+        catalog.attack_stances.insert(
+            "MelvorBase:Stab".into(),
+            mi2_data::AttackStance {
+                id: "MelvorBase:Stab".into(),
+                display_name: "Stab".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Melee".into(),
+                evasion_stat: "MelvorBase:StabDefenceBonus".into(),
+                accuracy_stat: "MelvorBase:StabAttackBonus".into(),
+                bonuses: None,
+                experience_gain: vec![mi2_data::DamageExperienceGain {
+                    skill_id: "MelvorBase:Attack".into(),
+                    experience_per_damage: 1.0,
+                }],
+            },
+        );
+        for (slot_id, fits) in [
+            ("MelvorBase:Weapon", "MelvorBase:Weapon"),
+            ("MelvorBase:Ring", "MelvorBase:Ring"),
+        ] {
+            catalog.equipment_slots.insert(
+                slot_id.into(),
+                mi2_data::EquipmentSlot {
+                    id: slot_id.into(),
+                    display_name: slot_id.into(),
+                    fits_type: fits.into(),
+                    unlock_requirements: vec![],
+                },
+            );
+        }
+        catalog.items.insert(
+            "food:1".into(),
+            Item {
+                id: "food:1".into(),
+                display_name: "Food".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GP".into(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities {
+                    food: Some(FoodCapability {
+                        base_healing: 50,
+                        bonuses: None,
+                        bonuses_component: None,
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.items.insert(
+            "charm:stack".into(),
+            Item {
+                id: "charm:stack".into(),
+                display_name: "Stack Charm".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GP".into(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities {
+                    equipment: Some(EquipmentCapability {
+                        equipment_type: "MelvorBase:Ring".into(),
+                        occupies_slots: vec![],
+                        requirements: vec![],
+                        stats: CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.mastery_guild_bonuses.insert(
+            "bonus:stack_gate".into(),
+            mi2_data::MasteryGuildBonus {
+                id: "bonus:stack_gate".into(),
+                skill_id: Some("MelvorBase:Combat".into()),
+                display_name: "Stack Gate".into(),
+                requirements: vec![mi2_data::requirements::Requirement {
+                    is_or: false,
+                    kind: mi2_data::requirements::RequirementKind::EquipmentItemEquipped {
+                        item_id: "charm:stack".into(),
+                        quantity: 5,
+                    },
+                }],
+                custom_description: None,
+                rewards: mi2_data::MasteryGuildBonusRewards::default(),
+            },
+        );
+        catalog.mastery_guild_bonuses.insert(
+            "bonus:autoeat".into(),
+            mi2_data::MasteryGuildBonus {
+                id: "bonus:autoeat".into(),
+                skill_id: Some("MelvorBase:Combat".into()),
+                display_name: "AutoEat".into(),
+                requirements: vec![],
+                custom_description: None,
+                rewards: mi2_data::MasteryGuildBonusRewards {
+                    bonuses: Some(mi2_data::ModifierBundle {
+                        component: vec![
+                            mi2_data::ComponentModifier {
+                                stat: mi2_data::StatKey {
+                                    stats_type: "MelvorBase:Character".into(),
+                                    name: "AutoEatThreshold".into(),
+                                },
+                                value: 0.4,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            },
+                            mi2_data::ComponentModifier {
+                                stat: mi2_data::StatKey {
+                                    stats_type: "MelvorBase:Character".into(),
+                                    name: "AutoEatHPLimit".into(),
+                                },
+                                value: 0.6,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            },
+                            mi2_data::ComponentModifier {
+                                stat: mi2_data::StatKey {
+                                    stats_type: "MelvorBase:Character".into(),
+                                    name: "AutoEatEfficiency".into(),
+                                },
+                                value: 1.0,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        );
+        let mut e_levels = BTreeMap::new();
+        e_levels.insert("MelvorBase:Hitpoints".into(), 2u32);
+        let mut e_stats = CombatStatsBlock::default();
+        e_stats
+            .stats
+            .insert("MelvorBase:AttackInterval".into(), 300_000.0);
+        catalog.enemies.insert(
+            "enemy:1".into(),
+            Enemy {
+                id: "enemy:1".into(),
+                display_name: "Dummy".into(),
+                icon: String::new(),
+                levels: e_levels,
+                stats: e_stats,
+                damage_type: None,
+                element: None,
+                stances: vec![mi2_data::EnemyStanceWeight {
+                    stance_id: "MelvorBase:Stab".into(),
+                    weight: 1.0,
+                }],
+                drops: DropPool::default(),
+                attacks: vec![],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.combat_areas.insert(
+            "area:1".into(),
+            CombatArea {
+                id: "area:1".into(),
+                display_name: "Area 1".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec!["enemy:1".into()],
+                passives: vec![],
+                effect: None,
+                rewards: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+
+        let mut profile = PlayerProfile::default();
+        for sk in [
+            "MelvorBase:Attack",
+            "MelvorBase:Strength",
+            "MelvorBase:Defence",
+            "MelvorBase:Hitpoints",
+        ] {
+            profile.set_skill_level(sk, 40);
+        }
+        profile.mastery_guild_bonuses.insert("bonus:autoeat".into());
+        profile.owned_pool.mark_owned("charm:stack");
+        profile.owned_pool.set_consumable_quantity("food:1", 100);
+        profile
+            .owned_pool
+            .set_consumable_quantity("charm:stack", 10);
+        let mut loadout = SkillLoadout {
+            food: Some(ConsumableSlotConfig::new("food:1", DepletionMode::Deplete)),
+            ..Default::default()
+        };
+        loadout
+            .equipment
+            .insert("MelvorBase:Ring".into(), "charm:stack".into());
+        loadout.extra_consumables.insert(
+            "MelvorBase:Ring".into(),
+            ConsumableSlotConfig::new("charm:stack", DepletionMode::Deplete),
+        );
+        let cfg = CombatSimConfig::default();
+        let cache = MicroBracketCache::with_capacity(4, 16);
+
+        let mut session = CombatSessionState::new(&catalog, &profile, &loadout, 800, &cfg);
+        let before = cache
+            .get_for_trial(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg,
+            )
+            .expect("initial qty=10 bracket");
+
+        // Cross the quantity=5 gate (10 -> 4, staying > 0) and flush BEFORE `get_for_trial`.
+        session.sync_pool_stock("charm:stack", 4);
+        session.flush_profile_stocks();
+        assert!(!session.profile_stocks_dirty);
+
+        let after = cache
+            .get_for_trial(
+                &catalog,
+                &mut session,
+                "enemy:1",
+                Some("area:1"),
+                false,
+                &cfg,
+            )
+            .expect("post-flush qty=4 bracket");
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "get_for_trial must invalidate cached bracket handle even when flush_profile_stocks ran after crossing a quantity>1 gate"
+        );
     }
 }

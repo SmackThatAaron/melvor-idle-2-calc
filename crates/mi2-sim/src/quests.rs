@@ -1291,14 +1291,16 @@ impl<'a> QuestPlanCache<'a> {
         let ChainTarget::SkillAction(sa) = target else {
             return Some(total_h);
         };
-        let (ingredients, prod_per_action): (&[mi2_data::ItemQty], u64) = match sa {
+        let (ingredients, prod_per_action): (&[mi2_data::ItemQty], f64) = match sa {
             SkillActionTarget::Artisan { recipe_id, .. } => {
                 let Some(r) = catalog.artisan_recipes.get(recipe_id) else {
                     return Some(total_h);
                 };
                 let per = item_filter
                     .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
-                    .map_or(1, |p| p.quantity.max(1) as u64);
+                    .map_or(1.0, |p| {
+                        (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
+                    });
                 (&r.ingredients.items, per)
             }
             SkillActionTarget::Cooking { recipe_id } => {
@@ -1307,7 +1309,9 @@ impl<'a> QuestPlanCache<'a> {
                 };
                 let per = item_filter
                     .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
-                    .map_or(1, |p| p.quantity.max(1) as u64);
+                    .map_or(1.0, |p| {
+                        (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
+                    });
                 (&r.ingredients.items, per)
             }
             SkillActionTarget::Herblore { recipe_id } => {
@@ -1316,14 +1320,16 @@ impl<'a> QuestPlanCache<'a> {
                 };
                 let per = item_filter
                     .and_then(|fid| r.products.iter().find(|p| p.item_id == fid))
-                    .map_or(1, |p| p.quantity.max(1) as u64);
+                    .map_or(1.0, |p| {
+                        (p.quantity.max(1) as f64) * p.chance.clamp(0.0, 1.0)
+                    });
                 (&r.ingredients.items, per)
             }
             SkillActionTarget::Firemaking { recipe_id } => {
                 let Some(r) = catalog.firemaking_recipes.get(recipe_id) else {
                     return Some(total_h);
                 };
-                (&r.ingredients.items, 1)
+                (&r.ingredients.items, 1.0)
             }
             _ => return Some(total_h),
         };
@@ -1331,7 +1337,10 @@ impl<'a> QuestPlanCache<'a> {
             return Some(total_h);
         }
         let actions_needed = if item_filter.is_some() {
-            qty.div_ceil(prod_per_action.max(1))
+            if !prod_per_action.is_finite() || prod_per_action <= 0.0 {
+                return None;
+            }
+            ((qty as f64) / prod_per_action).ceil().max(1.0) as u64
         } else {
             qty
         };
@@ -1740,11 +1749,21 @@ fn quick_target_eta_hours_opt(
                 return None;
             }
             let combat_loadout = profile.loadout_for_enemy(enemy_id);
-            let stance_id = enemy
+            let mut stances: Vec<(&str, f64)> = enemy
                 .stances
-                .first()
-                .map(|s| s.stance_id.as_str())
-                .unwrap_or("MelvorBase:Stab");
+                .iter()
+                .filter(|s| s.weight.is_finite() && s.weight > 0.0)
+                .map(|s| (s.stance_id.as_str(), s.weight))
+                .collect();
+            if stances.is_empty() {
+                stances.push((
+                    enemy
+                        .stances
+                        .first()
+                        .map_or("MelvorBase:Stab", |s| s.stance_id.as_str()),
+                    1.0,
+                ));
+            }
             let cfg = CombatSimConfig {
                 fresh_slayer_tasks: true,
                 time_weather: Some(profile.time_weather.clone()),
@@ -1757,45 +1776,55 @@ fn quick_target_eta_hours_opt(
                 &combat_loadout,
                 &cfg,
             );
-            let snap = crate::combat::tick::build_fight_snapshot(
-                catalog,
-                profile,
-                &combat_loadout,
-                &mask,
-                enemy,
-                stance_id,
-                area_id,
-                false,
-                &cfg,
-            );
-            let shared = &snap.shared;
-            let missing_ammo = shared.player_required_ammo_type.is_some()
-                && match shared.player_ammo_item_id.as_deref() {
-                    None => true,
-                    Some(ammo_id) => {
-                        shared.player_ammo_depletion_mode
-                            == mi2_data::profile::DepletionMode::Deplete
-                            && profile.owned_pool.consumable_quantity(ammo_id) == 0
-                    }
-                };
-            if missing_ammo
-                || (shared.player_uses_spells
-                    && (shared.player_spell_id.is_none()
-                        || (combat_loadout.rune_depletion_mode
-                            == mi2_data::profile::DepletionMode::Deplete
-                            && shared.player_spell_rune_costs.iter().any(|rc| {
-                                profile.owned_pool.consumable_quantity(&rc.item_id)
-                                    < rc.quantity.max(1) as u64
-                            }))))
-            {
+            let mut total_weight = 0.0_f64;
+            let mut weighted_kill_seconds = 0.0_f64;
+            for (stance_id, weight) in stances {
+                let snap = crate::combat::tick::build_fight_snapshot(
+                    catalog,
+                    profile,
+                    &combat_loadout,
+                    &mask,
+                    enemy,
+                    stance_id,
+                    area_id,
+                    false,
+                    &cfg,
+                );
+                let shared = &snap.shared;
+                let missing_ammo = shared.player_required_ammo_type.is_some()
+                    && match shared.player_ammo_item_id.as_deref() {
+                        None => true,
+                        Some(ammo_id) => {
+                            shared.player_ammo_depletion_mode
+                                == mi2_data::profile::DepletionMode::Deplete
+                                && profile.owned_pool.consumable_quantity(ammo_id) == 0
+                        }
+                    };
+                if missing_ammo
+                    || (shared.player_uses_spells
+                        && (shared.player_spell_id.is_none()
+                            || (combat_loadout.rune_depletion_mode
+                                == mi2_data::profile::DepletionMode::Deplete
+                                && shared.player_spell_rune_costs.iter().any(|rc| {
+                                    profile.owned_pool.consumable_quantity(&rc.item_id)
+                                        < rc.quantity.max(1) as u64
+                                }))))
+                {
+                    return None;
+                }
+                let sum = crate::combat::tick::summarize_snapshot(catalog, &snap);
+                let est = crate::combat::analytical_encounter_estimate(&sum);
+                if est.raw_dps <= 1e-6 || !est.kill_seconds.is_finite() {
+                    return None;
+                }
+                weighted_kill_seconds += weight * est.kill_seconds.max(0.2);
+                total_weight += weight;
+            }
+            if total_weight <= 0.0 {
                 return None;
             }
-            let sum = crate::combat::tick::summarize_snapshot(catalog, &snap);
-            let est = crate::combat::analytical_encounter_estimate(&sum);
-            if est.raw_dps <= 1e-6 || !est.kill_seconds.is_finite() {
-                return None;
-            }
-            let kph = 3600.0 / est.kill_seconds.max(0.2);
+            let avg_kill_seconds = weighted_kill_seconds / total_weight;
+            let kph = 3600.0 / avg_kill_seconds.max(0.2);
             if let Some(iid) = item_filter {
                 let rate = if let Some(aid) = area_id {
                     crate::mastery::compute_analytical_combat_drops(
@@ -2234,20 +2263,49 @@ pub fn plan_quest_progression(
                         }
                     }
 
+                    // Snapshot starting bank for items produced by same-task goals BEFORE `Provide`
+                    // debits `remaining_bank`, so goal objectives report accurate `owned_in_bank`.
+                    let mut task_start_bank: BTreeMap<&str, u64> = BTreeMap::new();
+                    for &iid in task_covered_items.keys() {
+                        let start_qty = *remaining_bank
+                            .entry(iid.to_string())
+                            .or_insert_with(|| profile.owned_pool.consumable_quantity(iid));
+                        task_start_bank.insert(iid, start_qty);
+                    }
+
                     // 1. Item Costs (Turn-ins)
+                    // Consume same-task goal production (`task_covered_items`) before debiting
+                    // `remaining_bank`, so a task requiring both `ActionGainItem(N× X)` and
+                    // `Provide(N× X)` preserves the player's pre-existing `X` in `remaining_bank`
+                    // (net bank delta = `start + produced - provided`).
                     for ci in &task.cost_items {
                         let need = ci.quantity.max(1) as u64;
                         let avail = remaining_bank
                             .entry(ci.item_id.clone())
                             .or_insert_with(|| profile.owned_pool.consumable_quantity(&ci.item_id));
                         let bank = *avail;
+                        let covered_entry = task_covered_items
+                            .entry(ci.item_id.as_str())
+                            .or_default();
+                        let used_covered = if step_done {
+                            0
+                        } else {
+                            need.min(*covered_entry)
+                        };
+                        *covered_entry = covered_entry.saturating_sub(used_covered);
+                        let need_after_covered = need.saturating_sub(used_covered);
+                        let used_bank = if step_done || !req.use_bank_stock {
+                            0
+                        } else {
+                            need_after_covered.min(*avail)
+                        };
+                        *avail = avail.saturating_sub(used_bank);
                         let rem = if req.use_bank_stock {
-                            let used = if step_done { 0 } else { need.min(*avail) };
-                            *avail = avail.saturating_sub(used);
                             need.saturating_sub(bank)
                         } else {
                             need
                         };
+                        let uncharged_rem = need_after_covered.saturating_sub(used_bank);
                         let (iname, icon) = item_name_and_icon(catalog, &ci.item_id);
                         let target = plan_cache.resolve_item_target_for_step(
                             &ci.item_id,
@@ -2255,13 +2313,7 @@ pub fn plan_quest_progression(
                             step_u32,
                             None,
                         );
-                        let covered_entry = task_covered_items
-                            .entry(ci.item_id.as_str())
-                            .or_default();
-                        let used_covered = rem.min(*covered_entry);
-                        *covered_entry = covered_entry.saturating_sub(used_covered);
-                        let uncharged_rem = rem.saturating_sub(used_covered);
-                        let eta_opt = if step_done || rem == 0 || uncharged_rem == 0 {
+                        let eta_opt = if step_done || uncharged_rem == 0 {
                             Some(0.0)
                         } else {
                             let mut visited = BTreeSet::from([ci.item_id.clone()]);
@@ -2629,11 +2681,13 @@ pub fn plan_quest_progression(
                             "MelvorBase:ActionGainItem" => {
                                 if let Some(iid) = d_str("Item") {
                                     let (iname, icon) = item_name_and_icon(catalog, iid);
-                                    let bank = *remaining_bank
-                                        .entry(iid.to_string())
-                                        .or_insert_with(|| {
-                                            profile.owned_pool.consumable_quantity(iid)
-                                        });
+                                    let bank = task_start_bank.get(iid).copied().unwrap_or_else(|| {
+                                        *remaining_bank
+                                            .entry(iid.to_string())
+                                            .or_insert_with(|| {
+                                                profile.owned_pool.consumable_quantity(iid)
+                                            })
+                                    });
                                     let comp_entity_id = data
                                         .and_then(|d| d.get("Component"))
                                         .and_then(|c| c.get("Entity"))
@@ -3193,6 +3247,16 @@ pub fn plan_quest_progression(
                                 objective_unpriced.push(false);
                             }
                             _ => {}
+                        }
+                    }
+                    if !step_done && req.use_bank_stock {
+                        for (iid, surplus) in task_covered_items {
+                            if surplus > 0 {
+                                let entry = remaining_bank
+                                    .entry(iid.to_string())
+                                    .or_insert_with(|| profile.owned_pool.consumable_quantity(iid));
+                                *entry = entry.saturating_add(surplus);
+                            }
                         }
                     }
                 }

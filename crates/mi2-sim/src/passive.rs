@@ -406,6 +406,7 @@ impl SlotPartitionPlan {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct PassiveEvents {
     slots: Option<(BTreeMap<String, FarmingPlotAssignment>, RanchContinuation)>,
+    bonus_ticks_left: Option<BTreeMap<String, u32>>,
     pets: u64,
     minutes: u64,
     cohoused_minutes: BTreeMap<String, u64>,
@@ -421,6 +422,10 @@ pub struct PassiveTrialOutcome {
     pub successor_mill: Option<mi2_data::profile::SavedGrainMill>,
     #[serde(skip)]
     pub successor_plots: BTreeMap<String, FarmingPlotAssignment>,
+    /// Remaining bonus ticks for `bonuses_when_grown` plots in [`Self::successor_plots`]
+    /// that matured mid-trial and are still actively providing bonuses at trial end.
+    #[serde(skip)]
+    pub successor_bonus_ticks_left: BTreeMap<String, u32>,
     #[serde(skip)]
     pub successor_ranching: RanchContinuation,
     /// Actual pet actions, including a first pet on purchase. A full pen
@@ -514,11 +519,19 @@ impl PassiveTrialOutcome {
                 (&self.successor_plots, &self.successor_ranching),
                 |(p, r)| (p, r),
             );
+        let bonus_ticks = self
+            .events_by_demand
+            .get(demand)
+            .and_then(|e| e.bonus_ticks_left.as_ref())
+            .unwrap_or(&self.successor_bonus_ticks_left);
         for key in slots {
             if let Some(id) = key.strip_prefix("farm_plot:")
                 && let Some(plot) = plots.get(id)
             {
                 part.successor_plots.insert(id.into(), plot.clone());
+                if let Some(&ticks) = bonus_ticks.get(id) {
+                    part.successor_bonus_ticks_left.insert(id.into(), ticks);
+                }
             }
             if let Some(id) = key.strip_prefix("ranch_land:")
                 && let Some(pen) = pens.lands.get(id)
@@ -624,7 +637,11 @@ fn sanitize_lag_hours(manual_lag_hours: f64) -> f64 {
 
 #[inline]
 fn sanitize_duration_cap(cap: f64) -> f64 {
-    if cap.is_finite() { cap.max(0.0) } else { 0.0 }
+    if cap.is_finite() {
+        cap.clamp(0.0, MAX_PASSIVE_WALL_HOURS)
+    } else {
+        0.0
+    }
 }
 
 /// Returns the earliest check-in timestamp `>= ready_hours` under `schedule` (or `ready_hours + manual_lag_hours`
@@ -4450,13 +4467,7 @@ fn simulate_passive_trial_inner(
         let start_h = alloc_starts[idx];
         let raw_horizon = demand
             .duration_hours_cap
-            .map(|h| {
-                if h.is_finite() {
-                    start_h + h.max(0.0)
-                } else {
-                    start_h
-                }
-            })
+            .map(|h| start_h + sanitize_duration_cap(h))
             .unwrap_or(start_h + MAX_PASSIVE_WALL_HOURS);
         let horizon_end = tl_horizon_init.map_or(raw_horizon, |th| raw_horizon.min(th));
         horizon_end > start_h + TIME_EPS
@@ -5019,13 +5030,7 @@ fn simulate_passive_trial_inner(
                 let raw_horizon_end = plan.allocations[j]
                     .demand
                     .duration_hours_cap
-                    .map(|h| {
-                        if h.is_finite() {
-                            producer_start + h.max(0.0)
-                        } else {
-                            producer_start
-                        }
-                    })
+                    .map(|h| producer_start + sanitize_duration_cap(h))
                     .unwrap_or(producer_start + MAX_PASSIVE_WALL_HOURS);
                 let producer_horizon_end =
                     timeline_horizon.map_or(raw_horizon_end, |th| raw_horizon_end.min(th));
@@ -5085,13 +5090,7 @@ fn simulate_passive_trial_inner(
                     let b_raw_horizon = clipped_allocs[bi]
                         .demand
                         .duration_hours_cap
-                        .map(|h| {
-                            if h.is_finite() {
-                                b_active_start + h.max(0.0)
-                            } else {
-                                b_active_start
-                            }
-                        })
+                        .map(|h| b_active_start + sanitize_duration_cap(h))
                         .unwrap_or(b_active_start + MAX_PASSIVE_WALL_HOURS);
                     let b_horizon_end =
                         timeline_horizon.map_or(b_raw_horizon, |th| b_raw_horizon.min(th));
@@ -5657,12 +5656,16 @@ fn simulate_passive_trial_inner(
         // state at this demand's own finish in case a sibling cannot pay.
         if plan.allocations.len() > 1 {
             let mut plots = BTreeMap::new();
+            let mut bonus_ticks = BTreeMap::new();
             let mut pens = RanchContinuation::default();
             for assigned in &alloc.assigned_slots {
                 match &assigned.slot {
                     PassiveSlotRef::FarmingPlot { plot_id, .. } => {
                         if let Some(plot) = outcome.successor_plots.get(plot_id) {
                             plots.insert(plot_id.clone(), plot.clone());
+                        }
+                        if let Some(&ticks) = outcome.successor_bonus_ticks_left.get(plot_id) {
+                            bonus_ticks.insert(plot_id.clone(), ticks);
                         }
                     }
                     PassiveSlotRef::RanchingEnclosure { land_id, .. } => {
@@ -5673,11 +5676,12 @@ fn simulate_passive_trial_inner(
                     PassiveSlotRef::GrainMill { .. } => {}
                 }
             }
-            outcome
+            let ev = outcome
                 .events_by_demand
                 .entry(alloc.demand.demand_id.clone())
-                .or_default()
-                .slots = Some((plots, pens));
+                .or_default();
+            ev.slots = Some((plots, pens));
+            ev.bonus_ticks_left = Some(bonus_ticks);
         }
         finished[idx] = Some(finish_t);
         let elapsed = (finish_t - wave_start).max(0.0);
@@ -6999,13 +7003,7 @@ fn simulate_farming_allocation(
 
     let horizon_end = demand
         .duration_hours_cap
-        .map(|h| {
-            if h.is_finite() {
-                start_hours + h.max(0.0)
-            } else {
-                start_hours
-            }
-        })
+        .map(|h| start_hours + sanitize_duration_cap(h))
         .unwrap_or(start_hours + MAX_PASSIVE_WALL_HOURS);
     let target_qty = demand.target_quantity;
     if (target_qty == 0 && demand.duration_hours_cap.is_none() && stop.goal.is_none())
@@ -7926,6 +7924,23 @@ fn simulate_farming_allocation(
             })
         };
         saved.is_growing = Some(matches!(saved.crop, Some(FarmingCrop::Growing { .. })));
+        if plot.in_providing_bonuses && plot.next_event_time.is_finite() {
+            let bonus_ticks_left = ((active(plot.next_event_time) - active(end)).max(0.0)
+                * crate::stats::TICKS_PER_SECOND
+                * 3600.)
+                .round()
+                .min(u32::MAX as f64) as u32;
+            if bonus_ticks_left == 0 {
+                saved.providing_bonuses = false;
+                outcome.successor_bonus_ticks_left.remove(&plot.plot_id);
+            } else {
+                outcome
+                    .successor_bonus_ticks_left
+                    .insert(plot.plot_id.clone(), bonus_ticks_left);
+            }
+        } else {
+            outcome.successor_bonus_ticks_left.remove(&plot.plot_id);
+        }
         if saved.crop.is_none() && !saved.providing_bonuses {
             saved.recipe_id = None;
             // Keep `saved.compost_item_id` (already gated on `plot.compost_applied` above)
@@ -8249,13 +8264,7 @@ fn simulate_grain_mill_allocation(
 
     let horizon_end = demand
         .duration_hours_cap
-        .map(|h| {
-            if h.is_finite() {
-                start_hours + h.max(0.0)
-            } else {
-                start_hours
-            }
-        })
+        .map(|h| start_hours + sanitize_duration_cap(h))
         .unwrap_or(start_hours + MAX_PASSIVE_WALL_HOURS);
     let target_qty = demand.target_quantity;
     if (target_qty == 0 && demand.duration_hours_cap.is_none() && stop.goal.is_none())
@@ -10022,13 +10031,7 @@ fn simulate_ranching_group(
         let has_horizon_cap = demand.duration_hours_cap.is_some() || tl_horizon.is_some();
         let raw_horizon = demand
             .duration_hours_cap
-            .map(|h| {
-                if h.is_finite() {
-                    active_start_hours + h.max(0.0)
-                } else {
-                    active_start_hours
-                }
-            })
+            .map(|h| active_start_hours + sanitize_duration_cap(h))
             .unwrap_or(active_start_hours + MAX_PASSIVE_WALL_HOURS);
         let horizon_end = tl_horizon.map_or(raw_horizon, |th| raw_horizon.min(th));
         let target_qty = demand.target_quantity;
@@ -11269,7 +11272,10 @@ fn simulate_ranching_group(
                                         instances.push(OtherAnimalSim {
                                             death_time: dt,
                                             order_idx: orig_idx,
-                                            variant_id: a.variant_id.clone(),
+                                            variant_id: a
+                                                .variant_id
+                                                .clone()
+                                                .or_else(|| other_animal.base_variant.clone()),
                                             is_child: a.variant_ticks > 0.0,
                                             grow_up_time: grow_t,
                                             hunger: a.hunger.max(0.0),
@@ -11903,6 +11909,8 @@ fn simulate_ranching_group(
                             f64::INFINITY
                         };
                         if dt > -0.5 {
+                            let sp_def = catalog.ranching_animals.get(&a.animal_id);
+                            let requires_pets = sp_def.is_some_and(|sd| sd.requires_pets);
                             let is_child = a.variant_ticks > 0.0;
                             let grow_t = if is_child {
                                 let rem = (origin + (a.variant_ticks.ceil() - 1.0) / 60.0).max(0.0);
@@ -11910,7 +11918,7 @@ fn simulate_ranching_group(
                             } else {
                                 f64::INFINITY
                             };
-                            let pet_t = if !a.wants_pets && a.pet_ticks > 0.0 {
+                            let pet_t = if requires_pets && a.pet_ticks > 0.0 {
                                 let rem = (origin + (a.pet_ticks.ceil() - 1.0) / 60.0).max(0.0);
                                 resume_pen(rem)
                             } else {
@@ -11919,14 +11927,17 @@ fn simulate_ranching_group(
                             land_animals.push(UnassignedAnimal {
                                 order_idx: idx,
                                 species_id: a.animal_id.clone(),
-                                variant_id: a.variant_id.clone(),
+                                variant_id: a
+                                    .variant_id
+                                    .clone()
+                                    .or_else(|| sp_def.and_then(|sd| sd.base_variant.clone())),
                                 is_child,
                                 hunger: a.hunger.max(0.0),
                                 // Per DLL `ActiveRanchingAnimal.OnSaveLoaded -> UpdateSafety`:
                                 // loaded safety is immediately overwritten with enclosure maintenance.
                                 safety: None,
                                 satisfaction: 0.0,
-                                wants_pets: a.wants_pets,
+                                wants_pets: requires_pets && a.wants_pets,
                                 pet_count: a.pet_count.max(0) as u32,
                                 is_sick: a.is_sick,
                                 active_treats: a.active_treats.clone(),
@@ -30866,5 +30877,218 @@ mod phase_and_terminal_tests {
             wheat_arrived, 90,
             "90 unmilled Wheat from t=2h harvest must remain in timeline.arrivals"
         );
+    }
+
+    #[test]
+    fn wave4_unassigned_and_cohoused_snapshot_load_matches_snapshot_animal() {
+        let mut catalog = GameCatalog::default();
+        catalog.items.insert(
+            "Feed".into(),
+            mi2_data::Item {
+                id: "Feed".into(),
+                display_name: "Feed".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                capabilities: Default::default(),
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.ranching_enclosures.insert(
+            "Pen".into(),
+            RanchingEnclosure {
+                id: "Pen".into(),
+                display_name: "Pen".into(),
+                icon: String::new(),
+                category: None,
+                animal_limit: 4,
+                animals: vec!["Cow".into(), "Bug".into()],
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.ranching_enclosures.insert(
+            "BugPen".into(),
+            RanchingEnclosure {
+                id: "BugPen".into(),
+                display_name: "BugPen".into(),
+                icon: String::new(),
+                category: None,
+                animal_limit: 4,
+                animals: vec!["Bug".into()],
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        for lid in ["L1", "L2"] {
+            catalog.ranching_lands.insert(
+                lid.into(),
+                mi2_data::RanchingLand {
+                    id: lid.into(),
+                    display_name: lid.into(),
+                    icon: String::new(),
+                    costs: CostBundle::default(),
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+        }
+        let mk_sp = |id: &str, requires_pets: bool, base_variant: Option<&str>| RanchingAnimal {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            icon: String::new(),
+            category: None,
+            base_experience: 10.0,
+            purchase_costs: CostBundle::default(),
+            base_variant_interval: 600_000.0,
+            lifespan_interval: 36_000_000.0,
+            product_interval: 3_600_000.0,
+            eats: vec![ItemQty {
+                item_id: "Feed".into(),
+                quantity: 1,
+            }],
+            treats: vec![],
+            products: vec![ItemQty {
+                item_id: "Feed".into(),
+                quantity: 1,
+            }],
+            base_variant: base_variant.map(str::to_string),
+            variants: vec![],
+            requires_pets,
+            pack_satisfaction_bonuses: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        };
+        catalog
+            .ranching_animals
+            .insert("Cow".into(), mk_sp("Cow", true, None));
+        catalog
+            .ranching_animals
+            .insert("Bug".into(), mk_sp("Bug", false, Some("Larva")));
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Ranching", 50);
+        profile.owned_pool.set_bank_quantity("Feed", 100);
+        profile.ranching.unlocked_lands.insert("L1".into());
+        profile.ranching.unlocked_lands.insert("L2".into());
+        profile.ranching.enclosures.insert(
+            "L1".into(),
+            mi2_data::profile::RanchingEnclosureAssignment {
+                enclosure_id: "Pen".into(),
+                animals: vec![
+                    mi2_data::profile::RanchingAnimalSlot {
+                        animal_id: "Cow".into(),
+                        variant_id: None,
+                        count: 1,
+                    },
+                    mi2_data::profile::RanchingAnimalSlot {
+                        animal_id: "Bug".into(),
+                        variant_id: None,
+                        count: 1,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        profile.ranching.enclosures.insert(
+            "L2".into(),
+            mi2_data::profile::RanchingEnclosureAssignment {
+                enclosure_id: "BugPen".into(),
+                animals: vec![mi2_data::profile::RanchingAnimalSlot {
+                    animal_id: "Bug".into(),
+                    variant_id: None,
+                    count: 1,
+                }],
+                ..Default::default()
+            },
+        );
+        let bug_snap = mi2_data::profile::RanchingAnimalSnapshot {
+            animal_id: "Bug".into(),
+            variant_id: None,
+            hunger: -0.7,
+            wants_pets: true,
+            pet_ticks: 10.0,
+            lifespan_ticks: 300.0,
+            variant_ticks: 60.0,
+            ..Default::default()
+        };
+        profile.ranching.snapshot = Some(mi2_data::profile::RanchingSnapshot {
+            product_ticks: Some(60 * 3600),
+            food_ticks: Some(60 * 3600),
+            maintenance_ticks: Some(60 * 3600),
+            treat_ticks: Some(60 * 3600),
+            lands: BTreeMap::from([
+                (
+                    "L1".into(),
+                    mi2_data::profile::RanchingLandSnapshot {
+                        enclosure_id: "Pen".into(),
+                        maintenance: 1.0,
+                        custom_ticks: Some(3600),
+                        breed_ticks: Some(60 * 3600),
+                        animals: vec![
+                            mi2_data::profile::RanchingAnimalSnapshot {
+                                animal_id: "Cow".into(),
+                                hunger: 1.0,
+                                lifespan_ticks: 300.0,
+                                ..Default::default()
+                            },
+                            bug_snap.clone(),
+                        ],
+                    },
+                ),
+                (
+                    "L2".into(),
+                    mi2_data::profile::RanchingLandSnapshot {
+                        enclosure_id: "BugPen".into(),
+                        maintenance: 1.0,
+                        custom_ticks: Some(3600),
+                        breed_ticks: Some(60 * 3600),
+                        animals: vec![bug_snap],
+                    },
+                ),
+            ]),
+        });
+
+        let demand = PassiveDemand::ranching("Cow", None, 0).with_duration_hours(0.05);
+        let plan =
+            partition_passive_slots(&catalog, &profile, &[demand], &AfkSchedule::Continuous, true);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(5);
+        let out = simulate_passive_trial_at(&catalog, &profile, &plan, &mut rng, 0.0);
+
+        // L1 co-housed `other_species` Bug must match snapshot::animal
+        let keys: Vec<_> = out.successor_ranching.lands.keys().cloned().collect();
+        let l1 = out
+            .successor_ranching
+            .lands
+            .get("L1")
+            .unwrap_or_else(|| panic!("missing L1 in successor_ranching.lands: {keys:?}, allocs={:?}", plan.allocations));
+        let l1_bug = l1
+            .other_species
+            .iter()
+            .find(|(id, _)| id == "Bug")
+            .and_then(|(_, v)| v.first())
+            .expect("co-housed Bug in L1");
+        assert_eq!(l1_bug.variant_id.as_deref(), Some("Larva"));
+        assert!(!l1_bug.wants_pets);
+        assert!(l1_bug.next_pet_time.is_infinite());
+        assert!(l1_bug.hunger >= 0.0);
+
+        // L2 unassigned land Bug must match snapshot::animal
+        let l2 = &out.successor_ranching.lands["L2"];
+        let l2_bug = l2.animals.first().expect("unassigned Bug in L2");
+        assert_eq!(l2_bug.variant_id.as_deref(), Some("Larva"));
+        assert!(!l2_bug.wants_pets);
+        assert!(l2_bug.next_pet_time.is_infinite());
+        assert!(l2_bug.hunger >= 0.0);
     }
 }

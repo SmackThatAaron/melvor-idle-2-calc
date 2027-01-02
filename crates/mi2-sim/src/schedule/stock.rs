@@ -371,8 +371,7 @@ impl DemandRows {
                 self.remaining.get(id).copied().unwrap_or(0) as f64 / self.rows.len() as f64;
             let currency = self.currencies.contains(id);
             let ingredient = self.ingredients.contains(id);
-            let prof = &ledgers.states[0].profile;
-            let kit_uses_rune = |kit: &SkillLoadout| -> bool {
+            let kit_uses_rune = |prof: &PlayerProfile, kit: &SkillLoadout| -> bool {
                 crate::combat::resolved_loadout_spell_id(catalog, Some(prof), kit, preview_locked)
                     .as_deref()
                     .and_then(|sid| catalog.magic_spells.get(sid))
@@ -383,36 +382,38 @@ impl DemandRows {
                         .and_then(|iid| catalog.imbuements.get(iid))
                         .is_some_and(|im| im.rune_costs.iter().any(|rc| rc.item_id == *id))
             };
-            let known_rune = self.runes.contains(id)
-                || kit_uses_rune(setup)
-                || fight::enemy_kits(catalog, prof, &step.target, preview_locked)
-                    .any(kit_uses_rune);
-            let is_finite_on = |kit: &SkillLoadout| -> bool {
-                let mut norm = kit.clone();
-                normalize_self_sustain_to_deplete(&mut norm);
-                is_step_deplete_item_with_unlocks(catalog, Some(prof), &norm, id, preview_locked)
-                    || (known_rune
-                        && norm.rune_depletion_mode == DepletionMode::Deplete
-                        && kit_uses_rune(&norm))
-            };
-            let kit = fight::enemy_kits(catalog, prof, &step.target, preview_locked)
-                .find(|kit| is_finite_on(kit))
-                .unwrap_or(setup);
-            let finite = ingredient || self.fee_currencies.contains(id) || is_finite_on(kit);
-            let kind_kit = if is_finite_on(kit) {
-                kit
-            } else {
-                fight::enemy_kits(catalog, prof, &step.target, preview_locked)
-                    .find(|k| {
-                        k.food.as_ref().is_some_and(|c| c.item_id == *id)
-                            || k.potion.as_ref().is_some_and(|c| c.item_id == *id)
-                            || k.bait.as_ref().is_some_and(|c| c.item_id == *id)
-                            || k.trap.as_ref().is_some_and(|c| c.item_id == *id)
-                            || resolved_ammo_item_id(catalog, k).as_deref() == Some(id.as_str())
-                            || kit_uses_rune(k)
-                    })
-                    .unwrap_or(setup)
-            };
+            let state_eval: Vec<(bool, bool)> = ledgers
+                .states
+                .iter()
+                .map(|st| {
+                    let prof = &st.profile;
+                    let known_rune = self.runes.contains(id)
+                        || kit_uses_rune(prof, setup)
+                        || fight::enemy_kits(catalog, prof, &step.target, preview_locked)
+                            .any(|k| kit_uses_rune(prof, k));
+                    let is_finite_on = |kit: &SkillLoadout| -> bool {
+                        let mut norm = kit.clone();
+                        normalize_self_sustain_to_deplete(&mut norm);
+                        is_step_deplete_item_with_unlocks(
+                            catalog,
+                            Some(prof),
+                            &norm,
+                            id,
+                            preview_locked,
+                        ) || (known_rune
+                            && norm.rune_depletion_mode == DepletionMode::Deplete
+                            && kit_uses_rune(prof, &norm))
+                    };
+                    let kit = fight::enemy_kits(catalog, prof, &step.target, preview_locked)
+                        .find(|kit| is_finite_on(kit))
+                        .unwrap_or(setup);
+                    let finite =
+                        ingredient || self.fee_currencies.contains(id) || is_finite_on(kit);
+                    (known_rune, finite)
+                })
+                .collect();
+            let mut any_known_rune = self.runes.contains(id);
+            let mut any_finite = ingredient || self.fee_currencies.contains(id);
             let mut available = 0.;
             // Demand and available stock belong to the same draw. Taking
             // the difference of their separate percentiles loses that link.
@@ -420,18 +421,26 @@ impl DemandRows {
                 .iter()
                 .enumerate()
                 .map(|(t, required)| {
-                    let state = ledgers.trial(t);
+                    let state_idx = ledgers.lane[t];
+                    let state = &ledgers.states[state_idx];
+                    let (lane_rune, lane_finite) = state_eval[state_idx];
+                    any_known_rune |= lane_rune;
+                    any_finite |= lane_finite;
                     let held = if currency || id == PRAYER_POINTS_CURRENCY {
                         state.available_currency(id)
                     } else {
                         state.inventory.get(id).copied().unwrap_or(0)
                     } as f64;
                     available += held;
-                    (required - held).max(0.)
+                    if lane_finite {
+                        (required - held).max(0.)
+                    } else {
+                        0.
+                    }
                 })
                 .collect();
             available /= quantities.len() as f64;
-            let shortfall = if finite {
+            let shortfall = if any_finite {
                 compute_distribution_summary(&gaps).p90
             } else {
                 0.
@@ -441,12 +450,60 @@ impl DemandRows {
             } else if ingredient {
                 "Input"
             } else {
+                let mut chosen: Option<(&PlayerProfile, &SkillLoadout)> = None;
+                for &state_idx in &ledgers.lane {
+                    let prof = &ledgers.states[state_idx].profile;
+                    let (lane_rune, lane_finite) = state_eval[state_idx];
+                    if lane_finite {
+                        let kit = fight::enemy_kits(catalog, prof, &step.target, preview_locked)
+                            .find(|kit| {
+                                let mut norm = (*kit).clone();
+                                normalize_self_sustain_to_deplete(&mut norm);
+                                is_step_deplete_item_with_unlocks(
+                                    catalog,
+                                    Some(prof),
+                                    &norm,
+                                    id,
+                                    preview_locked,
+                                ) || (lane_rune
+                                    && norm.rune_depletion_mode == DepletionMode::Deplete
+                                    && kit_uses_rune(prof, &norm))
+                            })
+                            .unwrap_or(setup);
+                        chosen = Some((prof, kit));
+                        break;
+                    }
+                }
+                let (kind_prof, kind_kit) = chosen.unwrap_or_else(|| {
+                    for &state_idx in &ledgers.lane {
+                        let prof = &ledgers.states[state_idx].profile;
+                        if let Some(k) =
+                            fight::enemy_kits(catalog, prof, &step.target, preview_locked).find(
+                                |k| {
+                                    k.food.as_ref().is_some_and(|c| c.item_id == *id)
+                                        || k.potion.as_ref().is_some_and(|c| c.item_id == *id)
+                                        || k.bait.as_ref().is_some_and(|c| c.item_id == *id)
+                                        || k.trap.as_ref().is_some_and(|c| c.item_id == *id)
+                                        || resolved_ammo_item_id(catalog, k).as_deref()
+                                            == Some(id.as_str())
+                                        || kit_uses_rune(prof, k)
+                                },
+                            )
+                        {
+                            return (prof, k);
+                        }
+                        if kit_uses_rune(prof, setup) {
+                            return (prof, setup);
+                        }
+                    }
+                    (&ledgers.states[0].profile, setup)
+                });
                 consumable_kind_label(
                     catalog,
-                    Some(prof),
+                    Some(kind_prof),
                     kind_kit,
                     id,
-                    known_rune,
+                    any_known_rune,
                     preview_locked,
                 )
             };
@@ -461,7 +518,7 @@ impl DemandRows {
                 item_id: id.clone(),
                 display_name: name,
                 kind: kind.into(),
-                assumed_supply: !finite,
+                assumed_supply: !any_finite,
                 mean_consumed: (dist.mean - surplus).max(0.),
                 mean_needed: dist.mean,
                 p90_needed: dist.p90,
@@ -471,5 +528,183 @@ impl DemandRows {
             });
         }
         (requirements, warnings)
+    }
+}
+
+#[cfg(test)]
+mod wave4_lane_unlock_tests {
+    use super::*;
+    use mi2_data::requirements::{Requirement, RequirementKind};
+    use mi2_data::{
+        AttackStance, CombatStatsBlock, EquipmentCapability, EquipmentSlot, Item,
+        ItemCapabilities, ItemQty, MagicSpell, SpellBook, WeaponType,
+    };
+
+    #[test]
+    fn demand_rows_describe_checks_spell_rune_unlocks_per_lane_profile() {
+        let mut catalog = GameCatalog::default();
+        catalog.equipment_slots.insert(
+            "MelvorBase:Weapon".into(),
+            EquipmentSlot {
+                id: "MelvorBase:Weapon".into(),
+                display_name: "Weapon".into(),
+                fits_type: "MelvorBase:Weapon".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        catalog.weapon_types.insert(
+            "MelvorBase:Wand".into(),
+            WeaponType {
+                id: "MelvorBase:Wand".into(),
+                display_name: "Wand".into(),
+                stances: vec!["MelvorBase:Magic".into()],
+            },
+        );
+        catalog.attack_stances.insert(
+            "MelvorBase:Magic".into(),
+            AttackStance {
+                id: "MelvorBase:Magic".into(),
+                display_name: "Magic".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Magic".into(),
+                accuracy_stat: "MelvorBase:MagicAccuracy".into(),
+                evasion_stat: "MelvorBase:MagicEvasion".into(),
+                experience_gain: vec![],
+                bonuses: None,
+            },
+        );
+        let mut wand = Item {
+            id: "test:Wand".into(),
+            display_name: "Wand".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 10,
+            },
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "MelvorBase:Weapon".into(),
+                    occupies_slots: vec![],
+                    can_equip_quantity: false,
+                    stats: CombatStatsBlock::default(),
+                    bonuses: None,
+                    requirements: vec![],
+                    attacks: vec![],
+                    ammo_type: None,
+                    consumes_on: vec![],
+                }),
+                weapon: Some(mi2_data::WeaponCapability {
+                    weapon_type: "MelvorBase:Wand".into(),
+                    damage_type: "MelvorBase:Normal".into(),
+                    elements: vec!["MelvorBase:Air".into()],
+                    required_ammo_type: None,
+                }),
+                ..Default::default()
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        let rune = Item {
+            id: "test:ChaosRune".into(),
+            display_name: "Chaos Rune".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 5,
+            },
+            capabilities: ItemCapabilities::default(),
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        wand.id = "test:Wand".into();
+        catalog.items.insert(wand.id.clone(), wand);
+        catalog.items.insert(rune.id.clone(), rune);
+        catalog.spell_books.insert(
+            "test:Book".into(),
+            SpellBook {
+                id: "test:Book".into(),
+                display_name: "Book".into(),
+                icon: String::new(),
+                requirements: vec![],
+            },
+        );
+        catalog.magic_spells.insert(
+            "test:HighSpell".into(),
+            MagicSpell {
+                id: "test:HighSpell".into(),
+                display_name: "High Spell".into(),
+                icon: String::new(),
+                book: "test:Book".into(),
+                element: "MelvorBase:Air".into(),
+                stats: CombatStatsBlock::default(),
+                rune_costs: vec![ItemQty {
+                    item_id: "test:ChaosRune".into(),
+                    quantity: 2,
+                }],
+                unlock_requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::Level {
+                        skill_id: "MelvorBase:Magic".into(),
+                        level: 50,
+                    },
+                }],
+                attack_override: None,
+            },
+        );
+
+        let mut setup = SkillLoadout::default();
+        setup
+            .equipment
+            .insert("MelvorBase:Weapon".into(), "test:Wand".into());
+        setup.attack_stance = Some("MelvorBase:Magic".into());
+        setup.magic_spell = Some("test:HighSpell".into());
+        setup.rune_depletion_mode = DepletionMode::Deplete;
+
+        // Lane 0: Magic level 1 (spell locked). Lane 1: Magic level 50 (spell unlocked, 0 runes).
+        let mut p_locked = PlayerProfile::default();
+        p_locked.set_skill_level("MelvorBase:Magic", 1);
+        let mut p_unlocked = PlayerProfile::default();
+        p_unlocked.set_skill_level("MelvorBase:Magic", 50);
+
+        let step = ScheduleStepCandidate {
+            node_path_key: "combat:dummy".into(),
+            item_id: "dummy".into(),
+            activity_label: "Dummy".into(),
+            target: ChainTarget::Combat(CombatTarget::Enemy("dummy".into())),
+            loadout: setup.clone(),
+            is_input_bounded: true,
+        };
+        let s0 = CycleState::new(&catalog, &p_locked, std::slice::from_ref(&step), false);
+        let s1 = CycleState::new(&catalog, &p_unlocked, std::slice::from_ref(&step), false);
+        let ledgers = Ledgers {
+            states: vec![s0, s1],
+            lane: vec![0, 1],
+        };
+
+        let mut rows = DemandRows::default();
+        // Lane 0 didn't unlock the spell -> 0 rune demand; Lane 1 unlocked it -> 20 rune demand.
+        rows.rows.push(BTreeMap::new());
+        rows.rows
+            .push(BTreeMap::from([("test:ChaosRune".to_string(), 20u64)]));
+
+        let (reqs, _warnings) =
+            rows.describe(&catalog, &ledgers, &setup, &step, 0, 1.0, false);
+        let rune_req = reqs
+            .iter()
+            .find(|r| r.item_id == "test:ChaosRune")
+            .expect("rune requirement row");
+        assert!(
+            !rune_req.assumed_supply,
+            "lane 1 unlocked HighSpell so ChaosRune must be finite, not assumed_supply"
+        );
+        assert_eq!(rune_req.kind, "Rune");
+        assert!(
+            rune_req.p90_shortfall > 0.0,
+            "lane 1 shortfall must be reported even when lane 0 has spell locked"
+        );
     }
 }

@@ -3676,6 +3676,7 @@ fn effective_loadout_for_source(
     selected_hunt: Option<SkillLoadout>,
     promote_thieving_access: bool,
     no_bank_consumables: bool,
+    preview_locked: bool,
 ) -> SkillLoadout {
     let mut loadout = if let Some(ov) = override_cfg
         .and_then(|o| o.loadout.clone())
@@ -3768,8 +3769,12 @@ fn effective_loadout_for_source(
                 });
             }
         };
-        let resolved_spell =
-            crate::combat::resolved_loadout_spell_id(catalog, Some(profile), &loadout, false);
+        let resolved_spell = crate::combat::resolved_loadout_spell_id(
+            catalog,
+            Some(profile),
+            &loadout,
+            preview_locked,
+        );
         if let Some(spell_id) = resolved_spell.as_deref()
             && let Some(spell) = catalog.magic_spells.get(spell_id)
         {
@@ -4501,6 +4506,7 @@ fn self_sustain_passive_foods_for_source(
             None,
             false,
             req.no_bank_consumables,
+            req.preview_locked,
         )
     });
     let mut foods = Vec::new();
@@ -4596,6 +4602,7 @@ fn source_cycle_checked(
             None,
             access::is_goal_procurement_mode(&req.mode),
             req.no_bank_consumables,
+            req.preview_locked,
         );
         for req_cons in access::skill_self_sustain_access_consumables(
             catalog,
@@ -6941,6 +6948,7 @@ impl<'a> DagOptimizer<'a> {
                     None,
                     access::is_goal_procurement_mode(&self.req.mode),
                     self.req.no_bank_consumables,
+                    self.req.preview_locked,
                 )
             });
             let fishing_prio = match &self.req.target {
@@ -7177,6 +7185,7 @@ impl<'a> DagOptimizer<'a> {
                             Some(kit.clone()),
                             false,
                             self.req.no_bank_consumables,
+                            self.req.preview_locked,
                         );
                         &adjusted
                     } else {
@@ -7250,6 +7259,7 @@ impl<'a> DagOptimizer<'a> {
                         Some(kit.clone()),
                         false,
                         self.req.no_bank_consumables,
+                        self.req.preview_locked,
                     );
                     &adjusted
                 } else {
@@ -10981,6 +10991,7 @@ fn expand_dag_node(
                                 None,
                                 req.preview_locked,
                                 req.no_bank_consumables,
+                                req.preview_locked,
                             );
                             source_can_produce_item(catalog, &req.profile, &lo, &c.kind, &item_id)
                         })
@@ -11107,6 +11118,7 @@ fn expand_dag_node(
         selected_hunt.map(|s| *s),
         access::is_goal_procurement_mode(&req.mode),
         req.no_bank_consumables,
+        req.preview_locked,
     );
     let timed_yield = select_timed_agility_path(
         catalog,
@@ -12895,6 +12907,9 @@ fn execute_dag_node_demand(
             if drawn > 0 {
                 samples[node_idx].qty_from_bank += drawn as f64;
                 samples[node_idx].qty_produced += drawn as f64;
+                if node.parent_idx.is_none() && is_gp_currency(&node.item_id) {
+                    samples[node_idx].banked_gp_cost += drawn as f64;
+                }
                 remaining -= drawn;
             }
         } else if !node.is_currency {
@@ -13161,8 +13176,12 @@ fn execute_dag_node_demand(
             let gain =
                 bury_reward_per_item(catalog, &ledger.active_profile_for_sim(), bone_id).max(1);
             let bones = remaining.div_ceil(gain);
+            let produced = bones.saturating_mul(gain);
             samples[node_idx].actions_completed += bones as f64;
-            samples[node_idx].qty_produced += (bones * gain) as f64;
+            samples[node_idx].qty_produced += produced as f64;
+            if node.parent_idx.is_some() && produced > remaining {
+                ledger.release_surplus(node, &mut samples[node_idx], produced - remaining);
+            }
             *item_child_demands.entry(bone_id.clone()).or_insert(0) += bones;
         }
         SourceKind::QuestReward { quest_id } => {

@@ -3700,7 +3700,7 @@ impl SimRunner {
                     kph_vals.push(r.kills_per_hr);
                     fph_vals.push(r.food_per_hr);
                     gp_vals.push((gross_gp - cons_gp) / h);
-                    if slayer_effective_block_cost.is_none() && r.effective_block_cost > 0 {
+                    if slayer_effective_block_cost.is_none() {
                         slayer_blocked_enemies = r.blocked_enemies_effective;
                         slayer_available_enemies = r.available_pool;
                         slayer_effective_block_cost = Some(r.effective_block_cost);

@@ -851,6 +851,7 @@ fn thieving_status_rec(
         None,
         false,
         req_opt.is_some_and(|r| r.no_bank_consumables),
+        req_opt.is_some_and(|r| r.preview_locked),
     );
     let all_reqs = effective_thieving_requirements_with_skill(catalog, recipe_id);
     let lookup = catalog.acquisition_index.lookup();
@@ -942,6 +943,7 @@ pub(super) fn thieving_status_for_chain(
             None,
             false,
             req.no_bank_consumables,
+            req.preview_locked,
         );
         let eval_profile = profile_with_skill_loadout(&req.profile, THIEVING_SKILL_ID, &loadout);
         return evaluate_requirements_with_lookup(

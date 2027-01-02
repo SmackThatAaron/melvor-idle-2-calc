@@ -1958,6 +1958,7 @@ pub(crate) fn simulate_firemaking(
             break;
         }
 
+        let burn_wait_ms = cache.wait_time_ms;
         if !rt.advance_ticks_for_action(cache.interval_ticks) {
             break;
         }
@@ -2062,7 +2063,7 @@ pub(crate) fn simulate_firemaking(
                     || evaluate_requirements(&ev.requirements, &rt.working_profile, rt.catalog)
                         .is_unlocked();
                 if req_ok && roll_chance(rng, ev.chance) {
-                    let qty = ((reward.quantity as f64) * (cache.wait_time_ms / 1000.0))
+                    let qty = ((reward.quantity as f64) * (burn_wait_ms / 1000.0))
                         .trunc()
                         .max(1.0) as u64;
                     rt.record_byproduct(&reward.item_id, qty, rng);
@@ -2071,7 +2072,7 @@ pub(crate) fn simulate_firemaking(
         } else {
             for ev in &cache.events {
                 if roll_chance(rng, ev.chance) {
-                    let qty = ((ev.reward_quantity as f64) * (cache.wait_time_ms / 1000.0))
+                    let qty = ((ev.reward_quantity as f64) * (burn_wait_ms / 1000.0))
                         .trunc()
                         .max(1.0) as u64;
                     rt.record_byproduct(&ev.reward_item_id, qty, rng);

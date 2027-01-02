@@ -535,8 +535,15 @@ pub(super) fn permitted_alternatives(
         }
     }
     for lo in additions {
-        if lo != base && !results.iter().any(|(_, other)| other == &lo) {
-            results.push((label(c, &base, &lo), lo));
+        if lo == base
+            || results.iter().any(|(_, other)| other == &lo)
+            || crate::chain::probes::combat_setup_excluded(c, &lo, excluded)
+        {
+            continue;
+        }
+        let description = label(c, &base, &lo);
+        if !description.is_empty() {
+            results.push((description, lo));
         }
     }
     results
@@ -1381,6 +1388,130 @@ mod tests {
             kits.iter()
                 .any(|(_, lo)| lo.magic_spell.as_deref() == Some("sp:OpenSmall")),
             "mastery gear should select unlocked OpenSmall spell: {kits:?}"
+        );
+    }
+
+    #[test]
+    fn permitted_alternatives_filters_effect_additions_by_excluded() {
+        let mut c = melee();
+        c.equipment_slots.insert(
+            WEAPON.into(),
+            mi2_data::EquipmentSlot {
+                id: WEAPON.into(),
+                display_name: "Weapon".into(),
+                fits_type: "MelvorBase:Weapon".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        c.equipment_slots.insert(
+            "MelvorBase:RingSlot1".into(),
+            mi2_data::EquipmentSlot {
+                id: "MelvorBase:RingSlot1".into(),
+                display_name: "Ring".into(),
+                fits_type: "MelvorBase:Ring".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        c.items.insert(
+            "i:VampRing".into(),
+            mi2_data::Item {
+                id: "i:VampRing".into(),
+                display_name: "Vamp Ring".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 100,
+                },
+                capabilities: mi2_data::ItemCapabilities {
+                    equipment: Some(mi2_data::EquipmentCapability {
+                        equipment_type: "MelvorBase:Ring".into(),
+                        occupies_slots: vec![],
+                        can_equip_quantity: false,
+                        stats: mi2_data::CombatStatsBlock::default(),
+                        bonuses: Some(mi2_data::ModifierBundle {
+                            component: vec![mi2_data::ComponentModifier {
+                                stat: mi2_data::StatKey {
+                                    stats_type: "MelvorBase:Character".into(),
+                                    name: "FlatCombatStatValue".into(),
+                                },
+                                value: 0.25,
+                                local_context: Some(serde_json::json!({
+                                    "CombatStat": "MelvorBase:Lifesteal",
+                                    "Component": { "Component": "Player" }
+                                })),
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            }],
+                            ..Default::default()
+                        }),
+                        requirements: vec![Requirement {
+                            is_or: false,
+                            kind: RequirementKind::Level {
+                                skill_id: "MelvorBase:Defence".into(),
+                                level: 5,
+                            },
+                        }],
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        c.mastery_guild_tasks.insert(
+            "task:Heal".into(),
+            mi2_data::MasteryGuildTask {
+                id: "task:Heal".into(),
+                skill_id: Some("MelvorBase:Attack".into()),
+                category: "MelvorBase:Combat".into(),
+                custom_description: None,
+                goal: Some(serde_json::json!({
+                    "Type": "MelvorBase:CombatStealHitpoints",
+                    "Data": {}
+                })),
+                condition_goal: None,
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+
+        let mut p = PlayerProfile::default();
+        p.set_skill_level("MelvorBase:Attack", 10);
+        p.set_skill_level("MelvorBase:Defence", 10);
+        p.owned_pool.mark_owned("i:VampRing");
+        let base = SkillLoadout {
+            attack_stance: Some("MelvorBase:Stab".into()),
+            ..Default::default()
+        };
+        p.skill_loadouts.insert(COMBAT.into(), base);
+
+        let empty_excl = std::collections::BTreeSet::new();
+        // Without exclusions, the lifesteal ring addition appears with a non-empty label.
+        let unexcluded = permitted_alternatives(&c, &p, "MelvorBase:Attack", &empty_excl);
+        assert!(
+            unexcluded
+                .iter()
+                .any(|(desc, lo)| !desc.is_empty()
+                    && lo.equipment.get("MelvorBase:RingSlot1").map(String::as_str)
+                        == Some("i:VampRing")),
+            "expected VampRing effect addition when not excluded: {unexcluded:?}"
+        );
+
+        // When Hitpoints (trained/required by combat setups) is excluded, permitted_alternatives
+        // must filter VampRing out of effects::presets additions too!
+        let excluded = std::collections::BTreeSet::from(["MelvorBase:Hitpoints".to_string()]);
+        let filtered = permitted_alternatives(&c, &p, "MelvorBase:Attack", &excluded);
+        assert!(
+            filtered.iter().all(|(desc, lo)| !desc.is_empty()
+                && lo.equipment.get("MelvorBase:RingSlot1").map(String::as_str)
+                    != Some("i:VampRing")),
+            "excluded VampRing must be filtered out of effects::presets additions: {filtered:?}"
         );
     }
 }

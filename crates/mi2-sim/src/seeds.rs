@@ -948,12 +948,13 @@ pub fn plan_seed_finder(
     if req.allow_shop_purchases {
         let mut shop_bought: BTreeMap<String, u64> = BTreeMap::new();
         for sid in &requested_order {
-            let need = remaining_needed.get(sid).copied().unwrap_or(0.0);
-            if need <= 1e-9 {
+            if remaining_needed.get(sid).copied().unwrap_or(0.0) <= 1e-9 {
                 continue;
             }
-            // Find cheapest GP-only shop purchase directly yielding this seed (or pack containing it)
-            let mut best_shop: Option<(f64, &mi2_data::ShopPurchase, f64, Option<String>)> = None;
+            // Collect all eligible GP-only shop purchases yielding this seed (or pack containing it),
+            // ranked cheapest GP/seed first so hitting `default_buy_limit` chains into the next offer.
+            let mut ranked_shops: Vec<(f64, &mi2_data::ShopPurchase, f64, Option<String>)> =
+                Vec::new();
             for sp in catalog.shop_purchases.values() {
                 if !sp.costs.items.is_empty() {
                     continue;
@@ -1002,20 +1003,26 @@ pub fn plan_seed_finder(
                     continue;
                 }
                 let cost_per_seed = gp_cost / ev_per_buy;
-                if best_shop
-                    .as_ref()
-                    .is_none_or(|(best_c, _, _, _)| cost_per_seed < *best_c)
-                {
-                    best_shop = Some((cost_per_seed, sp, ev_per_buy, via));
-                }
+                ranked_shops.push((cost_per_seed, sp, ev_per_buy, via));
             }
+            ranked_shops.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.id.as_str().cmp(b.1.id.as_str()))
+            });
 
-            if let Some((_, sp, ev_per_buy, via)) = best_shop {
+            for (_, sp, ev_per_buy, via) in ranked_shops {
+                let need = remaining_needed.get(sid).copied().unwrap_or(0.0);
+                if need <= 1e-9 {
+                    break;
+                }
                 let mut buys_needed = ((need / ev_per_buy) - 1e-9).ceil().max(1.0) as u64;
                 let bought = u64::from(profile.shop_purchases.get(&sp.id).copied().unwrap_or(0))
                     .saturating_add(shop_bought.get(&sp.id).copied().unwrap_or(0));
                 if sp.default_buy_limit > 0 {
                     let avail = (sp.default_buy_limit as u64).saturating_sub(bought);
+                    if avail == 0 {
+                        continue;
+                    }
                     buys_needed = buys_needed.min(avail);
                 }
                 if buys_needed > 0 {
