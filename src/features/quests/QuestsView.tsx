@@ -497,7 +497,7 @@ export function QuestsView({
                     {nextQuest.category_name} ·{" "}
                     {nextQuest.status === "Claimable"
                       ? "Claim the reward in game"
-                      : `Step ${Math.min(nextQuest.current_step_index + 1, nextQuest.total_steps)}/${nextQuest.total_steps} · Est. ${formatHours(nextQuest.total_estimated_hours)}`}
+                      : `Step ${Math.min(nextQuest.current_step_index + 1, nextQuest.total_steps)}/${nextQuest.total_steps} · ${nextQuest.timing_incomplete ? "ETA incomplete" : `Est. ${formatHours(nextQuest.total_estimated_hours)}`}`}
                   </div>
                 </div>
                 <ArrowRight className="h-4 w-4 shrink-0 text-amber-300" />
@@ -557,11 +557,15 @@ export function QuestsView({
                       {q.timing_incomplete ? "ETA incomplete" : formatHours(q.total_estimated_hours)}
                     </span>
                     <div className="flex items-center gap-1.5">
-                      {q.combat_advisories.some((c) => c.lethal_oneshot_warning) && (
+                      {q.combat_advisories.some((c) => c.lethal_oneshot_warning) ? (
                         <span className="text-rose-300" title="Combat Auto-Eat / Gear warning">
                           <ShieldAlert className="h-3.5 w-3.5" />
                         </span>
-                      )}
+                      ) : q.combat_advisories.some((c) => !c.safe_in_current_gear) ? (
+                        <span className="text-amber-300" title="Combat gear unsafe in current loadout">
+                          <AlertTriangle className="h-3.5 w-3.5" />
+                        </span>
+                      ) : null}
                       {q.skill_prep_hours > 0.05 && (
                         <span className="text-amber-300">
                           Prep {formatHours(q.skill_prep_hours)}
@@ -822,7 +826,9 @@ export function QuestsView({
                         className={`rounded-xl border p-3 ${
                           ca.lethal_oneshot_warning
                             ? "border-rose-500/45 bg-rose-500/10"
-                            : "border-slate-800 bg-slate-950/60"
+                            : !ca.safe_in_current_gear
+                              ? "border-amber-500/45 bg-amber-500/10"
+                              : "border-slate-800 bg-slate-950/60"
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
@@ -849,6 +855,13 @@ export function QuestsView({
                                   <span className="inline-flex items-center gap-1 rounded bg-rose-500/20 px-1.5 py-0.5 text-rose-200">
                                     <ShieldAlert className="h-3 w-3" />
                                     Lethal ({ca.enemy_max_hit} vs {Math.round(ca.auto_eat_threshold_hp)} AE)
+                                  </span>
+                                ) : !ca.safe_in_current_gear ? (
+                                  <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-200">
+                                    <AlertTriangle className="h-3 w-3" />
+                                    {ca.estimated_kill_time_s <= 0 || !Number.isFinite(ca.estimated_kill_time_s)
+                                      ? "Unsafe (0 DPS)"
+                                      : `Unsafe (~${Math.round(ca.estimated_kill_time_s)}s/kill)`}
                                   </span>
                                 ) : (
                                   <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-200">

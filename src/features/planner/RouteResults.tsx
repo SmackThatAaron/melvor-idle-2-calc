@@ -89,10 +89,18 @@ function CombatComparison({
     base.ammo?.enabled ? base.ammo.item_id : null,
     lo.ammo?.enabled ? lo.ammo.item_id : null,
   );
+  const [open, setOpen] = useState(selected);
   const perHour =
     v.average_elapsed_hours > 0 ? v.average_kills / v.average_elapsed_hours : 0;
   return (
-    <details className="route-fight" open={selected}>
+    <details
+      className="route-fight"
+      open={open}
+      onToggle={(e) => {
+        const next = e.currentTarget.open;
+        if (next !== open) setOpen(next);
+      }}
+    >
       <summary>
         <span className={c.feasible ? "route-ok" : "route-warn"}>
           {c.feasible ? <ShieldCheck size={16} /> : <AlertTriangle size={16} />}{" "}
@@ -297,6 +305,7 @@ export function RouteResults({
 }) {
   const [simple, setSimple] = useState(true);
   const { fastest, fewer_switches: fewer, next } = report;
+  const [rejectedOpen, setRejectedOpen] = useState(!fastest);
   const plan = !next && simple && fewer ? fewer : fastest;
   const upgrade = report.deep && next?.upgrade;
   const firstIndex = upgrade && plan
@@ -798,7 +807,13 @@ export function RouteResults({
           </details>
         )}
         {rejected.length > 0 && (
-          <details open={!fastest}>
+          <details
+            open={rejectedOpen}
+            onToggle={(e) => {
+              const nextOpen = e.currentTarget.open;
+              if (nextOpen !== rejectedOpen) setRejectedOpen(nextOpen);
+            }}
+          >
             <summary>
               Requirements and rejected options ({rejected.length})
             </summary>

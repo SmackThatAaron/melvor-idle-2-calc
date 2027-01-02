@@ -15,6 +15,7 @@ export function StepGp({ node, report }: { node: NodeReport; report: ChainSimula
   const surplus = node.surplus_gp ?? 0;
   const net = output + legacyByproducts + earned + surplus
     - node.direct_gp_cost - node.banked_gp_cost - node.non_self_farmed_consumable_gp_cost;
+  const roundedNet = Number.isFinite(net) ? Math.round(net) : 0;
   const breakdown = [
     { label: "Output value", gp: output },
     { label: "Earned GP", gp: earned },
@@ -31,19 +32,31 @@ export function StepGp({ node, report }: { node: NodeReport; report: ChainSimula
     { label: "Direct cost", gp: -node.direct_gp_cost },
     { label: "Bank cost", gp: -node.banked_gp_cost },
     { label: "Consumable cost", gp: -node.non_self_farmed_consumable_gp_cost },
-  ].filter(({ gp }) => gp !== 0);
+  ]
+    .map((entry) => ({
+      ...entry,
+      roundedGp: Number.isFinite(entry.gp) ? Math.round(entry.gp) : 0,
+    }))
+    .filter(({ roundedGp }) => roundedGp !== 0);
 
   return (
     <>
-      <span className={`font-semibold ${net > 0 ? "text-emerald-300" : net < 0 ? "text-amber-300" : ""}`}>
-        {net === 0 ? "—" : `${net > 0 ? "+" : ""}${formatNumber(net)}`}
+      <span
+        className={`font-semibold ${
+          roundedNet > 0 ? "text-emerald-300" : roundedNet < 0 ? "text-amber-300" : ""
+        }`}
+      >
+        {roundedNet === 0 ? "—" : `${roundedNet > 0 ? "+" : ""}${formatNumber(roundedNet)}`}
       </span>
       {breakdown.length > 0 && (
         <small className="mt-0.5 block text-[10px] text-slate-400">
-          {breakdown.map(({ label, gp, title }, index) => (
+          {breakdown.map(({ label, roundedGp, title }, index) => (
             <Fragment key={label}>
               {index > 0 && <br />}
-              <span title={title}>{label} {gp > 0 ? "+" : ""}{formatNumber(gp)}</span>
+              <span title={title}>
+                {label} {roundedGp > 0 ? "+" : ""}
+                {formatNumber(roundedGp)}
+              </span>
             </Fragment>
           ))}
         </small>

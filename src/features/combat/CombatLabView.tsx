@@ -1570,7 +1570,12 @@ export function CombatLabView({
                       : "text-emerald-300"
                 }`}
               >
-                {Math.round(report.death_probability * report.trials_completed)} / {report.trials_completed} trials
+                {(() => {
+                  const rawDeaths = report.death_probability * report.trials_completed;
+                  return Number.isFinite(rawDeaths)
+                    ? `${Math.round(rawDeaths)} / ${report.trials_completed} trials`
+                    : `— / ${report.trials_completed} trials`;
+                })()}
               </div>
               <div className="mt-0.5 text-[11px] text-slate-400">
                 {report.death_probability > 0 ? "Observed deaths" : "No deaths observed"}
@@ -2161,7 +2166,7 @@ export function CombatLabView({
                   {comparison?.source === report && (
                     <ul aria-label="Slayer rule comparison" className="divide-y divide-slate-800 tabular-nums">
                       {comparison.rows.map((row) => (
-                        <li key={row.label} className="flex flex-wrap justify-between gap-2 py-1.5">
+                        <li key={row.id} className="flex flex-wrap justify-between gap-2 py-1.5">
                           <span>{row.label}{row.fee > 0 && ` (−${formatNumber(row.fee)} SC)`}</span>
                           {row.risk
                             ? <span className="text-amber-300">Death, lethal hit risk or stall</span>

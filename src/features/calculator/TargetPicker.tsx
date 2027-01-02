@@ -632,6 +632,7 @@ export function TargetPicker({
   }, [catalog, skillNameMap]);
 
   const filteredEntries = useMemo(() => {
+    if (!open) return [];
     const scored: Array<{
       entry: TargetSearchEntry;
       unlocked: boolean;
@@ -696,7 +697,7 @@ export function TargetPicker({
 
     scored.sort((a, b) => b.score - a.score || a.entry.label.localeCompare(b.entry.label));
     return scored.slice(0, 48);
-  }, [allEntries, category, profile, catalog, combatAreaMap, previewLocked, query]);
+  }, [open, allEntries, category, profile, catalog, combatAreaMap, previewLocked, query]);
 
   const safeActiveIndex =
     filteredEntries.length === 0

@@ -98,7 +98,9 @@ export function GearBuffsWidget({
     return list;
   }, [loadout, itemById]);
 
-  const canAutoEquip = Boolean(rootNode && sourceKindToAutoEquipTarget(rootNode, catalog));
+  const canAutoEquip = Boolean(
+    rootNode && sourceKindToAutoEquipTarget(rootNode, catalog, report?.target),
+  );
   const isAutoEquipping = Boolean(rootNode && autoEquippingPathKey === rootNode.node_path_key);
   const sb = rootNode?.stat_breakdown ?? null;
 

@@ -1889,8 +1889,9 @@ export function LoadoutBuilder({
                           if (raw === "") {
                             updateConsumableSlot(field, { quantity_override: null });
                           } else {
-                            const parsed = Number.parseInt(raw, 10);
-                            if (Number.isFinite(parsed) && parsed >= 0) {
+                            const num = Number(raw);
+                            if (Number.isFinite(num) && num >= 0) {
+                              const parsed = Math.trunc(num);
                               updateConsumableSlot(field, {
                                 quantity_override: Math.min(MAX_CONSUMABLE_QTY_OVERRIDE, parsed),
                               });
@@ -2073,8 +2074,9 @@ export function LoadoutBuilder({
                             if (raw === "") {
                               updateExtra({ quantity_override: null });
                             } else {
-                              const parsed = Number.parseInt(raw, 10);
-                              if (Number.isFinite(parsed) && parsed >= 0) {
+                              const num = Number(raw);
+                              if (Number.isFinite(num) && num >= 0) {
+                                const parsed = Math.trunc(num);
                                 updateExtra({
                                   quantity_override: Math.min(MAX_CONSUMABLE_QTY_OVERRIDE, parsed),
                                 });

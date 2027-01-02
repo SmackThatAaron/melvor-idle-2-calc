@@ -334,11 +334,11 @@ export function WidgetGrid({
               } ${draggingId === slot.id ? "opacity-60" : ""}`}
             >
               <div
-                className="mi2-widget-frame mi2-widget-container mi2-card flex flex-col overflow-hidden"
+                className="mi2-widget-frame mi2-widget-container mi2-card flex flex-col"
                 style={displayHeightPx ? { height: `${displayHeightPx}px` } : undefined}
               >
                 {editMode && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-gold-border)]/45 bg-[var(--mi2-bg)]/85 px-3 py-1.5 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-[5px] border-b border-[var(--mi2-gold-border)]/45 bg-[var(--mi2-bg)]/85 px-3 py-1.5 text-[11px]">
                     <div className="flex items-center gap-1.5 font-semibold text-[#f5d388]">
                       <GripVertical className="h-3.5 w-3.5 opacity-80" aria-hidden="true" />
                       <span>{meta?.label ?? slot.id}</span>
@@ -417,7 +417,13 @@ export function WidgetGrid({
                   </div>
                 )}
 
-                <div className={displayHeightPx ? "min-h-0 flex-1 overflow-auto" : ""}>
+                <div
+                  className={
+                    displayHeightPx
+                      ? `min-h-0 flex-1 overflow-auto ${editMode ? "rounded-b-[5px]" : "rounded-[5px]"}`
+                      : ""
+                  }
+                >
                   {renderWidget(slot.id)}
                 </div>
               </div>

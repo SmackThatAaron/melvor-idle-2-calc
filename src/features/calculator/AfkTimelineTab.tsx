@@ -478,7 +478,12 @@ export function AfkTimelineTab({
         activeAfkReport.baseline_evaluation.true_target_xp_per_day
       : activeAfkReport.xp_per_day_gain
     : 0;
-  const netGpPerDayGain = activeAfkReport?.net_gp_per_day_gain ?? 0;
+  const netGpPerDayGain = activeAfkReport
+    ? activeAfkReport.baseline_evaluation
+      ? activeAfkReport.true_net_gp_per_day -
+        activeAfkReport.baseline_evaluation.true_net_gp_per_day
+      : activeAfkReport.net_gp_per_day_gain
+    : 0;
   const waitingForParentAfk = Boolean(chainRequest?.mode === "AfkSchedule" && isChainRunning);
 
   return (

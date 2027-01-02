@@ -768,9 +768,14 @@ export function SeedFinderView({
                   step={1}
                   value={defaultQty}
                   onChange={(e) => {
-                    const parsed = Number.parseInt(e.target.value, 10);
-                    if (Number.isFinite(parsed) && parsed > 0) {
-                      setDefaultQty(clampSeedQty(parsed));
+                    const raw = e.target.value.trim();
+                    if (raw === "") return;
+                    const num = Number(raw);
+                    if (Number.isFinite(num) && num > 0) {
+                      const parsed = Math.trunc(num);
+                      if (parsed > 0) {
+                        setDefaultQty(clampSeedQty(parsed));
+                      }
                     }
                   }}
                   aria-label="Target quantity X for selected seeds"
@@ -933,9 +938,14 @@ export function SeedFinderView({
                           max={MAX_SEED_QTY}
                           value={qty}
                           onChange={(e) => {
-                            const val = Number.parseInt(e.target.value, 10);
-                            if (Number.isFinite(val) && val > 0) {
-                              setSeedQty(seed.item_id, clampSeedQty(val));
+                            const raw = e.target.value.trim();
+                            if (raw === "") return;
+                            const num = Number(raw);
+                            if (Number.isFinite(num) && num > 0) {
+                              const val = Math.trunc(num);
+                              if (val > 0) {
+                                setSeedQty(seed.item_id, clampSeedQty(val));
+                              }
                             }
                           }}
                           aria-label={`Quantity for ${seed.display_name}`}

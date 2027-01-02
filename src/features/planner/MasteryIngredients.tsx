@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, Check, ClipboardList, Copy } from "lucide-react";
 import { GameIcon } from "../../components/GameIcon";
+import { getCatalogLookup } from "../../lib/catalogLookup";
 import { formatNumber, shortEntityId } from "../../lib/format";
 import type { GuideSyncState } from "../../lib/guideSync";
 import { remainingMasterySteps, routeIngredients, rushIngredients } from "../../lib/masteryIngredients";
@@ -18,7 +19,7 @@ type Props = {
   | { strategy: GuideStrategy; sync: GuideSyncState; profile: PlayerProfile }
 );
 
-export function MasteryIngredients(props: Props) {
+export const MasteryIngredients = memo(function MasteryIngredients(props: Props) {
   const { catalog, partial, useBank, onOpen } = props;
   const rush = "rush" in props ? props.rush : null;
   const plan = "plan" in props ? props.plan : null;
@@ -27,19 +28,19 @@ export function MasteryIngredients(props: Props) {
   const sync = "sync" in props ? props.sync : null;
   const [showAll, setShowAll] = useState(false);
   const [copy, setCopy] = useState<{ text: string; success: boolean } | null>(null);
+  const fallbackTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const rows = useMemo(() => {
     if (rush) return rushIngredients(rush.recommended_steps);
     if (!profile || !catalog) return [];
     const steps = strategy && sync ? remainingMasterySteps(strategy, sync, profile) : plan?.steps;
     if (!steps?.length) return [];
-    const items = new Map(catalog.items.map(item => [item.id, item]));
+    const items = getCatalogLookup(catalog).itemsById;
     return routeIngredients(steps, profile, useBank).map(row => ({
       ...row,
       name: items.get(row.id)?.display_name ?? shortEntityId(row.id),
       icon: items.get(row.id)?.icon_url,
     }));
   }, [rush, plan, profile, strategy, sync, catalog, useBank]);
-  if (!rows.length) return null;
 
   const missingQty = (n: number) => (Number.isFinite(n) && n > 0 ? Math.ceil(n) : 0);
   const labelFor = (row: (typeof rows)[number]) => row.name || shortEntityId(row.id);
@@ -49,12 +50,24 @@ export function MasteryIngredients(props: Props) {
   const text = missing
     .map(row => `${formatNumber(missingQty(row.missing))} × ${labelFor(row)} — ${[...row.sources].join(" / ") || "Supply"}`)
     .join("\n");
+
+  useEffect(() => {
+    if (copy && !copy.success && copy.text === text) {
+      fallbackTextareaRef.current?.focus();
+      fallbackTextareaRef.current?.select();
+    }
+  }, [copy, text]);
+
+  if (!rows.length) return null;
+
   async function copyMissing() {
     try {
       await navigator.clipboard.writeText(text);
       setCopy({ text, success: true });
     } catch {
       setCopy({ text, success: false });
+      fallbackTextareaRef.current?.focus();
+      fallbackTextareaRef.current?.select();
     }
   }
   const button = "rounded border border-[var(--mi2-border-strong)] px-2.5 py-1.5 text-xs font-semibold hover:bg-white/5 aria-pressed:border-amber-400/50 aria-pressed:bg-amber-400/10 aria-pressed:text-amber-200";
@@ -80,7 +93,7 @@ export function MasteryIngredients(props: Props) {
         </div>
       </div>
       {copy?.text === text && !copy.success && (
-        <textarea readOnly aria-label="Copy missing ingredients manually"
+        <textarea ref={fallbackTextareaRef} readOnly aria-label="Copy missing ingredients manually"
           className="w-full border-t border-[var(--mi2-border)] bg-[#1b1917] p-3 text-xs text-[var(--mi2-text)]" value={text}
           onFocus={event => event.target.select()} autoFocus />
       )}
@@ -134,4 +147,4 @@ export function MasteryIngredients(props: Props) {
       )}
     </section>
   );
-}
+});

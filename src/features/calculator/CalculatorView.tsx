@@ -339,8 +339,15 @@ export function CalculatorView({
     [overrideBundle, currentTargetKey],
   );
 
+  const selfSupplySupported =
+    companion &&
+    selectedTarget !== null &&
+    typeof mode === "object" &&
+    ("TargetQuantity" in mode || ("TargetLevel" in mode && !("Combat" in selectedTarget)));
+  const effectiveSelfSupply = selfSupply && selfSupplySupported;
+
   const matchesQuote = rankingSelection && selectedTarget && settings &&
-    stableStringify(mode) === stableStringify(settings.mode) && !selfSupply && objective === settings.objective &&
+    stableStringify(mode) === stableStringify(settings.mode) && !effectiveSelfSupply && objective === settings.objective &&
     progressionMode === settings.progression_mode && denominator === settings.denominator &&
     previewLocked === settings.preview_locked && keepByproducts.length === 0 &&
     stableStringify(nodeOverrides) === stableStringify(rankedGear(
@@ -618,7 +625,7 @@ export function CalculatorView({
       ...(rankingSelection && {
         target_skill_id: rankingSelection.skillId,
         steady_state_hours: rankingSelection.settings.steady_state_hours,
-        use_bank_for_submaterials: rankingSelection.bankFirst && !selfSupply && mode !== "MaxFromStock",
+        use_bank_for_submaterials: rankingSelection.bankFirst && !effectiveSelfSupply && mode !== "MaxFromStock",
         ...(rankingSelection.settings.no_bank_consumables && mode !== "MaxFromStock" && {
           no_bank_consumables: true,
         }),
@@ -627,9 +634,8 @@ export function CalculatorView({
         ? settings.fund_gp
         : mode === "AfkSchedule" || (typeof mode === "object" &&
           ("TargetQuantity" in mode || "TargetLevel" in mode || "TargetXp" in mode)),
-      ...(selfSupply && mode !== "MaxFromStock" && { no_bank_consumables: true }),
-      self_supply_quantity: selfSupply && typeof mode === "object" &&
-        ("TargetQuantity" in mode || "TargetLevel" in mode),
+      ...(effectiveSelfSupply && { no_bank_consumables: true }),
+      self_supply_quantity: effectiveSelfSupply,
       mode,
       denominator,
       objective,
@@ -648,7 +654,7 @@ export function CalculatorView({
     settings,
     // An embedded AFK report belongs to the catalog used by its chain request.
     catalog,
-    selfSupply,
+    effectiveSelfSupply,
     mode,
     denominator,
     objective,
@@ -673,8 +679,8 @@ export function CalculatorView({
   }, [chainRequest, profile, visibleBundle, rankingSelection]);
 
   const options = useMemo<PlanOptions | null>(() => selectedTarget && ({
-    target: selectedTarget, mode, progressionMode, objective, selfSupply, nodeOverrides, keepByproducts
-  }), [selectedTarget, mode, progressionMode, objective, selfSupply, nodeOverrides, keepByproducts]);
+    target: selectedTarget, mode, progressionMode, objective, selfSupply: effectiveSelfSupply, nodeOverrides, keepByproducts
+  }), [selectedTarget, mode, progressionMode, objective, effectiveSelfSupply, nodeOverrides, keepByproducts]);
   useEffect(() => {
     if (!rankingSelection && rememberPlan && options && catalog && !isLocalPreview) writePlan(profile.id, {
       ...options, loadoutFingerprint, view: subTab, baseline:pinnedBaseline, fingerprint:catalog.fingerprint?.melvor_base_md5 ?? "",
@@ -1336,7 +1342,7 @@ export function CalculatorView({
   const handleAutoEquipNode = useCallback(
     async (node: NodeReport) => {
       if (!chainRequest) return;
-      const target = sourceKindToAutoEquipTarget(node, catalog);
+      const target = sourceKindToAutoEquipTarget(node, catalog, chainRequest.target);
       if (!target) return;
       const seq = ++autoEquipSeqRef.current;
       autoEquipRunningRef.current = true;
@@ -2213,7 +2219,7 @@ export function CalculatorView({
         </p>
       )}
       {companion && selectedTarget && <CompanionGoal catalog={catalog} profile={profile} target={selectedTarget} report={report}
-        mode={mode} onMode={handleChangeMode} selfSupply={selfSupply}
+        mode={mode} onMode={handleChangeMode} selfSupply={effectiveSelfSupply}
         onSupply={value=>{ if (!pinnedBaseline) pin(); setSelfSupply(value); }}
         onOptions={()=>setShowOptions(v=>!v)} steps={allNodes.length} stale={!reportMatchesRequest}/>}
       <div ref={optionsRef} hidden={companion && !showOptions}>

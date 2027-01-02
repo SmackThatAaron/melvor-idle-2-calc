@@ -28,6 +28,7 @@ import type {
   ChainNodeOverride,
   ChainRequest,
   ChainSimulationReport,
+  ChainTarget,
   CombatTarget,
   DepletionMode,
   NodeReport,
@@ -114,6 +115,7 @@ export function sourceKindToCombatTarget(
 export function sourceKindToAutoEquipTarget(
   node: NodeReport,
   catalog: CatalogIndexDto | null,
+  chainTarget?: ChainTarget | null,
 ): AutoEquipTarget | null {
   const kind = node.source_kind;
   const combatTarget = sourceKindToCombatTarget(kind, catalog);
@@ -123,6 +125,7 @@ export function sourceKindToAutoEquipTarget(
   if (typeof kind !== "object") {
     return null;
   }
+  const isRootLevel = node.node_path.length <= 1;
   if ("Gathering" in kind) {
     const { skill_id, recipe_id } = kind.Gathering;
     if (skill_id === "MelvorBase:Woodcutting") {
@@ -132,8 +135,23 @@ export function sourceKindToAutoEquipTarget(
       return { SkillAction: { Mining: { recipe_id } } };
     }
     if (skill_id === "MelvorBase:Fishing") {
+      const targetFishing =
+        isRootLevel &&
+        chainTarget &&
+        "SkillAction" in chainTarget &&
+        "Fishing" in chainTarget.SkillAction &&
+        chainTarget.SkillAction.Fishing.recipe_id === recipe_id
+          ? chainTarget.SkillAction.Fishing
+          : null;
       return {
-        SkillAction: { Fishing: { recipe_id, priority_product_id: node.item_id } },
+        SkillAction: {
+          Fishing: {
+            recipe_id,
+            priority_product_id: targetFishing
+              ? (targetFishing.priority_product_id ?? null)
+              : node.item_id,
+          },
+        },
       };
     }
     if (skill_id === "MelvorBase:Hunting") {
@@ -179,9 +197,22 @@ export function sourceKindToAutoEquipTarget(
     if (skill_id === "MelvorBase:ItemUpgrade") {
       return null;
     }
+    const targetArtisan =
+      isRootLevel &&
+      chainTarget &&
+      "SkillAction" in chainTarget &&
+      "Artisan" in chainTarget.SkillAction &&
+      chainTarget.SkillAction.Artisan.skill_id === skill_id &&
+      chainTarget.SkillAction.Artisan.recipe_id === recipe_id
+        ? chainTarget.SkillAction.Artisan
+        : null;
     return {
       SkillAction: {
-        Artisan: { skill_id, recipe_id, alternative_reward_mode_id: null },
+        Artisan: {
+          skill_id,
+          recipe_id,
+          alternative_reward_mode_id: targetArtisan?.alternative_reward_mode_id ?? null,
+        },
       },
     };
   }
@@ -467,7 +498,8 @@ export function SupplyTreeTable({
               const iconUrl = resolveIconForEntity(catalog, node.item_id, node.skill_id);
               const combatTarget = sourceKindToCombatTarget(node.source_kind, catalog);
               const extraBatch = node.selection_reason === "StockSupplement";
-              const autoEquipTarget = !extraBatch && sourceKindToAutoEquipTarget(node, catalog);
+              const autoEquipTarget =
+                !extraBatch && sourceKindToAutoEquipTarget(node, catalog, chainRequest.target);
 
               const byproductIds = Object.keys(node.byproducts_produced).filter(
                 (id) => (node.byproducts_produced[id] ?? 0) > 0,
@@ -882,7 +914,21 @@ export function SupplyTreeTable({
                     <StepGp node={node} report={report} />
                   </td>
                 </tr>
-                {isDropPoolOpen && (
+                {isDropPoolOpen && (() => {
+                  const resolvedDrops = nodeDrops.map((d) => {
+                    const globalKept = (profile.keep_items ?? []).includes(d.item_id);
+                    const itemOverride = nodeOverrides[d.item_id]?.keep_byproduct;
+                    const effectiveKept =
+                      itemOverride !== undefined && itemOverride !== null
+                        ? itemOverride
+                        : keepSet.has(d.item_id) || d.kept;
+                    return { drop: d, globalKept, effectiveKept };
+                  });
+                  const grossLootGpPerHr = resolvedDrops.reduce(
+                    (acc, { drop, effectiveKept }) => acc + (effectiveKept ? 0 : drop.gp_per_hr),
+                    0,
+                  );
+                  return (
                   <tr
                     data-testid={`drop-pool-row-${node.node_path_key}`}
                     className="bg-slate-950/75"
@@ -897,20 +943,12 @@ export function SupplyTreeTable({
                         </span>
                         <span className="mi2-mono text-[10px] text-amber-300">
                           Gross Loot Value:{" "}
-                          {formatCompact(
-                            nodeDrops.reduce((acc, d) => acc + (d.kept ? 0 : d.gp_per_hr), 0),
-                          )}{" "}
+                          {formatCompact(grossLootGpPerHr)}{" "}
                           GP/hr
                         </span>
                       </div>
                       <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                        {nodeDrops.map((d) => {
-                          const globalKept = (profile.keep_items ?? []).includes(d.item_id);
-                          const itemOverride = nodeOverrides[d.item_id]?.keep_byproduct;
-                          const effectiveKept =
-                            itemOverride !== undefined && itemOverride !== null
-                              ? itemOverride
-                              : keepSet.has(d.item_id) || d.kept;
+                        {resolvedDrops.map(({ drop: d, globalKept, effectiveKept }) => {
                           return (
                             <div
                               key={d.item_id}
@@ -1011,7 +1049,8 @@ export function SupplyTreeTable({
                       </div>
                     </td>
                   </tr>
-                )}
+                  );
+                })()}
                 </Fragment>
               );
             })}

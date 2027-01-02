@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 
 import { formatSignedDelta } from "../../lib/format";
+import { stableStringify } from "../../lib/stableStringify";
 import type { ChainSimulationReport } from "../../lib/types";
 import { formatSignedDeathPct, formatSignedHours } from "./KpiStrip";
 
@@ -51,7 +52,7 @@ export function PinBaselineBar({
 }: PinBaselineBarProps) {
   const modeMatches =
     pinnedBaseline && currentReport
-      ? JSON.stringify(currentReport.mode) === JSON.stringify(pinnedBaseline.report.mode)
+      ? stableStringify(currentReport.mode) === stableStringify(pinnedBaseline.report.mode)
       : true;
   const denomMatches =
     pinnedBaseline && currentReport
@@ -136,33 +137,41 @@ export function PinBaselineBar({
                 Δ Time {formatSignedHours(diff.deltaTime)}
               </span>
             )}
-            <span
-              className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
-                diff.deltaGp,
-                false,
-                0.5,
-              )}`}
-            >
-              {formatSignedDelta(diff.deltaGp, "GP/hr")}
-            </span>
-            <span
-              className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
-                diff.deltaTargetXp,
-                false,
-                0.5,
-              )}`}
-            >
-              {formatSignedDelta(diff.deltaTargetXp, "XP/hr")}
-            </span>
-            <span
-              className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
-                diff.deltaTotalXp,
-                false,
-                0.5,
-              )}`}
-            >
-              {formatSignedDelta(diff.deltaTotalXp, "Total XP/hr")}
-            </span>
+            {denomMatches ? (
+              <>
+                <span
+                  className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
+                    diff.deltaGp,
+                    false,
+                    0.5,
+                  )}`}
+                >
+                  {formatSignedDelta(diff.deltaGp, "GP/hr")}
+                </span>
+                <span
+                  className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
+                    diff.deltaTargetXp,
+                    false,
+                    0.5,
+                  )}`}
+                >
+                  {formatSignedDelta(diff.deltaTargetXp, "XP/hr")}
+                </span>
+                <span
+                  className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
+                    diff.deltaTotalXp,
+                    false,
+                    0.5,
+                  )}`}
+                >
+                  {formatSignedDelta(diff.deltaTotalXp, "Total XP/hr")}
+                </span>
+              </>
+            ) : (
+              <span className="text-[11px] text-slate-400">
+                Rate deltas hidden (time basis differs)
+              </span>
+            )}
             <span
               className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
                 diff.deltaDeathPct,

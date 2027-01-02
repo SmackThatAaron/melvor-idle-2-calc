@@ -207,18 +207,24 @@ export function SourceDropdown({
         return;
       }
 
-      // Close if the trigger scrolled outside its visible scroll container
-      const scrollParent = btn.closest(".mi2-table-wrapper");
-      if (scrollParent) {
-        const pr = scrollParent.getBoundingClientRect();
-        if (
-          pr.width > 0 &&
-          pr.height > 0 &&
-          (rect.bottom <= pr.top ||
-            rect.top >= pr.bottom ||
-            rect.right <= pr.left ||
-            rect.left >= pr.right)
-        ) {
+      // Close if the trigger scrolled outside any visible scrollable ancestor
+      for (
+        let ancestor = btn.parentElement;
+        ancestor && ancestor !== document.documentElement;
+        ancestor = ancestor.parentElement
+      ) {
+        const style = window.getComputedStyle(ancestor);
+        const clipsX = /(auto|scroll|hidden|clip)/.test(style.overflowX);
+        const clipsY = /(auto|scroll|hidden|clip)/.test(style.overflowY);
+        const isScrollWrapper = ancestor.classList.contains("mi2-table-wrapper");
+        if (!clipsX && !clipsY && !isScrollWrapper) continue;
+        const pr = ancestor.getBoundingClientRect();
+        if (pr.width <= 0 || pr.height <= 0) continue;
+        const outsideY =
+          (clipsY || isScrollWrapper) && (rect.bottom <= pr.top || rect.top >= pr.bottom);
+        const outsideX =
+          (clipsX || isScrollWrapper) && (rect.right <= pr.left || rect.left >= pr.right);
+        if (outsideX || outsideY) {
           setOpen(false);
           return;
         }
@@ -467,15 +473,28 @@ export function SourceDropdown({
                   {cannotReplenish(alt.source_kind) && (
                     <small className="block text-amber-300">{stockWarning}</small>
                   )}
-                  {!alt.blocked_reason && compactLabel && (
-                    <div className="source-total">
-                      {alt.denominator_hours <= 1e-9
-                        ? alt.net_gp_total != null && Number.isFinite(alt.net_gp_total)
-                          ? `${formatCompact(alt.net_gp_total)} GP total · Instant`
-                          : "Instant"
-                        : `${formatCompact(alt.true_net_gp_per_hr * alt.denominator_hours)} GP total · ${formatCompact(alt.true_net_gp_per_hr)} GP/hr`}
-                    </div>
-                  )}
+                  {!alt.blocked_reason && compactLabel && (() => {
+                    if (alt.denominator_hours <= 1e-9) {
+                      return (
+                        <div className="source-total">
+                          {alt.net_gp_total != null && Number.isFinite(alt.net_gp_total)
+                            ? `${formatCompact(alt.net_gp_total)} GP total · Instant`
+                            : "Instant"}
+                        </div>
+                      );
+                    }
+                    const totalGp = alt.true_net_gp_per_hr * alt.denominator_hours;
+                    const parts: string[] = [];
+                    if (Number.isFinite(totalGp)) {
+                      parts.push(`${formatCompact(totalGp)} GP total`);
+                    }
+                    if (Number.isFinite(alt.true_net_gp_per_hr)) {
+                      parts.push(`${formatCompact(alt.true_net_gp_per_hr)} GP/hr`);
+                    }
+                    return parts.length > 0 ? (
+                      <div className="source-total">{parts.join(" · ")}</div>
+                    ) : null;
+                  })()}
                   {/* Inline Live Delta Pills */}
                   {alt.blocked_reason ? (
                     <small className="block text-amber-300">{alt.blocked_reason}</small>
@@ -484,9 +503,20 @@ export function SourceDropdown({
                       {alt.wall_clock_hours != null && <span>{formatHours(alt.wall_clock_hours)} elapsed</span>}
                       <span>
                         {chainRequest.denominator === "WallClockMax" || alt.active_hours <= 1e-12
-                          ? "Elapsed" : "Active"}: {formatCompact(alt.effective_target_xp_per_hr)} XP/hr
+                          ? "Elapsed" : "Active"}:{" "}
+                        {Number.isFinite(alt.effective_target_xp_per_hr)
+                          ? formatCompact(alt.effective_target_xp_per_hr)
+                          : "—"}{" "}
+                        XP/hr
                       </span>
-                      {!compactLabel && <span>{formatCompact(alt.true_net_gp_per_hr)} GP/hr</span>}
+                      {!compactLabel && (
+                        <span>
+                          {Number.isFinite(alt.true_net_gp_per_hr)
+                            ? formatCompact(alt.true_net_gp_per_hr)
+                            : "—"}{" "}
+                          GP/hr
+                        </span>
+                      )}
                       {alt.death_probability > 0 && <span className="text-rose-300">{formatNumber(100 * alt.death_probability)}% death risk</span>}
                     </div>
                   ) : (

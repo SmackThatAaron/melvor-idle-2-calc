@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarClock,
   ArrowRight,
@@ -243,12 +243,15 @@ export function PlannerView({
 
   const resultMismatched =
     !!result && (result.profile !== profile || result.catalog !== catalog);
-  const view =
-    expired || (stopped && resultMismatched)
-      ? null
-      : result
-        ? { ...result, stale: result.stale || resultMismatched }
-        : null;
+  const view = useMemo(
+    () =>
+      expired || (stopped && resultMismatched)
+        ? null
+        : result
+          ? { ...result, stale: result.stale || resultMismatched }
+          : null,
+    [expired, stopped, resultMismatched, result],
+  );
   const validation = view?.report.guide?.fastest?.route;
   const incomplete = !!validation && validation.completed < validation.trials;
   const [retry, setRetry] = useState(0);
@@ -414,6 +417,16 @@ export function PlannerView({
     setStopped(false);
     setRetry((i) => i + 1);
   };
+  const startRef = useRef(start);
+  startRef.current = start;
+  const guideSettingsRef = useRef(guideSettings);
+  guideSettingsRef.current = guideSettings;
+  const onReanchorSubmitted = useCallback(() => {
+    startRef.current(submitted ?? guideSettingsRef.current);
+  }, [submitted]);
+  const onReanchorPinned = useCallback(() => {
+    if (pinnedGuide) startRef.current(pinnedGuide.settings);
+  }, [pinnedGuide]);
   useEffect(() => {
     if (cancelGeneration !== initialCancel) {
       setStopped(true);
@@ -840,8 +853,9 @@ export function PlannerView({
                         )}
                         onChange={(e) => {
                           const raw = e.target.value.trim();
-                          const parsed = raw === "" ? 0 : Number.parseInt(raw, 10);
-                          if (Number.isFinite(parsed)) {
+                          const num = raw === "" ? 0 : Number(raw);
+                          if (Number.isFinite(num)) {
+                            const parsed = Math.trunc(num);
                             select({
                               Mastery: {
                                 ...goal.Mastery,
@@ -901,8 +915,9 @@ export function PlannerView({
                           select({ Item: { ...goal.Item, quantity: 0 } });
                           return;
                         }
-                        const parsed = Number.parseInt(raw, 10);
-                        if (Number.isFinite(parsed)) {
+                        const num = Number(raw);
+                        if (Number.isFinite(num)) {
+                          const parsed = Math.trunc(num);
                           select({
                             Item: {
                               ...goal.Item,
@@ -1090,8 +1105,9 @@ export function PlannerView({
                     value={limits.max_upgrades}
                     onChange={(e) => {
                       const raw = e.target.value.trim();
-                      const parsed = raw === "" ? 0 : Number.parseInt(raw, 10);
-                      if (Number.isFinite(parsed)) {
+                      const num = raw === "" ? 0 : Number(raw);
+                      if (Number.isFinite(num)) {
+                        const parsed = Math.trunc(num);
                         update({ max_upgrades: Math.max(0, Math.min(100, parsed)) });
                       }
                     }}
@@ -1253,7 +1269,7 @@ export function PlannerView({
                 view.report.guide.is_preview ? null : (view.pinnedRecord ?? null)
               }
               isRefining={Boolean(state)}
-              onReanchor={() => start(submitted ?? guideSettings)}
+              onReanchor={onReanchorSubmitted}
             />
           ) : !submitted && showGuide && pinnedGuide?.report.guide ? (
             <GuideResults
@@ -1263,7 +1279,7 @@ export function PlannerView({
               guide={pinnedGuide.report.guide}
               pinnedRecord={pinnedGuide}
               isRefining={false}
-              onReanchor={() => start(pinnedGuide.settings)}
+              onReanchor={onReanchorPinned}
             />
           ) : view ? (
             <RouteResults

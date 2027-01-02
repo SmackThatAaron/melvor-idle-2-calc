@@ -10,6 +10,7 @@ export interface SaveImportModalProps {
   catalogReady: boolean;
   onClose: () => void;
   onImported: (result: SaveImportDto, savedToProfiles: boolean) => void;
+  onSavedAfterClose?: (result: SaveImportDto) => void;
 }
 
 export function SaveImportModal({
@@ -17,10 +18,15 @@ export function SaveImportModal({
   catalogReady,
   onClose,
   onImported,
+  onSavedAfterClose,
 }: SaveImportModalProps) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const isMountedRef = useRef(true);
+  const onImportedRef = useRef(onImported);
+  onImportedRef.current = onImported;
+  const onSavedAfterCloseRef = useRef(onSavedAfterClose);
+  onSavedAfterCloseRef.current = onSavedAfterClose;
   const discoverSeqRef = useRef(0);
   const importSeqRef = useRef(0);
   const browseSeqRef = useRef(0);
@@ -178,11 +184,20 @@ export function SaveImportModal({
             setCommittingSave(false);
           }
         }
-        if (!isMountedRef.current || seq !== importSeqRef.current) return;
+        if (!isMountedRef.current || seq !== importSeqRef.current) {
+          // The backend disk write already succeeded after the dialog closed;
+          // notify the parent so the profile list stays synchronized with disk.
+          if (onSavedAfterCloseRef.current) {
+            onSavedAfterCloseRef.current(dto);
+          } else {
+            onImportedRef.current(dto, true);
+          }
+          return;
+        }
       }
       setImportingPath(null);
       setImportResult(dto);
-      onImported(dto, shouldPersist);
+      onImportedRef.current(dto, shouldPersist);
     } catch (err) {
       if (!isMountedRef.current || seq !== importSeqRef.current) return;
       setImportingPath(null);

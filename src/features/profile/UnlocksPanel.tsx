@@ -109,9 +109,11 @@ function DraftNumberInput({
       onChange={(e) => {
         const raw = e.target.value;
         setDraft(raw);
-        if (raw.trim() === "") return;
-        const parsed = integer ? Number.parseInt(raw, 10) : Number(raw);
-        if (!Number.isFinite(parsed)) return;
+        const trimmed = raw.trim();
+        if (trimmed === "") return;
+        const num = Number(trimmed);
+        if (!Number.isFinite(num)) return;
+        const parsed = integer ? Math.trunc(num) : num;
         let clamped = parsed;
         if (min !== undefined && clamped < min) clamped = min;
         if (max !== undefined && clamped > max) clamped = max;
@@ -243,6 +245,9 @@ export function UnlocksPanel({
       if (prev.journal_xp < minXp || prev.journal_xp >= maxXpExclusive) {
         next.journal_xp = minXp;
       }
+    }
+    if (patch.discovered === undefined && (next.journal_xp > 0 || next.journal_level > 1)) {
+      next.discovered = true;
     }
     onChangeProfile({
       ...profile,
@@ -717,6 +722,7 @@ export function UnlocksPanel({
                           onCommit={(xp) =>
                             updateHuntingAnimal(animal.id, {
                               journal_xp: xp,
+                              ...(xp > 0 ? { discovered: true } : {}),
                             })
                           }
                           className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-xs text-slate-100 tabular-nums"

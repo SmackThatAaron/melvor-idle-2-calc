@@ -507,9 +507,16 @@ button:disabled {
 .plan-area > [hidden] {
   display: none;
 }
-.goal-panel,
-.chain-section {
-  overflow: hidden;
+.goal-panel > :first-child,
+.chain-section > :first-child,
+.chain-section > :first-child > .chain-nav:first-child {
+  border-top-left-radius: 5px;
+  border-top-right-radius: 5px;
+}
+.goal-panel > :last-child,
+.chain-section > :last-child {
+  border-bottom-left-radius: 5px;
+  border-bottom-right-radius: 5px;
 }
 .goal-hero {
   min-height: 151px;
@@ -1516,8 +1523,13 @@ button:disabled {
   font-size: 13px;
   margin-top: 5px;
 }
-.training-panel {
-  overflow: hidden;
+.training-panel > :first-child {
+  border-top-left-radius: 5px;
+  border-top-right-radius: 5px;
+}
+.training-panel > :last-child {
+  border-bottom-left-radius: 5px;
+  border-bottom-right-radius: 5px;
 }
 .training-controls,
 .training-note {

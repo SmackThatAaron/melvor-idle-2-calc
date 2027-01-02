@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { MasteryIngredients } from "./MasteryIngredients";
 import {
   CheckCircle2,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { GameIcon } from "../../components/GameIcon";
 import { ItemStats } from "../../components/ItemStats";
+import { getCatalogLookup } from "../../lib/catalogLookup";
 import { formatHours, formatNumber, shortEntityId } from "../../lib/format";
 import { isMasteryRankSatisfied, liveMasteryLabel, masteryStepDone, syncGuideWithProfile } from "../../lib/guideSync";
 import type {
@@ -38,7 +39,7 @@ function TrialRange({ route }: Pick<GuideStrategy, "route">) {
   );
 }
 
-export function GuideResults({
+export const GuideResults = memo(function GuideResults({
   catalog,
   profile,
   report,
@@ -56,22 +57,15 @@ export function GuideResults({
   onReanchor: () => void;
 }) {
   const [preferFewerSwitches, setPreferFewerSwitches] = useState(false);
+  const [phaseOpenOverrides, setPhaseOpenOverrides] = useState<Record<string, boolean>>({});
 
   const strategy: GuideStrategy | null =
     (preferFewerSwitches && guide.fewer_switches) || guide.fastest || null;
 
-  const items = useMemo(
-    () => new Map(catalog.items.map((i) => [i.id, i])),
-    [catalog],
-  );
-  const skills = useMemo(
-    () => new Map(catalog.skills.map((s) => [s.id, s])),
-    [catalog],
-  );
-  const currencies = useMemo(
-    () => new Map(catalog.currencies.map((c) => [c.id, c])),
-    [catalog],
-  );
+  const lookup = useMemo(() => getCatalogLookup(catalog), [catalog]);
+  const items = lookup.itemsById;
+  const skills = lookup.skillsById;
+  const currencies = lookup.currenciesById;
 
   const name = (id: string) =>
     items.get(id)?.display_name ??
@@ -380,6 +374,8 @@ export function GuideResults({
 
         {strategy.macro_phases.map((phase: GuidePhase, pIdx: number) => {
           const status = sync?.phaseStatus[phase.id] ?? "upcoming";
+          const defaultOpen = status === "active" || (pIdx === 0 && status !== "done");
+          const isOpen = phaseOpenOverrides[phase.id] ?? defaultOpen;
           const phaseSteps = strategy.route.steps.slice(
             phase.active_step_start,
             phase.active_step_end,
@@ -388,7 +384,14 @@ export function GuideResults({
             <details
               key={phase.id}
               className={`guide-phase guide-phase-${status}`}
-              open={status === "active" || (pIdx === 0 && status !== "done")}
+              open={isOpen}
+              onToggle={(e) => {
+                const next = e.currentTarget.open;
+                if (next === isOpen) return;
+                setPhaseOpenOverrides((prev) =>
+                  prev[phase.id] === next ? prev : { ...prev, [phase.id]: next },
+                );
+              }}
             >
               <summary className="guide-phase-summary">
                 <ChevronRight size={16} aria-hidden="true" />
@@ -458,7 +461,10 @@ export function GuideResults({
                         {s.actions > 0 && (
                           <span>{formatNumber(s.actions)} actions</span>
                         )}
-                        <span>{formatHours(s.active_hours)}</span>
+                        <span>
+                          {formatHours(Math.max(s.passive_hours, s.active_hours))}
+                          {s.passive_hours > 0 ? " passive" : ""}
+                        </span>
                       </div>
                       {Object.keys(s.inputs).length > 0 && (
                         <p>
@@ -612,4 +618,4 @@ export function GuideResults({
       )}
     </>
   );
-}
+});

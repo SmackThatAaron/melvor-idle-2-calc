@@ -1,4 +1,5 @@
 import {
+  currencyBalance,
   evaluateRequirementsLocal,
   type CatalogIndexDto,
   type CombatLabReport,
@@ -7,13 +8,16 @@ import {
 } from "../../lib/types";
 
 export interface SlayerAlternative {
+  id: string;
   label: string;
   order: CombatLabRequest;
   fee: number;
   block?: string;
+  reroll?: string;
 }
 
 export interface SlayerComparison {
+  id: string;
   label: string;
   net: number;
   xp: number;
@@ -43,11 +47,14 @@ export function slayerAlternatives(
   const available = new Set(report.slayer_available_enemies ?? []);
   const names = new Map(catalog.enemies.map((e) => [e.id, e.display_name]));
   const name = (eid: string) => names.get(eid) ?? eid;
-  const slots = master.block_slot_requirements?.filter((reqs) =>
-    evaluateRequirementsLocal(reqs, profile, catalog).unlocked,
-  ).length ?? master.block_slot_count;
+  const slots =
+    master.block_slot_requirements && master.block_slot_requirements.length > 0
+      ? master.block_slot_requirements.filter((reqs) =>
+          evaluateRequirementsLocal(reqs, profile, catalog).unlocked,
+        ).length
+      : master.block_slot_count;
   const currency = master.block_cost.currency_id;
-  const balance = profile.owned_pool.currencies[currency] ?? 0;
+  const balance = currencyBalance(profile.owned_pool, currency) ?? 0;
   const price = report.slayer_effective_block_cost;
   const skipped = new Set([...prefs.global_skip_enemies, ...current.skipped_enemies]);
   const rows = Object.values(report.slayer_per_enemy).filter((e) => available.has(e.enemy_id));
@@ -58,7 +65,15 @@ export function slayerAlternatives(
       || a.slayer_coins_gross / a.elapsed_hours - b.slayer_coins_gross / b.elapsed_hours)
     .map((e) => e.enemy_id);
   const alternatives: SlayerAlternative[] = [];
+  const seenIds = new Set<string>();
   function add(label: string, block?: string, reroll?: string, removeSkips = false) {
+    if (block && reroll && block === reroll) return;
+    const altId = removeSkips
+      ? "remove-skips"
+      : [block ? `block:${block}` : "", reroll ? `reroll:${reroll}` : ""]
+          .filter(Boolean)
+          .join("|");
+    if (!altId || seenIds.has(altId)) return;
     const fee = block ? price : 0;
     if (fee == null || (block && (fee <= 0 || balance < fee || slots <= blocked.length
       || currency !== master?.reward_currency))) return;
@@ -71,8 +86,9 @@ export function slayerAlternatives(
       blocked_enemies: block ? [...blocked, block] : [...blocked],
       skipped_enemies: overrides,
     };
+    seenIds.add(altId);
     alternatives.push({
-      label, block, fee,
+      id: altId, label, block, reroll, fee,
       order: {
         ...request,
         profile: {
@@ -107,6 +123,7 @@ export function slayerComparison(
   if (alternative?.block && !report.slayer_blocked_enemies?.includes(alternative.block)) return null;
   const fee = alternative?.fee ?? 0;
   return {
+    id: alternative?.id ?? "current",
     label: alternative?.label ?? "Current rules",
     net: report.slayer_coins_per_hr - fee / hours,
     xp: report.xp_per_hr["MelvorBase:Slayer"] ?? 0,

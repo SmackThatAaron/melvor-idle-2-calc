@@ -1002,7 +1002,9 @@ describe("CombatLabView", () => {
     expect(profile.owned_pool.currencies[currency]).toBe(480);
     report.slayer_available_enemies = [first, third];
     expect(slayerAlternatives(catalog, req, report).some((x) => x.block === second)).toBe(false);
-    master.block_slot_requirements = [];
+    master.block_slot_requirements = [
+      [{ kind: { Level: { skill_id: "MelvorBase:Slayer", level: 99 } }, is_or: false }],
+    ];
     expect(slayerAlternatives(catalog, req, report).every((x) => !x.block)).toBe(true);
     expect(slayerComparison(report, joint)).toBeNull();
   });

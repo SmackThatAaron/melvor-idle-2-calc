@@ -140,9 +140,11 @@ function DraftQuantityInput({
       onChange={(e) => {
         const raw = e.target.value;
         setDraft(raw);
-        if (raw.trim() === "") return;
-        const parsed = Number.parseInt(raw, 10);
-        if (!Number.isFinite(parsed) || parsed < 0) return;
+        const trimmed = raw.trim();
+        if (trimmed === "") return;
+        const num = Number(trimmed);
+        if (!Number.isFinite(num) || num < 0) return;
+        const parsed = Math.trunc(num);
         onCommit(Math.min(parsed, Number.MAX_SAFE_INTEGER));
       }}
       onBlur={() => {

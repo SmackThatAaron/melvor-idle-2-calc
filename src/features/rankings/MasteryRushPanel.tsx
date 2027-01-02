@@ -428,7 +428,9 @@ function PrepBreakdownBox({
                     {qty > 0 && (
                       <span className="mi2-mono ml-1 text-[10.5px] opacity-90">
                         ×{formatNumber(qty)}
-                        {isBank ? " from bank" : ""}
+                        {isBank && !/\(from bank\)\s*$/i.test(prep.source_label)
+                          ? " from bank"
+                          : ""}
                       </span>
                     )}
                     {!isBank && prep.qty_from_bank > 0 && (

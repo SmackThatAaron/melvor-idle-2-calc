@@ -135,8 +135,10 @@ function Quantity({ value, change, crafts }: { value: number; change: (qty: numb
         onKeyDown={(e) => {
           if (e.key === "Enter") e.currentTarget.blur();
           if (e.key === "Escape") setDraft(null);
-          if (e.key === "ArrowUp" || e.key === "ArrowDown")
-            commit(Number(draft ?? value) + (e.key === "ArrowUp" ? 1 : -1));
+          if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+            const base = draft !== null && draft.trim() !== "" ? Number(draft) : value;
+            commit(base + (e.key === "ArrowUp" ? 1 : -1));
+          }
         }}
       />
       <button aria-label="Increase quantity" onClick={() => commit(value + 1)}>
