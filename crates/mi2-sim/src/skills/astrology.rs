@@ -346,6 +346,7 @@ pub(crate) fn simulate_astrology(
     // `scheduled_interval_ticks` (`_ticksLeft`) to match every boundary to the single tick.
     let mut timer_wait_ticks = cache.interval_ticks;
     let mut scheduled_interval_ticks = timer_wait_ticks;
+    let mut check_access_before_next_action = false;
 
     loop {
         if knowledge_target.is_some_and(|target| current_knowledge >= target) {
@@ -356,6 +357,7 @@ pub(crate) fn simulate_astrology(
             break;
         }
         if rt.is_stats_dirty() {
+            check_access_before_next_action = false;
             if !access.is_empty()
                 && req_groups
                     .iter()
@@ -366,6 +368,16 @@ pub(crate) fn simulate_astrology(
             }
             cache = std::sync::Arc::new(build_astrology_cache(&rt, constellation, &all_event_ids));
             rt.clear_stats_dirty();
+        } else if check_access_before_next_action {
+            check_access_before_next_action = false;
+            if !access.is_empty()
+                && req_groups
+                    .iter()
+                    .any(|group| !rt.entry_unlocked_slice(group))
+            {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break;
+            }
         }
 
         if !rt.advance_ticks_for_action(scheduled_interval_ticks) {
@@ -475,15 +487,7 @@ pub(crate) fn simulate_astrology(
         // End of `ActionTimerFiredHandler`: update `ActionTimer.WaitTime` from current stats
         // (after any trigger/level-up changes) BEFORE `RareEvents.Tick()` runs on this tick.
         if rt.is_stats_dirty() {
-            if !access.is_empty()
-                && req_groups
-                    .iter()
-                    .any(|group| !rt.entry_unlocked_slice(group))
-            {
-                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
-                rt.flush_deferred_rare_tick();
-                break;
-            }
+            check_access_before_next_action = !access.is_empty();
             cache = std::sync::Arc::new(build_astrology_cache(&rt, constellation, &all_event_ids));
             rt.clear_stats_dirty();
         }

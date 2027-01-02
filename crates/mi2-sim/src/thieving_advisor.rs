@@ -481,6 +481,7 @@ pub fn evaluate_thieving_advisory(
     let max_hitpoints = compute_player_max_hp(catalog, profile, &eff_loadout);
     let consumable_active = |c: &mi2_data::profile::ConsumableSlotConfig| -> bool {
         c.enabled
+            && c.quantity_override != Some(0)
             && (c.depletion_mode != mi2_data::profile::DepletionMode::Deplete
                 || c.quantity_override
                     .unwrap_or_else(|| profile.owned_pool.consumable_quantity(&c.item_id))

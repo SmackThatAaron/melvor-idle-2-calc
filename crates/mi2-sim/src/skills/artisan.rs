@@ -1417,12 +1417,16 @@ fn build_herblore_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::HerbloreRecipe) 
     let (item_costs, currency_costs) =
         SimRuntime::compute_modified_costs(&recipe.ingredients, pct_cost);
 
-    let flat_prod = stats.component_value("MelvorBase:HerbloreAction", "FlatProductQuantity");
-    let pct_prod = stats.component_value("MelvorBase:HerbloreAction", "PercentProductQuantity");
     let mut products: Vec<ArtisanProductSpec> = recipe
         .products
         .iter()
         .map(|p| {
+            let item_ctx = ctx.clone().with_item(&p.item_id);
+            let [flat_prod, pct_prod] = rt.components(
+                &item_ctx,
+                "MelvorBase:HerbloreAction",
+                ["FlatProductQuantity", "PercentProductQuantity"],
+            );
             let qty = combine_group_a(p.quantity as f64, flat_prod, pct_prod)
                 .max(1.0)
                 .trunc() as u64;
