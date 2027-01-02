@@ -123,12 +123,32 @@ impl Segment {
         Some(s)
     }
 
+    fn with_overgrowth(
+        &self,
+        catalog: &GameCatalog,
+        goal: &serde_json::Value,
+        base: f64,
+        rem_prog: f64,
+        seg_duration: f64,
+    ) -> f64 {
+        if self.payouts.overgrowth.is_none() {
+            return base;
+        }
+        let tmp = ActivityRate {
+            payouts: self.payouts.clone(),
+            ..ActivityRate::default()
+        };
+        overgrowth::rate(catalog, &tmp, goal, base, rem_prog, seg_duration)
+    }
+
     fn goal_rate(
         &self,
         catalog: &GameCatalog,
         target_id: &str,
         goal: &serde_json::Value,
         fallback_rate: f64,
+        rem_prog: f64,
+        seg_duration: f64,
     ) -> f64 {
         let use_output_qty = goal_bool(goal, "UseOutputQuantity");
         let item_filter = goal_str(goal, "Item");
@@ -146,7 +166,9 @@ impl Segment {
             | "MelvorBase:CookRecipe"
             | "MelvorBase:ArtisanCreateRecipe"
             | "MelvorBase:HerbloreBrewPotionGroup"
-            | "MelvorBase:HerbloreBrewPotionCategory" => self.outputs_per_hr,
+            | "MelvorBase:HerbloreBrewPotionCategory" => {
+                self.payouts.output_rate(rem_prog, self.outputs_per_hr)
+            }
             "MelvorBase:FishingFishRecipe" => self.catches_per_hr,
             "MelvorBase:ArtisanCompleteStep" => {
                 let Some(steps) = catalog
@@ -156,18 +178,28 @@ impl Segment {
                 else {
                     return fallback_rate;
                 };
-                self.actions_per_hr * steps
+                if rem_prog > 0.0 {
+                    self.actions_per_hr * rem_prog / (rem_prog / steps).ceil()
+                } else {
+                    self.actions_per_hr * steps
+                }
             }
             "MelvorBase:WoodcuttingDamageTree" => self.woodcutting_damage_per_hr,
             "MelvorBase:WoodcuttingInstantCut"
             | "MelvorBase:MiningEarlyBreak"
             | "MelvorBase:ArtisanSkipStep" => self.instant_or_skip_per_hr,
-            "MelvorBase:ItemStatistic" => item_filter
-                .and_then(|id| self.items_per_hr.get(id).copied())
-                .unwrap_or(0.0),
+            "MelvorBase:ItemStatistic" => {
+                let Some(id) = item_filter else {
+                    return 0.0;
+                };
+                let steady = self.items_per_hr.get(id).copied().unwrap_or(0.0);
+                let base = self.payouts.item_rate(id, rem_prog, steady);
+                self.with_overgrowth(catalog, goal, base, rem_prog, seg_duration)
+            }
             "MelvorBase:ActionGainItemValue" => {
                 let currency = goal_str(goal, "Currency");
-                self.items_per_hr
+                let base = self
+                    .items_per_hr
                     .iter()
                     .chain(self.sacrificed_per_hr.iter().map(|(id, rate)| (id, rate)))
                     .filter(|(id, _)| item_filter.is_none_or(|i| i == *id))
@@ -176,7 +208,8 @@ impl Segment {
                     })
                     .filter(|(price, _)| currency.is_none_or(|c| c == price.currency_id))
                     .map(|(price, rate)| price.quantity.max(0) as f64 * rate)
-                    .sum()
+                    .sum();
+                self.with_overgrowth(catalog, goal, base, rem_prog, seg_duration)
             }
             "MelvorBase:ArtisanPreserveItem"
             | "MelvorBase:PreserveHerbloreItem"
@@ -3548,7 +3581,14 @@ pub(super) fn rate_with_spent(
             let r = if seg.is_initial_charged {
                 charged_rate
             } else {
-                seg.goal_rate(catalog, &activity.target_id, goal, charged_rate)
+                seg.goal_rate(
+                    catalog,
+                    &activity.target_id,
+                    goal,
+                    charged_rate,
+                    0.0,
+                    take_h,
+                )
             };
             total_prog += r.max(0.0) * take_h;
             rem_h -= take_h;
@@ -3566,7 +3606,7 @@ pub(super) fn rate_with_spent(
                 return if seg.is_initial_charged {
                     charged_rate
                 } else {
-                    seg.goal_rate(catalog, &activity.target_id, goal, charged_rate)
+                    seg.goal_rate(catalog, &activity.target_id, goal, charged_rate, 0.0, 0.0)
                 };
             }
         }
@@ -3587,7 +3627,14 @@ pub(super) fn rate_with_spent(
         let r = if seg.is_initial_charged {
             charged_rate
         } else {
-            seg.goal_rate(catalog, &activity.target_id, goal, charged_rate)
+            seg.goal_rate(
+                catalog,
+                &activity.target_id,
+                goal,
+                charged_rate,
+                rem_prog,
+                0.0,
+            )
         };
         if seg_h.is_finite() {
             let cap = seg_h * r.max(0.0);
@@ -4172,13 +4219,13 @@ pub(super) fn agility_leg_for_tech_with_spent(
 
 /// Debits finite `Deplete` consumable charges burned during a committed planned step
 /// across all visited depletion segments from `profile` so subsequent planned mastery
-/// tasks reflect the exact reduced stocks.
+/// tasks reflect the exact reduced stocks. Returns `(changed, per_item_pool_debits)`.
 pub(super) fn advance(
     profile: &mut PlayerProfile,
     skill_id: &str,
     activity: &ActivityRate,
     hours: f64,
-) -> bool {
+) -> (bool, BTreeMap<String, u64>) {
     let mut empty = BTreeMap::new();
     advance_with_spent_opt(None, profile, skill_id, activity, hours, &mut empty)
 }
@@ -4192,7 +4239,7 @@ pub(super) fn advance_with_spent(
     activity: &ActivityRate,
     hours: f64,
     spent: &mut BTreeMap<String, f64>,
-) -> bool {
+) -> (bool, BTreeMap<String, u64>) {
     advance_with_spent_opt(Some(catalog), profile, skill_id, activity, hours, spent)
 }
 
@@ -4203,12 +4250,12 @@ fn advance_with_spent_opt(
     activity: &ActivityRate,
     hours: f64,
     spent: &mut BTreeMap<String, f64>,
-) -> bool {
+) -> (bool, BTreeMap<String, u64>) {
     let Some(p) = &activity.payouts.finite_consumables else {
-        return false;
+        return (false, BTreeMap::new());
     };
     if hours <= 0.0 || p.segments.is_empty() {
-        return false;
+        return (false, BTreeMap::new());
     }
 
     let eff_segs = p.effective_segments(catalog, spent);
@@ -4235,6 +4282,7 @@ fn advance_with_spent_opt(
     }
 
     let mut changed = false;
+    let mut debits: BTreeMap<String, u64> = BTreeMap::new();
     for (id, total_burned) in burned {
         if id == ASTRO_BONUS_KEY {
             let used = (total_burned - 1e-8).ceil().max(0.0) as i64;
@@ -4277,6 +4325,11 @@ fn advance_with_spent_opt(
                 .set_bank_quantity(&id, prev_bank.saturating_sub(used));
             changed = true;
         }
+        let pool_debit = used.min(prev_cons.max(prev_bank));
+        if pool_debit > 0 {
+            let entry = debits.entry(id.clone()).or_default();
+            *entry = entry.saturating_add(pool_debit);
+        }
         if let Some(lo) = profile.skill_loadouts.get_mut(skill_id) {
             let mut dec = |slot: &mut Option<mi2_data::profile::ConsumableSlotConfig>| {
                 if let Some(s) = slot
@@ -4305,7 +4358,7 @@ fn advance_with_spent_opt(
             }
         }
     }
-    changed
+    (changed, debits)
 }
 
 #[cfg(test)]

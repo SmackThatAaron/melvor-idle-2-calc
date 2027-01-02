@@ -407,8 +407,12 @@ fn collect_prep_steps(
         let hours = result.active_hours.max(result.passive_wall_hours) * scale_factor;
         let gp_cost = result.direct_gp_cost * scale_factor;
         let is_bank = matches!(node.source_kind, SourceKind::UseBankStock);
-        let is_bank_only_leaf =
-            is_bank || (depth > 0 && qty_to_produce == 0 && hours <= 0.0 && gp_cost <= 0.0 && qty_from_bank > 0);
+        let is_bank_only_leaf = is_bank
+            || (depth > 0
+                && qty_to_produce == 0
+                && hours <= 0.0
+                && gp_cost <= 0.0
+                && qty_from_bank > 0);
         let should_emit = qty_to_produce > 0 || qty_from_bank > 0 || hours > 0.0 || gp_cost > 0.0;
         let label = entity_name(catalog, &node.item_id);
         if should_emit {
@@ -539,13 +543,18 @@ impl Bill {
             .max(0.);
         }
         for prev in &previous.bank_inputs {
-            if let Some(cur) = self
-                .bank_inputs
-                .iter_mut()
-                .find(|entry| entry.item_id == prev.item_id)
-            {
-                cur.qty_needed = cur.qty_needed.saturating_sub(prev.qty_needed);
-                cur.qty_from_bank = cur.qty_from_bank.saturating_sub(prev.qty_from_bank);
+            let mut rem_needed = prev.qty_needed;
+            let mut rem_from_bank = prev.qty_from_bank;
+            for cur in &mut self.bank_inputs {
+                if cur.item_id != prev.item_id || (rem_needed == 0 && rem_from_bank == 0) {
+                    continue;
+                }
+                let dn = cur.qty_needed.min(rem_needed);
+                cur.qty_needed -= dn;
+                rem_needed -= dn;
+                let db = cur.qty_from_bank.min(rem_from_bank);
+                cur.qty_from_bank -= db;
+                rem_from_bank -= db;
             }
         }
         self.bank_inputs.retain(|entry| entry.qty_from_bank > 0);
@@ -873,20 +882,18 @@ impl Bill {
             if carryover > 0 {
                 adjusted = true;
                 bi.qty_from_bank = actual;
-                let direct_entry = self
-                    .direct_carryover
-                    .entry(bi.item_id.clone())
-                    .or_insert(0);
+                let direct_entry = self.direct_carryover.entry(bi.item_id.clone()).or_insert(0);
                 *direct_entry = direct_entry.saturating_add(carryover);
-                let entry = carryover_map
-                    .entry(bi.item_id.clone())
-                    .or_insert_with(|| MasteryBankInput {
-                        item_id: bi.item_id.clone(),
-                        item_name: bi.item_name.clone(),
-                        icon: bi.icon.clone(),
-                        qty_needed: 0,
-                        qty_from_bank: 0,
-                    });
+                let entry =
+                    carryover_map
+                        .entry(bi.item_id.clone())
+                        .or_insert_with(|| MasteryBankInput {
+                            item_id: bi.item_id.clone(),
+                            item_name: bi.item_name.clone(),
+                            icon: bi.icon.clone(),
+                            qty_needed: 0,
+                            qty_from_bank: 0,
+                        });
                 entry.qty_needed = entry.qty_needed.saturating_add(carryover);
                 entry.qty_from_bank = entry.qty_from_bank.saturating_add(carryover);
             }
@@ -912,15 +919,16 @@ impl Bill {
                 adjusted = true;
                 ps.qty_from_bank = actual;
                 ps.qty_needed = ps.qty_needed.saturating_sub(carryover);
-                let entry = carryover_map
-                    .entry(ps.item_id.clone())
-                    .or_insert_with(|| MasteryBankInput {
-                        item_id: ps.item_id.clone(),
-                        item_name: ps.item_name.clone(),
-                        icon: ps.icon.clone(),
-                        qty_needed: 0,
-                        qty_from_bank: 0,
-                    });
+                let entry =
+                    carryover_map
+                        .entry(ps.item_id.clone())
+                        .or_insert_with(|| MasteryBankInput {
+                            item_id: ps.item_id.clone(),
+                            item_name: ps.item_name.clone(),
+                            icon: ps.icon.clone(),
+                            qty_needed: 0,
+                            qty_from_bank: 0,
+                        });
                 entry.qty_needed = entry.qty_needed.saturating_add(carryover);
                 entry.qty_from_bank = entry.qty_from_bank.saturating_add(carryover);
             }
@@ -977,8 +985,8 @@ impl Bill {
             let have = self
                 .bank_inputs
                 .iter()
-                .find(|b| b.item_id == *id)
-                .map_or(0, |b| b.qty_from_bank)
+                .filter(|b| b.item_id == *id)
+                .fold(0u64, |acc, b| acc.saturating_add(b.qty_from_bank))
                 .min(qty);
             let carry = self
                 .direct_carryover
@@ -2082,11 +2090,9 @@ impl<'a> Estimator<'a> {
                     }
                     if result.qty_from_bank > 0.0 {
                         let balance = currency_balance_key(wallet, &node.item_id);
-                        *bill.stock.entry(balance.to_owned()).or_default() += (result
-                            .qty_from_bank
-                            .round()
-                            as u64)
-                            .saturating_sub(result.qty_returned_to_bank);
+                        *bill.stock.entry(balance.to_owned()).or_default() +=
+                            (result.qty_from_bank.round() as u64)
+                                .saturating_sub(result.qty_returned_to_bank);
                     }
                 }
                 let root = &sample.node_samples[plan.root_idx];
@@ -2608,23 +2614,35 @@ impl<'a> Estimator<'a> {
             let have = self.available(id).saturating_sub(held).min(qty);
             if have > 0 {
                 bill.stock.insert(balance.to_owned(), held + have);
-                bill.bank_inputs.push(MasteryBankInput {
-                    item_id: id.clone(),
-                    item_name: entity_name(self.catalog, id),
-                    icon: entity_icon(self.catalog, id),
-                    qty_needed: qty,
-                    qty_from_bank: have,
-                });
+                if let Some(existing) = bill
+                    .bank_inputs
+                    .iter_mut()
+                    .find(|entry| entry.item_id == *id)
+                {
+                    existing.qty_needed = sum;
+                    existing.qty_from_bank = existing.qty_from_bank.saturating_add(have);
+                } else {
+                    bill.bank_inputs.push(MasteryBankInput {
+                        item_id: id.clone(),
+                        item_name: entity_name(self.catalog, id),
+                        icon: entity_icon(self.catalog, id),
+                        qty_needed: sum,
+                        qty_from_bank: have,
+                    });
+                }
+            } else if let Some(existing) = bill
+                .bank_inputs
+                .iter_mut()
+                .find(|entry| entry.item_id == *id)
+            {
+                existing.qty_needed = sum;
             }
             let need = qty - have;
             if need > 0 {
                 missing.push((id, need));
             }
-            bill.detail.push(format!(
-                "{} ×{qty} ({have} bank, {need} to get)",
-                item_name(self.catalog, id)
-            ));
         }
+        bill.rebuild_detail_lines(self.catalog);
         // Keep unused deliveries separate from preservation reserves. The
         // latter are needed at action start and cannot pay for prep.
         let mut planting: Option<(&String, f64)> = None;
@@ -4545,11 +4563,15 @@ pub(super) mod batch_tests {
     fn starting_bank_snapshot_honors_consumable_override_and_returned_net_spend() {
         let cat = GameCatalog::default();
         let mut p = PlayerProfile::default();
-        p.owned_pool.bank_quantities.insert("item_zeroed".into(), 100);
+        p.owned_pool
+            .bank_quantities
+            .insert("item_zeroed".into(), 100);
         p.owned_pool
             .consumable_quantities
             .insert("item_zeroed".into(), 0);
-        p.owned_pool.bank_quantities.insert("item_lowered".into(), 100);
+        p.owned_pool
+            .bank_quantities
+            .insert("item_lowered".into(), 100);
         p.owned_pool
             .consumable_quantities
             .insert("item_lowered".into(), 5);

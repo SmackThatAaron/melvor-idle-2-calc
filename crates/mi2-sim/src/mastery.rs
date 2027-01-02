@@ -5651,6 +5651,16 @@ fn project_brews(
     activity: &ActivityRate,
     hours: f64,
 ) -> bool {
+    project_brews_with_spent(catalog, profile, activity, hours, None)
+}
+
+fn project_brews_with_spent(
+    catalog: &GameCatalog,
+    profile: &mut PlayerProfile,
+    activity: &ActivityRate,
+    hours: f64,
+    prior_spent: Option<&BTreeMap<String, f64>>,
+) -> bool {
     const STAT: &str = "MelvorBase:HerbloreItemGained";
     if !matches!(
         activity.target,
@@ -5661,7 +5671,20 @@ fn project_brews(
     }
     let mut crossed = false;
     for (item, rate) in &activity.items_per_hr {
-        let gain = hours * rate;
+        let item_goal = serde_json::json!({
+            "Type": "MelvorBase:ItemStatistic",
+            "Data": { "Item": item },
+        });
+        let eff_rate = finite_consumables::rate_with_spent(
+            catalog,
+            activity,
+            &item_goal,
+            *rate,
+            0.0,
+            hours,
+            prior_spent,
+        );
+        let gain = hours * eff_rate;
         if !gain.is_finite() || gain <= 0. {
             continue;
         }
@@ -5671,9 +5694,24 @@ fn project_brews(
             after = after.round();
         }
         profile.set_item_statistic(STAT, item, after);
-        crossed |= catalog.herblore_recipes.values().any(|recipe|
-            recipe.requirements.iter().chain(&recipe.display_requirements).any(|r|matches!(&r.kind,
-                RequirementKind::ItemStatistic{statistic_id,item_id,value} if statistic_id==STAT && item_id==item && before<*value && after>=*value)));
+        crossed |= catalog.herblore_recipes.values().any(|recipe| {
+            catalog
+                .effective_herblore_recipe_requirements(recipe)
+                .iter()
+                .any(|r| {
+                    matches!(
+                        &r.kind,
+                        RequirementKind::ItemStatistic {
+                            statistic_id,
+                            item_id,
+                            value,
+                        } if statistic_id == STAT
+                            && item_id == item
+                            && before < *value
+                            && after >= *value
+                    )
+                })
+        });
     }
     crossed
 }
@@ -7577,9 +7615,8 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                         || previous_bill.hours > 0.0;
                     let mut stock_delta: BTreeMap<String, u64> = BTreeMap::new();
                     for (id, &qty) in &current.supply_bill.stock {
-                        let d = qty.saturating_sub(
-                            previous_bill.stock.get(id).copied().unwrap_or(0),
-                        );
+                        let d =
+                            qty.saturating_sub(previous_bill.stock.get(id).copied().unwrap_or(0));
                         if d > 0 {
                             stock_delta.insert(id.clone(), d);
                         }
@@ -7670,21 +7707,29 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                                             && activity.action_setup == leg.setup
                                     })
                                 {
-                                    refresh_rates |= project_brews(
-                                        catalog,
-                                        &mut working_profile,
-                                        activity,
-                                        leg.hours,
-                                    );
                                     let spent_before_leg = leg_spent.clone();
-                                    refresh_rates |= finite_consumables::advance_with_spent(
+                                    refresh_rates |= project_brews_with_spent(
                                         catalog,
                                         &mut working_profile,
-                                        skill_id,
                                         activity,
                                         leg.hours,
-                                        &mut leg_spent,
+                                        Some(&spent_before_leg),
                                     );
+                                    let (adv_changed, adv_debits) =
+                                        finite_consumables::advance_with_spent(
+                                            catalog,
+                                            &mut working_profile,
+                                            skill_id,
+                                            activity,
+                                            leg.hours,
+                                            &mut leg_spent,
+                                        );
+                                    refresh_rates |= adv_changed;
+                                    for (id, used) in adv_debits {
+                                        if let Some(rem) = remaining_starting_bank.get_mut(&id) {
+                                            *rem = rem.saturating_sub(used);
+                                        }
+                                    }
                                     let changed = credit_incidental_task_progress(
                                         catalog,
                                         &tasks,
@@ -7742,12 +7787,18 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                             active_inc,
                             incremental_bill.actions,
                         );
-                        refresh_rates |= finite_consumables::advance(
+                        let (adv_changed, adv_debits) = finite_consumables::advance(
                             &mut working_profile,
                             skill_id,
                             activity,
                             active_inc,
                         );
+                        refresh_rates |= adv_changed;
+                        for (id, used) in adv_debits {
+                            if let Some(rem) = remaining_starting_bank.get_mut(&id) {
+                                *rem = rem.saturating_sub(used);
+                            }
+                        }
                     }
 
                     let mut step_row = stage_rows[ridx].clone();
@@ -7926,6 +7977,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                             skill_id,
                         );
                         supply_bill.supplied_treats = ranching_treats(xp_act).cloned();
+                        let mut bridge_consumable_debits: BTreeMap<String, u64> = BTreeMap::new();
                         if let Some(outcome) = &xp_act.passive_result {
                             project_passive(
                                 catalog,
@@ -7937,11 +7989,12 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                                 &mut working_goal_prog,
                             );
                         } else if supply_bill.active_hours > 0.0 {
-                            project_brews(
+                            project_brews_with_spent(
                                 catalog,
                                 &mut working_profile,
                                 xp_act,
                                 supply_bill.active_hours,
+                                None,
                             );
                             projections::advance_combat(
                                 catalog,
@@ -7955,7 +8008,7 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                                 supply_bill.active_hours,
                                 supply_bill.actions,
                             );
-                            finite_consumables::advance(
+                            (_, bridge_consumable_debits) = finite_consumables::advance(
                                 &mut working_profile,
                                 skill_id,
                                 xp_act,
@@ -7983,6 +8036,11 @@ fn plan_mastery_with_handoff_cost_and_progress_uncached(
                             &bridge_stock_delta,
                         ) {
                             supply_bill.rebuild_detail_lines(catalog);
+                        }
+                        for (id, used) in bridge_consumable_debits {
+                            if let Some(rem) = remaining_starting_bank.get_mut(&id) {
+                                *rem = rem.saturating_sub(used);
+                            }
                         }
                         let base_detail =
                             format!("{} ({:.0} XP/hr)", xp_act.display_name, bridge_xp_per_hr);

@@ -5659,7 +5659,11 @@ fn estimate_source_unit_standalone(
             demand.water_override = ov.water_override;
             demand.automated_override = ov.automated_override;
         }
-        treats::configure(&mut demand, override_cfg, true);
+        treats::configure(
+            &mut demand,
+            override_cfg,
+            should_use_bank_first(req, false, None, false, false),
+        );
         demand.loadout_override = Some(loadout.clone());
         let displace_global_buffs = req.displace_global_buffs.unwrap_or(match &demand.target {
             PassiveTarget::Ranching { .. } => profile.ranching.displace_global_buffs,
@@ -6652,7 +6656,12 @@ impl<'a> DagOptimizer<'a> {
                 .profile
                 .owned_pool
                 .consumable_quantity(item_id)
-                .saturating_sub(self.active_item_bank_used.get(item_id).copied().unwrap_or(0))
+                .saturating_sub(
+                    self.active_item_bank_used
+                        .get(item_id)
+                        .copied()
+                        .unwrap_or(0),
+                )
         }
     }
 
@@ -6666,7 +6675,10 @@ impl<'a> DagOptimizer<'a> {
                 item_id,
             )
             .to_owned();
-            let e = self.active_currency_bank_used.entry(wallet_key).or_insert(0);
+            let e = self
+                .active_currency_bank_used
+                .entry(wallet_key)
+                .or_insert(0);
             *e = e.saturating_add(qty);
         } else {
             let e = self
@@ -7698,7 +7710,8 @@ impl<'a> DagOptimizer<'a> {
                 } else {
                     0
                 };
-                if consumable_input || (use_bank && (stock > 0 || self.has_active_bank_reservations()))
+                if consumable_input
+                    || (use_bank && (stock > 0 || self.has_active_bank_reservations()))
                 {
                     sub_qty_sensitive = true;
                 }
@@ -9282,27 +9295,29 @@ impl<'a> DagOptimizer<'a> {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            let (est, used_items, used_sources, sub_hit_ext, cand_sens) =
-                if pre_eval.as_ref().is_some_and(|(pos, _, _)| *pos == cand_idx) {
-                    let (_, res, pre_bank) = pre_eval.take().unwrap();
-                    self.restore_bank_reservations(pre_bank);
-                    res
-                } else {
-                    if finite_demand.is_some() {
-                        self.restore_bank_reservations(entry_bank.clone());
-                    }
-                    self.evaluate_candidate_unit(
-                        item_id,
-                        cand,
-                        path_key,
-                        ancestor_items,
-                        ancestor_sources,
-                        proper_anc_len,
-                        is_root,
-                        finite_demand,
-                        time_bound,
-                    )
-                };
+            let (est, used_items, used_sources, sub_hit_ext, cand_sens) = if pre_eval
+                .as_ref()
+                .is_some_and(|(pos, _, _)| *pos == cand_idx)
+            {
+                let (_, res, pre_bank) = pre_eval.take().unwrap();
+                self.restore_bank_reservations(pre_bank);
+                res
+            } else {
+                if finite_demand.is_some() {
+                    self.restore_bank_reservations(entry_bank.clone());
+                }
+                self.evaluate_candidate_unit(
+                    item_id,
+                    cand,
+                    path_key,
+                    ancestor_items,
+                    ancestor_sources,
+                    proper_anc_len,
+                    is_root,
+                    finite_demand,
+                    time_bound,
+                )
+            };
             if sub_hit_ext {
                 hit_external_cycle = true;
             }
@@ -16804,7 +16819,12 @@ fn run_stock_trial(
         // Keep `ledger` untouched so `Deplete` consumables and passive extras
         // always see true real bank stock rather than virtual credits.
         let mut temporary = BTreeMap::new();
-        if convertible(catalog, &node.source_kind) {
+        if convertible(catalog, &node.source_kind)
+            || matches!(
+                node.source_kind,
+                SourceKind::ShopPurchase { .. } | SourceKind::SellItem { .. }
+            )
+        {
             for (id, &child) in &node.child_for_item {
                 let source = &plan.nodes[child];
                 if !source.is_currency {
@@ -17238,6 +17258,127 @@ fn run_stock_trial(
                 }
                 return true;
             }
+            SourceKind::ShopPurchase { purchase_id } => {
+                if let Some(sp) = catalog.shop_purchases.get(purchase_id) {
+                    let per_buy = shop_purchase_yield(sp, &node.item_id);
+                    let remaining_buys = remaining_shop_purchases(
+                        sp,
+                        &plan.active_working_profile,
+                        ledger.shop_buys.get(purchase_id).copied().unwrap_or(0),
+                    );
+                    if per_buy > 0 && remaining_buys > 0 {
+                        let mut items = BTreeMap::new();
+                        let mut currencies = BTreeMap::new();
+                        for it in &sp.costs.items {
+                            let q = it.quantity.max(0) as u64;
+                            if q > 0 {
+                                let n = items.entry(it.item_id.as_str()).or_insert(0u64);
+                                *n = n.saturating_add(q);
+                            }
+                        }
+                        for c in &sp.costs.currencies {
+                            let q = c.quantity.max(0) as u64;
+                            if q > 0 {
+                                let n = currencies.entry(c.currency_id.as_str()).or_insert(0u64);
+                                *n = n.saturating_add(q);
+                            }
+                        }
+                        let cost_cap = items
+                            .iter()
+                            .filter_map(|(id, &n)| credited_item(ledger, id).checked_div(n))
+                            .chain(currencies.iter().filter_map(|(id, &n)| {
+                                ledger.available_currency(id).checked_div(n)
+                            }))
+                            .min();
+                        let affordable = match cost_cap {
+                            Some(cap) => cap.min(remaining_buys),
+                            None if remaining_buys < u64::MAX => remaining_buys,
+                            None => 0,
+                        };
+                        let limit_buys = if is_root {
+                            match req.mode {
+                                CalcMode::TargetQuantity(_) => limit.div_ceil(per_buy),
+                                _ => limit,
+                            }
+                        } else {
+                            limit.div_ceil(per_buy)
+                        };
+                        let buys = affordable.min(limit_buys);
+                        if buys > 0 {
+                            if sp.default_buy_limit > 0 {
+                                *ledger.shop_buys.entry(purchase_id.clone()).or_default() += buys;
+                            }
+                            for (id, n) in items {
+                                bill.insert(id.to_owned(), buys.saturating_mul(n));
+                            }
+                            for (id, n) in currencies {
+                                let paid = ledger.draw_currency(id, buys.saturating_mul(n));
+                                if paid > 0 {
+                                    *samples[node_idx]
+                                        .replay_currencies_spent
+                                        .entry(id.to_owned())
+                                        .or_default() += paid;
+                                    if let Some(&child) = node.child_for_item.get(id)
+                                        && plan.nodes[child].is_currency
+                                    {
+                                        *samples[node_idx]
+                                            .input_demands
+                                            .entry(child)
+                                            .or_default() += paid;
+                                        samples[child].qty_demanded += paid as f64;
+                                        samples[child].qty_from_bank += paid as f64;
+                                    }
+                                }
+                                if is_gp_currency(id) {
+                                    samples[node_idx].direct_gp_cost += paid as f64;
+                                }
+                            }
+                            samples[node_idx].actions_completed += buys as f64;
+                            record_acquisition_bundle(
+                                node,
+                                &mut samples[node_idx],
+                                ledger,
+                                limit,
+                                buys,
+                                &sp.provides.items,
+                                &sp.provides.currencies,
+                            );
+                        }
+                    }
+                }
+                return true;
+            }
+            SourceKind::SellItem { item_id: sold, .. } => {
+                let price = sales::price(catalog, sold);
+                if price > 0 && !plan.active_working_profile.locked_bank_items.contains(sold) {
+                    let avail = credited_item(ledger, sold);
+                    if avail > 0 {
+                        let units = avail.min(if is_root {
+                            match req.mode {
+                                CalcMode::TargetQuantity(_) => limit.div_ceil(price),
+                                _ => limit,
+                            }
+                        } else {
+                            limit.div_ceil(price)
+                        });
+                        if units > 0 {
+                            bill.insert(sold.clone(), units);
+                            let proceeds = units.saturating_mul(price).min(i64::MAX as u64);
+                            samples[node_idx].actions_completed += units as f64;
+                            samples[node_idx].qty_produced += proceeds as f64;
+                            samples[node_idx].direct_gp_gained += proceeds as f64;
+                            if !is_root && proceeds > limit {
+                                ledger.release_surplus(
+                                    node,
+                                    &mut samples[node_idx],
+                                    proceeds - limit,
+                                );
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
             SourceKind::BuryItem { item_id: bone_id } => {
                 let avail = credited_item(ledger, bone_id);
                 if avail > 0 {
@@ -17648,7 +17789,11 @@ fn run_stock_trial(
     let root = &plan.nodes[plan.root_idx];
     let trap_id = stock::hunt_trap(catalog, req, root);
     let search = !root.child_for_consumable.is_empty()
-        || (convertible(catalog, &root.source_kind)
+        || ((convertible(catalog, &root.source_kind)
+            || matches!(
+                root.source_kind,
+                SourceKind::ShopPurchase { .. } | SourceKind::SellItem { .. }
+            ))
             && root.child_for_item.values().any(|&c| {
                 !plan.nodes[c].is_currency && convertible(catalog, &plan.nodes[c].source_kind)
             }));
@@ -21373,6 +21518,188 @@ mod tests {
             "10% item-drop probe must take ~10x hours/unit of combat-activity kill probe (got ratio={ratio}, item={}, act={})",
             item_probe.0.active_hours,
             act_probe.0.active_hours
+        );
+    }
+
+    #[test]
+    fn wave5_run_stock_trial_executes_root_sell_item_and_respects_lock() {
+        let mut catalog = GameCatalog::default();
+        catalog.currencies.insert(
+            "MelvorBase:GoldPieces".into(),
+            mi2_data::Currency {
+                id: "MelvorBase:GoldPieces".into(),
+                display_name: "Gold Pieces".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        catalog.items.insert(
+            "MelvorBase:Gem".into(),
+            mi2_data::Item {
+                id: "MelvorBase:Gem".into(),
+                display_name: "Gem".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 40,
+                },
+                capabilities: Default::default(),
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let build_plan = |profile: PlayerProfile| {
+            let mut req = ChainRequest::new(
+                profile.clone(),
+                ChainTarget::Currency {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                },
+            );
+            req.mode = CalcMode::MaxFromStock;
+            let root = ResolvedDagNode {
+                idx: 0,
+                parent_idx: None,
+                node_path: vec!["MelvorBase:GoldPieces".into()],
+                node_path_key: "MelvorBase:GoldPieces".into(),
+                item_id: "MelvorBase:GoldPieces".into(),
+                is_currency: true,
+                is_self_sustain_consumable: false,
+                display_name: "Gold Pieces".into(),
+                source_id: "sell:gather:MelvorBase:Mining:Gem:MelvorBase:Gem".into(),
+                source_label: "Sell Gem for GP".into(),
+                source_kind: SourceKind::SellItem {
+                    item_id: "MelvorBase:Gem".into(),
+                    harvest_source_id: "gather:MelvorBase:Mining:Gem".into(),
+                },
+                reported_source_kind: None,
+                selection_reason: SourceSelectionReason::AutoOptimized,
+                requirement_status: RequirementStatus::Unlocked,
+                skill_id: None,
+                loadout: SkillLoadout::default(),
+                auto_hunt: false,
+                override_cfg: None,
+                use_bank_first: false,
+                children: vec![1],
+                child_for_item: BTreeMap::from([("MelvorBase:Gem".into(), 1)]),
+                child_for_consumable: BTreeMap::new(),
+                self_sustain_items: BTreeSet::new(),
+                can_produce_target: true,
+                cycle_detected: false,
+                cycle_note: None,
+                potential_byproducts: BTreeSet::new(),
+                is_leaf_farm_node: false,
+                shares_finite_stock_with_descendant: false,
+                shared_stock_items: vec![],
+                fishing_priority_product_id: None,
+                artisan_reward_mode_id: None,
+            };
+            let child = ResolvedDagNode {
+                idx: 1,
+                parent_idx: Some(0),
+                node_path: vec!["MelvorBase:GoldPieces".into(), "MelvorBase:Gem".into()],
+                node_path_key: "MelvorBase:GoldPieces/MelvorBase:Gem".into(),
+                item_id: "MelvorBase:Gem".into(),
+                is_currency: false,
+                is_self_sustain_consumable: false,
+                display_name: "Gem".into(),
+                source_id: "bank_stock".into(),
+                source_label: "Use Bank Stock".into(),
+                source_kind: SourceKind::UseBankStock,
+                reported_source_kind: None,
+                selection_reason: SourceSelectionReason::AutoOptimized,
+                requirement_status: RequirementStatus::Unlocked,
+                skill_id: None,
+                loadout: SkillLoadout::default(),
+                auto_hunt: false,
+                override_cfg: None,
+                use_bank_first: true,
+                children: vec![],
+                child_for_item: BTreeMap::new(),
+                child_for_consumable: BTreeMap::new(),
+                self_sustain_items: BTreeSet::new(),
+                can_produce_target: true,
+                cycle_detected: false,
+                cycle_note: None,
+                potential_byproducts: BTreeSet::new(),
+                is_leaf_farm_node: false,
+                shares_finite_stock_with_descendant: false,
+                shared_stock_items: vec![],
+                fishing_priority_product_id: None,
+                artisan_reward_mode_id: None,
+            };
+            let plan = ResolvedDagPlan {
+                observe_mastery: false,
+                order_probe: None,
+                cancel_token: None,
+                passive_wall_clock_budget_hours: None,
+                quantity_sensitive: false,
+                target_skill_id: None,
+                root_idx: 0,
+                nodes: vec![root, child],
+                any_cycle_detected: false,
+                active_working_profile: profile,
+                est_unit_active_hours: 0.0,
+                est_unit_passive_hours: 0.0,
+                est_steady_root_qty: 1,
+                stock_probe: None,
+                stock_batch: false,
+                hunt_sample: None,
+                displaced: displacement::Displacement::default(),
+                supply_orders: Default::default(),
+                skill_caches: PlanSkillCaches::default(),
+                shared_skill_caches: None,
+                hunt_samples: None,
+                wood_rolls: None,
+            };
+            (req, plan)
+        };
+
+        let mut p = PlayerProfile::default();
+        p.owned_pool.set_bank_quantity("MelvorBase:Gem", 25);
+        let (req, plan) = build_plan(p.clone());
+        let sample = run_stock_trial(
+            &catalog,
+            &req,
+            &plan,
+            None,
+            0x5E11,
+            false,
+            PassiveStartSchedule::default(),
+            false,
+        );
+        assert!(
+            (sample.output_quantity - 1000.0).abs() < 1e-6,
+            "SellItem in run_stock_trial must yield 25 * 40 = 1000 GP, got {}",
+            sample.output_quantity
+        );
+        assert!(
+            (sample.node_samples[1].qty_from_bank - 25.0).abs() < 1e-6,
+            "child must draw 25 Gems from bank, got {}",
+            sample.node_samples[1].qty_from_bank
+        );
+
+        let mut p_locked = p;
+        p_locked.locked_bank_items.insert("MelvorBase:Gem".into());
+        let (req_l, plan_l) = build_plan(p_locked);
+        let sample_l = run_stock_trial(
+            &catalog,
+            &req_l,
+            &plan_l,
+            None,
+            0x5E11,
+            false,
+            PassiveStartSchedule::default(),
+            false,
+        );
+        assert!(
+            sample_l.output_quantity < 1e-6,
+            "locked Gem must not be sold in run_stock_trial, got {}",
+            sample_l.output_quantity
         );
     }
 }
